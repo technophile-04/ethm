@@ -32,7 +32,7 @@ Record a live block as a fixture. It is written only if it passes its own checks
 cargo xtask record --network hoodi --rpc <url> --block <number>
 ```
 
-Measure the key search on recorded blocks kept outside the repo. A changed bound in `ethm-core/src/search.rs` changes the stream, so it bumps `FORMAT`:
+Measure the key search on recorded blocks kept outside the repo, on one thread and on every core. The search may get faster and must print the same `stream hashes` line:
 
 ```sh
 cargo xtask bench --blocks <dir> [--codes <file>]
@@ -57,6 +57,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - **Naming anything** (types, tests, docs, output): use the terms in [GLOSSARY.md](GLOSSARY.md), and avoid the ones it lists under _Avoid_.
 - **Changing the crate layout, canonical bytes, the layout format, grades or the trust rule**: read the matching decision in [docs/adr/](docs/adr/). To depart from one, write a new ADR.
 - **Designing an interface, or reviewing a diff**: apply [CODING_STANDARDS.md](CODING_STANDARDS.md).
+- **Changing what the key search tries, or how anything is encoded**: format 1 is frozen in [docs/format-v1.md](docs/format-v1.md). A change to `ethm-core/src/profile.rs`, a tie-break or a tag is a new `FORMAT` and a new page. The stream hashes in `tests/guided.rs` and the plain decoder in `tests/second_decoder` fail when bytes change.
 - **Adding a rule**: find its owner in the crate's top doc comment. Put the rule there, and call it from everywhere else.
 
 ## Invariants

@@ -66,7 +66,8 @@ pub enum BackendError {
     /// The backend answered that it does not have it.
     #[error("{0}")]
     NotFound(String),
-    /// The backend could not be reached, or its answer is not one.
+    /// The backend could not be reached, will not answer now, or gave an
+    /// answer that is not one. Nothing follows from it about the chain.
     #[error("{endpoint}: {problem}")]
     Unreachable {
         /// The scheme and host asked. A URL's path and query can hold a key,
@@ -105,8 +106,10 @@ pub trait StateBackend: Send + Sync {
     /// it.
     fn call(&self, to: Address, data: &[u8], at: B256) -> Result<Bytes, BackendError>;
 
-    /// The hash of the block a transaction is in.
-    fn block_of(&self, transaction: B256) -> Result<B256, BackendError>;
+    /// The hash of the block a transaction is in. `None` says that the
+    /// backend knows the transaction and has it in no block, which is more
+    /// than not having it.
+    fn block_of(&self, transaction: B256) -> Result<Option<B256>, BackendError>;
 
     /// Waits until the head is another block than `after`, for at most
     /// `wait`, and gives the head then.

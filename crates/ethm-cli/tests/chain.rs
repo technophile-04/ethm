@@ -12,13 +12,15 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::PathBuf,
     process::Stdio,
+    sync::mpsc::RecvTimeoutError,
     thread,
     time::{Duration, Instant},
 };
 
-use alloy_primitives::B256;
+use alloy_primitives::{B256, U256};
 use common::{HOODI, MAINNET, PROXY, SEPOLIA, User, budget, root};
-use ethm_state::FixtureBackend;
+use ethm_eip8317::Layout;
+use ethm_state::{FixtureBackend, Network};
 use serde_json::{Value, json};
 
 const CREATED: &str = "0xe131869c9431b238bf53ebb99a76d6b888d30eb1d38181bb3845b3d2896674da";
@@ -317,18 +319,26 @@ fn hostile_names_reach_no_terminal_and_start_no_line() {
 
 // --- A chain that moves ---
 
-/// A chain change nobody made: the owner is set in a block of its own.
-fn sets_owner(value: u64) -> Vec<u8> {
+/// A chain change nobody made: a block that only sets slots of the proxy.
+fn sets(slots: impl IntoIterator<Item = (u64, U256)>) -> Vec<u8> {
+    let changes: Vec<Value> = slots
+        .into_iter()
+        .map(|(slot, value)| {
+            json!({
+                "slot": format!("{slot:#x}"),
+                "slotChanges": [{ "blockAccessIndex": "0x0", "postValue": format!("{value:#x}") }],
+            })
+        })
+        .collect();
     serde_json::to_vec(&json!([{
-        "address": PROXY,
-        "storageChanges": [{
-            "slot": "0x33",
-            "slotChanges": [{ "blockAccessIndex": "0x0", "postValue": format!("{value:#x}") }],
-        }],
+        "address": PROXY, "storageChanges": changes,
         "storageReads": [], "balanceChanges": [], "nonceChanges": [], "codeChanges": [],
     }]))
     .unwrap()
 }
+
+/// The slot of `_owner`, an address.
+const OWNER: u64 = 0x33;
 
 struct Moving {
     user: User,
@@ -340,7 +350,7 @@ struct Moving {
 impl Moving {
     fn new() -> Self {
         let (user, dir) = User::on_copy(HOODI);
-        let chain = FixtureBackend::open(dir).unwrap();
+        let chain = FixtureBackend::open(dir, Network::Hoodi).unwrap();
         let (latest, finalized) = chain.heads().unwrap();
         Self {
             user,
@@ -352,8 +362,22 @@ impl Moving {
 
     fn child(&self, parent: B256, value: u64, tag: &str) -> B256 {
         self.chain
-            .add_child(parent, &sets_owner(value), tag)
+            .add_child(parent, &sets([(OWNER, U256::from(value))]), tag)
             .unwrap()
+    }
+
+    /// The next block, as the new head.
+    fn grow(&self, change_list: &[u8]) -> B256 {
+        let (latest, _) = self.chain.heads().unwrap();
+        let block = self.chain.add_child(latest, change_list, "next").unwrap();
+        self.head(block);
+        block
+    }
+
+    /// The next block sets a bit of the owner's slot that no address has, so
+    /// the layout that calls it an address is wrong.
+    fn contradict(&self) -> B256 {
+        self.grow(&sets([(OWNER, U256::from(1) << 200)]))
     }
 
     fn head(&self, block: B256) {
@@ -525,7 +549,423 @@ fn a_closed_pipe_ends_following_without_an_error() {
     assert_eq!((status.code(), said.as_str()), (Some(0), ""));
 }
 
+/// Each block of a follow is refused before it is printed.
+#[test]
+fn following_ends_at_a_layout_the_chain_shows_wrong() {
+    for (args, last) in [(&[PROXY][..], None), (&[PROXY, "--json"], Some("error"))] {
+        let moving = Moving::new();
+        let mut follow = Follow::start(&moving.user, args);
+        follow.next();
+        moving.contradict();
+        let mut said = Vec::new();
+        loop {
+            match follow.lines.recv_timeout(Duration::from_secs(5)) {
+                Ok(line) => said.push(line),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("it goes on: {said:?}"),
+            }
+        }
+        assert_eq!(follow.child.wait().unwrap().code(), Some(4), "{said:?}");
+        let said = said.join("\n");
+        if let Some(last) = last {
+            let event: Value = serde_json::from_str(&said).expect("one line");
+            assert_eq!(event["type"], last);
+            assert_eq!(event["code"], "layout_contradiction");
+        } else {
+            assert!(!said.contains("_owner  "), "{said}");
+        }
+    }
+}
+
+/// What is printed gets a handle, and nothing else: a reader may have read
+/// one that is numbered higher than any it was shown.
+#[test]
+fn following_gives_handles_to_what_it_prints() {
+    let moving = Moving::new();
+    let events = Follow::start(&moving.user, &["--json"]);
+    let next = || -> Value { serde_json::from_str(&events.next()).unwrap() };
+    while next()["type"] != "block" {}
+    moving.grow(&sets((1_000..1_250).map(|slot| (slot, U256::from(1)))));
+    let handles: Vec<Value> = std::iter::repeat_with(next)
+        .filter(|event| event["type"] == "write" && event["account"] == PROXY)
+        .take(250)
+        .map(|event| event["ref"].clone())
+        .collect();
+    let (with, without) = handles.split_at(200);
+    let first = with[0].as_str().unwrap()[2..].parse::<u32>().unwrap();
+    for (number, handle) in (first..).zip(with) {
+        assert_eq!(*handle, json!(format!("@w{number}")));
+    }
+    assert!(without.iter().all(Value::is_null), "{without:?}");
+    // The contract and the transactions of those blocks were not printed.
+    for handle in ["@c1", "@tx1"] {
+        assert_eq!(moving.user.run(&["inspect", handle]).code, 2, "{handle}");
+    }
+}
+
+/// A block with no write in it can still be on another branch.
+#[test]
+fn a_reorg_is_said_when_nothing_else_is() {
+    for verb in ["diff", "source"] {
+        let moving = Moving::new();
+        let user = &moving.user;
+        let head = |tag: &str| {
+            let block = moving.chain.add_child(moving.latest, b"[]", tag).unwrap();
+            moving.head(block);
+        };
+        let ask = || user.run(&[verb, PROXY, "--delta", "--json"]).json()["data"].clone();
+        head("one");
+        ask();
+        assert_eq!(ask()["since"]["reorged"], json!(false), "{verb}");
+        head("other");
+        assert_eq!(ask()["since"]["reorged"], json!(true), "{verb}");
+        head("third");
+        let text = user.text(&[verb, PROXY, "--delta"]);
+        assert!(text.contains("reorg"), "{verb}: {text}");
+    }
+}
+
+// --- What an answer is refused for ---
+
+#[test]
+fn a_slot_is_checked_against_every_name_it_has() {
+    let user = User::on(HOODI);
+    let check = |expected: &str| user.run(&["show", PROXY, "--check-slot", expected]);
+    // A mapping has a slot of its own, though no value sits in it.
+    for expected in [
+        "253=_receivedSignals",
+        "254=_checkpoints",
+        "0=_initializing",
+    ] {
+        let ran = check(expected);
+        assert_eq!(ran.code, 0, "{expected}: {}", ran.shown());
+    }
+    assert_eq!(check("253=_checkpoints").code, 4);
+    // Data that failed a check is not in the JSON answer at all.
+    let ran = user.run(&["show", PROXY, "--check-slot", "0=_owner", "--json"]);
+    assert_eq!(ran.code, 4);
+    let answer = ran.json();
+    assert_eq!(answer["error"]["code"], "slot_mismatch");
+    assert_eq!(answer.get("data"), None, "{answer}");
+}
+
+#[test]
+fn a_layout_the_values_show_wrong_names_nothing_on_a_card() {
+    let moving = Moving::new();
+    moving.contradict();
+    let user = &moving.user;
+    let card = user.run(&["show", PROXY]);
+    assert_eq!(card.code, 4, "{}", card.shown());
+    assert!(card.stdout.contains("_paused"), "{}", card.stdout);
+    assert!(!card.stdout.contains("  _owner  "), "{}", card.stdout);
+    for expected in ["51=_owner", "0=_initialized"] {
+        let ran = user.run(&["show", PROXY, "--check-slot", expected]);
+        assert_eq!(ran.code, 4, "{expected}: {}", ran.shown());
+    }
+    let ran = user.run(&["show", PROXY, "--json"]).json();
+    assert_eq!(ran["error"]["code"], "layout_contradiction");
+    assert_eq!(ran.get("data"), None, "{ran}");
+}
+
+#[test]
+fn unverified_is_refused_wherever_it_is_read() {
+    let moving = Moving::new();
+    moving.head(
+        moving
+            .chain
+            .add_child(moving.latest, b"[]", "empty")
+            .unwrap(),
+    );
+    let user = &moving.user;
+    user.text(&["show", UPGRADED]);
+    for line in [
+        "show latest",
+        "show 4317229",
+        "show P",
+        "inspect @w1",
+        "inspect @tx1",
+        "tail P --from 4317230",
+        "diff P --last 1",
+        "source P",
+    ] {
+        let mut args = arguments(line);
+        args.push("--strict=unverified");
+        let ran = user.run(&args);
+        assert_eq!(ran.code, 0, "{line}: {}", ran.shown());
+        args.extend(["--beacon", "none"]);
+        let ran = user.run(&args);
+        assert_eq!(ran.code, 3, "{line}: {}", ran.shown());
+        assert!(
+            ran.stderr.contains("nothing vouches for the header"),
+            "{line}: {}",
+            ran.stderr
+        );
+    }
+}
+
+// --- What an answer leaves out ---
+
+/// Every dark write is printed or counted, at any length.
+#[test]
+fn dark_writes_that_do_not_fit_are_counted() {
+    let user = User::on(HOODI);
+    let mut cut = 0;
+    for most in (300..1_500).step_by(75) {
+        let most = most.to_string();
+        let text = user.text(&[
+            "tail",
+            "--from",
+            "4317229",
+            "--only",
+            "dark",
+            "--max-chars",
+            &most,
+        ]);
+        let printed = text.lines().filter(|line| line.starts_with("  @w")).count();
+        let footer = text.lines().find(|line| line.starts_with("… not shown: "));
+        let words: Vec<&str> = footer.unwrap_or_default().split([' ', ',']).collect();
+        let missing: usize = words
+            .windows(2)
+            .filter(|pair| pair[1] == "dark")
+            .map(|pair| pair[0].parse::<usize>().unwrap())
+            .sum();
+        assert_eq!(printed + missing, 8, "{most}: {text}");
+        assert_eq!(text.contains("--all"), missing > 0, "{most}: {text}");
+        cut += usize::from(missing > 0);
+    }
+    assert!(cut > 3, "{cut} answers were cut");
+}
+
+#[test]
+fn a_filter_keeps_the_counts_of_everything() {
+    let user = User::on(HOODI);
+    let tail = |only: &str| {
+        let args = ["tail", "--from", "4317229", "--only", only, "--json"];
+        user.run(&args).json()["data"]["blocks"][0].clone()
+    };
+    for (class, count) in [("dark", 3), ("located", 3), ("named", 0)] {
+        let block = tail(class);
+        let facts = block["facts"].as_array().unwrap();
+        assert_eq!(facts.len(), count, "{class}");
+        assert!(facts.iter().all(|fact| fact["class"] == class), "{class}");
+        assert_eq!(
+            block["coverage"],
+            json!({ "writes": 6, "named": 0, "located": 3, "dark": 3 })
+        );
+    }
+    let args = [
+        "source",
+        PROXY,
+        "--file",
+        "EtnaSignalService.sol",
+        "--lines",
+        "2-3",
+        "--json",
+    ];
+    let part = user.run(&args).json()["data"]["untrusted"].clone();
+    assert_eq!(part["lines"], json!([2, 3]));
+    assert_eq!(part["text"].as_str().unwrap().lines().count(), 2, "{part}");
+}
+
+// --- Since the last look ---
+
+/// An answer that failed was not seen, so the next one starts where the last
+/// good one ended.
+#[test]
+fn a_failed_look_is_no_look() {
+    let user = User::on(HOODI);
+    let old = user.text(&["source", PROXY, "--block", "4317225", "--delta"]);
+    assert!(old.contains("0x98cb"), "{old}");
+    let failed = user.run(&["source", PROXY, "--delta", "--file", "Missing.sol"]);
+    assert_eq!(failed.code, 5, "{}", failed.shown());
+    let next = user.text(&["source", PROXY, "--delta"]);
+    assert!(
+        next.contains("since block 4,317,225") && next.contains("26 files"),
+        "{next}"
+    );
+}
+
+#[test]
+fn every_verb_with_delta_says_what_is_new() {
+    let user = User::on(HOODI);
+    // `@w1` is a write to a mapping. Seen with its block it has no name, and
+    // looked at alone it has one, and it is the same write all along.
+    user.text(&["show", "4317229"]);
+    for target in ["4317229", UPGRADED, "@w1"] {
+        let look = |more: &[&str]| {
+            let args = [&["show", target, "--delta", "--json"], more].concat();
+            user.run(&args).json()["data"].clone()
+        };
+        assert_eq!(look(&[])["since"]["block"], Value::Null, "{target}");
+        let second = look(&[]);
+        assert_eq!(second["since"]["block"], json!(4_317_229), "{target}");
+        assert_eq!(second["unchanged"], json!(true), "{target}");
+    }
+    // `--full` reads what a cursor has passed again.
+    let writes = |args: &[&str]| {
+        let answer = user
+            .run(&[&["tail", PROXY, "--json"], args].concat())
+            .json();
+        let blocks = answer["data"]["blocks"].as_array().unwrap().clone();
+        blocks
+            .iter()
+            .map(|b| b["facts"].as_array().unwrap().len())
+            .sum::<usize>()
+    };
+    assert_eq!(writes(&["--from", "4317229", "--delta"]), 1);
+    assert_eq!(writes(&["--delta"]), 0);
+    assert_eq!(writes(&["--from", "4317229", "--delta", "--full"]), 1);
+    let blocks = |args: &[&str]| {
+        let answer = user
+            .run(&[&["tail", PROXY, "--json"], args].concat())
+            .json();
+        answer["data"]["blocks"].as_array().unwrap().len()
+    };
+    assert_eq!(blocks(&["--delta"]), 0);
+    assert_eq!(blocks(&["--delta", "--full"]), 1);
+    assert_eq!(blocks(&["--delta"]), 0);
+}
+
+// --- Layouts ---
+
+/// The layout file of the code the proxy runs, which is bound to that code
+/// by its hash and names no account.
+fn deployed_layout(user: &User) -> Value {
+    let answer = user.run(&["source", PROXY, "--layout", "--json"]).json();
+    let layout = answer["data"]["untrusted"]["layout"].clone();
+    assert!(layout["context"]["codeHashes"].is_array(), "{layout}");
+    layout
+}
+
+/// Writes a layout to a file, with its evidence beside it.
+fn layout_file(user: &User, name: &str, layout: &Value, evidence: Value) -> String {
+    let file = user.home.join(format!("{name}.json"));
+    let layout = layout.to_string();
+    fs::write(&file, &layout).unwrap();
+    let mut envelope = evidence;
+    envelope["envelope"] = json!(1);
+    envelope["layout"] = json!(Layout::parse(layout.as_bytes()).unwrap().id().0);
+    envelope["code_hash"] =
+        json!("0x4931e287b88116027068c8acf1107bb997414ee52f6269f308d8cebe82a115bb");
+    envelope["part"] = json!("account");
+    envelope["status"] = json!("active");
+    fs::write(file.with_extension("envelope.json"), envelope.to_string()).unwrap();
+    file.display().to_string()
+}
+
+#[test]
+fn a_transaction_is_read_with_the_layouts_of_its_contracts() {
+    let user = User::on(HOODI);
+    let block = user.run(&["show", "4317229", "--json"]).json();
+    let hash = block["data"]["transactions"][40].clone();
+    // The block as a whole asks for no layouts, one transaction does.
+    let shown = user.run(&["show", hash.as_str().unwrap(), "--json"]).json();
+    assert_eq!(shown["data"]["coverage"]["named"], json!(2), "{shown}");
+    let handle = shown["refs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, held)| **held == hash)
+        .map(|(handle, _)| handle.clone())
+        .unwrap();
+    let inspected = user.run(&["inspect", &handle, "--json"]).json();
+    assert_eq!(
+        inspected["data"]["coverage"], shown["data"]["coverage"],
+        "{inspected}"
+    );
+}
+
+#[test]
+fn a_given_layout_is_found_by_the_code_it_is_for() {
+    let moving = Moving::new();
+    let user = &moving.user;
+    let mut whole = deployed_layout(user);
+    // Names nobody would find anywhere else, in two files.
+    let mut parts = [
+        ("_owner", "ownerFromMyFile"),
+        ("_pendingOwner", "nextFromMyFile"),
+    ]
+    .map(|(label, mine)| {
+        let entries = whole["storage"].as_array().unwrap();
+        let mut entry = entries
+            .iter()
+            .find(|e| e["label"] == label)
+            .unwrap()
+            .clone();
+        entry["label"] = json!(mine);
+        (mine, entry)
+    });
+    moving.grow(&sets([(OWNER, U256::from(7)), (0x65, U256::from(8))]));
+    let files: Vec<String> = parts
+        .iter_mut()
+        .map(|(name, entry)| {
+            whole["storage"] = json!([entry]);
+            let build = json!({ "build": { "source": "sourcify", "match": "exact" } });
+            layout_file(user, name, &whole, build)
+        })
+        .collect();
+    let both = ["--layout", &files[0], "--layout", &files[1]];
+    for line in ["show P", "show latest", "tail", "tail P"] {
+        let text = user.text(&[&arguments(line)[..], &both].concat());
+        for (name, _) in &parts {
+            assert!(text.contains(name), "{line}: {text}");
+        }
+    }
+}
+
+/// Evidence of every kind reaches the card, and not only the compiler's.
+#[test]
+fn a_card_shows_each_grade_of_a_name() {
+    let user = User::on(HOODI);
+    let evidence = json!({
+        "entries": {
+            "_owner": {
+                "getter": { "selector": "0x8da5cb5b", "kind": "identity", "probed_at": 4_317_230 },
+            },
+            "__paused": {
+                "live": { "writes": 20, "blocks": 5, "contradictions": 0, "last_block": 4_317_230 },
+            },
+        },
+    });
+    let file = layout_file(&user, "mine", &deployed_layout(&user), evidence);
+    let args = ["show", PROXY, "--layout", &file];
+    let text = user.text(&args);
+    let line = |name: &str| text.lines().find(|line| line.contains(name)).unwrap();
+    assert!(line("_owner  ").ends_with("chain getter"), "{text}");
+    assert!(line("__paused  ").ends_with("chain tested"), "{text}");
+    let answer = user.run(&[&args[..], &["--json"]].concat()).json();
+    let values = answer["data"]["values"].as_array().unwrap();
+    let owner = values
+        .iter()
+        .find(|value| value["label"][0]["text"] == "_owner");
+    let owner = owner.unwrap_or_else(|| panic!("{values:?}"));
+    assert_eq!(owner["grades"]["name"], json!(["getter"]), "{owner}");
+}
+
 // --- The daemon ---
+
+/// No daemon means no data, which is what exit 5 says. It is no bug in
+/// `ethm`, which is what exit 1 says.
+#[test]
+fn a_daemon_that_cannot_start_is_exit_5() {
+    let user = User::on(HOODI);
+    let long = user.home.join("x".repeat(120));
+    let output = user
+        .command(&["show", PROXY])
+        .env("ETHM_HOME", long)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+}
+
+#[test]
+fn a_recording_answers_only_for_its_own_network() {
+    let mut user = User::on(HOODI);
+    user.network = "mainnet".into();
+    let ran = user.run(&["show", "latest", "--json"]);
+    assert_eq!(ran.code, 5, "{}", ran.shown());
+    assert_eq!(ran.json()["error"]["code"], "not_available");
+}
 
 fn pid(user: &User) -> u64 {
     let status = user.run(&["daemon", "status", "--json"]).json();
@@ -614,7 +1054,7 @@ fn stopping_and_asking_for_status_start_nothing() {
     user.text(&["show", PROXY]);
     let status = user.text(&["daemon", "status"]);
     for part in [
-        "protocol 1",
+        "protocol 2",
         "default",
         "hoodi",
         "recording hoodi-upgrade",

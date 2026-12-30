@@ -1,15 +1,15 @@
 $ ethm tail --from 4317229 --only dark
 hoodi blocks 4,317,229..4,317,230 · 11 writes · named 0 (0%) located 3 (27%) dark 8 (73%) · checked · not final
 block 4,317,229 · 6 writes · named 0 (0%) located 3 (50%) dark 3 (50%)
-dark  0x000f…ac02 @c4  2 writes  chain dark
-dark  0x0000…2935 @c5  1 write  chain dark
-0x000f…ac02  2 writes
+0x000f…ac02 @c4  2 writes
   @w8  pre  slot 3,201  1,798,525,644 → 1,798,623,936  chain dark
   @w9  pre  slot 11,392  0x7a26…bdc7 → 0xf4c7…dd52  chain dark
+0x0000…2935 @c5  1 write
+  @w10  pre  slot 571  0xb391…8261 → 0xb11d…ef1d  chain dark
 block 4,317,230 · 5 writes · named 0 (0%) located 0 (0%) dark 5 (100%)
-dark  0x000f…ac02  2 writes  chain dark
-dark  0x0000…2935  1 write  chain dark
-dark  0x61d5…fc57 @c7  1 write  chain dark
-dark  0x76c9…5e62 @c8  1 write  chain dark
 0x000f…ac02  2 writes
-  @w10  pre  slot 3,213  1,798,525,656 → 1,798,623,948  chain dark
+  @w11  pre  slot 3,213  1,798,525,656 → 1,798,623,948  chain dark
+  @w12  pre  slot 11,404  0x86a7…ae9a → 0xa924…711a  chain dark
+0x0000…2935  1 write
+  @w13  pre  slot 572  0x2502…b7a3 → 0x8e84…d377  chain dark
+… not shown: 2 dark in 2 contracts · add --all to list them

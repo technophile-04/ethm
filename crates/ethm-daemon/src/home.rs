@@ -1,12 +1,11 @@
 //! Where the daemon keeps its files.
 
 use std::{
-    env, fs, io,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    env, io,
     path::{Path, PathBuf},
 };
 
-use ethm_state::Network;
+use ethm_state::{Network, private_dir};
 
 /// The most bytes a Unix socket path may have on every system this runs on:
 /// macOS allows 104 with the end mark.
@@ -59,14 +58,12 @@ impl Home {
         }
     }
 
-    /// Creates the directory of the socket, for this user alone: whoever can
-    /// write to the socket can read as this user.
+    /// Creates the directories, for this user alone: whoever can write to the
+    /// socket can read as this user, and sessions say what was looked at.
     pub(crate) fn prepare(&self) -> io::Result<()> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.runtime)?;
-        fs::set_permissions(&self.runtime, fs::Permissions::from_mode(0o700))?;
+        for dir in [&self.runtime, &self.cache, &self.state] {
+            private_dir(dir)?;
+        }
         let socket = self.socket();
         if socket.as_os_str().len() > MAX_SOCKET {
             return Err(io::Error::new(

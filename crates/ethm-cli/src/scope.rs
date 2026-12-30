@@ -3,12 +3,14 @@
 use std::collections::BTreeSet;
 
 use alloy_primitives::{Address, B256};
-use ethm_core::{Coverage, CrossCheck, Fact, FactStream, LayoutSet, ValueGrade};
-use ethm_daemon::{BlockLine, Changes, Names, RangeDiff, Standing, Tail, TailBlock};
+use ethm_core::{Class, Coverage, CrossCheck, Fact, FactStream, LayoutSet, ValueGrade};
+use ethm_daemon::{
+    BlockLine, Card, Changes, Inspected, Names, RangeDiff, Standing, Tail, TailBlock,
+};
 use ethm_eip8317::{Contradiction, Layout, LayoutId};
 use ethm_state::Network;
 
-use crate::{Failure, block, words};
+use crate::{Failure, block, text, words};
 
 /// A reader's own rule for an answer that is whole.
 ///
@@ -16,7 +18,8 @@ use crate::{Failure, block, words};
 /// Write, `unnamed` for no write without a proven name, which is the dark
 /// and the located ones, and `unverified` for no value the header does not
 /// commit to. `unverified` says nothing about names, so a checked block
-/// passes it with any number of dark writes.
+/// passes it with any number of dark writes, and a block nothing vouches for
+/// fails it with no write at all: that there is none is not proven either.
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Strict {
     Dark,
@@ -208,53 +211,167 @@ fn borrowed(all: &[(B256, Contradiction)]) -> Vec<(LayoutId, &Contradiction)> {
         .collect()
 }
 
-/// What an answer itself gives to fail on, if anything: a layout the writes
-/// show wrong, then the reader's `--strict` policy.
+/// What a refusal looks at, over everything an answer shows.
+#[derive(Default)]
+struct Tally {
+    dark: u64,
+    located: u64,
+    /// Values no header commits to.
+    unverified: u64,
+    /// The first block that is not checked, and what it lacks.
+    unchecked: Option<(u64, Standing)>,
+    /// What the answer shows wrong about layouts.
+    wrong: Vec<String>,
+}
+
+impl Tally {
+    fn block(&mut self, block: BlockLine) {
+        if block.standing != Standing::Checked && self.unchecked.is_none() {
+            self.unchecked = Some((block.number, block.standing));
+        }
+    }
+
+    /// A block that only proven state is read from. That needs the header
+    /// and no Change List.
+    fn state(&mut self, block: BlockLine, values: usize) {
+        if block.standing == Standing::UntrustedHeader {
+            self.block(block);
+            self.unverified += values as u64;
+        }
+    }
+
+    fn facts<'a>(&mut self, facts: impl Iterator<Item = &'a Fact> + Clone) {
+        let coverage = Coverage::of(facts.clone());
+        self.dark += coverage.dark;
+        self.located += coverage.located;
+        self.unverified += facts.filter(|fact| fact.value != ValueGrade::Chain).count() as u64;
+    }
+
+    fn contradictions<'a>(&mut self, span: Span, all: impl IntoIterator<Item = &'a Contradiction>) {
+        let lines = all
+            .into_iter()
+            .map(|found| text::contradiction(span, found));
+        self.wrong.extend(lines);
+    }
+
+    /// A layout the contract shows wrong, then the reader's own policy.
+    fn refusal(self, policy: Option<Strict>) -> Option<Failure> {
+        if let Some(first) = self.wrong.first() {
+            return Some(Failure::contradiction(format!(
+                "{}: {first}",
+                match self.wrong.len() {
+                    1 => "a layout contradiction".into(),
+                    count => format!("{count} layout contradictions, the first"),
+                },
+            )));
+        }
+        let (dark, located) = (self.dark, self.located);
+        let refused = match policy? {
+            Strict::Dark => (dark > 0).then(|| format!("{} in scope", dark_writes(dark))),
+            Strict::Unnamed => (dark + located > 0).then(|| {
+                format!(
+                    "writes in scope with no proven name: {} ({dark} dark, {located} located)",
+                    dark + located
+                )
+            }),
+            Strict::Unverified => self.unchecked.map(|(block, standing)| {
+                let what = match self.unverified {
+                    0 => format!("block {block} is not verified"),
+                    1 => "1 value in scope is not verified".into(),
+                    values => format!("{values} values in scope are not verified"),
+                };
+                let why = match standing {
+                    Standing::UntrustedHeader => "nothing vouches for the header",
+                    _ => "the header commits to no Change List",
+                };
+                format!("{what}: {why}")
+            }),
+        };
+        refused.map(Failure::strict)
+    }
+}
+
+fn dark_writes(count: u64) -> String {
+    format!("{count} dark write{}", if count == 1 { "" } else { "s" })
+}
+
+/// What an answer about writes itself gives to fail on, if anything.
 pub(crate) fn refusal<'a>(
     scopes: impl IntoIterator<Item = &'a Scope<'a>>,
     policy: Option<Strict>,
 ) -> Option<Failure> {
-    let (mut dark, mut located, mut unverified) = (0u64, 0u64, 0usize);
-    let mut shown = Vec::new();
+    let mut tally = Tally::default();
     for scope in scopes {
-        shown.extend(
-            scope
-                .contradictions
-                .iter()
-                .map(|(_, found)| crate::text::contradiction(scope, found)),
-        );
-        let coverage = scope.coverage();
-        dark += coverage.dark;
-        located += coverage.located;
-        unverified += scope
-            .facts
-            .iter()
-            .filter(|fact| fact.value != ValueGrade::Chain)
-            .count();
+        tally.block(scope.block);
+        tally.facts(scope.facts.iter().copied());
+        let wrong = scope.contradictions.iter().map(|(_, found)| *found);
+        tally.contradictions(scope.span, wrong);
     }
-    if let Some(first) = shown.first() {
-        return Some(Failure::contradiction(format!(
-            "{}: {first}",
-            match shown.len() {
-                1 => "a layout contradiction".into(),
-                count => format!("{count} layout contradictions, the first"),
-            },
-        )));
-    }
-    strict(policy?, dark, located, unverified).map(Failure::strict)
+    tally.refusal(policy)
 }
 
-/// What a policy turns down, if anything.
-pub(crate) fn strict(policy: Strict, dark: u64, located: u64, unverified: usize) -> Option<String> {
-    match policy {
-        Strict::Dark if dark > 0 => Some(format!("{dark} dark writes in scope")),
-        Strict::Unnamed if dark + located > 0 => Some(format!(
-            "writes in scope with no proven name: {} ({dark} dark, {located} located)",
-            dark + located
-        )),
-        Strict::Unverified if unverified > 0 => Some(format!(
-            "{unverified} values in scope are not committed to: the header commits to no Change List"
-        )),
-        _ => None,
+/// The same for an account's card: its values, and its recent writes.
+pub(crate) fn card_refusal(card: &Card, policy: Option<Strict>) -> Option<Failure> {
+    let mut tally = Tally::default();
+    tally.state(card.block, card.values.len());
+    if let Some(recent) = card.recent {
+        tally.dark = recent.dark;
+        tally.located = recent.located;
     }
+    let wrong = card.contradictions.iter().map(|(_, found)| found);
+    tally.contradictions(Span::Range(&[]), wrong);
+    tally.refusal(policy)
+}
+
+/// The same for what is behind a handle.
+pub(crate) fn inspect_refusal(found: &Inspected, policy: Option<Strict>) -> Option<Failure> {
+    let mut tally = Tally::default();
+    let wrong = match found {
+        Inspected::Write {
+            block,
+            fact,
+            contradictions,
+            ..
+        } => {
+            tally.block(*block);
+            tally.facts(std::iter::once(&**fact));
+            contradictions
+        }
+        Inspected::Transaction {
+            block,
+            coverage,
+            contradictions,
+            ..
+        } => {
+            tally.block(*block);
+            tally.dark = coverage.dark;
+            tally.located = coverage.located;
+            if tally.unchecked.is_some() {
+                tally.unverified = coverage.writes;
+            }
+            contradictions
+        }
+        Inspected::Account { block, .. } => {
+            tally.state(*block, 0);
+            &Vec::new()
+        }
+    };
+    tally.contradictions(Span::Range(&[]), wrong.iter().map(|(_, found)| found));
+    tally.refusal(policy)
+}
+
+/// The same for source, whose code is proven from the header.
+pub(crate) fn source_refusal(block: BlockLine, policy: Option<Strict>) -> Option<Failure> {
+    let mut tally = Tally::default();
+    tally.state(block, 0);
+    tally.refusal(policy)
+}
+
+/// The same answer with only the writes of one class. Its counts stay those
+/// of all of them.
+pub(crate) fn only(mut tail: Tail, class: Class) -> Tail {
+    for block in &mut tail.blocks {
+        block.facts.retain(|fact| fact.class() == Some(class));
+    }
+    tail
 }

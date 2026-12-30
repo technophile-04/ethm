@@ -2,7 +2,6 @@
 
 use std::{
     env, fs, io,
-    io::{BufRead, BufReader, Write},
     os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -14,11 +13,17 @@ use ethm_state::Network;
 
 use crate::{
     home::Home,
-    protocol::{PROTOCOL, Reply, Request, Thing},
+    protocol::{PROTOCOL, Reply, Request, Thing, Verb},
+    wire::{MAX_REPLY, MAX_REQUEST, Wire},
 };
 
 /// How long a new daemon may take to answer.
 const START: Duration = Duration::from_secs(10);
+/// How long a daemon may take to say hello. It does nothing else before.
+const GREETING: Duration = Duration::from_secs(10);
+/// How long an answer may take, on top of the time a request asks to wait. A
+/// long `diff` on a slow node takes minutes.
+const ANSWER: Duration = Duration::from_secs(10 * 60);
 /// How often to try a daemon that is starting.
 const AGAIN: Duration = Duration::from_millis(3);
 
@@ -64,12 +69,18 @@ pub enum ConnectError {
     /// The daemon closed the line without an answer, twice.
     #[error("the daemon ended without an answer")]
     Ended,
+    /// The daemon runs and does not answer.
+    #[error("the daemon gave no answer in {} seconds", .0.as_secs())]
+    Late(Duration),
+    /// The request does not fit in a message.
+    #[error("the request is {0} bytes, and {MAX_REQUEST} is the most: give fewer layout files")]
+    TooLong(usize),
 }
 
 /// A line to a running daemon of this build.
 #[derive(Debug)]
 pub struct Client {
-    line: BufReader<UnixStream>,
+    line: Wire,
     home: Home,
     build: Build,
     idle: Option<Duration>,
@@ -103,11 +114,19 @@ impl Client {
     /// Sends a request and waits for its reply. A daemon that stopped just
     /// before is started again.
     pub fn ask(&mut self, request: &Request) -> Result<Reply, ConnectError> {
-        if let Some(reply) = exchange(&mut self.line, request)? {
+        let waits = match request {
+            Request::Read(read) => match read.verb {
+                Verb::Tail { wait_ms, .. } => Duration::from_millis(wait_ms),
+                _ => Duration::ZERO,
+            },
+            _ => Duration::ZERO,
+        };
+        let time = ANSWER.saturating_add(waits);
+        if let Some(reply) = exchange(&mut self.line, request, time)? {
             return Ok(reply);
         }
         self.line = open(&self.home, &self.build, self.idle)?;
-        exchange(&mut self.line, request)?.ok_or(ConnectError::Ended)
+        exchange(&mut self.line, request, time)?.ok_or(ConnectError::Ended)
     }
 
     /// Asks for the handles of things that were printed.
@@ -135,41 +154,35 @@ impl Client {
 
 /// Sends one line and reads one. `None` is a line that was closed.
 fn exchange(
-    line: &mut BufReader<UnixStream>,
+    line: &mut Wire,
     request: &Request,
+    time: Duration,
 ) -> Result<Option<Reply>, ConnectError> {
-    let closed = |error: &io::Error| {
-        matches!(
-            error.kind(),
-            io::ErrorKind::BrokenPipe
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::NotConnected
-                | io::ErrorKind::UnexpectedEof
-        )
-    };
     let mut bytes = serde_json::to_vec(request).map_err(io::Error::from)?;
+    if bytes.len() > MAX_REQUEST {
+        return Err(ConnectError::TooLong(bytes.len()));
+    }
     bytes.push(b'\n');
-    let mut reply = Vec::new();
     let done = line
-        .get_mut()
-        .write_all(&bytes)
-        .and_then(|()| line.read_until(b'\n', &mut reply));
+        .write(&bytes, time)
+        .and_then(|()| line.read(MAX_REPLY, time));
     match done {
-        Err(error) if closed(&error) => Ok(None),
-        Err(error) => Err(error.into()),
-        Ok(_) if !reply.ends_with(b"\n") => Ok(None),
-        Ok(_) => Ok(Some(
+        Ok(None) => Ok(None),
+        Ok(Some(reply)) => Ok(Some(
             serde_json::from_slice(&reply).map_err(io::Error::from)?,
         )),
+        Err(error) => match error.kind() {
+            io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NotConnected => Ok(None),
+            io::ErrorKind::TimedOut => Err(ConnectError::Late(time)),
+            _ => Err(error.into()),
+        },
     }
 }
 
 /// A line to a daemon of this build, when one answers.
-fn greet(
-    home: &Home,
-    build: &Build,
-    idle: Option<Duration>,
-) -> Result<Option<BufReader<UnixStream>>, ConnectError> {
+fn greet(home: &Home, build: &Build, idle: Option<Duration>) -> Result<Option<Wire>, ConnectError> {
     let stream = match UnixStream::connect(home.socket()) {
         Ok(stream) => stream,
         Err(error)
@@ -182,23 +195,19 @@ fn greet(
         }
         Err(error) => return Err(error.into()),
     };
-    let mut line = BufReader::new(stream);
+    let mut line = Wire::new(stream);
     let hello = Request::Hello {
         protocol: PROTOCOL,
         build: build.id.clone(),
         idle_ms: idle.map(|idle| idle.as_millis() as u64),
     };
-    Ok(match exchange(&mut line, &hello)? {
+    Ok(match exchange(&mut line, &hello, GREETING)? {
         Some(Reply::Welcome) => Some(line),
         _ => None,
     })
 }
 
-fn open(
-    home: &Home,
-    build: &Build,
-    idle: Option<Duration>,
-) -> Result<BufReader<UnixStream>, ConnectError> {
+fn open(home: &Home, build: &Build, idle: Option<Duration>) -> Result<Wire, ConnectError> {
     if let Some(line) = greet(home, build, idle)? {
         return Ok(line);
     }

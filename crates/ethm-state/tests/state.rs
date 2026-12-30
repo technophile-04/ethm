@@ -3,16 +3,22 @@
 //! The addresses expected here are what an explorer, `implementation()` on
 //! the live beacon and the Safe deployment list say.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use alloy_consensus::Header as FullHeader;
 use alloy_primitives::{Address, B256, Bytes, U256, address, b256, keccak256};
 use alloy_rlp::Decodable;
 use ethm_core::{HintSet, LayoutSet, ValueGrade, prepare};
 use ethm_state::{
-    BackendError, BlockId, Capabilities, CodeIdentity, Delegate, FixtureBackend, Network,
-    ProofBudget, ProxyPattern, RecordedHead, RpcUntrusted, ServedBlock, State, StateBackend,
-    StateError, StatePoint, Store, TrustedHead,
+    Anchor, BackendError, BlockId, Capabilities, CodeIdentity, Delegate, FixtureBackend, HeadTrust,
+    Network, ProofBudget, ProxyPattern, RecordedHead, RpcUntrusted, ServedBlock, SourceRepo, State,
+    StateBackend, StateError, StatePoint, Store, TrustError, TrustedHead,
 };
 use serde_json::Value;
 
@@ -24,12 +30,17 @@ const UPGRADE: B256 = b256!("7da8d4842e295897609c9565d1c01620bc8bd68049719b06473
 const IMPLEMENTATION: B256 =
     b256!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
 
+/// The network a recording is of.
+fn network(name: &str) -> Network {
+    name.split('-').next().unwrap().parse().unwrap()
+}
+
 fn recording(name: &str) -> Arc<FixtureBackend> {
     let dir = format!(
         "{}/../../fixtures/chains/{name}",
         env!("CARGO_MANIFEST_DIR")
     );
-    Arc::new(FixtureBackend::open(dir).unwrap())
+    Arc::new(FixtureBackend::open(dir, network(name)).unwrap())
 }
 
 /// A copy of a recording that a test may add blocks to.
@@ -54,7 +65,7 @@ fn copy(name: &str, test: &str) -> Arc<FixtureBackend> {
             }
         }
     }
-    Arc::new(FixtureBackend::open(to).unwrap())
+    Arc::new(FixtureBackend::open(to, network(name)).unwrap())
 }
 
 fn state(network: Network, backend: Arc<dyn StateBackend>, chain: &Arc<FixtureBackend>) -> State {
@@ -210,9 +221,9 @@ impl StateBackend for Liar {
         self.honest.call(to, data, at)
     }
 
-    fn block_of(&self, transaction: B256) -> Answer<B256> {
+    fn block_of(&self, transaction: B256) -> Answer<Option<B256>> {
         match self.lie {
-            Lie::BlockOfAnother => self.honest.head(),
+            Lie::BlockOfAnother => self.honest.head().map(Some),
             _ => self.honest.block_of(transaction),
         }
     }
@@ -224,7 +235,7 @@ impl StateBackend for Liar {
 
 /// Reads everything about the proxy that a card and a diff read.
 fn read_all(state: &State) -> Result<(), StateError> {
-    let (block, index) = state.transaction(UPGRADE)?;
+    let (block, index) = state.transaction(UPGRADE)?.unwrap();
     assert_eq!((block.header.number(), index), (4_317_229, 41));
     state.find(BlockId::Number(4_317_226))?;
     // The proof of the block before the upgrade, and the code behind it.
@@ -329,7 +340,7 @@ fn a_header_after_the_fork_without_the_commitment_is_refused() {
         fn call(&self, to: Address, data: &[u8], at: B256) -> Answer<Bytes> {
             self.0.call(to, data, at)
         }
-        fn block_of(&self, transaction: B256) -> Answer<B256> {
+        fn block_of(&self, transaction: B256) -> Answer<Option<B256>> {
             self.0.block_of(transaction)
         }
         fn subscribe(&self, after: B256, wait: Duration) -> Answer<B256> {
@@ -386,26 +397,25 @@ fn a_proxy_is_followed_at_the_exact_block_and_index() {
     assert_eq!(steps, [(0, first), (42, second)]);
 }
 
+/// This beacon is verified, and its source has one address named
+/// `_implementation`. That is a name and not a proof of what
+/// `implementation()` returns, so it is not used.
 #[test]
-fn a_beacon_proxy_and_a_safe_are_followed() {
+fn a_safe_is_followed_and_a_beacon_is_not_guessed_at() {
     let chain = recording("sepolia-proxies");
     let state = state(Network::Sepolia, chain.clone(), &chain);
     let at = StatePoint::end(chain.head().unwrap());
     let beacon = state
         .code_identity(address!("aece9b65ee4355b942c61ebfdb3ba45e9a34849b"), at)
         .unwrap();
-    let Delegate::To(target) = beacon.delegate else {
-        panic!("{beacon:?}");
-    };
-    assert_eq!(target.pattern, ProxyPattern::Beacon);
     assert_eq!(
-        target.beacon,
-        Some(address!("138cabe184d6f519f61fe47aca8b275e2809e7ac"))
+        beacon.delegate,
+        Delegate::Unresolved {
+            pattern: ProxyPattern::Beacon,
+            ask: address!("138cabe184d6f519f61fe47aca8b275e2809e7ac"),
+        }
     );
-    assert_eq!(
-        target.address,
-        address!("e413425421a406770e329786306462ea4af988a7")
-    );
+    assert_eq!(beacon.running(), None);
 
     let safe = state
         .code_identity(address!("341d185ab88f56e45ad59f0cb4ceeed0f1fb6582"), at)
@@ -430,6 +440,29 @@ fn a_slot_is_read_at_a_point_inside_a_block() {
     assert_eq!(read(41), FIRST);
     assert_eq!(read(42), SECOND);
     assert_eq!(read(u32::MAX), read(42));
+}
+
+/// The values of an older block are asked for after a newer one was read,
+/// which is what a daemon does all day.
+#[test]
+fn a_warm_reader_gives_no_value_from_later_in_the_same_block() {
+    let state = hoodi();
+    let upgrade = end(&state, 4_317_229);
+    let first = StatePoint {
+        after: 1,
+        ..upgrade
+    };
+    // The block after the upgrade, and a proof at the end of the upgrade's
+    // block. Transaction 41 comes later than index 1.
+    state.block(end(&state, 4_317_230).block).unwrap();
+    assert_eq!(
+        behind(&state.code_identity(PROXY, upgrade).unwrap()),
+        (ProxyPattern::Erc1967, SECOND)
+    );
+    assert_eq!(
+        behind(&state.code_identity(PROXY, first).unwrap()),
+        (ProxyPattern::Erc1967, FIRST)
+    );
 }
 
 /// What a budget buys is counted from what is needed. If it were counted
@@ -466,7 +499,235 @@ fn an_ens_name_is_resolved_at_the_block_being_read() {
     assert_eq!(state.resolve_name("ens.eth", at).unwrap(), Some(wallet));
 }
 
+/// Every bit of a Hoodi recording holds under the name of another network,
+/// so only the recording can say that it is not of that one.
+#[test]
+fn a_recording_opens_only_as_the_network_it_is_of() {
+    let dir = format!(
+        "{}/../../fixtures/chains/hoodi-upgrade",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let error = FixtureBackend::open(dir, Network::Mainnet).err().unwrap();
+    assert!(error.to_string().contains("hoodi"), "{error}");
+
+    copy("hoodi-upgrade", "unnamed");
+    let dir = std::env::temp_dir().join(format!("ethm-state-unnamed-{}", std::process::id()));
+    std::fs::remove_file(dir.join("recording.json")).unwrap();
+    assert!(FixtureBackend::open(dir, Network::Hoodi).is_err());
+}
+
+/// Two accounts have the same code, and only the second is verified.
+#[test]
+fn no_source_for_one_account_says_nothing_about_another() {
+    struct Second(Arc<FixtureBackend>);
+    impl SourceRepo for Second {
+        fn fetch(&self, id: u64, at: Address, hash: B256) -> Answer<Option<Vec<u8>>> {
+            if at == PROXY {
+                self.0.fetch(id, at, hash)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+    let chain = recording("hoodi-upgrade");
+    let state = State::new(
+        Network::Hoodi,
+        chain.clone(),
+        Arc::new(RecordedHead(chain.clone())),
+        Arc::new(Second(chain.clone())),
+        Store::new("/nowhere"),
+    );
+    let code = state.code_hash(PROXY, end(&state, 4_317_230)).unwrap();
+    assert!(state.source(FIRST, code).unwrap().is_none());
+    assert!(state.source(PROXY, code).unwrap().is_some());
+}
+
+// --- A source of trust that has trouble ---
+
+fn away(endpoint: &str) -> BackendError {
+    BackendError::Unreachable {
+        endpoint: endpoint.into(),
+        problem: "HTTP 429".into(),
+    }
+}
+
+/// Says what a test tells it to.
+struct Says(Mutex<Result<Option<Anchor>, TrustError>>);
+
+impl TrustedHead for Says {
+    fn anchor(&self) -> Result<Option<Anchor>, TrustError> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn trust(&self) -> HeadTrust {
+        HeadTrust::Unchecked
+    }
+}
+
+/// Nobody to ask is one thing. Something forged is another, and an answer
+/// "unverified" would hide it.
+#[test]
+fn a_refused_head_is_a_failed_check_and_an_unreachable_one_is_not() {
+    let chain = recording("hoodi-upgrade");
+    let says = Arc::new(Says(Mutex::new(Err(TrustError::Refused {
+        what: "a head update",
+        why: "invalid signature".into(),
+    }))));
+    let state = over(Network::Hoodi, chain.clone(), &chain, says.clone());
+    let error = state.head().unwrap_err();
+    assert!(!error.is_missing(), "{error}");
+    assert!(error.to_string().contains("invalid signature"), "{error}");
+    assert!(state.block(chain.head().unwrap()).is_err());
+
+    *says.0.lock().unwrap() = Err(away("the beacon node").into());
+    let head = state.head().unwrap();
+    assert!(!head.trusted);
+    assert!(head.problem.unwrap().contains("the beacon node"));
+}
+
+/// The committees go on and the node serves none of their blocks. The last
+/// one it had is a fine head for a moment, and not for good.
+#[test]
+fn an_old_head_stands_in_for_a_missing_one_only_for_a_while() {
+    let chain = recording("hoodi-upgrade");
+    let (latest, finalized) = chain.heads().unwrap();
+    let anchor = |latest, finalized| Ok(Some(Anchor { latest, finalized }));
+    let says = Arc::new(Says(Mutex::new(anchor(latest, finalized))));
+    let state = over(Network::Hoodi, chain.clone(), &chain, says.clone());
+    let sign = |latest, finalized| {
+        *says.0.lock().unwrap() = anchor(latest, finalized);
+        state.head().unwrap()
+    };
+    let unknown = |of: u8| B256::repeat_byte(of);
+    assert_eq!(state.head().unwrap().latest.number(), 4_317_230);
+
+    let head = sign(unknown(1), finalized);
+    assert_eq!((head.latest.hash(), head.problem), (latest, None));
+    let head = sign(unknown(2), finalized);
+    assert_eq!(head.latest.hash(), latest);
+    assert!(head.problem.unwrap().contains("last 2 signed blocks"));
+    for of in 3..=20 {
+        sign(unknown(of), finalized);
+    }
+    let head = sign(unknown(21), finalized);
+    assert_eq!(head.latest.hash(), finalized);
+    assert!(head.trusted && head.problem.is_some());
+
+    // A head that is served ends it.
+    assert_eq!(sign(latest, finalized).problem, None);
+    // Another block is final, so the old head is at least an epoch old.
+    let next = state.find(BlockId::Number(4_317_227)).unwrap().hash();
+    let head = sign(unknown(1), next);
+    assert_eq!(head.latest.hash(), next);
+    assert!(head.problem.is_some());
+}
+
 // --- Reorgs ---
+
+/// An answer that fails now and then, as public nodes do.
+struct Flaky {
+    honest: Arc<FixtureBackend>,
+    away: AtomicBool,
+}
+
+impl Flaky {
+    fn ask<T>(&self, answer: Answer<T>) -> Answer<T> {
+        if self.away.load(Ordering::Relaxed) {
+            return Err(away("the node"));
+        }
+        answer
+    }
+}
+
+impl StateBackend for Flaky {
+    fn capabilities(&self) -> Capabilities {
+        self.honest.capabilities()
+    }
+    fn head(&self) -> Answer<B256> {
+        self.ask(self.honest.head())
+    }
+    fn header(&self, id: BlockId) -> Answer<Bytes> {
+        self.ask(self.honest.header(id))
+    }
+    fn block(&self, hash: B256) -> Answer<ServedBlock> {
+        self.ask(self.honest.block(hash))
+    }
+    fn proof(&self, account: Address, slots: &[U256], at: B256) -> Answer<Vec<u8>> {
+        self.ask(self.honest.proof(account, slots, at))
+    }
+    fn code(&self, hash: B256, holder: Address, at: B256) -> Answer<Bytes> {
+        self.ask(self.honest.code(hash, holder, at))
+    }
+    fn call(&self, to: Address, data: &[u8], at: B256) -> Answer<Bytes> {
+        self.ask(self.honest.call(to, data, at))
+    }
+    fn block_of(&self, transaction: B256) -> Answer<Option<B256>> {
+        self.ask(self.honest.block_of(transaction))
+    }
+    fn subscribe(&self, after: B256, wait: Duration) -> Answer<B256> {
+        self.ask(self.honest.subscribe(after, wait))
+    }
+}
+
+/// `is_canonical` answers "no" only when another block is there.
+#[test]
+fn a_node_that_does_not_answer_is_no_reorg() {
+    let chain = copy("hoodi-upgrade", "flaky");
+    let (latest, finalized) = chain.heads().unwrap();
+    let node = Arc::new(Flaky {
+        honest: chain.clone(),
+        away: AtomicBool::new(false),
+    });
+    // Its own head is all there is, so each question goes to it.
+    let state = over(Network::Hoodi, node.clone(), &chain, Arc::new(RpcUntrusted));
+    let old = end(&state, 4_317_228).block;
+    node.away.store(true, Ordering::Relaxed);
+    let error = state.is_canonical(4_317_228, old).unwrap_err();
+    assert!(error.is_missing(), "{error}");
+    node.away.store(false, Ordering::Relaxed);
+    assert!(state.is_canonical(4_317_228, old).unwrap());
+
+    // A node behind a balancer that is a block behind the last one asked.
+    let parent = state.header(latest).unwrap().parent_hash();
+    chain.set_heads(parent, finalized);
+    assert_eq!(state.head().unwrap().latest.number(), 4_317_229);
+    assert!(state.is_canonical(4_317_230, latest).unwrap());
+    // And one where the block is really gone.
+    let other = chain.add_child(old, b"[]", "other").unwrap();
+    chain.set_heads(other, finalized);
+    assert!(!state.is_canonical(4_317_230, latest).unwrap());
+    assert!(!state.is_canonical(4_317_229, parent).unwrap());
+}
+
+/// Both blocks were the head for some time. When one of them is final, the
+/// other was never on the chain.
+#[test]
+fn a_block_that_lost_to_its_sibling_is_no_longer_trusted() {
+    let chain = copy("hoodi-upgrade", "sibling");
+    let (latest, finalized) = chain.heads().unwrap();
+    let one = chain.add_child(latest, b"[]", "one").unwrap();
+    let other = chain.add_child(latest, b"[]", "other").unwrap();
+    let next = chain.add_child(other, b"[]", "next").unwrap();
+    let state = state(Network::Hoodi, chain.clone(), &chain);
+    let number = 4_317_231;
+
+    chain.set_heads(one, finalized);
+    let orphan = state.header(one).unwrap();
+    assert!(state.block(one).unwrap().trusted);
+    assert!(state.is_canonical(number, one).unwrap());
+
+    // At once and after it is final.
+    for (head, last) in [(other, finalized), (next, finalized), (next, other)] {
+        chain.set_heads(head, last);
+        assert!(state.block(other).unwrap().trusted);
+        assert!(!state.is_canonical(number, one).unwrap());
+        let error = state.is_trusted(&orphan).unwrap_err();
+        assert!(matches!(error, StateError::NotCanonical { .. }), "{error}");
+        assert!(state.block(one).is_err());
+        // What is before both of them stays.
+        assert!(state.is_canonical(number - 1, latest).unwrap());
+    }
+}
 
 /// A head that moves to another branch takes its blocks off the chain, and
 /// what was read from them is not an answer about the new one.

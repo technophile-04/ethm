@@ -21,7 +21,7 @@ use helios_consensus_core::{
     expected_current_slot, get_bits,
     types::{
         Bootstrap, FinalityUpdate, Fork, Forks, GenericUpdate, LightClientHeader, LightClientStore,
-        OptimisticUpdate, Update,
+        OptimisticUpdate, SyncCommittee, Update, bls::PublicKey,
     },
     verify_bootstrap, verify_finality_update, verify_optimistic_update, verify_update,
 };
@@ -46,8 +46,10 @@ const MAX_SAVED_AGE: u64 = 14 * 24 * 3600 / 12;
 /// node that keeps back what committees signed since then shows a chain that
 /// is real and over, and nothing but the clock can tell.
 const MAX_BEHIND: u64 = 64;
-/// The BLS identity element as the consensus API writes it.
-const NO_KEY: &str = "0xc0";
+/// How old the newest final slot may be: one sync period, about 27 hours. A
+/// final block is what every older one is measured against, and a chain that
+/// does not finalize for that long needs a human.
+const MAX_FINAL_AGE: u64 = 8_192;
 
 fn refused(what: &'static str, why: impl ToString) -> TrustError {
     TrustError::Refused {
@@ -64,16 +66,11 @@ fn read<T: serde::de::DeserializeOwned>(what: &'static str, json: &Value) -> Res
 /// adds nothing to a signature, so its bit would count as a vote nobody
 /// cast. Delete this when `helios-consensus-core` makes the check
 /// (a16z/helios#871).
-fn no_identity_key(what: &'static str, committee: &Value) -> Result<(), TrustError> {
-    let is_identity = |key: &Value| {
-        key.as_str().is_some_and(|key| {
-            key.to_ascii_lowercase()
-                .strip_prefix(NO_KEY)
-                .is_some_and(|rest| rest.bytes().all(|digit| digit == b'0'))
-        })
-    };
-    let keys = committee["pubkeys"].as_array();
-    if keys.into_iter().flatten().any(is_identity) || is_identity(&committee["aggregate_pubkey"]) {
+fn no_identity_key(what: &'static str, committee: &SyncCommittee<Spec>) -> Result<(), TrustError> {
+    // The one encoding of the point that BLS takes: the bits for compressed
+    // and infinity, and zeros.
+    let identity: PublicKey = read(what, &json!(format!("0xc0{}", "00".repeat(47))))?;
+    if committee.pubkeys.contains(&identity) || committee.aggregate_pubkey == identity {
         return Err(refused(what, "a committee key is the identity element"));
     }
     Ok(())
@@ -81,25 +78,11 @@ fn no_identity_key(what: &'static str, committee: &Value) -> Result<(), TrustErr
 
 /// Refuses an update whose finalized header is empty and whose proof of it
 /// is not. `helios-consensus-core` reads that as an update with no finality
-/// and skips the proof. Delete this when it makes the check
-/// (a16z/helios#872).
-fn no_empty_finality(what: &'static str, update: &Value) -> Result<(), TrustError> {
-    let Some(header) = update.get("finalized_header") else {
-        return Ok(());
-    };
-    let slot = &header["beacon"]["slot"];
-    let empty = slot.is_null() || slot.as_str() == Some("0");
-    let proven = update["finality_branch"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .any(|node| {
-            node.trim_start_matches("0x")
-                .bytes()
-                .any(|digit| digit != b'0')
-        });
-    if empty && proven {
+/// and skips the proof. This looks at what that crate reads, since JSON has
+/// more than one way to write a zero. Delete it when the crate makes the
+/// check (a16z/helios#872).
+fn no_empty_finality(what: &'static str, update: &GenericUpdate<Spec>) -> Result<(), TrustError> {
+    if update.finalized_header.is_none() && update.finality_branch.is_some() {
         return Err(refused(what, "a finality proof for an empty header"));
     }
     Ok(())
@@ -154,8 +137,8 @@ impl Signed {
     /// trusted.
     fn start(network: Network, checkpoint: B256, bootstrap: &Value) -> Result<Self, TrustError> {
         const WHAT: &str = "the checkpoint's committee";
-        no_identity_key(WHAT, &bootstrap["current_sync_committee"])?;
         let bootstrap: Bootstrap<Spec> = read(WHAT, bootstrap)?;
+        no_identity_key(WHAT, bootstrap.current_sync_committee())?;
         verify_bootstrap(&bootstrap, checkpoint, &Self::forks(network))
             .map_err(|error| refused(WHAT, error))?;
         let mut store = LightClientStore::default();
@@ -199,18 +182,19 @@ impl Signed {
         U: serde::de::DeserializeOwned,
         for<'a> GenericUpdate<Spec>: From<&'a U>,
     {
-        no_empty_finality(what, json)?;
-        if let Some(committee) = json.get("next_sync_committee") {
+        let update: U = read(what, json)?;
+        let read = GenericUpdate::from(&update);
+        no_empty_finality(what, &read)?;
+        if let Some(committee) = &read.next_sync_committee {
             no_identity_key(what, committee)?;
         }
-        let update: U = read(what, json)?;
         let root = self.network.config().genesis_root;
         match verify(&update, slot, &self.store, root, &Self::forks(self.network)) {
             Ok(()) => {}
             Err(why) if why == ConsensusError::NotRelevant.to_string() => return Ok(()),
             Err(why) => return Err(refused(what, why)),
         }
-        Self::supermajority(what, &GenericUpdate::from(&update))?;
+        Self::supermajority(what, &read)?;
         apply(&mut self.store, &update);
         Ok(())
     }
@@ -251,6 +235,24 @@ impl Signed {
             },
             apply_optimistic_update,
         )
+    }
+
+    /// Refuses what is signed for and over: only the clock can tell that a
+    /// node keeps back what came after it.
+    fn fresh_at(&self, slot: u64) -> Result<(), TrustError> {
+        for (what, newest, most) in [
+            ("the head", self.latest_slot(), MAX_BEHIND),
+            ("the final block", self.finalized_slot(), MAX_FINAL_AGE),
+        ] {
+            let behind = slot.saturating_sub(newest);
+            if behind > most {
+                return Err(refused(
+                    what,
+                    format!("the newest signed one is {behind} slots old"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn anchor(&self) -> Option<Anchor> {
@@ -404,15 +406,13 @@ impl TrustedHead for BeaconLightClient {
         let Some(synced) = held.as_ref() else {
             return Ok(None);
         };
-        let behind = self.slot_now().saturating_sub(synced.signed.latest_slot());
-        if behind > MAX_BEHIND {
-            let old = || {
-                refused(
-                    "the head",
-                    format!("the newest signed one is {behind} slots old"),
-                )
-            };
-            return Err(synced.missed.clone().unwrap_or_else(old));
+        // An older head that is still signed does not make up for a forged
+        // one. For a beacon node that is away for a moment it does.
+        if let Some(refused @ TrustError::Refused { .. }) = &synced.missed {
+            return Err(refused.clone());
+        }
+        if let Err(old) = synced.signed.fresh_at(self.slot_now()) {
+            return Err(synced.missed.clone().unwrap_or(old));
         }
         synced
             .signed
@@ -436,6 +436,7 @@ mod tests {
     use alloy_primitives::b256;
 
     use super::*;
+    use crate::BackendError;
 
     /// What a Hoodi beacon node served for one checkpoint. The hashes below
     /// are what an execution node has at those two slots.
@@ -537,26 +538,91 @@ mod tests {
         assert!(reason(&empty).contains("a finality proof for an empty header"));
     }
 
-    /// Every message in the recording is still signed for, and it is over.
+    /// JSON has more than one way to write a number and a key. What counts
+    /// is what the library reads.
     #[test]
-    fn a_node_that_keeps_back_newer_heads_is_not_believed() {
-        let messages = recorded();
-        let checkpoint = messages["checkpoint"].as_str().unwrap().parse().unwrap();
+    fn another_spelling_of_the_same_message_is_refused_too() {
+        for zero in ["00", "000", "+0", "0x0", "0x00"] {
+            let mut empty = recorded();
+            let slot = &mut empty["finality_update"]["finalized_header"]["beacon"]["slot"];
+            *slot = json!(zero);
+            let read =
+                serde_json::from_value::<FinalityUpdate<Spec>>(empty["finality_update"].clone());
+            println!(
+                "{zero:?} is {}",
+                if read.is_ok() { "a slot" } else { "no number" }
+            );
+            let reason = reason(&empty);
+            if read.is_ok() {
+                assert!(reason.contains("for an empty header"), "{zero}: {reason}");
+            }
+        }
+        let mut nobody = recorded();
+        let key = format!("0xC0{}", "00".repeat(47));
+        nobody["bootstrap"]["current_sync_committee"]["pubkeys"][7] = json!(key);
+        assert!(reason(&nobody).contains("identity element"));
+    }
+
+    /// A client that has read these messages, with nothing to ask.
+    fn client(messages: &Value, missed: Option<TrustError>) -> BeaconLightClient {
         let client = BeaconLightClient::new(
             Network::Hoodi,
             "http://127.0.0.1:1",
             None,
             Store::new(std::env::temp_dir().join("ethm-no-store")),
         );
-        let mut signed = Signed::start(Network::Hoodi, checkpoint, &messages["bootstrap"]).unwrap();
-        signed.head(&messages["optimistic_update"], NOW).unwrap();
         *client.synced.lock().unwrap() = Some(Synced {
-            signed,
+            signed: follow(messages).unwrap(),
             checkpoint: "a test".into(),
             asked: Instant::now(),
-            missed: None,
+            missed,
         });
-        let error = client.anchor().unwrap_err().to_string();
-        assert!(error.contains("slots old"), "{error}");
+        client
+    }
+
+    /// Every message in the recording is still signed for, and it is over.
+    #[test]
+    fn a_node_that_keeps_back_newer_heads_is_not_believed() {
+        let error = client(&recorded(), None).anchor().unwrap_err();
+        assert!(matches!(error, TrustError::Refused { .. }), "{error}");
+        assert!(error.to_string().contains("slots old"), "{error}");
+    }
+
+    #[test]
+    fn a_head_and_a_final_block_have_an_age_limit() {
+        let mut signed = follow(&recorded()).unwrap();
+        let (head, last) = (signed.latest_slot(), signed.finalized_slot());
+        assert_eq!(signed.fresh_at(head + MAX_BEHIND), Ok(()));
+        let old = signed.fresh_at(head + MAX_BEHIND + 1).unwrap_err();
+        assert!(old.to_string().contains("the head"), "{old}");
+
+        // Heads that go on while nothing is final.
+        let later = last + MAX_FINAL_AGE;
+        signed.store.optimistic_header.beacon_mut().slot = later;
+        assert_eq!(signed.fresh_at(later), Ok(()));
+        let old = signed.fresh_at(later + 1).unwrap_err();
+        assert!(old.to_string().contains("the final block"), "{old}");
+    }
+
+    /// The older head is signed for all the same. Somebody who is served a
+    /// forged one must hear of it.
+    #[test]
+    fn a_forged_message_is_not_covered_up_by_the_last_good_one() {
+        let forged = refused("a head update", "invalid signature");
+        let away = TrustError::from(BackendError::Unreachable {
+            endpoint: "a beacon node".into(),
+            problem: "HTTP 503".into(),
+        });
+        for (missed, stands) in [(None, true), (Some(away), true), (Some(forged), false)] {
+            let client = client(&recorded(), missed);
+            let now = client.slot_now();
+            if let Some(synced) = client.synced.lock().unwrap().as_mut() {
+                // The recording is old, and an old head is refused for that.
+                let store = &mut synced.signed.store;
+                store.optimistic_header.beacon_mut().slot = now;
+                store.finalized_header.beacon_mut().slot = now;
+            }
+            assert_eq!(client.anchor().is_ok(), stands, "{:?}", client.anchor());
+        }
     }
 }

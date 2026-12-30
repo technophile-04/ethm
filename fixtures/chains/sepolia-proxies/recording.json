@@ -7,6 +7,8 @@
   "blocks": [],
   "commands": [
     "show 0xaece9b65ee4355b942c61ebfdb3ba45e9a34849b --block 12444754",
-    "show 0x341d185ab88f56e45ad59f0cb4ceeed0f1fb6582 --block 12444754"
+    "show 0x341d185ab88f56e45ad59f0cb4ceeed0f1fb6582 --block 12444754",
+    "show 0x138cabe184d6f519f61fe47aca8b275e2809e7ac --block 12444754",
+    "show 0xe413425421a406770e329786306462ea4af988a7 --block 12444754"
   ]
 }

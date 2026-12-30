@@ -8,10 +8,10 @@ use std::{
 };
 
 use alloy_primitives::B256;
-use ethm_core::Fact;
+use ethm_core::{Class, Fact};
 use ethm_daemon::{
-    Baseline, Build, Client, Cursor, Endpoints, Failed, FailedKind, GivenLayout, Home, Read, Reply,
-    Request, Shown, SlotVerdict, SourceWant, Standing, Tail, Target, Thing, Verb,
+    Answer, Baseline, Build, Client, Cursor, Endpoints, Failed, FailedKind, GivenLayout, Home,
+    Read, Reply, Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb,
 };
 use ethm_state::{BlockId, Network};
 use serde_json::{Value, json};
@@ -22,13 +22,10 @@ use crate::{
     failure::{Failure, Reported},
     json,
     line::{self, Line},
-    scope::{self, Scope, Strict},
+    scope::{self, Scope},
     text::{self, Limits},
 };
 
-/// The most writes that get a handle in a JSON answer. A whole block has
-/// thousands, and they would push the ones a reader uses out of the session.
-const JSON_HANDLES: usize = 200;
 /// How long one question of a followed `tail` waits for a new block.
 const FOLLOW: Duration = Duration::from_secs(30);
 /// How long a followed `tail` waits after a node failed, and how often in a
@@ -42,6 +39,8 @@ pub(crate) struct Ask<'a> {
     network: Network,
     session: String,
     client: Client,
+    /// Why the head of the last answer is not the newest trusted one.
+    problem: Option<String>,
 }
 
 fn variable(name: &str) -> Option<String> {
@@ -122,6 +121,7 @@ impl<'a> Ask<'a> {
                 .or_else(|| variable("ETHM_SESSION"))
                 .unwrap_or_else(|| "default".into()),
             client: Client::connect(home, build, idle)?,
+            problem: None,
         })
     }
 
@@ -155,18 +155,30 @@ impl<'a> Ask<'a> {
         })
     }
 
-    fn ask(&mut self, read: Read) -> Result<Reply, Failure> {
+    fn ask(&mut self, read: Read) -> Result<Answer, Failure> {
         match self.client.ask(&Request::Read(Box::new(read)))? {
             Reply::Failed(failed) => Err(failed.into()),
-            reply => Ok(reply),
+            Reply::Answer { answer, problem } => {
+                self.problem = problem;
+                Ok(answer)
+            }
+            _ => Err(unexpected()),
         }
     }
 
+    /// The limits of the answer that was just given: what is wrong with its
+    /// head takes room too.
     fn limits(&self) -> Limits {
+        let note: usize = self.head_note().iter().map(|line| line.width() + 1).sum();
+        let cap = self.globals.max_chars.saturating_sub(note);
         Limits {
-            cap: (!self.globals.all).then_some(self.globals.max_chars),
+            cap: (!self.globals.all).then_some(cap),
             only: None,
         }
+    }
+
+    fn head_note(&self) -> Option<Line> {
+        text::head_note(self.problem.as_deref()?).into()
     }
 
     /// Prints lines, with a handle for each thing they show.
@@ -181,13 +193,14 @@ impl<'a> Ask<'a> {
         let handles = self
             .client
             .mint(&self.session, self.network, things.clone())?;
+        let answer = json::with_problem(answer, self.problem.as_deref());
         emit(&json::line(&json::with_refs(answer, &things, &handles)));
         Ok(())
     }
 
     /// Prints one answer in the form asked for. A policy turns down an
-    /// answer that is whole, and so does a contradicted layout: the lines
-    /// that carry its names are not in it.
+    /// answer that is whole. So does a check that failed, and a program gets
+    /// only the error then: it may not look at `ok`.
     fn finish(
         &mut self,
         lines: impl FnOnce() -> Vec<Line>,
@@ -203,7 +216,9 @@ impl<'a> Ask<'a> {
                 refusal => self.print_json(answer(refusal.as_ref()), things())?,
             }
         } else {
-            self.print(&lines())?;
+            let mut lines = lines();
+            lines.splice(1.min(lines.len())..1.min(lines.len()), self.head_note());
+            self.print(&lines)?;
         }
         refusal.map_or(Ok(()), |failure| Err(Reported::After(failure)))
     }
@@ -219,7 +234,7 @@ impl<'a> Ask<'a> {
             target,
             check_slots,
         };
-        let Reply::Shown(shown) = self.ask(self.read(verb, block, files)?)? else {
+        let Answer::Shown(shown) = self.ask(self.read(verb, block, files)?)? else {
             return Err(unexpected().into());
         };
         let (network, strict, limits) = (self.network, self.globals.strict, self.limits());
@@ -236,7 +251,7 @@ impl<'a> Ask<'a> {
                         cards::slot_check(check)
                     )))
                 } else {
-                    strict.and_then(|strict| card_policy(strict, &card))
+                    scope::card_refusal(&card, strict)
                 };
                 let things = || {
                     let running = card.identity.running().map(|(account, _)| account);
@@ -287,7 +302,7 @@ impl<'a> Ask<'a> {
             after,
             last,
         };
-        let Reply::Diff(range) = self.ask(self.read(verb, to, files)?)? else {
+        let Answer::Diff(range) = self.ask(self.read(verb, to, files)?)? else {
             return Err(unexpected().into());
         };
         let (network, limits) = (self.network, self.limits());
@@ -312,15 +327,15 @@ impl<'a> Ask<'a> {
         let verb = Verb::Inspect {
             handle: handle.into(),
         };
-        let Reply::Inspected(found) = self.ask(self.read(verb, None, files)?)? else {
+        let Answer::Inspected(found) = self.ask(self.read(verb, None, files)?)? else {
             return Err(unexpected().into());
         };
         let network = self.network;
         self.finish(
             || cards::inspected(network, handle, &found),
-            |_| json::inspected(network, &found),
+            |refusal| json::inspected(network, &found, refusal),
             Vec::new,
-            None,
+            scope::inspect_refusal(&found, self.globals.strict),
         )
     }
 
@@ -337,15 +352,15 @@ impl<'a> Ask<'a> {
             );
         }
         let verb = Verb::Source { contract, want };
-        let Reply::Source(found) = self.ask(self.read(verb, None, &[])?)? else {
+        let Answer::Source(found) = self.ask(self.read(verb, None, &[])?)? else {
             return Err(unexpected().into());
         };
         let (network, cap) = (self.network, self.limits().cap);
         self.finish(
             || cards::source(network, &found, cap, lines),
-            |_| json::source(network, &found),
+            |refusal| json::source(network, &found, lines, refusal),
             Vec::new,
-            None,
+            scope::source_refusal(found.block, self.globals.strict),
         )
     }
 
@@ -375,24 +390,29 @@ impl<'a> Ask<'a> {
             after,
             wait_ms: wait.as_millis() as u64,
         };
-        let mut limits = self.limits();
-        limits.only = only.map(Into::into);
-        let Reply::Tail(first) =
+        let only = only.map(Into::into);
+        let Answer::Tail(first) =
             self.ask(self.read(question(from, None, Duration::ZERO), None, files)?)?
         else {
             return Err(unexpected().into());
         };
         if !follow {
-            return self.tail_once(&first, limits);
+            return self.tail_once(*first, only);
         }
         let mut tail = first;
         let mut failures = 0;
+        self.say_problem(None);
         loop {
             // The first look always says where it starts. After it, a look
             // that found nothing says nothing.
-            self.tail_events(&tail, limits)?;
-            if self.globals.strict.is_some() {
-                let refusal = scope::refusal(&self.scopes(&tail), self.globals.strict);
+            for one in block_by_block(&tail) {
+                // Checked first: a program gets no line of a block whose
+                // layout is shown wrong.
+                let refusal = scope::refusal(&self.scopes(&one), self.globals.strict);
+                let withheld = refusal.as_ref().is_some_and(Failure::withholds);
+                if !(withheld && self.globals.json) {
+                    self.tail_events(one, only)?;
+                }
                 if let Some(failure) = refusal {
                     self.say(&failure);
                     return Err(Reported::After(failure));
@@ -400,11 +420,14 @@ impl<'a> Ask<'a> {
             }
             let after = tail.head;
             tail = loop {
-                match self.ask(self.read(question(None, Some(after), FOLLOW), None, files)?) {
-                    Ok(Reply::Tail(next)) if next.blocks.is_empty() && next.reorg.is_none() => {
+                let before = self.problem.clone();
+                let next = self.ask(self.read(question(None, Some(after), FOLLOW), None, files)?);
+                self.say_problem(before.as_deref());
+                match next {
+                    Ok(Answer::Tail(next)) if next.blocks.is_empty() && next.reorg.is_none() => {
                         failures = 0;
                     }
-                    Ok(Reply::Tail(next)) => {
+                    Ok(Answer::Tail(next)) => {
                         failures = 0;
                         break next;
                     }
@@ -435,6 +458,20 @@ impl<'a> Ask<'a> {
         }
     }
 
+    /// Says in a followed `tail` that the head has another problem than
+    /// `before`, or none any more.
+    fn say_problem(&self, before: Option<&str>) {
+        let now = self.problem.as_deref();
+        if now == before {
+            return;
+        }
+        if self.globals.json {
+            emit(&json::line(&json::problem(now)));
+        } else if let Some(note) = self.head_note() {
+            emit(&line::write(&[note], &[], self.globals.color.decorate()));
+        }
+    }
+
     fn scopes<'t>(&self, tail: &'t Tail) -> Vec<Scope<'t>> {
         tail.blocks
             .iter()
@@ -442,67 +479,69 @@ impl<'a> Ask<'a> {
             .collect()
     }
 
-    fn tail_once(&mut self, tail: &Tail, limits: Limits) -> Result<(), Reported> {
+    fn tail_once(&mut self, tail: Tail, only: Option<Class>) -> Result<(), Reported> {
         let network = self.network;
-        let refusal = scope::refusal(&self.scopes(tail), self.globals.strict);
+        let refusal = scope::refusal(&self.scopes(&tail), self.globals.strict);
+        let limits = Limits {
+            only,
+            ..self.limits()
+        };
+        let tail = self.shown(tail, only);
         self.finish(
-            || text::tail(network, tail, limits),
-            |refusal| json::tail(network, tail, refusal),
-            || tail_things(tail),
+            || text::tail(network, &tail, limits),
+            |refusal| json::tail(network, &tail, refusal),
+            || tail_things(&tail),
             refusal,
         )
     }
 
-    fn tail_events(&mut self, tail: &Tail, limits: Limits) -> Result<(), Failure> {
+    /// The part of a `tail` that JSON shows. Text leaves out the same writes
+    /// line by line, since it counts them for each contract.
+    fn shown(&self, tail: Tail, only: Option<Class>) -> Tail {
+        match only.filter(|_| self.globals.json) {
+            Some(class) => scope::only(tail, class),
+            None => tail,
+        }
+    }
+
+    /// Prints what a followed `tail` found in one block.
+    fn tail_events(&mut self, tail: Tail, only: Option<Class>) -> Result<(), Failure> {
+        let tail = self.shown(tail, only);
         if !self.globals.json {
-            // One answer per block, each with its own room, so a reader sees
-            // whole blocks however many came at once.
-            if tail.blocks.is_empty() {
-                return self.print(&text::tail(self.network, tail, limits));
-            }
-            for (position, block) in tail.blocks.iter().enumerate() {
-                let one = Tail {
-                    blocks: vec![block.clone()],
-                    reorg: tail.reorg.filter(|_| position == 0),
-                    skipped: tail.skipped.filter(|_| position == 0),
-                    ..tail.clone()
-                };
-                self.print(&text::tail(self.network, &one, limits))?;
-            }
-            return Ok(());
+            let limits = Limits {
+                only,
+                ..self.limits()
+            };
+            return self.print(&text::tail(self.network, &tail, limits));
         }
-        let things = tail_things(tail);
-        let handles = self
-            .client
-            .mint(&self.session, self.network, things.clone())?;
-        let handle = |fact: &Fact| {
-            things
-                .iter()
-                .zip(&handles)
-                .find(|(thing, _)| matches!(thing, Thing::Write(held) if **held == *fact))
-                .map(|(_, handle)| handle.clone())
-        };
-        let mut out = String::new();
-        for event in json::events(tail, handle) {
-            out += &json::line(&event);
-        }
-        emit(&out);
+        let writes = tail
+            .blocks
+            .iter()
+            .flat_map(|block| json::named(&block.facts))
+            .map(|fact| Thing::Write(Box::new(fact.clone())))
+            .collect();
+        let handles = self.client.mint(&self.session, self.network, writes)?;
+        let lines = json::events(&tail, handles);
+        emit(&lines.iter().map(json::line).collect::<String>());
         Ok(())
     }
 }
 
-/// What a policy says of an account's card: its recent writes, and what
-/// stands behind its block.
-fn card_policy(strict: Strict, card: &ethm_daemon::Card) -> Option<Failure> {
-    let (dark, located) = card
-        .recent
-        .map_or((0, 0), |recent| (recent.dark, recent.located));
-    let unverified = if card.block.standing == Standing::UntrustedHeader {
-        card.values.len().max(1)
-    } else {
-        0
-    };
-    scope::strict(strict, dark, located, unverified).map(Failure::strict)
+/// The same `tail` as one answer per block, each with its own room, so a
+/// reader sees whole blocks however many came at once.
+fn block_by_block(tail: &Tail) -> Vec<Tail> {
+    if tail.blocks.is_empty() {
+        return vec![tail.clone()];
+    }
+    let blocks = tail.blocks.iter().enumerate();
+    blocks
+        .map(|(position, block)| Tail {
+            blocks: vec![block.clone()],
+            reorg: tail.reorg.filter(|_| position == 0),
+            skipped: tail.skipped.filter(|_| position == 0),
+            ..tail.clone()
+        })
+        .collect()
 }
 
 fn transaction_of<'a>(scope: &'a Scope) -> impl Iterator<Item = Option<B256>> + 'a {
@@ -517,24 +556,25 @@ fn transaction_of<'a>(scope: &'a Scope) -> impl Iterator<Item = Option<B256>> + 
     })
 }
 
-/// What gets a handle in a JSON answer: every contract, and the writes with
-/// their transactions while there are few.
+/// What gets a handle in a JSON answer: every contract, and the first writes
+/// with their transactions.
 fn handled(facts: &[&Fact], by: impl IntoIterator<Item = Option<B256>>) -> Vec<Thing> {
     let mut things = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let writes = facts.iter().filter(|fact| fact.storage().is_some());
-    for fact in writes.clone() {
+    for fact in facts.iter().filter(|fact| fact.storage().is_some()) {
         if seen.insert(fact.account.into_word()) {
             things.push(Thing::Account(fact.account));
         }
     }
-    if writes.count() > JSON_HANDLES {
-        return things;
-    }
+    let mut left = json::named(facts.iter().copied()).count();
     for (fact, by) in facts.iter().zip(by) {
+        if left == 0 {
+            break;
+        }
         if fact.storage().is_none() {
             continue;
         }
+        left -= 1;
         if let Some(hash) = by
             && seen.insert(hash)
         {

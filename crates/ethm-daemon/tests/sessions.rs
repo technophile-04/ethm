@@ -6,10 +6,12 @@
 
 use std::{
     fs,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{
         Arc, Barrier,
         atomic::{AtomicU32, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -17,8 +19,8 @@ use std::{
 
 use alloy_primitives::{Address, B256, address};
 use ethm_daemon::{
-    Baseline, Build, Client, Endpoints, Home, Read, Reply, Request, SourceWant, Target, Thing,
-    Verb, serve,
+    Answer, Baseline, Build, Client, Endpoints, Home, Read, Reply, Request, SourceWant, Target,
+    Thing, Verb, serve,
 };
 use ethm_state::{BlockId, FixtureBackend, Network};
 use serde_json::json;
@@ -86,7 +88,7 @@ impl Chain {
     fn new(dir: PathBuf) -> Self {
         let recorded = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/chains");
         copy(&recorded.join("hoodi-upgrade"), &dir);
-        let backend = FixtureBackend::open(&dir).unwrap();
+        let backend = FixtureBackend::open(&dir, Network::Hoodi).unwrap();
         let (latest, finalized) = backend.heads().unwrap();
         // Slot 0x65 is one that the recording proves at every block a
         // question here can compare with.
@@ -226,7 +228,10 @@ impl Reader {
         let reply = self.client.ask(&Request::Read(Box::new(read))).unwrap();
         // What a reader prints gets a handle.
         let printed: Vec<Thing> = match &reply {
-            Reply::Tail(tail) => tail
+            Reply::Answer {
+                answer: Answer::Tail(tail),
+                ..
+            } => tail
                 .blocks
                 .iter()
                 .flat_map(|block| {
@@ -234,7 +239,10 @@ impl Reader {
                     writes.map(|fact| Thing::Write(Box::new(fact.clone())))
                 })
                 .collect(),
-            Reply::Shown(_) => vec![Thing::Account(PROXY)],
+            Reply::Answer {
+                answer: Answer::Shown(_),
+                ..
+            } => vec![Thing::Account(PROXY)],
             _ => Vec::new(),
         };
         let handles = self
@@ -322,4 +330,29 @@ fn what_a_session_is_told_does_not_depend_on_the_others() {
         "{answers} answers, {reorgs} reorgs"
     );
     assert_eq!(told_apart, 3, "a shared session was not noticed");
+}
+
+/// Connections that say nothing hold up neither the daemon's threads nor, once
+/// one of them is gone, the next reader.
+#[test]
+fn connections_over_the_limit_wait_for_a_place() {
+    with_daemon(|home| {
+        // <home>/cache/hoodi
+        let cache = home.network(Network::Hoodi);
+        let socket = cache.ancestors().nth(2).unwrap().join("run/ethm.sock");
+        // The first client of `with_daemon` has a place too.
+        let mut silent: Vec<UnixStream> = (0..127)
+            .map(|_| UnixStream::connect(&socket).unwrap())
+            .collect();
+        let (send, served) = mpsc::channel();
+        let home = home.clone();
+        let reader = thread::spawn(move || {
+            let client = Client::connect(home, build(), None);
+            send.send(client.is_ok()).unwrap();
+        });
+        assert!(served.recv_timeout(Duration::from_millis(300)).is_err());
+        silent.pop();
+        assert_eq!(served.recv_timeout(Duration::from_secs(9)), Ok(true));
+        reader.join().unwrap();
+    });
 }

@@ -4,7 +4,7 @@
 //! and what is cut when the answer does not fit. It decides nothing about
 //! trust: every grade it prints was set by `ethm-core`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, B256, U256};
 use ethm_core::{Class, Coverage, CrossCheck, Fact, FactKind, StorageFact, Verdict};
@@ -42,13 +42,13 @@ pub(crate) struct Limits {
 }
 
 /// What was left out of an answer.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Cut {
     lines: usize,
     named: u64,
     located: u64,
     dark: u64,
-    dark_contracts: usize,
+    dark_contracts: BTreeSet<Address>,
 }
 
 impl Cut {
@@ -57,17 +57,18 @@ impl Cut {
         self.named += more.named;
         self.located += more.located;
         self.dark += more.dark;
-        self.dark_contracts += more.dark_contracts;
+        self.dark_contracts.extend(more.dark_contracts);
     }
 
     /// The parts of the last line.
-    fn parts(self) -> Vec<String> {
+    fn parts(&self) -> Vec<String> {
         let mut parts = Vec::new();
         if self.lines > 0 {
-            parts.push(format!(
-                "{} contradictions, failed checks or code changes",
-                self.lines
-            ));
+            let what = match self.lines {
+                1 => "contradiction, failed check or code change",
+                _ => "contradictions, failed checks or code changes",
+            };
+            parts.push(format!("{} {what}", self.lines));
         }
         if self.named > 0 {
             parts.push(format!("{} named", self.named));
@@ -77,8 +78,9 @@ impl Cut {
         }
         if self.dark > 0 {
             parts.push(format!(
-                "{} dark in {} contracts",
-                self.dark, self.dark_contracts
+                "{} dark in {}",
+                self.dark,
+                plural(self.dark_contracts.len() as u64, "contract")
             ));
         }
         parts
@@ -194,14 +196,18 @@ fn write_lines(scope: &Scope, position: usize, storage: &StorageFact) -> Vec<Lin
 
 /// Where a write showed a layout wrong: the transaction, the account, the
 /// entry, and the slot and bits a layout author needs to fix the file.
-pub(crate) fn contradiction(scope: &Scope, found: &Contradiction) -> String {
-    let when = match scope.span {
+pub(crate) fn contradiction(span: Span, found: &Contradiction) -> String {
+    let when = match span {
         Span::Block(transactions) => at_idx(found.idx, transactions.len()),
         Span::Range(_) => format!("block {}", grouped(&found.block.to_string())),
     };
+    format!("{when}  {}  {}", address(found.account), wrong_entry(found))
+}
+
+/// The entry that is shown wrong, with the slot and bits that show it.
+pub(crate) fn wrong_entry(found: &Contradiction) -> String {
     format!(
-        "{when}  {}  layout entry {} contradicted: {} in slot {}, bits {}",
-        address(found.account),
+        "layout entry {} contradicted: {} in slot {}, bits {}",
         label(&found.entry),
         found.kind.name(),
         word(found.slot),
@@ -321,7 +327,7 @@ fn body(scope: &Scope, page: &mut Page, limits: Limits) -> Cut {
     // 1. What went wrong: a layout a write shows wrong, a log with no write.
     let bad = |text: String| Line::new().styled(Style::Bad, format!("!! {text}"));
     for (_, found) in &scope.contradictions {
-        offer(page, bad(contradiction(scope, found)));
+        offer(page, bad(contradiction(scope.span, found)));
     }
     for check in &scope.checks {
         if check.verdict != Verdict::Matched {
@@ -344,7 +350,8 @@ fn body(scope: &Scope, page: &mut Page, limits: Limits) -> Cut {
         offer(page, line);
     }
 
-    // 3. Dark writes, one line per contract.
+    // 3. Dark writes, one line per contract. A reader that asked for the
+    //    dark ones gets each of them below.
     let mut per_account: BTreeMap<Address, Vec<(usize, &Fact, &StorageFact)>> = BTreeMap::new();
     for (position, fact) in numbered() {
         if let Some(storage) = fact.storage() {
@@ -363,7 +370,7 @@ fn body(scope: &Scope, page: &mut Page, limits: Limits) -> Cut {
                 .count() as u64;
             (*account, dark)
         })
-        .filter(|(_, dark)| *dark > 0 && wanted(Class::Dark))
+        .filter(|(_, dark)| *dark > 0 && limits.only.is_none())
         .collect();
     dark_accounts.sort_by_key(|(account, dark)| (u64::MAX - dark, *account));
     let value_grade = if scope.block.standing == Standing::Checked {
@@ -384,7 +391,7 @@ fn body(scope: &Scope, page: &mut Page, limits: Limits) -> Cut {
         let listed = (!capped || position < DARK_LINES) && page.offer(vec![line]);
         if !listed {
             cut.dark += dark;
-            cut.dark_contracts += 1;
+            cut.dark_contracts.insert(*dark_account);
         }
     }
 
@@ -427,8 +434,11 @@ fn body(scope: &Scope, page: &mut Page, limits: Limits) -> Cut {
                     match class {
                         Class::Named => cut.named += 1,
                         Class::Located => cut.located += 1,
-                        // The contract's `dark` line counts them.
-                        Class::Dark => {}
+                        // Only without the lines per contract above.
+                        Class::Dark => {
+                            cut.dark += 1;
+                            cut.dark_contracts.insert(*written);
+                        }
                     }
                 }
             }
@@ -463,14 +473,20 @@ pub(crate) fn notes(unread: usize, source_problem: Option<&str>) -> Vec<Line> {
     notes.into_iter().map(Line::from).collect()
 }
 
+/// Why the head an answer was read under is not the newest trusted one.
+pub(crate) fn head_note(problem: &str) -> Line {
+    let problem: String = escaped(problem).chars().take(160).collect();
+    Line::new().styled(Style::Warn, format!("note  head: {problem}"))
+}
+
 fn room(lines: &[Line]) -> usize {
     let mut page = Page::new(Some(usize::MAX));
     lines.iter().cloned().for_each(|line| page.push(line));
     usize::MAX - page.room.unwrap_or_default()
 }
 
-/// Renders one block or one part of it.
-pub(crate) fn block(scope: &Scope, limits: Limits, after: Vec<Line>) -> Vec<Line> {
+/// The first line of one block or one part of it.
+fn header(scope: &Scope) -> Line {
     let mut header = Line::new().styled(
         Style::Strong,
         format!(
@@ -487,10 +503,14 @@ pub(crate) fn block(scope: &Scope, limits: Limits, after: Vec<Line>) -> Vec<Line
             _ => header.text(text),
         };
     }
-    header = header
+    header
         .text(format!(" · {} · ", counts(scope.coverage())))
-        .then(standing(scope.block));
+        .then(standing(scope.block))
+}
 
+/// Renders one block or one part of it.
+pub(crate) fn block(scope: &Scope, limits: Limits, after: Vec<Line>) -> Vec<Line> {
+    let header = header(scope);
     let mut matched: BTreeMap<&str, usize> = BTreeMap::new();
     for check in &scope.checks {
         if check.verdict == Verdict::Matched {
@@ -533,8 +553,16 @@ pub(crate) fn block(scope: &Scope, limits: Limits, after: Vec<Line>) -> Vec<Line
 /// Renders the daemon's answer to `show` for a block, a transaction or a
 /// write.
 pub(crate) fn changes(scope: &Scope, changes: &Changes, limits: Limits) -> Vec<Line> {
+    if changes.unchanged {
+        let header = header(scope).then(since(changes.since));
+        return vec![header.text(" · nothing changed")];
+    }
     let after = notes(changes.unread.len(), changes.source_problem.as_deref());
-    block(scope, limits, after)
+    let mut lines = block(scope, limits, after);
+    if let Some(header) = lines.first_mut() {
+        *header = std::mem::take(header).then(since(changes.since));
+    }
+    lines
 }
 
 /// The first line of a `tail`.
@@ -717,9 +745,9 @@ pub(crate) fn tail(network: Network, tail: &Tail, limits: Limits) -> Vec<Line> {
         let missed: Vec<TailBlock> = unlisted.into_iter().cloned().collect();
         let all = total(&missed);
         parts.push(format!(
-            "{} with {} writes, {} dark",
+            "{} with {}, {} dark",
             plural(missed.len() as u64, "older block"),
-            all.writes,
+            plural(all.writes, "write"),
             all.dark
         ));
     }
@@ -745,7 +773,12 @@ pub(crate) fn range(network: Network, range: &RangeDiff, limits: Limits) -> Vec<
     ));
     let same = range.facts.is_empty() && range.upgrades.is_empty() && range.writes == 0;
     if same {
-        return vec![header.text("nothing changed · ").then(standing(range.to))];
+        return vec![
+            header
+                .text("nothing changed · ")
+                .then(standing(range.to))
+                .then(since(range.since)),
+        ];
     }
     let places = scope.coverage();
     header = header

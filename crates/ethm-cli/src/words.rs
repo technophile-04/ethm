@@ -4,7 +4,7 @@
 use alloy_primitives::{Address, I256, U256, hex};
 use ethm_core::{AssignError, Fact, KeyOrigin, StorageFact, TrustGrade};
 use ethm_eip8317::{
-    EnvelopeError, KeyEnc, LayoutError, NamedValue, Root, SlotPath, Step, ValueKind,
+    EnvelopeError, KeyEnc, LayoutError, NameGrade, NamedValue, Root, SlotPath, Step, ValueKind,
 };
 
 /// The most characters of outside text printed in one place.
@@ -307,6 +307,15 @@ pub(crate) fn moved(old: Option<String>, new: String) -> String {
     match old {
         Some(old) => format!("{old} → {new}"),
         None => format!("→ {new}"),
+    }
+}
+
+/// A name grade as printed.
+pub(crate) fn name_grade(grade: NameGrade) -> &'static str {
+    match grade {
+        NameGrade::Build => "build",
+        NameGrade::Getter => "getter",
+        NameGrade::Tested => "tested",
     }
 }
 

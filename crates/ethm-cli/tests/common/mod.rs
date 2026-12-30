@@ -61,8 +61,8 @@ pub(crate) fn copy(from: &Path, to: &Path) {
 pub(crate) struct User {
     pub(crate) home: PathBuf,
     program: PathBuf,
-    network: String,
-    rpc: String,
+    pub(crate) network: String,
+    pub(crate) rpc: String,
 }
 
 impl User {

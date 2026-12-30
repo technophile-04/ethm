@@ -7,6 +7,8 @@ A grade is one claim about one line. Claims are listed side by side and never ad
 | `chain` | The header commits to this value, in its change list or through its state root | That the name or the place is right |
 | `hash` | The slot is the hash of a key the block itself shows | That the key means what its position suggests |
 | `build` | The name comes from source that compiles to the code at the address | That the source is honest or safe |
+| `getter` | A public function of that name returns this slot | What the function is for |
+| `tested` | The type explained at least 20 writes in 5 blocks | That the name is right |
 | `dark` | Nothing explains this write | That it is suspicious |
 
 Three words describe a write as a whole. A **named** write has a place and a proven name. A **located** write has a place only. A **dark** write has neither. The first line always counts all three, whatever was cut.
@@ -16,6 +18,7 @@ Three words describe a write as a whole. A **named** write has a place and a pro
 - `checked`: a sync committee signed for the header, and the header commits to the bytes that were read.
 - `UNVERIFIED`: either nobody vouches for the header (`--beacon none`), or it is from before the fork and commits to no change list. No write gets `chain` then.
 - `not final`: the block can still be undone.
+- `note  head: …`: no newer head could be trusted, and why. A head that was served and fails its check is no note: that is exit 4.
 
 ```console
 $ ethm show 4317229 --beacon none --max-chars 400
@@ -26,7 +29,7 @@ logs  1 Upgraded matched their writes
 
 ## Make a script fail on what it cannot accept
 
-`--strict` exits 3 when the scope has a dark write, `--strict=unnamed` when any write has no proven name, `--strict=unverified` when a value has no `chain`. The answer is printed all the same.
+`--strict` exits 3 when the scope has a dark write, `--strict=unnamed` when any write has no proven name, `--strict=unverified` when a value has no `chain`, or when a block with no writes at all is not `checked`. The answer is printed all the same.
 
 ```console
 $ ethm tail 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --from 4317229 --strict=unnamed
@@ -92,6 +95,6 @@ its code    0x9aea893d2a63b11d916cc7105610071d54d78aa1bf6fc8a0c1837f685f292828
 evidence    build: source from sourcify, exact match for code 0x9aea893d2a63b11d916cc7105610071d54d78aa1bf6fc8a0c1837f685f292828
 ```
 
-## When a write contradicts a layout
+## When the chain contradicts a layout
 
 A value that cannot be of its type, or a slot a layout says is empty, takes that entry out of the answer: its writes go back to located or dark, a `!!` line says why, and the exit code is 4.

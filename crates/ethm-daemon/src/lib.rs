@@ -24,11 +24,12 @@ mod home;
 mod protocol;
 mod server;
 mod session;
+mod wire;
 
 pub use client::{Build, Client, ConnectError};
 pub use home::Home;
 pub use protocol::{
-    Baseline, BlockLine, Card, Changes, Cursor, Endpoints, Failed, FailedKind, GivenLayout,
+    Answer, Baseline, BlockLine, Card, Changes, Cursor, Endpoints, Failed, FailedKind, GivenLayout,
     Inspected, LayoutLine, LiveValue, Names, NetworkLine, PROTOCOL, RangeDiff, Read, Reorg, Reply,
     Request, Seen, SessionLine, Shown, Since, SlotCheck, SlotVerdict, SourceAnswer, SourceLine,
     SourcePart, SourceWant, Standing, Status, Tail, TailBlock, Target, Thing, Upgrade, Verb,

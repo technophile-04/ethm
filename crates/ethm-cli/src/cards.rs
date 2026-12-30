@@ -7,15 +7,16 @@ use ethm_daemon::{
     BlockLine, Card, Inspected, LayoutLine, LiveValue, SlotCheck, SlotVerdict, SourceAnswer,
     SourceLine, SourcePart, Standing, Status, Thing,
 };
-use ethm_eip8317::{HashOrder, KeyEnc, SlotPath, Step};
+use ethm_eip8317::{Contradiction, HashOrder, KeyEnc, SlotPath, Step};
 use ethm_registry::LayoutGrade;
 use ethm_state::{CodeIdentity, Delegate, HeadTrust, Network, ProxyPattern, SourceMatch};
 use serde_json::Value;
 
 use crate::{
     line::{Line, Page, Style},
+    scope::Span,
     text::{self, ether, plural, short, standing},
-    words::{address, bit_range, escaped, grades, grouped, label, path, quoted, raw, typed, word},
+    words::{address, escaped, grades, grouped, label, name_grade, path, quoted, raw, typed, word},
 };
 
 /// How the last line of a card says to get the values a cap cut.
@@ -57,10 +58,6 @@ fn code(network: Network, identity: &CodeIdentity, proxy: Option<&SourceLine>) -
                 target.address,
                 true,
             );
-            let line = match target.beacon {
-                Some(beacon) => line.text(" named by ").account(network, beacon, true),
-                None => line,
-            };
             let line = line.text(format!("  {}", short(target.code_hash)));
             // A key's account and a minimal proxy have no code of their own
             // to speak of.
@@ -72,7 +69,7 @@ fn code(network: Network, identity: &CodeIdentity, proxy: Option<&SourceLine>) -
         Delegate::Unresolved { pattern, ask } => own(line
             .text(format!("{} → unknown: ", pattern.name()))
             .account(network, ask, true)
-            .text(" has no verified source that says where it keeps the address")),
+            .text(" names it, and nothing proven says what it answers")),
     }
 }
 
@@ -106,24 +103,23 @@ pub(crate) fn value_name(value: &LiveValue) -> String {
 }
 
 fn value_line(value: &LiveValue, checked: bool) -> Line {
-    let mark = if value.build { "" } else { "?" };
+    let mark = if value.grades.is_empty() { "?" } else { "" };
     let before = value
         .old
         .as_ref()
         .map(|old| format!("{} → ", self::value(value, old)))
         .unwrap_or_default();
-    let grade = match (checked, value.build) {
-        (true, true) => "chain build",
-        (true, false) => "chain",
-        (false, true) => "build",
-        (false, false) => "",
-    };
+    let grade: Vec<&str> = checked
+        .then_some("chain")
+        .into_iter()
+        .chain(value.grades.iter().map(name_grade))
+        .collect();
     Line::from(format!(
         "  {}{mark}  {before}{}  ",
         value_name(value),
         self::value(value, &value.value)
     ))
-    .styled(Style::Faint, grade)
+    .styled(Style::Faint, grade.join(" "))
 }
 
 /// One `--check-slot`, and whether it holds.
@@ -131,6 +127,9 @@ pub(crate) fn slot_check(check: &SlotCheck) -> String {
     let (slot, name) = (word(check.slot), label(&check.expected));
     match &check.verdict {
         SlotVerdict::Match => format!("slot {slot} is {name}: matches the deployed layout"),
+        SlotVerdict::Contradicted => format!(
+            "slot {slot} is {name} in the layout, and what the contract holds there shows that wrong"
+        ),
         SlotVerdict::NoLayout => {
             format!("slot {slot} is {name}: cannot tell, nothing describes the deployed code")
         }
@@ -228,16 +227,7 @@ pub(crate) fn card(network: Network, card: &Card, cap: Option<usize>) -> Vec<Lin
         ));
     }
     for (_, found) in &card.contradictions {
-        page.push(Line::new().styled(
-            Style::Bad,
-            format!(
-                "!! layout entry {} contradicted: {} in slot {}, bits {}",
-                label(&found.entry),
-                found.kind.name(),
-                word(found.slot),
-                bit_range(found.mask)
-            ),
-        ));
+        page.push(Line::new().styled(Style::Bad, format!("!! {}", text::wrong_entry(found))));
     }
     if !compared {
         page.push(code(network, &card.identity, card.proxy_source.as_ref()));
@@ -369,11 +359,6 @@ fn ran(network: Network, identity: &CodeIdentity) -> Vec<Line> {
                     .handle(Thing::Account(target.address))
                     .text(format!(", found by {}", target.pattern.name())),
             );
-            if let Some(beacon) = target.beacon {
-                lines.push(
-                    Line::from(format!("beacon      {beacon:#x}")).handle(Thing::Account(beacon)),
-                );
-            }
             lines.push(format!("its code    {}", target.code_hash).into());
         }
         Delegate::Unresolved { pattern, ask } => lines.push(
@@ -424,6 +409,19 @@ fn evidence(envelope: &[u8]) -> Vec<Line> {
     lines
 }
 
+/// What a block shows wrong about the layouts it was read with.
+fn wrong(all: &[(B256, Contradiction)]) -> Vec<Line> {
+    let span = Span::Range(&[]);
+    all.iter()
+        .map(|(_, found)| {
+            Line::new().styled(
+                Style::Bad,
+                format!("!! {}", text::contradiction(span, found)),
+            )
+        })
+        .collect()
+}
+
 /// Renders the daemon's answer to `inspect`. Nothing in it is shortened: a
 /// reader is here to check.
 pub(crate) fn inspected(network: Network, handle: &str, found: &Inspected) -> Vec<Line> {
@@ -434,12 +432,16 @@ pub(crate) fn inspected(network: Network, handle: &str, found: &Inspected) -> Ve
             fact,
             identity,
             evidence: envelope,
+            contradictions,
         } => {
             let mut lines = vec![
                 Line::new()
                     .styled(Style::Strong, handle)
                     .text(" · ")
                     .then(block_of(network, *block)),
+            ];
+            lines.extend(wrong(contradictions));
+            lines.extend([
                 format!("fact_id     {}", fact.id()).into(),
                 Line::from(format!("account     {:#x}", fact.account))
                     .handle(Thing::Account(fact.account)),
@@ -451,7 +453,7 @@ pub(crate) fn inspected(network: Network, handle: &str, found: &Inspected) -> Ve
                     }
                     None => "written by  the block itself, after its last transaction".into(),
                 },
-            ];
+            ]);
             lines.extend(write(fact));
             lines.extend(match identity {
                 Some(identity) => ran(network, identity),
@@ -501,16 +503,22 @@ pub(crate) fn inspected(network: Network, handle: &str, found: &Inspected) -> Ve
             input,
             logs,
             coverage,
+            contradictions,
+            unread,
+            source_problem,
         } => {
             let to = match to {
                 Some(to) => Line::from(format!("to          {to:#x}")).handle(Thing::Account(*to)),
                 None => "to          nobody: it creates a contract".into(),
             };
-            vec![
+            let mut lines = vec![
                 Line::new()
                     .styled(Style::Strong, handle)
                     .text(" · ")
                     .then(block_of(network, *block)),
+            ];
+            lines.extend(wrong(contradictions));
+            lines.extend([
                 format!("transaction {hash}, index {index}").into(),
                 to,
                 format!(
@@ -521,7 +529,9 @@ pub(crate) fn inspected(network: Network, handle: &str, found: &Inspected) -> Ve
                 .into(),
                 format!("logs        {logs}").into(),
                 format!("writes      {}", text::counts(*coverage)).into(),
-            ]
+            ]);
+            lines.extend(text::notes(unread.len(), source_problem.as_deref()));
+            lines
         }
     }
 }
@@ -640,6 +650,12 @@ fn file_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The first and the last line to give of a file with `all` lines.
+pub(crate) fn part_of(lines: Option<(usize, usize)>, all: usize) -> (usize, usize) {
+    let (from, to) = lines.unwrap_or((1, all));
+    (from.max(1), to.min(all))
+}
+
 /// Renders the daemon's answer to `source`. `lines` are the first and the
 /// last line of a file to print.
 pub(crate) fn source(
@@ -672,7 +688,8 @@ pub(crate) fn source(
             label_of_name(&answer.source.name),
             matched(&answer.source)
         ))
-        .then(standing(answer.block));
+        .then(standing(answer.block))
+        .then(text::since(answer.since));
 
     let mut page = Page::new(cap);
     page.push(header);
@@ -690,8 +707,7 @@ pub(crate) fn source(
         }
         SourcePart::File { path, text } => {
             let all = file_lines(text);
-            let (from, to) = lines.unwrap_or((1, all.len()));
-            let (from, to) = (from.max(1), to.min(all.len()));
+            let (from, to) = part_of(lines, all.len());
             page.push(format!(
                 "{} · lines {from}-{to} of {}",
                 file_path(path),

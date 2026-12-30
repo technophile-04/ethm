@@ -7,25 +7,27 @@ use std::{
     time::Duration,
 };
 
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use ethm_core::{
     Coverage, Fact, FactKind, FactStream, Header, HintSet, LayoutSet, Verdict, prepare,
 };
-use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId, NameGrade};
-use ethm_registry::{Described, Given, LayoutGrade, Layouts, from_source};
+use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId};
+use ethm_registry::{ChooseError, Described, Given, Layouts, from_source};
 use ethm_state::{
-    BackendError, Block, BlockId, CodeIdentity, HeadView, ProofBudget, Source, State, StateError,
-    StatePoint, in_parallel,
+    Block, BlockId, CodeIdentity, HeadView, ProofBudget, Source, State, StateError, StatePoint,
+    in_parallel,
 };
+
+use serde_json::json;
 
 use crate::{
     protocol::{
-        Baseline, BlockLine, Card, Changes, Cursor, Failed, FailedKind, Inspected, LayoutLine,
-        LiveValue, Names, RangeDiff, Read, Reorg, Reply, Seen, Shown, Since, SlotCheck,
+        Answer, Baseline, BlockLine, Card, Changes, Cursor, Failed, FailedKind, Inspected,
+        LayoutLine, LiveValue, Names, RangeDiff, Read, Reorg, Seen, Shown, Since, SlotCheck,
         SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, Tail, TailBlock,
         Target, Thing, Upgrade, Verb,
     },
-    session::{Mark, Session, usage},
+    session::{Mark, Note, Session, key, usage},
 };
 
 /// The blocks a card counts writes and looks for upgrades in.
@@ -38,6 +40,8 @@ const RANGE: u64 = 256;
 const DESCRIBED: usize = 8;
 /// What a baseline calls the hash of the code that ran.
 const CODE: &str = "code";
+/// What a baseline calls the digest of a whole answer.
+const ANSWER: &str = "answer";
 /// The most fixed slots a card reads.
 const CARD_SLOTS: usize = 256;
 
@@ -56,6 +60,15 @@ impl From<StateError> for Failed {
     }
 }
 
+impl From<ChooseError> for Failed {
+    fn from(error: ChooseError) -> Self {
+        match error {
+            ChooseError::State(error) => error.into(),
+            ChooseError::Given(_) => usage(error.to_string()),
+        }
+    }
+}
+
 fn missing(message: String) -> Failed {
     Failed {
         kind: FailedKind::Missing,
@@ -70,6 +83,8 @@ pub(crate) struct Reader<'a> {
     session: &'a Mutex<Session>,
     read: &'a Read,
     layouts: Layouts<'a>,
+    /// What the session is to remember when the answer is on its way.
+    notes: Mutex<Vec<Note>>,
 }
 
 /// What a handle, an address or a name was resolved to.
@@ -111,15 +126,17 @@ impl<'a> Reader<'a> {
             session,
             read,
             layouts: Layouts::new(state, given),
+            notes: Mutex::default(),
         })
     }
 
-    pub(crate) fn answer(&self) -> Result<Reply> {
-        Ok(match &self.read.verb {
+    /// The answer, and what the session is to remember with it.
+    pub(crate) fn answer(self) -> Result<(Answer, Vec<Note>)> {
+        let answer = match &self.read.verb {
             Verb::Show {
                 target,
                 check_slots,
-            } => Reply::Shown(match self.subject(target)? {
+            } => Answer::Shown(match self.subject(target)? {
                 Subject::Account(account, name) => {
                     Shown::Contract(Box::new(self.card(account, name, check_slots)?))
                 }
@@ -127,17 +144,22 @@ impl<'a> Reader<'a> {
                     return Err(usage("a slot can only be checked on a contract"));
                 }
                 Subject::Transaction(hash) => {
-                    let (block, index) = self.state.transaction(hash)?;
-                    Shown::Changes(Box::new(self.changes(&block, Some(index), None)?))
+                    let (block, index) = self.transaction(hash)?;
+                    let shown = self.changes(&block, Some(index), None)?;
+                    Shown::Changes(Box::new(self.compared(shown, &format!("tx {hash}"))?))
                 }
                 Subject::Write(fact) => {
                     let block = self.state.block(fact.at.block_hash)?;
-                    Shown::Changes(Box::new(self.changes(&block, None, Some(*fact))?))
+                    let of = format!("write {}", key(&Thing::Write(fact.clone())));
+                    let shown = self.changes(&block, None, Some(*fact))?;
+                    Shown::Changes(Box::new(self.compared(shown, &of)?))
                 }
                 Subject::Block => {
                     let header = self.state.find(self.read.block)?;
                     let block = self.state.block(header.hash())?;
-                    Shown::Changes(Box::new(self.changes(&block, None, None)?))
+                    let shown = self.changes(&block, None, None)?;
+                    let of = format!("block {:?}", self.read.block);
+                    Shown::Changes(Box::new(self.compared(shown, &of)?))
                 }
             }),
             Verb::Tail {
@@ -145,7 +167,7 @@ impl<'a> Reader<'a> {
                 from,
                 after,
                 wait_ms,
-            } => Reply::Tail(Box::new(self.tail(
+            } => Answer::Tail(Box::new(self.tail(
                 contracts,
                 *from,
                 *after,
@@ -155,12 +177,19 @@ impl<'a> Reader<'a> {
                 contract,
                 after,
                 last,
-            } => Reply::Diff(Box::new(self.diff(contract, *after, *last)?)),
-            Verb::Inspect { handle } => Reply::Inspected(Box::new(self.inspect(handle)?)),
+            } => Answer::Diff(Box::new(self.diff(contract, *after, *last)?)),
+            Verb::Inspect { handle } => Answer::Inspected(Box::new(self.inspect(handle)?)),
             Verb::Source { contract, want } => {
-                Reply::Source(Box::new(self.source(contract, want)?))
+                Answer::Source(Box::new(self.source(contract, want)?))
             }
-        })
+        };
+        let notes = self.notes.into_inner();
+        Ok((answer, notes.unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    fn note(&self, note: Note) {
+        let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        notes.push(note);
     }
 
     fn session(&self) -> MutexGuard<'_, Session> {
@@ -189,19 +218,12 @@ impl<'a> Reader<'a> {
                 match thing {
                     Thing::Account(account) => Subject::Account(account, None),
                     Thing::Transaction(hash) => {
-                        // It may be in another block since, or in none.
-                        match self.state.transaction(hash) {
-                            Ok((block, _)) if self.stands(&block.header)? => {}
-                            Ok(_) => return Err(reorged(handle, "its block")),
-                            Err(error) if error.is_missing() => {
-                                return Err(match error {
-                                    StateError::Backend(BackendError::NotFound(_)) => {
-                                        reorged(handle, "the transaction")
-                                    }
-                                    other => other.into(),
-                                });
-                            }
-                            Err(error) => return Err(error.into()),
+                        // It may be in another block since, or in none. A
+                        // node that does not know it at all says neither.
+                        match self.state.transaction(hash)? {
+                            Some((block, _)) if self.stands(&block.header)? => {}
+                            Some(_) => return Err(reorged(handle, "its block")),
+                            None => return Err(reorged(handle, "the transaction")),
                         }
                         Subject::Transaction(hash)
                     }
@@ -223,6 +245,11 @@ impl<'a> Reader<'a> {
             Subject::Account(account, name) => Ok((account, name)),
             _ => Err(usage("this command takes a contract")),
         }
+    }
+
+    fn transaction(&self, hash: B256) -> Result<(Arc<Block>, u32)> {
+        let found = self.state.transaction(hash)?;
+        found.ok_or_else(|| missing(format!("transaction {hash} is in no block yet")))
     }
 
     fn stands(&self, header: &Header) -> Result<bool> {
@@ -252,35 +279,37 @@ impl<'a> Reader<'a> {
         Ok(prepared.decode(&prestate))
     }
 
-    /// The accounts a given layout names by address, among those a block
-    /// wrote to.
-    fn named_by_file(&self, block: &Block) -> Vec<Address> {
-        let chain_id = self.read.network.chain_id();
-        block
-            .input
-            .change_list()
-            .accounts()
-            .iter()
-            .filter(|changed| !changed.storage_changes.is_empty())
-            .map(|changed| changed.address)
-            .filter(|account| {
-                self.layouts
-                    .given()
-                    .iter()
-                    .any(|given| given.layout.applies(chain_id, *account, None, None))
-            })
-            .collect()
+    /// Accounts to describe in a block: those asked about, and those a given
+    /// layout is for.
+    fn with_given(&self, block: &Block, asked: &[Address]) -> Result<Vec<Address>> {
+        let mut described = asked.to_vec();
+        for account in self.layouts.given_in(block)? {
+            if !described.contains(&account) {
+                described.push(account);
+            }
+        }
+        Ok(described)
     }
 
     /// Refuses a request whose given layouts are for other code: the reader
     /// would take the answer for one that used them.
-    fn uses_given(&self, described: Option<LayoutGrade>) -> Result<()> {
-        if self.layouts.given().is_empty() || described == Some(LayoutGrade::Given) {
+    fn uses_given(&self, used: bool) -> Result<()> {
+        if self.layouts.given().is_empty() || used {
             return Ok(());
         }
         Err(usage(
             "the given layout names neither this contract nor the code it runs in its context",
         ))
+    }
+
+    /// Whether a given layout describes one of these accounts somewhere in a
+    /// block.
+    fn given_describes(&self, layouts: &LayoutSet, accounts: &[Address]) -> bool {
+        accounts
+            .iter()
+            .flat_map(|account| [layouts.at(*account, 0), layouts.at(*account, u32::MAX)])
+            .flatten()
+            .any(|layout| self.layouts.is_given(layout))
     }
 
     fn changes(&self, block: &Block, tx: Option<u32>, write: Option<Fact>) -> Result<Changes> {
@@ -333,16 +362,10 @@ impl<'a> Reader<'a> {
                 unread.push(account);
             }
         }
-        let mut described = asked.clone();
-        for account in self.named_by_file(block) {
-            if !described.contains(&account) {
-                described.push(account);
-            }
-        }
-        if !self.layouts.given().is_empty() && described.is_empty() {
-            self.uses_given(None)?;
-        }
+        let described = self.with_given(block, &asked)?;
         let layouts = self.layouts.assign(block, &described)?;
+        // With no code to compare with, nothing says that it is for another.
+        self.uses_given(!unread.is_empty() || self.given_describes(&layouts, &described))?;
         let stream = self.decode(block, &layouts, &asked, ProofBudget::ASKED)?;
         // The write as it reads with today's evidence.
         let write = write.map(|held| {
@@ -365,7 +388,50 @@ impl<'a> Reader<'a> {
             unread,
             source_problem: self.layouts.problem(),
             stream,
+            since: None,
+            unchanged: false,
         })
+    }
+
+    /// Holds changes against the session's baseline. A block does not change,
+    /// but what is known about its names can, a reorg can put a transaction
+    /// into another block, and `latest` is soon another block.
+    fn compared(&self, mut changes: Changes, of: &str) -> Result<Changes> {
+        if self.read.delta == Baseline::Ignore {
+            return Ok(changes);
+        }
+        let digest = keccak256(
+            serde_json::to_vec(&json!([
+                Bytes::from(changes.stream.encode()),
+                changes.tx,
+                changes
+                    .write
+                    .as_ref()
+                    .map(|write| Bytes::from(write.encode())),
+                changes.block.standing,
+                changes.contradictions,
+                changes.names,
+                changes.unread,
+            ]))
+            .unwrap_or_default(),
+        );
+        let digest = Bytes::from(digest);
+        let of = format!("show {} {of}", self.read.network);
+        let (before, reorged) = self.baseline(&of)?;
+        changes.since = Some(Since {
+            block: before.as_ref().map(|mark| mark.at.number),
+            reorged,
+        });
+        changes.unchanged = before.is_some_and(|mark| mark.values.get(ANSWER) == Some(&digest));
+        let mark = Mark {
+            at: Cursor {
+                number: changes.block.number,
+                hash: changes.block.hash,
+            },
+            values: BTreeMap::from([(ANSWER.into(), digest)]),
+        };
+        self.note(Note::Mark(of, mark));
+        Ok(changes)
     }
 
     fn names(&self, accounts: &[Address], at: StatePoint) -> Result<Names> {
@@ -405,11 +471,15 @@ impl<'a> Reader<'a> {
             None
         };
         let described = self.layouts.describe(&identity)?;
-        self.uses_given(described.as_ref().map(|described| described.grade))?;
+        self.uses_given(
+            described
+                .as_ref()
+                .is_some_and(|described| self.layouts.is_given(&described.layout)),
+        )?;
 
-        let (upgrades, recent, wrong) = self.recent(account, &header, &identity)?;
+        let (upgrades, recent, mut wrong) = self.recent(account, &header, &identity)?;
         let mut values = match &described {
-            Some(described) => self.values(account, described, at, &wrong)?,
+            Some(described) => self.values(account, described, &header, &mut wrong)?,
             None => Vec::new(),
         };
         let slot_checks = check_slots
@@ -418,14 +488,15 @@ impl<'a> Reader<'a> {
                 slot: *slot,
                 expected: expected.clone(),
                 verdict: described.as_ref().map_or(SlotVerdict::NoLayout, |d| {
-                    slot_verdict(&d.layout, *slot, expected)
+                    slot_verdict(d, &wrong, *slot, expected)
                 }),
             })
             .collect();
 
         let running = identity.running().map_or(B256::ZERO, |(_, code)| code);
         let of = format!("{} {account:#x}", self.read.network);
-        let looked = self.session().ran(of.clone(), header.number(), running);
+        let looked = self.session().ran(&of, header.number(), running);
+        self.note(Note::Ran(of.clone(), header.number(), running));
         let compared = self.since(&format!("show {of}"), &header, running, &mut values)?;
         // With a baseline, the last look is the baseline and not a look
         // without `--delta` that came after it.
@@ -478,36 +549,54 @@ impl<'a> Reader<'a> {
     }
 
     /// The values at the fixed slots of a layout.
+    ///
+    /// A slot holds its layout to the same rule as a write: bits that no
+    /// value explains, or a value that is none of its type, show the entry
+    /// wrong. That goes into `wrong`, and no value of the entry is given.
     fn values(
         &self,
         account: Address,
         described: &Described,
-        at: StatePoint,
-        wrong: &[(B256, Contradiction)],
+        header: &Header,
+        wrong: &mut Vec<(B256, Contradiction)>,
     ) -> Result<Vec<LiveValue>> {
         let layout = &described.layout;
         let mut slots = layout.scalar_slots();
         slots.truncate(CARD_SLOTS);
-        let held = self.state.slots(account, &slots, at)?;
-        let mut values = Vec::new();
+        let held = self
+            .state
+            .slots(account, &slots, StatePoint::end(header.hash()))?;
+        let mut found = Vec::new();
         for (slot, held) in slots.into_iter().zip(held) {
             let located = layout.locate(slot, None);
             let decoded = layout.decode(&located, held, None);
+            if let Some((kind, mask)) = decoded.contradiction() {
+                for hit in &located.hits {
+                    let entry = hit.label.first().map_or("", String::as_str);
+                    if !contradicted(described, wrong, hit.layout, entry) {
+                        let shown = Contradiction {
+                            kind,
+                            entry: entry.into(),
+                            block: header.number(),
+                            // It is what the block ends with.
+                            idx: u32::MAX,
+                            account,
+                            slot,
+                            mask,
+                        };
+                        wrong.push((hit.layout.0, shown));
+                    }
+                }
+            }
+            found.push((slot, located, decoded));
+        }
+        let mut values = Vec::new();
+        for (slot, located, decoded) in found {
             for (hit, value) in located.hits.iter().zip(decoded.values) {
                 let entry = hit.label.first().map_or("", String::as_str);
-                let contradicted = wrong
-                    .iter()
-                    .any(|(file, shown)| *file == hit.layout.0 && shown.entry == entry);
-                if contradicted {
+                if contradicted(described, wrong, hit.layout, entry) {
                     continue;
                 }
-                let graded = described
-                    .envelopes
-                    .iter()
-                    .find(|envelope| envelope.layout() == hit.layout)
-                    .is_some_and(|envelope| {
-                        envelope.name_grades(&hit.name()).contains(NameGrade::Build)
-                    });
                 values.push(LiveValue {
                     slot,
                     label: value.label,
@@ -518,9 +607,12 @@ impl<'a> Reader<'a> {
                     old: None,
                     valid: value.valid,
                     enum_name: value.enum_name,
-                    // Bits in the slot that no value covers show the layout
-                    // wrong there, whichever write put them.
-                    build: graded && decoded.unexplained.is_zero(),
+                    grades: described
+                        .envelopes
+                        .iter()
+                        .find(|envelope| envelope.layout() == hit.layout)
+                        .map(|envelope| envelope.name_grades(&hit.name()))
+                        .unwrap_or_default(),
                 });
             }
         }
@@ -553,7 +645,7 @@ impl<'a> Reader<'a> {
             values: seen,
         };
         let (before, reorged) = self.baseline(of)?;
-        self.session().set_mark(of.into(), mark);
+        self.note(Note::Mark(of.into(), mark));
         let mut compared = Compared {
             since: Some(Since {
                 block: before.as_ref().map(|mark| mark.at.number),
@@ -693,15 +785,18 @@ impl<'a> Reader<'a> {
             .chain(asked.iter().map(|account| format!("{account:#x}")))
             .collect::<Vec<_>>()
             .join(" ");
-        let cursor = after.or_else(|| self.session().cursor(&of));
+        let cursor = after.or_else(|| {
+            // A reset looks at the newest block, as the first look does.
+            let resumes = self.read.delta != Baseline::Reset;
+            resumes.then(|| self.session().cursor(&of)).flatten()
+        });
 
         let mut head = self.state.head()?;
         if from.is_none()
             && let Some(cursor) = cursor
-            && head.latest.hash() == cursor.hash
             && !wait.is_zero()
         {
-            head = self.state.wait_head(cursor.hash, wait)?;
+            head = self.state.wait_head(cursor.number, cursor.hash, wait)?;
         }
         let last = match self.read.block {
             BlockId::Latest => head.latest.clone(),
@@ -725,11 +820,17 @@ impl<'a> Reader<'a> {
                 blocks.push(self.tail_block(&head, &block, &asked)?);
             }
         }
-        let reached = Cursor {
+        let mut reached = Cursor {
             number: last.number(),
             hash: last.hash(),
         };
-        self.session().set_cursor(of, reached);
+        if let (None, None, Some(cursor)) = (from, reorg, cursor)
+            && reached.number < cursor.number
+        {
+            // The node fell behind what was read already.
+            reached = cursor;
+        }
+        self.note(Note::Cursor(of, reached));
         Ok(Tail {
             head: reached,
             names: self.names(&asked, StatePoint::end(last.hash()))?,
@@ -759,13 +860,9 @@ impl<'a> Reader<'a> {
     }
 
     fn tail_block(&self, head: &HeadView, block: &Block, asked: &[Address]) -> Result<TailBlock> {
-        let mut described = asked.to_vec();
-        for account in self.named_by_file(block) {
-            if !described.contains(&account) {
-                described.push(account);
-            }
-        }
-        let layouts = self.layouts.assign(block, &described)?;
+        let layouts = self
+            .layouts
+            .assign(block, &self.with_given(block, asked)?)?;
         let budget = if asked.is_empty() {
             ProofBudget::TAIL
         } else {
@@ -846,7 +943,7 @@ impl<'a> Reader<'a> {
                 hash: to.hash(),
             };
             let values = BTreeMap::new();
-            self.session().set_mark(of, Mark { at, values });
+            self.note(Note::Mark(of, Mark { at, values }));
         }
         Ok(RangeDiff {
             account,
@@ -889,11 +986,7 @@ impl<'a> Reader<'a> {
         let mut used_given = false;
         for block in blocks {
             let layouts = self.layouts.assign(block, &[account])?;
-            used_given |= self.layouts.given().iter().any(|given| {
-                layouts
-                    .at(account, u32::MAX)
-                    .is_some_and(|layout| layout.id() == given.layout.id())
-            });
+            used_given |= self.given_describes(&layouts, &[account]);
             let stream = self.decode(block, &layouts, &[account], ProofBudget::ASKED)?;
             net.contradictions
                 .extend(used_and_wrong(&stream, &layouts, |fact| {
@@ -920,7 +1013,7 @@ impl<'a> Reader<'a> {
             }
         }
         if !blocks.is_empty() {
-            self.uses_given(used_given.then_some(LayoutGrade::Given))?;
+            self.uses_given(used_given)?;
         }
         for ((_, slot), LastWrite { fact, layout, by }) in last {
             let old = match fact.kind {
@@ -965,19 +1058,28 @@ impl<'a> Reader<'a> {
                 })
             }
             Subject::Transaction(hash) => {
-                let (block, index) = self.state.transaction(hash)?;
+                let (block, index) = self.transaction(hash)?;
                 let view = &block.input.txs()[index as usize];
-                let stream = self.decode(&block, &LayoutSet::empty(), &[], ProofBudget::ASKED)?;
+                // The same reading `show` gives, so the two never count
+                // differently.
+                let shown = self.changes(&block, Some(index), None)?;
                 Ok(Inspected::Transaction {
-                    block: self.line(&block.header)?,
+                    block: shown.block,
                     hash,
                     index,
                     to: view.to,
                     input: view.input.clone(),
                     logs: view.logs.len(),
                     coverage: Coverage::of(
-                        stream.facts.iter().filter(|fact| fact.at.idx == index + 1),
+                        shown
+                            .stream
+                            .facts
+                            .iter()
+                            .filter(|fact| fact.at.idx == index + 1),
                     ),
+                    contradictions: shown.contradictions,
+                    unread: shown.unread,
+                    source_problem: shown.source_problem,
                 })
             }
             Subject::Write(fact) => {
@@ -1017,6 +1119,7 @@ impl<'a> Reader<'a> {
                     fact,
                     identity,
                     evidence,
+                    contradictions: shown.contradictions,
                 })
             }
             Subject::Block => Err(usage("no handle names a block")),
@@ -1039,7 +1142,7 @@ impl<'a> Reader<'a> {
         }
         let Some((running, code_hash)) = identity.running() else {
             return Err(missing(format!(
-                "{account} is a proxy whose beacon has no verified source, so what it runs is not known"
+                "{account} is a beacon proxy, and nothing proven says which address its beacon returns, so what it runs is not known"
             )));
         };
         let source = self.state.source(running, code_hash)?.ok_or_else(|| {
@@ -1048,10 +1151,14 @@ impl<'a> Reader<'a> {
             ))
         })?;
         let of = format!("source {} {account:#x} {want:?}", self.read.network);
-        let mut unchanged_since = None;
+        let (mut unchanged_since, mut since) = (None, None);
         if self.read.delta != Baseline::Ignore {
             let ran = Bytes::copy_from_slice(code_hash.as_slice());
-            let (before, _) = self.baseline(&of)?;
+            let (before, reorged) = self.baseline(&of)?;
+            since = Some(Since {
+                block: before.as_ref().map(|mark| mark.at.number),
+                reorged,
+            });
             unchanged_since = before
                 .filter(|mark| mark.values.get(CODE) == Some(&ran))
                 .map(|mark| mark.at.number);
@@ -1062,7 +1169,7 @@ impl<'a> Reader<'a> {
                 },
                 values: BTreeMap::from([(CODE.into(), ran)]),
             };
-            self.session().set_mark(of, mark);
+            self.note(Note::Mark(of, mark));
         }
         let part = if unchanged_since.is_some() {
             SourcePart::Files(Vec::new())
@@ -1075,6 +1182,7 @@ impl<'a> Reader<'a> {
             source: source_line(&source),
             part,
             unchanged_since,
+            since,
         })
     }
 }
@@ -1187,31 +1295,60 @@ fn layout_line(described: &Described) -> LayoutLine {
     }
 }
 
+/// Whether an entry of a layout was shown wrong: here, or in the evidence
+/// that came with the file.
+fn contradicted(
+    described: &Described,
+    wrong: &[(B256, Contradiction)],
+    file: LayoutId,
+    entry: &str,
+) -> bool {
+    let here = wrong.iter().map(|(file, shown)| (*file, shown));
+    let supplied = described.envelopes.iter().flat_map(|envelope| {
+        let shown = envelope.contradictions().iter();
+        shown.map(|shown| (envelope.layout().0, shown))
+    });
+    here.chain(supplied)
+        .any(|(of, shown)| of == file.0 && shown.entry == entry)
+}
+
 /// Compares the name a reader expects at a slot with the layout.
-fn slot_verdict(layout: &Layout, slot: U256, expected: &str) -> SlotVerdict {
+fn slot_verdict(
+    described: &Described,
+    wrong: &[(B256, Contradiction)],
+    slot: U256,
+    expected: &str,
+) -> SlotVerdict {
+    let layout = &described.layout;
+    let hits = layout.locate(slot, None).hits;
     let mut found: Vec<String> = Vec::new();
-    for hit in layout.locate(slot, None).hits {
+    for hit in &hits {
         let name = hit.label.join(".");
         if !found.contains(&name) {
             found.push(name);
         }
     }
-    let entry = |name: &str| name.split('.').next().map(str::to_owned);
-    if found
-        .iter()
-        .any(|name| name == expected || entry(name).as_deref() == Some(expected))
+    let entry = |name: &str| name.split('.').next().unwrap_or_default().to_owned();
+    // A mapping has nothing at its own slot, and it is declared there.
+    let declared = layout.label_at(slot);
+    if declared == Some(expected)
+        || found
+            .iter()
+            .any(|name| name == expected || entry(name) == expected)
     {
-        return SlotVerdict::Match;
+        let shown_wrong = layout
+            .parts()
+            .iter()
+            .any(|file| contradicted(described, wrong, *file, &entry(expected)));
+        return if shown_wrong {
+            SlotVerdict::Contradicted
+        } else {
+            SlotVerdict::Match
+        };
     }
     SlotVerdict::Mismatch {
-        // A mapping and a dynamic array keep nothing at their own slot that
-        // has a name of its own.
         found: if found.is_empty() {
-            layout
-                .label_at(slot)
-                .map(str::to_owned)
-                .into_iter()
-                .collect()
+            declared.map(str::to_owned).into_iter().collect()
         } else {
             found
         },

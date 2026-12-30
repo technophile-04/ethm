@@ -143,7 +143,7 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | --- | --- |
 | `--rpc`, `ETHM_RPC_<NETWORK>` | Your own node, or `fixture:<directory>` for a recorded chain |
 | `--bal-rpc`, `ETHM_BAL_RPC_<NETWORK>` | Another node for Change Lists, when the first does not serve them |
-| `--beacon`, `ETHM_BEACON_<NETWORK>` | The light client's beacon node, or `none`. Headers are then unverified, and nothing gets `chain` |
+| `--beacon`, `ETHM_BEACON_<NETWORK>` | The light client's beacon node, or `none`. Headers are then unverified, and nothing gets `chain`. A node that does not answer has the same effect, and the answer says so. A head that fails a check is an error |
 | `--checkpoint` | The beacon block root to start the light client from, in place of a checkpoint service |
 | `--idle-timeout`, `ETHM_IDLE_TIMEOUT_MS` | How long the background process stays with nothing to do. 0 is for ever |
 | `ETHM_HOME` | One directory for the socket, the cache and the sessions, in place of the XDG ones |
@@ -207,9 +207,9 @@ There is no network switch behind this. Trust is decided per block by what the b
 | `--max-chars <n>`, `--all` | The text cap (default 1,000 characters, under 400 tokens), or no cap |
 | `--strict[=dark\|unnamed\|unverified]` | Exit 3 when the scope has a Dark Write (`dark`, the default), any write without a proven name, dark or located (`unnamed`), or a value the header does not commit to (`unverified`). Each policy checks only its own question. |
 
-Exit codes: 0 success, 1 a bug or no daemon, 2 usage, 3 `--strict` failed, 4 a check failed (a header, a Change List, a proof, a layout the block contradicts, or `--check-slot`), 5 not available, 6 a handle that expired or that a reorg dropped.
+Exit codes: 0 success, 1 a bug, 2 usage, 3 `--strict` failed, 4 a check failed (a header or who signed it, a Change List, a proof, a layout the chain contradicts, or `--check-slot`), 5 not available (a node, the data, or the daemon itself), 6 a handle that expired or that a reorg dropped.
 
-A layout entry that a write of the block shows wrong is taken out of the answer: its writes print as a place and a raw value, and no name or value read through it is shown. With `--json`, a failure is `"ok": false` with an `"error"` object on stdout. A failed `--strict` keeps `"data"` beside the error, and a failed check has none.
+A layout entry that a write or a live value shows wrong is taken out of the answer: its writes print as a place and a raw value, and no name or value read through it is shown. With `--json`, a failure is `"ok": false` with an `"error"` object on stdout. A failed `--strict` keeps `"data"` beside the error, and a failed check has none.
 
 ### Finding places without a layout
 
@@ -232,7 +232,7 @@ It accepts the JSON that Geth, Nethermind and reth each serve for `eth_getBlockA
 
 ### Recording a chain
 
-`fixtures/chains/<name>/recording.json` lists questions. `cargo xtask record-chain <name>` asks them of a live node and keeps every byte that was served, so the same questions have the same answers later with no network:
+`fixtures/chains/<name>/recording.json` lists questions. `cargo xtask record-chain <name>` asks them of a live node and keeps every byte that was served, so the same questions have the same answers later with no network. The new recording has to answer all of them before it takes the place of the old one:
 
 ```sh
 cargo xtask record-chain hoodi-upgrade

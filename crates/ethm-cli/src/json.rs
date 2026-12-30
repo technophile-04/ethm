@@ -13,14 +13,24 @@ use ethm_daemon::{
     BlockLine, Card, Changes, Inspected, Names, RangeDiff, SlotVerdict, SourceAnswer, SourceLine,
     SourcePart, Standing, Status, Tail, TailBlock, Thing, Upgrade,
 };
-use ethm_eip8317::{Contradiction, HashOrder, KeyEnc, NamedValue, Root, SlotPath, Step, ValueKind};
+use ethm_eip8317::{
+    Contradiction, HashOrder, KeyEnc, NameGrades, NamedValue, Root, SlotPath, Step, ValueKind,
+};
 use ethm_state::{CodeIdentity, Delegate, Network};
 use serde_json::{Value, json};
 
-use crate::{Failure, scope::Scope, words};
+use crate::{Failure, cards, scope::Scope, words};
+
+/// The most writes of one block that get a handle. A whole block has
+/// thousands, and they would push the ones a reader uses out of the session.
+const HANDLES: usize = 200;
 
 fn untrusted(text: &str) -> Value {
-    let cut: String = text.chars().take(64).collect();
+    untrusted_up_to(64, text)
+}
+
+fn untrusted_up_to(most: usize, text: &str) -> Value {
+    let cut: String = text.chars().take(most).collect();
     json!({ "text": cut, "untrusted": true })
 }
 
@@ -89,6 +99,10 @@ fn kind(kind: ValueKind) -> &'static str {
     }
 }
 
+fn name_grades(grades: NameGrades) -> Vec<&'static str> {
+    grades.iter().map(words::name_grade).collect()
+}
+
 fn fact(fact: &Fact) -> Value {
     let subject = match fact.kind {
         FactKind::Storage(_) => "storage",
@@ -149,7 +163,7 @@ fn fact(fact: &Fact) -> Value {
                 PlaceGrade::Hash => "hash",
                 PlaceGrade::None => "none",
             }),
-            "name": storage.map(|storage| storage.name_grades().iter().map(|grade| format!("{grade:?}").to_lowercase()).collect::<Vec<_>>()),
+            "name": storage.map(|storage| name_grades(storage.name_grades())),
             "key_origin": storage.map(|storage| match storage.key_origin {
                 KeyOrigin::None => "none",
                 KeyOrigin::Committed => "committed",
@@ -183,7 +197,8 @@ fn contradiction(layout: B256, found: &Contradiction) -> Value {
         "kind": found.kind.name(),
         "entry": untrusted(&found.entry),
         "block": found.block,
-        "idx": found.idx,
+        // What a contract holds at the end of a block is no write.
+        "idx": (found.idx != u32::MAX).then_some(found.idx),
         "account": found.account,
         "slot": word(found.slot),
         "mask": word(found.mask),
@@ -216,6 +231,35 @@ fn answer(network: &str, trust: Value, data: Value, refusal: Option<&Failure>) -
         answer["error"] = error_body(refusal);
     }
     answer
+}
+
+/// The most characters of what is wrong with a head: a sentence and an
+/// address, as in the text.
+const PROBLEM: usize = 160;
+
+/// Says in an answer why its head is not the newest trusted one.
+pub(crate) fn with_problem(mut answer: Value, problem: Option<&str>) -> Value {
+    if let Some(problem) = problem {
+        // The trust of an answer about no block is null.
+        answer["trust"]["problem"] = untrusted_up_to(PROBLEM, problem);
+    }
+    answer
+}
+
+/// The line of a followed `tail` when that reason comes, changes or goes.
+pub(crate) fn problem(problem: Option<&str>) -> Value {
+    event(
+        "problem",
+        json!({ "problem": problem.map(|problem| untrusted_up_to(PROBLEM, problem)) }),
+    )
+}
+
+/// The writes that get a handle, as things to name: the first of a block.
+pub(crate) fn named<'a>(
+    facts: impl IntoIterator<Item = &'a Fact>,
+) -> impl Iterator<Item = &'a Fact> {
+    let writes = facts.into_iter().filter(|fact| fact.storage().is_some());
+    writes.take(HANDLES)
 }
 
 /// Puts the handles of an answer in it: each with what it names.
@@ -315,7 +359,7 @@ fn identity(identity: &CodeIdentity) -> Value {
     match identity.delegate {
         Delegate::None => {}
         Delegate::To(target) => {
-            value["proxy"] = json!({ "pattern": target.pattern, "beacon": target.beacon });
+            value["proxy"] = json!({ "pattern": target.pattern, "beacon": null });
         }
         Delegate::Unresolved { pattern, ask } => {
             value["proxy"] = json!({ "pattern": pattern, "beacon": ask });
@@ -348,6 +392,8 @@ fn source_line(source: &SourceLine) -> Value {
 
 /// The answer to `show` for an account.
 pub(crate) fn card(network: Network, card: &Card, refusal: Option<&Failure>) -> Value {
+    // Each value is proven against the state root in the header.
+    let proven = card.block.standing != Standing::UntrustedHeader;
     let values: Vec<Value> = card
         .values
         .iter()
@@ -364,7 +410,10 @@ pub(crate) fn card(network: Network, card: &Card, refusal: Option<&Failure>) -> 
                 "enum_name": value.enum_name.as_deref().map(untrusted),
                 "text": (value.kind == ValueKind::String)
                     .then(|| untrusted(&String::from_utf8_lossy(&value.value))),
-                "build": value.build,
+                "grades": {
+                    "value": if proven { "chain" } else { "unverified" },
+                    "name": name_grades(value.grades),
+                },
             })
         })
         .collect();
@@ -374,6 +423,7 @@ pub(crate) fn card(network: Network, card: &Card, refusal: Option<&Failure>) -> 
         .map(|check| {
             let (verdict, found, actual) = match &check.verdict {
                 SlotVerdict::Match => ("match", Vec::new(), None),
+                SlotVerdict::Contradicted => ("contradicted", Vec::new(), None),
                 SlotVerdict::NoLayout => ("no_layout", Vec::new(), None),
                 SlotVerdict::Mismatch { found, actual } => (
                     "mismatch",
@@ -419,6 +469,13 @@ pub(crate) fn changes(scope: &Scope, changes: &Changes, refusal: Option<&Failure
     data["names"] = names(&changes.names);
     data["unread"] = json!(changes.unread);
     data["source_problem"] = json!(changes.source_problem.as_deref().map(untrusted));
+    data["since"] = json!(changes.since);
+    data["unchanged"] = json!(changes.unchanged);
+    if changes.unchanged {
+        // The counts say what there is, and the reader has it.
+        data["facts"] = json!([]);
+        data["checks"] = json!([]);
+    }
     answer(scope.network.name(), trust(scope.block), data, refusal)
 }
 
@@ -479,8 +536,10 @@ pub(crate) fn event(kind: &str, data: Value) -> Value {
 }
 
 /// The lines for what a followed `tail` found: a reorg first, then for each
-/// block its line, its code changes and its writes.
-pub(crate) fn events(tail: &Tail, handle: impl Fn(&Fact) -> Option<String>) -> Vec<Value> {
+/// block its line, its code changes and its writes. `handles` are those of
+/// the writes in [`named`], block after block.
+pub(crate) fn events(tail: &Tail, handles: Vec<String>) -> Vec<Value> {
+    let mut handles = handles.into_iter();
     let mut events = Vec::new();
     if let Some(reorg) = tail.reorg {
         events.push(event("reorg", json!(reorg)));
@@ -497,12 +556,12 @@ pub(crate) fn events(tail: &Tail, handle: impl Fn(&Fact) -> Option<String>) -> V
         for upgrade in upgrades(&found.upgrades) {
             events.push(event("upgrade", upgrade));
         }
-        for shown in contradictions(&found.contradictions) {
-            events.push(event("contradiction", shown));
-        }
+        let mut left = named(&found.facts).count();
         for fact in &found.facts {
             let mut write = placed(fact);
-            write["ref"] = json!(handle(fact));
+            let has_one = left > 0 && fact.storage().is_some();
+            left -= usize::from(has_one);
+            write["ref"] = json!(has_one.then(|| handles.next()).flatten());
             events.push(event("write", write));
         }
     }
@@ -538,7 +597,7 @@ pub(crate) fn range(network: Network, range: &RangeDiff, refusal: Option<&Failur
 }
 
 /// The answer to `inspect`.
-pub(crate) fn inspected(network: Network, found: &Inspected) -> Value {
+pub(crate) fn inspected(network: Network, found: &Inspected, refusal: Option<&Failure>) -> Value {
     let (at, data) = match found {
         Inspected::Write {
             block: at,
@@ -546,6 +605,7 @@ pub(crate) fn inspected(network: Network, found: &Inspected) -> Value {
             fact,
             identity: ran,
             evidence,
+            contradictions: wrong,
         } => (
             *at,
             json!({
@@ -555,6 +615,7 @@ pub(crate) fn inspected(network: Network, found: &Inspected) -> Value {
                 "steps": fact.storage().and_then(|storage| storage.path.as_ref()).map(steps),
                 "code": ran.as_ref().map(identity),
                 "envelope": evidence.as_ref().and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()),
+                "contradictions": contradictions(wrong),
             }),
         ),
         Inspected::Account {
@@ -579,6 +640,9 @@ pub(crate) fn inspected(network: Network, found: &Inspected) -> Value {
             input,
             logs,
             coverage: writes,
+            contradictions: wrong,
+            unread,
+            source_problem,
         } => (
             *at,
             json!({
@@ -589,10 +653,13 @@ pub(crate) fn inspected(network: Network, found: &Inspected) -> Value {
                 "input": input,
                 "logs": logs,
                 "coverage": coverage(*writes),
+                "contradictions": contradictions(wrong),
+                "unread": unread,
+                "source_problem": source_problem.as_deref().map(untrusted),
             }),
         ),
     };
-    answer(network.name(), trust(at), data, None)
+    answer(network.name(), trust(at), data, refusal)
 }
 
 /// The slot after the root of a path and after each of its steps.
@@ -607,14 +674,29 @@ fn steps(path: &SlotPath) -> Vec<Value> {
 }
 
 /// The answer to `source`. Files are the author's own text, whole, and
-/// marked as from outside.
-pub(crate) fn source(network: Network, found: &SourceAnswer) -> Value {
+/// marked as from outside. With `lines` a file is only that part of itself,
+/// and says so.
+pub(crate) fn source(
+    network: Network,
+    found: &SourceAnswer,
+    lines: Option<(usize, usize)>,
+    refusal: Option<&Failure>,
+) -> Value {
     let part = match &found.part {
         SourcePart::Files(files) => json!({ "files": files
             .iter()
             .map(|(path, size)| json!({ "path": path, "bytes": size }))
             .collect::<Vec<_>>() }),
-        SourcePart::File { path, text } => json!({ "path": path, "text": text }),
+        SourcePart::File { path, text } => {
+            let all = text.lines().count();
+            let (from, to) = cards::part_of(lines, all);
+            let part: String = text
+                .split_inclusive('\n')
+                .skip(from - 1)
+                .take((to + 1).saturating_sub(from))
+                .collect();
+            json!({ "path": path, "text": part, "lines": [from, to], "of": all })
+        }
         SourcePart::Abi(abi) => json!({ "abi": abi }),
         SourcePart::Layout(layout) => json!({ "layout": layout }),
     };
@@ -624,8 +706,9 @@ pub(crate) fn source(network: Network, found: &SourceAnswer) -> Value {
         "source": source_line(&found.source),
         "untrusted": part,
         "unchanged_since": found.unchanged_since,
+        "since": found.since,
     });
-    answer(network.name(), trust(found.block), data, None)
+    answer(network.name(), trust(found.block), data, refusal)
 }
 
 /// The answer to `daemon status`, and `None` when none runs.
@@ -674,6 +757,19 @@ mod tests {
             "{line}"
         );
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
+    }
+
+    /// A reader that sees no trust also sees what took it.
+    #[test]
+    fn the_problem_with_a_head_is_in_the_answer() {
+        let bare = json!({ "trust": { "header": "unverified" } });
+        assert_eq!(with_problem(bare.clone(), None), bare);
+        let said = with_problem(bare, Some("no\nanswer"));
+        assert_eq!(said["trust"]["header"], "unverified");
+        assert_eq!(said["trust"]["problem"], untrusted("no\nanswer"));
+        // An answer about no block has no trust to put it beside.
+        let said = with_problem(json!({ "trust": null }), Some("no answer"));
+        assert_eq!(said["trust"]["problem"], untrusted("no answer"));
     }
 
     fn value(kind: ValueKind, bits: u16, new: &[u8], valid: bool) -> NamedValue {

@@ -9,7 +9,6 @@
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256, b256, hex};
 use ethm_eip8317::{Erc1967Role, Root};
-use serde_json::Value;
 
 /// How a proxy names its implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -52,8 +51,6 @@ pub struct Target {
     pub address: Address,
     /// `keccak256` of that code at the same point.
     pub code_hash: B256,
-    /// The beacon that names it, for that pattern.
-    pub beacon: Option<Address>,
 }
 
 /// Whether an account runs its own code.
@@ -167,25 +164,9 @@ pub(crate) fn as_address(value: U256) -> Option<Address> {
         .then(|| Address::from_word(B256::from(value)))
 }
 
-/// The slot a beacon keeps its implementation in, from the layout the
-/// compiler emitted for the beacon's own code. It has to be the only address
-/// with that name.
-pub(crate) fn beacon_slot(layout: &Value) -> Option<U256> {
-    let mut named = layout["storage"].as_array()?.iter().filter(|entry| {
-        let label = entry["label"].as_str().unwrap_or_default();
-        let ty = entry["type"].as_str().unwrap_or_default();
-        label.trim_start_matches('_') == "implementation"
-            && (ty == "t_address" || ty.starts_with("t_contract("))
-            && entry["offset"] == 0
-    });
-    let slot = named.next()?["slot"].as_str()?.parse().ok()?;
-    named.next().is_none().then_some(slot)
-}
-
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{address, keccak256};
-    use serde_json::json;
 
     use super::*;
 
@@ -212,31 +193,5 @@ mod tests {
         );
         assert_eq!(in_code(&delegation[..22]), None);
         assert_eq!(in_code(&[]), None);
-    }
-
-    /// Two entries that could both be it, or a type that holds more than an
-    /// address, leave the beacon unresolved.
-    #[test]
-    fn a_beacon_slot_is_taken_only_when_one_entry_can_be_it() {
-        let entry = |label: &str, slot: &str, ty: &str| json!({ "label": label, "slot": slot, "offset": 0, "type": ty });
-        let layout = |entries: Vec<Value>| json!({ "storage": entries });
-        let owner = entry("_owner", "0", "t_address");
-        let implementation = entry("_implementation", "1", "t_address");
-        assert_eq!(
-            beacon_slot(&layout(vec![owner.clone(), implementation.clone()])),
-            Some(U256::from(1))
-        );
-        assert_eq!(beacon_slot(&layout(vec![owner])), None);
-        assert_eq!(
-            beacon_slot(&layout(vec![
-                implementation,
-                entry("implementation", "2", "t_address")
-            ])),
-            None
-        );
-        assert_eq!(
-            beacon_slot(&layout(vec![entry("implementation", "2", "t_uint256")])),
-            None
-        );
     }
 }

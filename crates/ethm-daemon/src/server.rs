@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     fs, io,
-    io::{BufRead, BufReader, Read as _, Write},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -29,6 +28,7 @@ use crate::{
         Status,
     },
     session::{Session, check_name, usage},
+    wire::{MAX_REPLY, MAX_REQUEST, Wire},
 };
 
 /// How long a daemon with nothing to do stays when nobody says otherwise.
@@ -38,8 +38,19 @@ const TAKE_OVER: Duration = Duration::from_secs(5);
 /// How long a daemon that stops waits for the requests it is answering.
 /// Their clients ask the next daemon when it does not get to them.
 const DRAIN: Duration = Duration::from_secs(2);
-/// The longest request. It can hold Layout Files.
-const MAX_REQUEST: u64 = 64 << 20;
+/// How long a new connection may take to say hello.
+const GREETING: Duration = Duration::from_secs(10);
+/// How long a connection may be silent between two requests. A client that
+/// had more to say after it connects again.
+const SILENCE: Duration = Duration::from_secs(60);
+/// How long a client may take to receive a reply.
+const DELIVERY: Duration = Duration::from_secs(30);
+/// Connections at one time. More of them wait for their turn.
+const MAX_LINES: usize = 128;
+/// Sessions in memory. One that is not in use is read from its file again.
+const MAX_SESSIONS: usize = 64;
+/// Networks in memory, each with its own endpoints.
+const MAX_STATES: usize = 8;
 
 /// Why a daemon did not run.
 #[derive(Debug, thiserror::Error)]
@@ -81,6 +92,7 @@ pub fn serve(home: Home, build: &str) -> Result<(), ServeError> {
             limit: IDLE,
             used: Instant::now(),
             busy: 0,
+            lines: 0,
             stopping: false,
         }),
         changed: Condvar::new(),
@@ -94,8 +106,10 @@ pub fn serve(home: Home, build: &str) -> Result<(), ServeError> {
             break;
         }
         let Ok(stream) = stream else { continue };
-        let server = server.clone();
-        thread::spawn(move || server.converse(stream));
+        let Some(line) = Seat::wait(&server) else {
+            break;
+        };
+        thread::spawn(move || line.0.converse(stream));
     }
     // New clients start the next daemon, which waits for the lock.
     fs::remove_file(&socket)?;
@@ -111,7 +125,37 @@ struct Life {
     used: Instant,
     /// Requests being answered.
     busy: usize,
+    /// Open connections.
+    lines: usize,
     stopping: bool,
+}
+
+/// A place among the connections, given back when it is dropped.
+struct Seat(Arc<Server>);
+
+impl Seat {
+    /// Waits for a place. `None` when the daemon stops first.
+    fn wait(server: &Arc<Server>) -> Option<Self> {
+        let mut life = server.life();
+        while life.lines >= MAX_LINES && !life.stopping {
+            life = server
+                .changed
+                .wait(life)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if life.stopping {
+            return None;
+        }
+        life.lines += 1;
+        Some(Self(server.clone()))
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.0.life().lines -= 1;
+        self.0.changed.notify_all();
+    }
 }
 
 struct Server {
@@ -193,11 +237,17 @@ impl Server {
     // --- One line ---
 
     fn converse(&self, stream: UnixStream) {
-        let mut line = BufReader::new(stream);
+        let mut line = Wire::new(stream);
         let mut greeted = false;
-        while let Some(request) = next(&mut line) {
+        loop {
+            let time = if greeted { SILENCE } else { GREETING };
+            // A line that is too long or too slow has no end that could be
+            // found again, so nothing more is read after one.
+            let Ok(Some(request)) = line.read(MAX_REQUEST, time) else {
+                return;
+            };
             self.busy(true);
-            let (reply, stop) = match request {
+            let (reply, stop) = match serde_json::from_slice(&request) {
                 Ok(Request::Hello {
                     protocol,
                     build,
@@ -208,31 +258,26 @@ impl Server {
                         if let Some(idle) = idle_ms {
                             self.life().limit = Duration::from_millis(idle);
                         }
-                        (Reply::Welcome, false)
+                        (encode(&Reply::Welcome), false)
                     } else {
-                        (Reply::Mismatch, true)
+                        (encode(&Reply::Mismatch), true)
                     }
                 }
                 // Whoever cannot say hello in these words is another build.
-                Err(_) if !greeted => (Reply::Mismatch, true),
-                Err(error) => (Reply::Failed(internal(&error.to_string())), false),
-                Ok(_) if !greeted => (Reply::Mismatch, true),
-                Ok(Request::Stop) => (Reply::Stopped, true),
+                Err(_) if !greeted => (encode(&Reply::Mismatch), true),
+                Err(error) => (Err(internal(&error.to_string())), false),
+                Ok(_) if !greeted => (encode(&Reply::Mismatch), true),
+                Ok(Request::Stop) => (encode(&Reply::Stopped), true),
                 Ok(request) => {
                     let answer = catch_unwind(AssertUnwindSafe(|| self.answer(request)));
-                    let reply = answer
-                        .unwrap_or_else(|_| {
-                            Err(internal("the daemon hit a bug, and its log says where"))
-                        })
-                        .unwrap_or_else(Reply::Failed);
-                    (reply, false)
+                    let bug = |_| Err(internal("the daemon hit a bug, and its log says where"));
+                    (answer.unwrap_or_else(bug), false)
                 }
             };
-            let mut bytes = serde_json::to_vec(&reply).unwrap_or_else(|error| {
-                serde_json::to_vec(&Reply::Failed(internal(&error.to_string()))).unwrap_or_default()
-            });
-            bytes.push(b'\n');
-            let sent = line.get_mut().write_all(&bytes);
+            let bytes = reply
+                .or_else(|failed| encode(&Reply::Failed(failed)))
+                .unwrap_or_default();
+            let sent = line.write(&bytes, DELIVERY);
             if stop {
                 self.stop();
             }
@@ -243,14 +288,18 @@ impl Server {
         }
     }
 
-    fn answer(&self, request: Request) -> Result<Reply, Failed> {
+    /// The reply to a request, as it is sent. A session moves only when
+    /// there is one.
+    fn answer(&self, request: Request) -> Result<Vec<u8>, Failed> {
         match request {
             Request::Read(read) => {
                 let session = self.session(&read.session)?;
                 let state = self.state(&read)?;
-                let reply = Reader::new(&state, &session, &read)?.answer();
-                self.save(&read.session, &session)?;
-                reply
+                let (answer, notes) = Reader::new(&state, &session, &read)?.answer()?;
+                let problem = state.head()?.problem;
+                let reply = encode(&Reply::Answer { answer, problem })?;
+                held(&session).keep(notes, &self.home.session(&read.session))?;
+                Ok(reply)
             }
             Request::Mint {
                 session: name,
@@ -259,26 +308,27 @@ impl Server {
             } => {
                 let session = self.session(&name)?;
                 let handles = held(&session).mint(network, things);
-                self.save(&name, &session)?;
-                Ok(Reply::Minted(handles))
+                held(&session).save(&self.home.session(&name))?;
+                encode(&Reply::Minted(handles))
             }
-            Request::Status => Ok(Reply::Status(Box::new(self.status()))),
+            Request::Status => encode(&Reply::Status(Box::new(self.status()))),
             Request::Hello { .. } | Request::Stop => Err(internal("not a question")),
         }
     }
 
     fn session(&self, name: &str) -> Result<Arc<Mutex<Session>>, Failed> {
         check_name(name)?;
-        Ok(held(&self.sessions)
-            .entry(name.into())
-            .or_insert_with(|| Arc::new(Mutex::new(Session::open(&self.home.session(name)))))
-            .clone())
-    }
-
-    fn save(&self, name: &str, session: &Mutex<Session>) -> Result<(), Failed> {
-        held(session)
-            .save(&self.home.session(name))
-            .map_err(|error| internal(&format!("the session was not saved: {error}")))
+        let mut sessions = held(&self.sessions);
+        if let Some(known) = sessions.get(name) {
+            return Ok(known.clone());
+        }
+        let session = Arc::new(Mutex::new(Session::open(&self.home.session(name))?));
+        if sessions.len() >= MAX_SESSIONS {
+            // Whoever uses one has a second reference to it.
+            sessions.retain(|_, one| Arc::strong_count(one) > 1 || !held(one).is_saved());
+        }
+        sessions.insert(name.into(), session.clone());
+        Ok(session)
     }
 
     // --- Networks ---
@@ -294,7 +344,11 @@ impl Server {
             read.network,
             &read.endpoints,
         )?);
-        Ok(held(&self.states).entry(key).or_insert(state).clone())
+        let mut states = held(&self.states);
+        if states.len() >= MAX_STATES {
+            states.retain(|_, one| Arc::strong_count(one) > 1);
+        }
+        Ok(states.entry(key).or_insert(state).clone())
     }
 
     fn status(&self) -> Status {
@@ -343,15 +397,18 @@ fn internal(message: &str) -> Failed {
     }
 }
 
-/// The next request, or `None` when the client is gone.
-fn next(line: &mut BufReader<UnixStream>) -> Option<serde_json::Result<Request>> {
-    let mut bytes = Vec::new();
-    line.by_ref()
-        .take(MAX_REQUEST)
-        .read_until(b'\n', &mut bytes)
-        .ok()
-        .filter(|read| *read > 0)?;
-    Some(serde_json::from_slice(&bytes))
+/// A reply as one line.
+fn encode(reply: &Reply) -> Result<Vec<u8>, Failed> {
+    let mut bytes = serde_json::to_vec(reply).map_err(|error| internal(&error.to_string()))?;
+    if bytes.len() > MAX_REPLY {
+        return Err(usage(format!(
+            "the answer is {} MiB, and at most {} fit: ask for fewer blocks, or for one contract",
+            bytes.len() >> 20,
+            MAX_REPLY >> 20
+        )));
+    }
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 /// Opens a network with the user's endpoints, or its default ones.
@@ -360,7 +417,8 @@ fn open(cache: &Path, network: Network, endpoints: &Endpoints) -> Result<State, 
     let store = Store::new(cache);
     let rpc = endpoints.rpc.as_deref().unwrap_or(defaults.rpc_url);
     if let Some(recording) = rpc.strip_prefix("fixture:") {
-        let recording = Arc::new(FixtureBackend::open(recording).map_err(StateError::from)?);
+        let recording =
+            Arc::new(FixtureBackend::open(recording, network).map_err(StateError::from)?);
         let trust: Arc<dyn TrustedHead> = match endpoints.beacon.as_deref() {
             Some("none") => Arc::new(RpcUntrusted),
             _ => Arc::new(RecordedHead(recording.clone())),

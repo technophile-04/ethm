@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use alloy_primitives::{Address, B256};
 use ethm_core::LayoutSet;
-use ethm_eip8317::{Layout, LayoutEnvelope, LayoutPart, PartRole};
+use ethm_eip8317::{ComposeError, Layout, LayoutEnvelope, LayoutPart, PartRole};
 use ethm_state::{Block, CodeIdentity, Source, SourceMatch, State, StateError, in_parallel};
 use serde_json::json;
 
@@ -17,6 +17,17 @@ pub struct Given {
     pub layout: Layout,
     /// The envelope beside it.
     pub envelope: Option<LayoutEnvelope>,
+}
+
+/// Why no layout was chosen.
+#[derive(Debug, thiserror::Error)]
+pub enum ChooseError {
+    /// What an account runs could not be read.
+    #[error(transparent)]
+    State(#[from] StateError),
+    /// Several given files are for one account and do not fit together.
+    #[error("the given layouts do not fit together: {0}")]
+    Given(#[from] ComposeError),
 }
 
 /// What stands behind the names of a layout.
@@ -102,22 +113,97 @@ impl<'a> Layouts<'a> {
         }
     }
 
-    /// The layout for what an account runs, or `None` when nothing describes
-    /// it. Its storage then stays unnamed.
-    pub fn describe(&self, identity: &CodeIdentity) -> Result<Option<Described>, StateError> {
+    /// Whether a given file is for an account and the code it runs. A file
+    /// for a proxy and one for its implementation both are.
+    fn is_for(&self, given: &Given, identity: &CodeIdentity) -> bool {
         let chain_id = self.state.network().chain_id();
         let running = identity.running().map(|(_, code_hash)| code_hash);
-        let given = self.given.iter().find(|given| {
-            [Some(identity.code_hash), running].iter().any(|code| {
-                given
-                    .layout
-                    .applies(chain_id, identity.account, *code, None)
-            })
+        [Some(identity.code_hash), running].iter().any(|code| {
+            given
+                .layout
+                .applies(chain_id, identity.account, *code, None)
+        })
+    }
+
+    /// The accounts a block wrote to that a given file is for.
+    ///
+    /// A file that is bound to code by `codeHashes` can be for any of them,
+    /// so the code of each is looked up, which takes some requests for each.
+    /// One whose state is not served is left out.
+    pub fn given_in(&self, block: &Block) -> Result<Vec<Address>, StateError> {
+        let chain_id = self.state.network().chain_id();
+        let wrote = block.input.change_list().accounts().iter();
+        let accounts: Vec<Address> = wrote
+            .filter(|changed| !changed.storage_changes.is_empty())
+            .map(|changed| changed.address)
+            .collect();
+        let found = in_parallel(&accounts, |account| {
+            let located = |given: &&Given| given.layout.located(chain_id, *account, None);
+            let mut files = self.given.iter().filter(located).peekable();
+            if files.peek().is_none() {
+                return Ok(false);
+            }
+            if files.any(|given| given.layout.code_hashes().is_none()) {
+                return Ok(true);
+            }
+            match self.state.code_timeline(*account, block) {
+                Ok(steps) => Ok(steps.iter().any(|(_, identity)| {
+                    self.given.iter().any(|given| self.is_for(given, identity))
+                })),
+                Err(error) if error.is_missing() => Ok(false),
+                Err(error) => Err(error),
+            }
         });
-        if let Some(given) = given {
+        let mut named = Vec::new();
+        for (account, found) in accounts.into_iter().zip(found) {
+            if found? {
+                named.push(account);
+            }
+        }
+        Ok(named)
+    }
+
+    /// Whether a layout has a given file in it.
+    pub fn is_given(&self, layout: &Layout) -> bool {
+        self.given
+            .iter()
+            .any(|given| layout.parts().contains(&given.layout.id()))
+    }
+
+    /// The layout for what an account runs, or `None` when nothing describes
+    /// it. Its storage then stays unnamed.
+    ///
+    /// Every given file that is for the account is part of it: one can have
+    /// the slots of a proxy and another those of its implementation.
+    pub fn describe(&self, identity: &CodeIdentity) -> Result<Option<Described>, ChooseError> {
+        let running = identity.running().map(|(_, code_hash)| code_hash);
+        let mut given: Vec<&Given> = Vec::new();
+        for file in &self.given {
+            if self.is_for(file, identity)
+                && given.iter().all(|g| g.layout.id() != file.layout.id())
+            {
+                given.push(file);
+            }
+        }
+        if let Some(first) = given.first() {
+            let layout = if given.len() == 1 {
+                first.layout.clone()
+            } else {
+                let parts: Vec<LayoutPart> = given
+                    .iter()
+                    .map(|given| LayoutPart {
+                        layout: &given.layout,
+                        role: PartRole::Account,
+                    })
+                    .collect();
+                Layout::compose(&parts)?
+            };
             return Ok(Some(Described {
-                layout: given.layout.clone(),
-                envelopes: given.envelope.iter().cloned().collect(),
+                layout,
+                envelopes: given
+                    .iter()
+                    .filter_map(|given| given.envelope.clone())
+                    .collect(),
                 grade: LayoutGrade::Given,
             }));
         }
@@ -175,10 +261,10 @@ impl<'a> Layouts<'a> {
     /// upgraded inside it is described by the old code's layout up to the
     /// upgrade and by the new one's from there. When nothing describes the
     /// new code, nothing is named after the upgrade.
-    pub fn assign(&self, block: &Block, accounts: &[Address]) -> Result<LayoutSet, StateError> {
+    pub fn assign(&self, block: &Block, accounts: &[Address]) -> Result<LayoutSet, ChooseError> {
         // Each account can take a proof and a request for its source, and
         // none waits for another.
-        let steps = |account: Address| -> Result<Vec<Step>, StateError> {
+        let steps = |account: Address| -> Result<Vec<Step>, ChooseError> {
             self.state
                 .code_timeline(account, block)?
                 .into_iter()

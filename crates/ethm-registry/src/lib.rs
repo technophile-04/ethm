@@ -10,5 +10,5 @@
 mod choose;
 mod solc;
 
-pub use choose::{Described, Given, LayoutGrade, Layouts};
+pub use choose::{ChooseError, Described, Given, LayoutGrade, Layouts};
 pub use solc::{Converted, SolcError, from_source};

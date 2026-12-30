@@ -47,7 +47,7 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 
 ## Bring your own
 
-`--layout <file>` on `show`, `tail`, `diff` and `inspect` adds an EIP-8317 file and tries it first. Evidence is read from `<name>.envelope.json` beside it. A file with no evidence still places values, and its names print as `name?`.
+`--layout <file>` on `show`, `tail`, `diff` and `inspect` adds an EIP-8317 file and tries it first. Repeat it for the parts of one contract, such as a proxy's own slots and those of its implementation. A file whose `context` has `codeHashes` is for every contract that runs that code. Evidence is read from `<name>.envelope.json` beside it. A file with no evidence still places values, and its names print as `name?`.
 
 ```console
 $ ethm diff fixtures/blocks/mainnet-26743249-reth.json --tx 0 --layout fixtures/layouts/eip-8317/example-usdc-v2-2.json

@@ -381,7 +381,15 @@ fn strict_fails_on_what_its_policy_names_and_only_then() {
 
     // Mainnet transaction 0 has no dark write and no committed value.
     assert_eq!(diff(&[MAINNET, "--tx", "0", "--strict"]).code, 0);
-    assert_eq!(diff(&[MAINNET, "--tx", "0", "--strict=unverified"]).code, 3);
+    let before_the_fork = diff(&[MAINNET, "--tx", "0", "--strict=unverified"]);
+    assert_eq!(before_the_fork.code, 3);
+    assert!(
+        before_the_fork
+            .stderr
+            .contains("not verified: the header commits to no Change List"),
+        "{}",
+        before_the_fork.stderr
+    );
 }
 
 /// `--json` is one object on stdout whatever happened, and nothing on

@@ -1,6 +1,6 @@
 $ ethm show 0xaece9b65ee4355b942c61ebfdb3ba45e9a34849b
 sepolia 0xaece…849b @c1 at block 12,444,754 · checked
-code    erc1967 beacon → 0xe413…88a7 @c2 named by 0x138c…e7ac @c3  0x0360…a15e · proxy 0x6e21…97e7
+code    erc1967 beacon → unknown: 0x138c…e7ac @c2 names it, and nothing proven says what it answers · proxy 0x6e21…97e7
 source  no verified source for the code it runs
 layout  none: nothing describes this code, so its writes stay dark
 balance 0.0003 ETH

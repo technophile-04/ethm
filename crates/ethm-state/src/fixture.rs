@@ -15,6 +15,7 @@ use ethm_core::wire;
 
 use crate::{
     backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend},
+    network::Network,
     source::SourceRepo,
     store::Store,
 };
@@ -35,12 +36,21 @@ pub struct FixtureBackend {
 }
 
 impl FixtureBackend {
-    /// Opens the recording in `dir`.
-    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, BackendError> {
+    /// Opens the recording in `dir`, which must say in `recording.json` that
+    /// it is of `network`. Its blocks would pass their checks under another
+    /// name too, and then the answer would be about the wrong chain.
+    pub fn open(dir: impl Into<PathBuf>, network: Network) -> Result<Self, BackendError> {
         let fixture = Self {
             store: Store::new(dir),
             headers: Mutex::default(),
         };
+        let of = fixture
+            .store
+            .recorded_network()
+            .ok_or_else(|| missing("a recording.json that names its `network`"))?;
+        if of != network.name() {
+            return Err(missing(&format!("{network}, it is of {of}")));
+        }
         fixture.heads()?;
         Ok(fixture)
     }
@@ -194,11 +204,11 @@ impl StateBackend for FixtureBackend {
 
     fn call(&self, to: Address, data: &[u8], at: B256) -> Result<Bytes, BackendError> {
         self.store
-            .call(to, data, at)
+            .call(None, to, data, at)
             .ok_or_else(|| missing(&format!("that call to {to}")))
     }
 
-    fn block_of(&self, transaction: B256) -> Result<B256, BackendError> {
+    fn block_of(&self, transaction: B256) -> Result<Option<B256>, BackendError> {
         self.store
             .blocks()
             .into_iter()
@@ -208,6 +218,7 @@ impl StateBackend for FixtureBackend {
                     .and_then(|block| wire::transactions_2718(&block.transactions).ok())
                     .is_some_and(|txs| txs.iter().any(|tx| keccak256(tx) == transaction))
             })
+            .map(Some)
             .ok_or_else(|| missing(&format!("transaction {transaction}")))
     }
 

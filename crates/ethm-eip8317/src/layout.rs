@@ -287,6 +287,15 @@ impl Layout {
         code_hash: Option<B256>,
         factory: Option<Address>,
     ) -> bool {
+        self.located(chain_id, account, factory)
+            && self
+                .code_hashes()
+                .is_none_or(|hashes| code_hash.is_some_and(|hash| hashes.contains(&hash)))
+    }
+
+    /// The part of [`applies`](Self::applies) that needs no code: whether
+    /// the `context` leaves out where an account is, or names it.
+    pub fn located(&self, chain_id: u64, account: Address, factory: Option<Address>) -> bool {
         let binding = &self.binding;
         let by_address = binding
             .deployments
@@ -296,15 +305,15 @@ impl Layout {
             .factories
             .as_ref()
             .is_some_and(|list| factory.is_some_and(|factory| list.contains(&(chain_id, factory))));
-        let located = match (&binding.deployments, &binding.factories) {
+        match (&binding.deployments, &binding.factories) {
             (None, None) => true,
             _ => by_address || by_factory,
-        };
-        let code = match &binding.code_hashes {
-            None => true,
-            Some(hashes) => code_hash.is_some_and(|hash| hashes.contains(&hash)),
-        };
-        located && code
+        }
+    }
+
+    /// The code the file's `context` binds it to, when it names any.
+    pub fn code_hashes(&self) -> Option<&[B256]> {
+        self.binding.code_hashes.as_deref()
     }
 
     /// The files this layout's entries were read from: the file itself for a

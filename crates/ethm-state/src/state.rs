@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    hash::Hash,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
@@ -21,7 +22,7 @@ use crate::{
     network::Network,
     source::{Source, SourceRepo},
     store::Store,
-    trust::{HeadTrust, TrustedHead},
+    trust::{HeadTrust, TrustError, TrustedHead},
 };
 
 /// The contract of EIP-2935 that keeps the hashes of the last 8,191 blocks.
@@ -39,8 +40,17 @@ const PARALLEL: usize = 6;
 const BLOCKS: usize = 64;
 /// Proven values in memory before the oldest use of memory is given up.
 const VALUES: usize = 200_000;
+/// Headers in memory, and blocks known to be on the trusted chain.
+const HEADERS: usize = 20_000;
+/// Codes in memory. One is at most 64 KiB.
+const CODES: usize = 1_000;
+/// Verified sources in memory. One can be some megabytes.
+const SOURCES: usize = 64;
 /// The disk a network's served bytes may take.
 const DISK: u64 = 1 << 30;
+/// How many signed heads in a row a node may be without. A node is often one
+/// behind, for some seconds.
+const UNSERVED: usize = 8;
 /// How long "no verified source" is believed. Somebody may be about to
 /// verify the contract.
 const NO_SOURCE: Duration = Duration::from_secs(300);
@@ -130,6 +140,10 @@ pub enum StateError {
         /// The network.
         network: Network,
     },
+    /// The source of trust served something that does not hold. This is not
+    /// the same as no trust: somebody may be forging a head.
+    #[error(transparent)]
+    Trust(TrustError),
     /// The trusted chain has another block at that number.
     #[error("block {number} {hash} is not on the trusted chain")]
     NotCanonical {
@@ -159,8 +173,20 @@ pub struct HeadView {
     pub finalized: Header,
     /// Whether a trusted source vouches for them.
     pub trusted: bool,
-    /// Why the trusted source did not answer, when it should have.
+    /// Why this is not the newest trusted head, when it should have been.
     pub problem: Option<String>,
+}
+
+impl HeadView {
+    /// The block to start from to reach `number`: the final one when that is
+    /// enough, since what comes before it stays.
+    fn last_before(&self, number: u64) -> &Header {
+        if number <= self.finalized.number() {
+            &self.finalized
+        } else {
+            &self.latest
+        }
+    }
 }
 
 /// One block whose parts were checked against its header.
@@ -181,16 +207,26 @@ pub struct Block {
 #[derive(Default)]
 struct Memory {
     headers: HashMap<B256, Header>,
-    /// Blocks the trusted chain was seen to hold.
-    trusted: HashSet<B256>,
+    /// Blocks proven to be the finalized one or before it. They stay so.
+    settled: HashSet<B256>,
+    /// Blocks proven to be before the latest block of `head`. A reorg can
+    /// take them off the chain, so this is emptied when the head moves to a
+    /// block that does not come after the last one.
+    recent: HashSet<B256>,
     /// By hash and whether the header was trusted then.
     blocks: VecDeque<((B256, bool), Arc<Block>)>,
     journal: Journal,
     accounts: HashMap<(B256, Address), AccountState>,
     slots: HashMap<(B256, Address, U256), U256>,
     codes: HashMap<B256, Bytes>,
-    sources: HashMap<B256, (Option<Arc<Source>>, Instant)>,
+    sources: HashMap<B256, Arc<Source>>,
+    /// When an account was last found to have no verified source. Another
+    /// account with the same code can have one.
+    unverified: HashMap<(Address, B256), Instant>,
+    /// The last trusted head whose blocks were served.
     head: Option<HeadView>,
+    /// The signed heads since that one, which were not.
+    unserved: Vec<B256>,
 }
 
 /// One network's chain data, checked.
@@ -217,10 +253,8 @@ impl State {
         sources: Arc<dyn SourceRepo>,
         store: Store,
     ) -> Self {
-        let store = backend.capabilities().live.then_some(store);
-        if let Some(store) = &store {
-            store.trim(DISK);
-        }
+        let live = backend.capabilities().live;
+        let store = live.then(|| store.bounded(DISK));
         Self {
             network,
             backend,
@@ -259,43 +293,35 @@ impl State {
     // --- Headers and trust ---
 
     /// The head as the trusted source sees it. When there is none, or it
-    /// does not answer, the head is what the backend says and is not
-    /// trusted.
+    /// cannot be reached, the head is what the backend says and is not
+    /// trusted. A source that served something forged is an error.
     pub fn head(&self) -> Result<HeadView> {
-        let (anchor, problem) = match self.trust.anchor() {
-            Ok(anchor) => (anchor, None),
-            Err(error) => (None, Some(error.to_string())),
-        };
-        let Some(anchor) = anchor else {
-            return Ok(HeadView {
+        let unvouched = |problem| {
+            Ok(HeadView {
                 latest: self.served(BlockId::Latest)?,
                 finalized: self.served(BlockId::Finalized)?,
                 trusted: false,
                 problem,
-            });
+            })
         };
-        if let Some(known) = &self.memory().head
+        let anchor = match self.trust.anchor() {
+            Ok(Some(anchor)) => anchor,
+            Ok(None) => return unvouched(None),
+            Err(TrustError::Backend(error)) => return unvouched(Some(error.to_string())),
+            Err(refused) => return Err(StateError::Trust(refused)),
+        };
+        let known = self.memory().head.clone();
+        if let Some(known) = &known
             && known.latest.hash() == anchor.latest
             && known.finalized.hash() == anchor.finalized
         {
             return Ok(known.clone());
         }
         let finalized = self.header(anchor.finalized)?;
-        let latest = match self.header(anchor.latest) {
-            Ok(latest) => latest,
-            // A committee signs for a block some seconds before every node
-            // has it, and since Gloas it can sign for one whose payload is
-            // never published. The last head that was served stands.
-            Err(error) if error.is_missing() => {
-                return Ok(self.memory().head.clone().unwrap_or(HeadView {
-                    latest: finalized.clone(),
-                    finalized,
-                    trusted: true,
-                    problem: None,
-                }));
-            }
-            Err(error) => return Err(error),
+        let Some(latest) = present(self.header(anchor.latest))? else {
+            return Ok(self.unserved_head(anchor.latest, finalized));
         };
+        let extends = known.is_some_and(|known| self.extends(&latest, &known.latest));
         let view = HeadView {
             latest,
             finalized,
@@ -303,36 +329,116 @@ impl State {
             problem: None,
         };
         let mut memory = self.memory();
-        for header in [&view.latest, &view.finalized] {
-            memory.trusted.insert(header.hash());
-            memory.trusted.insert(header.parent_hash());
+        if !extends {
+            memory.recent.clear();
         }
+        memory.unserved.clear();
         memory.head = Some(view.clone());
+        drop(memory);
+        self.vouch(&view, &view.latest);
+        self.vouch(&view, &view.finalized);
         Ok(view)
     }
 
-    /// Waits until the head is another block than `after`, for at most
-    /// `wait`.
-    pub fn wait_head(&self, after: B256, wait: Duration) -> Result<HeadView> {
+    /// The head to use when the node does not have the signed one. A
+    /// committee signs for a block some seconds before every node has it,
+    /// and since Gloas it can sign for one whose payload is never published.
+    ///
+    /// The last head that was served stands in for it, but only while the
+    /// same block is final and for a few signed heads. After that the
+    /// newest block that is known to be on the chain is the final one.
+    fn unserved_head(&self, signed: B256, finalized: Header) -> HeadView {
+        let mut memory = self.memory();
+        if !memory.unserved.contains(&signed) {
+            memory.unserved.push(signed);
+        }
+        let missed = memory.unserved.len();
+        let last = memory
+            .head
+            .clone()
+            .filter(|head| head.finalized.hash() == finalized.hash() && missed <= UNSERVED);
+        // It cannot grow: past the limit only this test of it matters.
+        memory.unserved.truncate(UNSERVED + 1);
+        match last {
+            Some(head) if missed == 1 => head,
+            Some(head) => HeadView {
+                problem: Some(format!(
+                    "the node does not have the last {missed} signed blocks yet"
+                )),
+                ..head
+            },
+            None => HeadView {
+                latest: finalized.clone(),
+                finalized,
+                trusted: true,
+                problem: Some(
+                    "the node does not have the newest signed block, so the head is the final one"
+                        .into(),
+                ),
+            },
+        }
+    }
+
+    /// Whether `head` comes a few blocks after `last` or is it. An error
+    /// only means that this is not known.
+    fn extends(&self, head: &Header, last: &Header) -> bool {
+        let far = head.number().checked_sub(last.number());
+        far.is_some_and(|far| far <= WALK)
+            && self
+                .chain_hash(last.number(), head)
+                .is_ok_and(|hash| hash == Some(last.hash()))
+    }
+
+    /// Remembers that a block is on the chain that ends in `head`. A header
+    /// names its parent, so that one is too.
+    fn vouch(&self, head: &HeadView, header: &Header) {
+        let mut memory = self.memory();
+        let known = if header.number() <= head.finalized.number() {
+            &mut memory.settled
+        } else if memory
+            .head
+            .as_ref()
+            .is_some_and(|now| now.latest.hash() == head.latest.hash())
+        {
+            &mut memory.recent
+        } else {
+            // The head moved while this was being proven.
+            return;
+        };
+        if known.len() > HEADERS {
+            known.clear();
+        }
+        known.extend([header.hash(), header.parent_hash()]);
+    }
+
+    /// Waits for at most `wait` until the head is past a block that somebody
+    /// has seen, or until that block is off the chain.
+    pub fn wait_head(&self, number: u64, seen: B256, wait: Duration) -> Result<HeadView> {
         let until = Instant::now() + wait;
         loop {
             let head = self.head()?;
+            let latest = &head.latest;
+            let news = latest.hash() != seen
+                && (latest.number() > number || !self.is_canonical(number, seen)?);
             let left = until.saturating_duration_since(Instant::now());
-            if head.latest.hash() != after || left.is_zero() {
+            if news || left.is_zero() {
                 return Ok(head);
             }
-            if head.trusted && self.store.is_some() {
-                // The node is ahead of the committee, so its own head says
-                // nothing.
+            if (head.trusted && self.store.is_some()) || latest.hash() != seen {
+                // The node's own head says nothing: it is ahead of the
+                // committee, or behind what was seen.
                 thread::sleep(left.min(POLL));
             } else {
-                self.backend.subscribe(after, left)?;
+                self.backend.subscribe(seen, left)?;
             }
         }
     }
 
     /// Checks a header against its hash and takes it, unless it is after the
     /// fork and commits to no Change List.
+    ///
+    /// A local fork of a network can have headers like that. It is another
+    /// chain, and needs a [`Network`] with a fork time of its own.
     fn admit(&self, rlp: &Bytes, hash: B256) -> Result<Header> {
         let header = verify::header(rlp, hash)?;
         if self.network.misses_commitment(&header) {
@@ -341,7 +447,7 @@ impl State {
                 network: self.network,
             });
         }
-        self.memory().headers.insert(hash, header.clone());
+        remember(&mut self.memory().headers, HEADERS, hash, header.clone());
         Ok(header)
     }
 
@@ -408,79 +514,90 @@ impl State {
         if !head.trusted {
             return Ok(false);
         }
-        let known = self.memory().trusted.contains(&header.hash());
-        if known || self.is_ancestor(header, &head)? {
-            let mut memory = self.memory();
-            memory.trusted.insert(header.hash());
-            // A header names its parent.
-            memory.trusted.insert(header.parent_hash());
-            return Ok(true);
+        let (number, hash) = (header.number(), header.hash());
+        {
+            let memory = self.memory();
+            if memory.settled.contains(&hash) || memory.recent.contains(&hash) {
+                return Ok(true);
+            }
         }
-        Ok(false)
+        match self.chain_hash(number, head.last_before(number))? {
+            Some(found) if found == hash => {
+                self.vouch(&head, header);
+                Ok(true)
+            }
+            Some(_) => Err(StateError::NotCanonical { number, hash }),
+            None => Ok(false),
+        }
     }
 
-    fn is_ancestor(&self, header: &Header, head: &HeadView) -> Result<bool> {
-        let mut from = if header.number() <= head.finalized.number() {
-            head.finalized.clone()
-        } else {
-            head.latest.clone()
-        };
-        let number = header.number();
-        let verdict = |found: B256| {
-            if found == header.hash() {
-                Ok(true)
-            } else {
-                Err(StateError::NotCanonical {
-                    number,
-                    hash: header.hash(),
-                })
-            }
-        };
+    /// The hash that the chain which ends in `from` has at `number`. `None`
+    /// says that there is no proof of it: the block is after `from`, or the
+    /// node keeps no state that old.
+    fn chain_hash(&self, number: u64, from: &Header) -> Result<Option<B256>> {
+        let mut from = from.clone();
         if number > from.number() {
-            return Ok(false);
+            return Ok(None);
         }
         if from.number() - number <= WALK {
             while from.number() > number {
                 let parent = from.parent_hash();
                 if from.number() - 1 == number {
-                    return verdict(parent);
+                    return Ok(Some(parent));
                 }
                 from = self.header(parent)?;
             }
-            return verdict(from.hash());
+            return Ok(Some(from.hash()));
         }
         for _ in 0..HOPS {
             let target = number.max(from.number().saturating_sub(HISTORY_BLOCKS));
             let slot = U256::from(target % HISTORY_BLOCKS);
-            let found = match self.slots(HISTORY, &[slot], StatePoint::end(from.hash())) {
-                Ok(values) => B256::from(values[0]),
-                // The node keeps no state that old, so there is no proof.
-                Err(error) if error.is_missing() => return Ok(false),
-                Err(error) => return Err(error),
+            let proven = present(self.slots(HISTORY, &[slot], StatePoint::end(from.hash())))?;
+            let Some(found) = proven.map(|values| B256::from(values[0])) else {
+                return Ok(None);
             };
             if found.is_zero() {
-                return Ok(false);
+                return Ok(None);
             }
             if target == number {
-                return verdict(found);
+                return Ok(Some(found));
             }
             from = self.header(found)?;
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Whether the chain has this block now. A block that was dropped by a
-    /// reorg is not on it.
+    /// reorg is not on it. When a backend does not answer, that is an error
+    /// and never a reorg.
     pub fn is_canonical(&self, number: u64, hash: B256) -> Result<bool> {
         let head = self.head()?;
-        if self.memory().trusted.contains(&hash) && number <= head.finalized.number() {
+        if number <= head.finalized.number() && self.memory().settled.contains(&hash) {
             return Ok(true);
         }
-        match self.find(BlockId::Number(number)) {
-            Ok(header) => Ok(header.hash() == hash),
-            Err(error) if error.is_missing() => Ok(false),
-            Err(error) => Err(error),
+        if number > head.latest.number() {
+            // The head can be behind a block that is still on the chain.
+            let latest = &head.latest;
+            let block = self.header(hash)?;
+            return match self.chain_hash(latest.number(), &block)? {
+                Some(found) => Ok(found == latest.hash()),
+                None => Err(BackendError::NotFound(format!(
+                    "the head, block {}, is too far behind block {number} to compare them",
+                    latest.number()
+                ))
+                .into()),
+            };
         }
+        let proven = if head.trusted {
+            self.chain_hash(number, head.last_before(number))?
+        } else {
+            None
+        };
+        let found = match proven {
+            Some(found) => found,
+            None => self.find(BlockId::Number(number))?.hash(),
+        };
+        Ok(found == hash)
     }
 
     /// The headers from block number `first` to `last`, oldest first. Each
@@ -612,9 +729,13 @@ impl State {
         Ok(block)
     }
 
-    /// The block a transaction is in, and its index there.
-    pub fn transaction(&self, hash: B256) -> Result<(Arc<Block>, u32)> {
-        let block = self.block(self.backend.block_of(hash)?)?;
+    /// The block a transaction is in, and its index there. `None` says that
+    /// it is in no block: it waits, or a reorg dropped its block.
+    pub fn transaction(&self, hash: B256) -> Result<Option<(Arc<Block>, u32)>> {
+        let Some(block) = self.backend.block_of(hash)? else {
+            return Ok(None);
+        };
+        let block = self.block(block)?;
         let index = block
             .transactions
             .iter()
@@ -623,7 +744,7 @@ impl State {
                 asked: format!("the block of transaction {hash}"),
                 served: format!("block {}, which does not hold it", block.header.number()),
             })?;
-        Ok((block, index as u32))
+        Ok(Some((block, index as u32)))
     }
 
     // --- State at a point ---
@@ -857,7 +978,7 @@ impl State {
                 code
             }
         };
-        self.memory().codes.insert(hash, code.clone());
+        remember(&mut self.memory().codes, CODES, hash, code.clone());
         Ok(code)
     }
 
@@ -943,16 +1064,15 @@ impl State {
         if code_hash == KECCAK256_EMPTY {
             return Ok(identity(Delegate::None));
         }
-        let target = |pattern, address, beacon| -> Result<Delegate> {
+        let target = |pattern, address| -> Result<Delegate> {
             Ok(Delegate::To(Target {
                 pattern,
                 address,
                 code_hash: self.code_hash(address, at)?,
-                beacon,
             }))
         };
         if let Some((pattern, address)) = identity::in_code(&self.code(account, at)?) {
-            return Ok(identity(target(pattern, address, None)?));
+            return Ok(identity(target(pattern, address)?));
         }
         let named = identity::proxy_slots();
         let mut slots: Vec<U256> = named.iter().map(|(_, slot)| *slot).collect();
@@ -966,37 +1086,19 @@ impl State {
                 continue;
             };
             return Ok(identity(match pattern {
-                ProxyPattern::Beacon => match self.ask_beacon(address, at)? {
-                    Some(implementation) => {
-                        target(ProxyPattern::Beacon, implementation, Some(address))?
-                    }
-                    None => Delegate::Unresolved {
-                        pattern: ProxyPattern::Beacon,
-                        ask: address,
-                    },
+                // Only the beacon's own code knows where it keeps the
+                // address. A name in its source is no proof of that.
+                ProxyPattern::Beacon => Delegate::Unresolved {
+                    pattern: ProxyPattern::Beacon,
+                    ask: address,
                 },
-                pattern => target(*pattern, address, None)?,
+                pattern => target(*pattern, address)?,
             }));
         }
         if safe && let Some(address) = values.last().copied().and_then(identity::as_address) {
-            return Ok(identity(target(ProxyPattern::Safe, address, None)?));
+            return Ok(identity(target(ProxyPattern::Safe, address)?));
         }
         Ok(identity(Delegate::None))
-    }
-
-    /// The implementation a beacon names, read from the slot its own
-    /// compiled layout has for it.
-    fn ask_beacon(&self, beacon: Address, at: StatePoint) -> Result<Option<Address>> {
-        let code_hash = self.code_hash(beacon, at)?;
-        let source = present(self.source(beacon, code_hash))?.flatten();
-        let slot = source
-            .as_ref()
-            .and_then(|source| source.storage_layout.as_ref())
-            .and_then(identity::beacon_slot);
-        let Some(slot) = slot else {
-            return Ok(None);
-        };
-        Ok(identity::as_address(self.slots(beacon, &[slot], at)?[0]))
     }
 
     /// Which code an account runs through a block: one entry for the start,
@@ -1025,7 +1127,6 @@ impl State {
                 match identity.delegate {
                     Delegate::To(target) => {
                         decides.insert(target.address);
-                        decides.extend(target.beacon);
                     }
                     Delegate::Unresolved { ask, .. } => {
                         decides.insert(ask);
@@ -1083,10 +1184,16 @@ impl State {
 
     /// The verified source of the code with this hash, which `address` has.
     pub fn source(&self, address: Address, code_hash: B256) -> Result<Option<Arc<Source>>> {
-        if let Some((known, asked)) = self.memory().sources.get(&code_hash)
-            && (known.is_some() || asked.elapsed() < NO_SOURCE)
+        let asked = (address, code_hash);
         {
-            return Ok(known.clone());
+            let memory = self.memory();
+            if let Some(known) = memory.sources.get(&code_hash) {
+                return Ok(Some(known.clone()));
+            }
+            let recent = |asked: &Instant| asked.elapsed() < NO_SOURCE;
+            if memory.unverified.get(&asked).is_some_and(recent) {
+                return Ok(None);
+            }
         }
         let kept = self
             .store
@@ -1107,9 +1214,11 @@ impl State {
             }
         }
         .map(Arc::new);
-        self.memory()
-            .sources
-            .insert(code_hash, (source.clone(), Instant::now()));
+        let mut memory = self.memory();
+        match &source {
+            Some(source) => remember(&mut memory.sources, SOURCES, code_hash, source.clone()),
+            None => remember(&mut memory.unverified, HEADERS, asked, Instant::now()),
+        }
         Ok(source)
     }
 
@@ -1123,15 +1232,19 @@ impl State {
             .fold(B256::ZERO, |node, label| {
                 keccak256([node.0, keccak256(label).0].concat())
             });
+        let from = self.backend.capabilities().name;
         let ask = |to: Address, selector: [u8; 4]| -> Result<Option<Address>> {
             let data = [&selector[..], node.as_slice()].concat();
-            let kept = self.store.as_ref().and_then(|s| s.call(to, &data, at));
+            let kept = self
+                .store
+                .as_ref()
+                .and_then(|store| store.call(Some(&from), to, &data, at));
             let result = match kept {
                 Some(result) => result,
                 None => {
                     let result = self.backend.call(to, &data, at)?;
                     if let Some(store) = &self.store {
-                        store.keep_call(to, &data, at, &result);
+                        store.keep_call(&from, to, &data, at, &result);
                     }
                     result
                 }
@@ -1143,6 +1256,15 @@ impl State {
             None => Ok(None),
         }
     }
+}
+
+/// Keeps something in memory that can be fetched or proven again. When there
+/// is no room, everything of its kind goes.
+fn remember<K: Eq + Hash, V>(known: &mut HashMap<K, V>, most: usize, key: K, value: V) {
+    if known.len() >= most {
+        known.clear();
+    }
+    known.insert(key, value);
 }
 
 /// An answer, or `None` when the backend does not have it. An unreachable

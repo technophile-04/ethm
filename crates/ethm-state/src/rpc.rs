@@ -132,6 +132,9 @@ impl Endpoint {
                 .chars()
                 .take(200)
                 .collect();
+            if says_later(status, &error["code"], &message) {
+                return Err(self.failed(format!("{method}: {message}")));
+            }
             return Err(BackendError::NotFound(format!(
                 "{} refused {method}: {}",
                 self.name,
@@ -151,6 +154,27 @@ impl Endpoint {
             found => Ok(found),
         }
     }
+}
+
+/// Whether an error is about the moment and not about what was asked: a rate
+/// limit, a node that is overloaded, a request that took too long. The code
+/// is the one EIP-1474 gives a limit. The rest is only in the words.
+fn says_later(status: u16, code: &Value, message: &str) -> bool {
+    const WORDS: [&str; 8] = [
+        "rate limit",
+        "too many requests",
+        "timeout",
+        "timed out",
+        "deadline exceeded",
+        "over capacity",
+        "temporarily",
+        "try again",
+    ];
+    let message = message.to_ascii_lowercase();
+    status == 429
+        || status >= 500
+        || code.as_i64() == Some(-32005)
+        || WORDS.iter().any(|word| message.contains(word))
 }
 
 /// A node reached over JSON-RPC. What it serves is checked by
@@ -327,18 +351,20 @@ impl StateBackend for VerifiedRpc {
         self.hex(&result, "a call result")
     }
 
-    fn block_of(&self, transaction: B256) -> Result<B256, BackendError> {
+    fn block_of(&self, transaction: B256) -> Result<Option<B256>, BackendError> {
         let found = self.rpc()?.find(
             "eth_getTransactionByHash",
             json!([transaction]),
             &format!("transaction {transaction}"),
         )?;
-        found["blockHash"]
-            .as_str()
-            .and_then(|hash| hash.parse().ok())
-            .ok_or_else(|| {
-                BackendError::NotFound(format!("transaction {transaction} is not in a block yet"))
-            })
+        match &found["blockHash"] {
+            Value::Null => Ok(None),
+            hash => hash
+                .as_str()
+                .and_then(|hash| hash.parse().ok())
+                .map(Some)
+                .ok_or_else(|| self.rpc.failed("a block hash that is not one")),
+        }
     }
 
     fn subscribe(&self, after: B256, wait: Duration) -> Result<B256, BackendError> {
@@ -373,6 +399,35 @@ mod tests {
             public_name("http://localhost:8545"),
             "http://localhost:8545"
         );
+    }
+
+    /// What nodes say when they do not have old state, and what they say when
+    /// they have no time.
+    #[test]
+    fn a_node_that_is_busy_did_not_say_that_it_has_nothing() {
+        for (status, code, message) in [
+            (429, -32000, "slow down"),
+            (503, -32603, "upstream"),
+            (200, -32005, "daily request count exceeded"),
+            (200, -32000, "Rate limit reached"),
+            (200, -32002, "request timed out"),
+            (200, -32000, "context deadline exceeded"),
+        ] {
+            assert!(says_later(status, &json!(code), message), "{message}");
+        }
+        for (code, message) in [
+            (-32000, "missing trie node 0xab (path )"),
+            (-32000, "header not found"),
+            (
+                -32602,
+                "distance to target block exceeds maximum proof window",
+            ),
+            (-32002, "No state available for block"),
+            (-32601, "the method eth_getBlockAccessList does not exist"),
+            (4444, "pruned history unavailable"),
+        ] {
+            assert!(!says_later(200, &json!(code), message), "{message}");
+        }
     }
 
     /// Nothing listens on port 1, and the error names the host alone.

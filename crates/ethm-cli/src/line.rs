@@ -150,7 +150,7 @@ impl Line {
     }
 
     /// The characters it takes, with room for its handles.
-    fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         self.0
             .iter()
             .map(|span| match span {

@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{Coverage, Fact, FactStream};
-use ethm_eip8317::{Contradiction, ValueKind};
+use ethm_eip8317::{Contradiction, NameGrade, NameGrades, ValueKind};
 use ethm_registry::LayoutGrade;
 use ethm_state::{BlockId, CodeIdentity, HeadTrust, Network, SourceMatch};
 use serde::{Deserialize, Serialize};
 
 /// The version of the shapes below.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// One request of the CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -196,16 +196,14 @@ pub enum Reply {
     Welcome,
     /// They do not, and this daemon stops now.
     Mismatch,
-    /// The answer to `show`.
-    Shown(Shown),
-    /// The answer to `tail`.
-    Tail(Box<Tail>),
-    /// The answer to `diff`.
-    Diff(Box<RangeDiff>),
-    /// The answer to `inspect`.
-    Inspected(Box<Inspected>),
-    /// The answer to `source`.
-    Source(Box<SourceAnswer>),
+    /// What a verb read.
+    Answer {
+        /// The answer.
+        answer: Answer,
+        /// Why the head it was read under is not the newest trusted one,
+        /// when it should have been.
+        problem: Option<String>,
+    },
     /// A handle for each thing, in the order they were sent.
     Minted(Vec<String>),
     /// The answer to `daemon status`.
@@ -214,6 +212,22 @@ pub enum Reply {
     Stopped,
     /// There is no answer.
     Failed(Failed),
+}
+
+/// The answer of one verb.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    /// To `show`.
+    Shown(Shown),
+    /// To `tail`.
+    Tail(Box<Tail>),
+    /// To `diff`.
+    Diff(Box<RangeDiff>),
+    /// To `inspect`.
+    Inspected(Box<Inspected>),
+    /// To `source`.
+    Source(Box<SourceAnswer>),
 }
 
 /// Why there is no answer.
@@ -230,6 +244,8 @@ pub enum FailedKind {
     RefExpired,
     /// A reorg dropped what the handle names.
     RefReorged,
+    /// The session's file could not be read or written.
+    Session,
     /// A bug.
     Internal,
 }
@@ -305,6 +321,10 @@ pub struct Changes {
     pub unread: Vec<Address>,
     /// Why some source could not be looked up.
     pub source_problem: Option<String>,
+    /// What it was compared with, for `--delta`.
+    pub since: Option<Since>,
+    /// Whether it is, in all its parts, what the baseline saw.
+    pub unchanged: bool,
 }
 
 /// Where the source of some code comes from.
@@ -349,8 +369,9 @@ pub struct LiveValue {
     pub valid: bool,
     /// The enum member's name.
     pub enum_name: Option<String>,
-    /// Whether the name has the `build` grade.
-    pub build: bool,
+    /// What its name has earned.
+    #[serde(with = "name_grades")]
+    pub grades: NameGrades,
 }
 
 /// A change of the code an account runs.
@@ -402,6 +423,9 @@ pub struct SlotCheck {
 pub enum SlotVerdict {
     /// The name is at the slot.
     Match,
+    /// The layout has the name at the slot, and what the contract holds or
+    /// writes shows the layout wrong about it.
+    Contradicted,
     /// It is not.
     Mismatch {
         /// The names at the slot.
@@ -561,6 +585,8 @@ pub enum Inspected {
         identity: Option<CodeIdentity>,
         /// The evidence for the layout that named it, as its envelope file.
         evidence: Option<Bytes>,
+        /// What the block shows wrong about layouts that were used.
+        contradictions: Vec<(B256, Contradiction)>,
     },
     /// An account.
     Account {
@@ -590,6 +616,13 @@ pub enum Inspected {
         /// Its storage writes by class.
         #[serde(with = "coverage")]
         coverage: Coverage,
+        /// What the block shows wrong about layouts it was read with.
+        contradictions: Vec<(B256, Contradiction)>,
+        /// Contracts that got no layout because the backend does not serve
+        /// the state from before the block.
+        unread: Vec<Address>,
+        /// Why some source could not be looked up.
+        source_problem: Option<String>,
     },
 }
 
@@ -607,6 +640,8 @@ pub struct SourceAnswer {
     /// Whether the code is the one of the baseline, for `--delta`. The part
     /// is empty then.
     pub unchanged_since: Option<u64>,
+    /// What it was compared with, for `--delta`.
+    pub since: Option<Since>,
 }
 
 /// A part of a verified source, as its author wrote it.
@@ -782,6 +817,21 @@ canonical!(
         },
     })
 );
+
+canonical!(
+    name_grades,
+    NameGrades,
+    |grades| GRADES.map(|grade| grades.contains(grade)),
+    |held: [bool; 3]| Ok::<_, String>(
+        GRADES
+            .into_iter()
+            .zip(held)
+            .filter(|(_, held)| *held)
+            .fold(NameGrades::none(), |grades, (grade, _)| grades.with(grade))
+    )
+);
+
+const GRADES: [NameGrade; 3] = [NameGrade::Build, NameGrade::Getter, NameGrade::Tested];
 
 const KINDS: [ValueKind; 7] = [
     ValueKind::Uint,

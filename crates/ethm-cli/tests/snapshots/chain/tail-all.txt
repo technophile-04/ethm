@@ -12,4 +12,4 @@ block 4,317,230 · 5 writes · named 0 (0%) located 0 (0%) dark 5 (100%)
 dark  0x000f…ac02  2 writes  chain dark
 dark  0x0000…2935  1 write  chain dark
 dark  0x61d5…fc57 @c7  1 write  chain dark
-… not shown: 3 located, 1 dark in 1 contracts · add --all to list them
+… not shown: 3 located, 1 dark in 1 contract · add --all to list them

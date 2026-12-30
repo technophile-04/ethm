@@ -46,7 +46,7 @@ impl Failure {
             4,
             "check_failed",
             &error.to_string(),
-            "the data does not match what the block committed to; nothing from it was printed",
+            "the data does not pass its check; nothing from it was printed",
         )
     }
 
@@ -61,7 +61,7 @@ impl Failure {
             4,
             "layout_contradiction",
             &message,
-            "a write shows the layout wrong; its names are not printed",
+            "the contract's own data shows the layout wrong; its names are not printed",
         )
     }
 
@@ -76,7 +76,7 @@ impl Failure {
 
     pub(crate) fn daemon(message: &str) -> Self {
         Self::new(
-            1,
+            5,
             "daemon",
             message,
             "`ethm _daemon` runs it in the foreground and says more",
@@ -90,7 +90,7 @@ impl Failure {
     /// Whether a JSON answer holds the error alone. Data that failed a check
     /// is not handed to a program that may not read `ok`.
     pub(crate) fn withholds(&self) -> bool {
-        self.code == "layout_contradiction"
+        self.exit == 4
     }
 
     pub(crate) fn no_topic(message: String) -> Self {
@@ -117,6 +117,11 @@ impl From<Failed> for Failure {
                 6,
                 "ref_reorged",
                 "it is not part of the chain any more; look at the new blocks",
+            ),
+            FailedKind::Session => (
+                5,
+                "session_unreadable",
+                "its handles are not given to other things; repair or remove the file, or use another --session",
             ),
             FailedKind::Internal => (1, "internal", "this is a bug in ethm"),
         };

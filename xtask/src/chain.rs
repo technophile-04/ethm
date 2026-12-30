@@ -5,7 +5,12 @@
 //! copying what was kept. `recording.json` in the directory says what to ask,
 //! and a recording can be made again from it alone.
 
-use std::{collections::BTreeSet, fs, path::Path, process::Command};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use alloy_primitives::B256;
 use ethm_core::{verify, wire};
@@ -20,6 +25,18 @@ pub(crate) struct Args {
     name: String,
 }
 
+/// What a recording holds besides `recording.json` and `HEAD`.
+const KINDS: [&str; 5] = ["blocks", "proofs", "code", "sources", "calls"];
+
+/// A directory of this run alone, which goes when it ends.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) fn run(args: &Args) -> Result {
     let dir = root().join("fixtures/chains").join(&args.name);
     let plan: Value = serde_json::from_slice(&fs::read(dir.join("recording.json"))?)?;
@@ -27,6 +44,12 @@ pub(crate) fn run(args: &Args) -> Result {
     let number = |name: &str| plan[name].as_u64().ok_or(format!("no `{name}`"));
     let network: Network = text("network")?.parse()?;
     let rpc = text("rpc")?;
+    let commands: Vec<&str> = plan["commands"]
+        .as_array()
+        .ok_or("no `commands`")?
+        .iter()
+        .map(|command| command.as_str().ok_or("a command is not a string"))
+        .collect::<std::result::Result<_, _>>()?;
 
     let built = Command::new("cargo")
         .args(["build", "--quiet", "--package", "ethm-cli"])
@@ -35,44 +58,8 @@ pub(crate) fn run(args: &Args) -> Result {
     if !built.success() {
         return Err("ethm-cli does not build".into());
     }
-    let home = std::env::temp_dir().join(format!("ethm-record-{}", std::process::id()));
-    let ethm = |args: &[&str]| -> Result<String> {
-        let ran = Command::new(root().join("target/debug/ethm"))
-            .args(args)
-            .env("ETHM_HOME", &home)
-            .output()?;
-        if ran.status.success() {
-            return Ok(String::from_utf8(ran.stdout)?);
-        }
-        let problem = String::from_utf8_lossy(&ran.stderr).into_owned();
-        Err(format!("ethm {}: {problem}", args.join(" ")).into())
-    };
-    let ask = || -> Result {
-        for command in plan["commands"].as_array().ok_or("no `commands`")? {
-            let mut args: Vec<&str> = command
-                .as_str()
-                .ok_or("a command is not a string")?
-                .split_whitespace()
-                .collect();
-            println!("ethm {}", args.join(" "));
-            args.extend([
-                "--network",
-                network.name(),
-                "--rpc",
-                rpc,
-                "--beacon",
-                "none",
-            ]);
-            ethm(&args)?;
-            // The next command must not find in memory what a reader who
-            // starts with it would have to fetch.
-            ethm(&["daemon", "stop"])?;
-        }
-        Ok(())
-    };
-    let asked = ask();
-    let _ = ethm(&["daemon", "stop"]);
-    asked?;
+    let home = Scratch(std::env::temp_dir().join(format!("ethm-record-{}", std::process::id())));
+    ask(&commands, network, rpc, &home.0.join("live"))?;
 
     // A recording's head is a block of the past, and the node says which.
     let head = |number: u64| -> Result<B256> {
@@ -86,32 +73,88 @@ pub(crate) fn run(args: &Args) -> Result {
         Ok(hash)
     };
     let (latest, finalized) = (head(number("latest")?)?, head(number("finalized")?)?);
-    let kept = home.join("cache").join(network.name());
     let whole: BTreeSet<u64> = plan["blocks"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_u64)
         .collect();
-    let size = copy(&kept, &dir, &whole)?;
+
+    // The new recording is made beside the old one, and takes its place only
+    // once it answers everything it was made for. A run that fails halfway
+    // leaves the old one as it was.
+    let stage = Scratch(dir.with_file_name(format!(".{}.new", args.name)));
+    let _ = fs::remove_dir_all(&stage.0);
+    fs::create_dir_all(&stage.0)?;
+    fs::copy(dir.join("recording.json"), stage.0.join("recording.json"))?;
     fs::write(
-        dir.join("HEAD"),
+        stage.0.join("HEAD"),
         json!({ "latest": latest, "finalized": finalized }).to_string(),
     )?;
-    fs::remove_dir_all(&home)?;
+    let kept = home.0.join("live/cache").join(network.name());
+    let size = copy(&kept, &stage.0, &whole)?;
+    let staged = format!("fixture:{}", stage.0.display());
+    ask(&commands, network, &staged, &home.0.join("staged"))
+        .map_err(|error| format!("the new recording was not used: {error}"))?;
+    swap(&stage.0, &dir)?;
     println!("{}: {:.0} KB", dir.display(), size as f64 / 1024.0);
     Ok(())
 }
 
-/// Copies what the daemon kept in place of what was recorded before. Only
-/// the blocks in `whole` keep their bodies.
+/// Asks a node or a recording everything in a plan.
+fn ask(commands: &[&str], network: Network, rpc: &str, home: &Path) -> Result {
+    let ethm = |args: &[&str]| -> Result {
+        let ran = Command::new(root().join("target/debug/ethm"))
+            .args(args)
+            .env("ETHM_HOME", home)
+            .output()?;
+        if ran.status.success() {
+            return Ok(());
+        }
+        let problem = String::from_utf8_lossy(&ran.stderr).into_owned();
+        Err(format!("ethm {}: {problem}", args.join(" ")).into())
+    };
+    let read = |command: &str| -> Result {
+        let mut args: Vec<&str> = command.split_whitespace().collect();
+        args.extend([
+            "--network",
+            network.name(),
+            "--rpc",
+            rpc,
+            "--beacon",
+            "none",
+        ]);
+        ethm(&args)
+    };
+    for command in commands {
+        println!("ethm {command}");
+        let answered = read(command);
+        // The next command must not find in memory what a reader who starts
+        // with it would have to fetch.
+        ethm(&["daemon", "stop"])?;
+        answered?;
+    }
+    Ok(())
+}
+
+/// Puts a directory in the place of another. If that fails the old one is
+/// back where it was.
+fn swap(new: &Path, old: &Path) -> Result {
+    let aside = new.with_extension("old");
+    fs::rename(old, &aside)?;
+    if let Err(error) = fs::rename(new, old) {
+        fs::rename(&aside, old)?;
+        return Err(error.into());
+    }
+    fs::remove_dir_all(&aside)?;
+    Ok(())
+}
+
+/// Copies what the daemon kept. Only the blocks in `whole` keep their bodies.
 fn copy(from: &Path, to: &Path, whole: &BTreeSet<u64>) -> Result<u64> {
     let mut size = 0;
-    for kind in ["blocks", "proofs", "code", "sources", "calls"] {
+    for kind in KINDS {
         let (from, to) = (from.join(kind), to.join(kind));
-        if to.exists() {
-            fs::remove_dir_all(&to)?;
-        }
         if !from.exists() {
             continue;
         }
@@ -138,4 +181,26 @@ fn copy(from: &Path, to: &Path, whole: &BTreeSet<u64>) -> Result<u64> {
         }
     }
     Ok(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recording_is_replaced_whole_or_not_at_all() {
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("ethm-swap-{}", std::process::id())));
+        let (new, old) = (scratch.0.join(".a.new"), scratch.0.join("a"));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("HEAD"), "old").unwrap();
+        assert!(swap(&new, &old).is_err());
+        assert_eq!(fs::read_to_string(old.join("HEAD")).unwrap(), "old");
+
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join("HEAD"), "new").unwrap();
+        swap(&new, &old).unwrap();
+        assert_eq!(fs::read_to_string(old.join("HEAD")).unwrap(), "new");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
 }

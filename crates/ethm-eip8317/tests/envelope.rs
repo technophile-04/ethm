@@ -62,7 +62,7 @@ fn write(layout: &Layout, block: u64, slot: u64, new: U256, old: Option<U256>) -
 }
 
 fn grades(envelope: &LayoutEnvelope, name: &str) -> NameGrades {
-    envelope.name_grades(&EntryPath::named(name))
+    envelope.name_grades(name)
 }
 
 #[test]
@@ -181,6 +181,29 @@ fn grades_are_a_set_and_each_is_earned_alone() {
         [NameGrade::Build, NameGrade::Getter, NameGrade::Tested]
     );
     assert_eq!(grades(&all, "owner"), NameGrades::of(&[NameGrade::Build]));
+}
+
+/// One wrong offset is wrong in every write of a mapping. The first write
+/// says what to fix, and the count says how often it was seen.
+#[test]
+fn a_mistake_seen_again_is_counted_and_not_listed_again() {
+    let layout = layout();
+    let stray =
+        |block, bit: usize| write(&layout, block, 0, U256::from(1) << bit, Some(U256::ZERO));
+    let after = build(&layout, "exact")
+        .record(&stray(100, 200))
+        .record(&stray(101, 201))
+        .record(&stray(102, 202));
+    let listed: Vec<(&str, u64)> = after
+        .contradictions()
+        .iter()
+        .map(|c| (c.entry.as_str(), c.block))
+        .collect();
+    assert_eq!(listed, [("paused", 100), ("owner", 100)]);
+    let file: serde_json::Value = serde_json::from_slice(&after.to_json()).unwrap();
+    assert_eq!(file["entries"]["owner"]["live"]["contradictions"], 3);
+    // Reading the file back gives the same evidence.
+    assert_eq!(LayoutEnvelope::parse(&after.to_json()).unwrap(), after);
 }
 
 #[test]

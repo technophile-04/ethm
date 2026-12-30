@@ -2,15 +2,17 @@
 //!
 //! [`Layout::slot_of`] goes from a name to a place, [`Layout::locate`] from a
 //! place to the innermost values that sit there, and [`Layout::decode`] reads
-//! those values out of a slot and says which bits they explain.
+//! those values out of a slot and says which bits they explain. The rules
+//! themselves are in the layout's compiled places; this module walks them.
 
 use alloc::{string::String, vec::Vec};
 
 use alloy_primitives::{Bytes, U256};
 
 use crate::{
-    layout::{Family, Kind, Layout, LayoutId, Scalar},
-    path::{HashOrder, KeyEnc, SlotPath, Step, hash_key, hash_slot},
+    layout::{Layout, LayoutId},
+    path::{SlotPath, Step},
+    place::{Behind, Leaf, Part, Place, Read, Stride, is_padded},
 };
 
 /// How a value is shown. The tags are part of the Fact format.
@@ -102,12 +104,12 @@ pub enum PathError {
     /// A key is not a valid value of the mapping's key type.
     #[error("key {0} is not a value of the mapping's key type")]
     Key(usize),
-    /// An index is past the end of a fixed array.
+    /// An index is past the most elements the array can hold.
     #[error("index {index} is past the {length} elements of the array")]
     Index {
         /// The index given.
         index: U256,
-        /// The array's `length`.
+        /// The most elements the array can hold.
         length: u64,
     },
 }
@@ -128,10 +130,8 @@ pub struct Located {
 pub struct Hit {
     /// The Layout File the entry was read from.
     pub layout: LayoutId,
-    /// The top-level label.
-    pub entry: String,
-    /// Struct member and bit range labels below the entry.
-    pub labels: Vec<String>,
+    /// The labels from the top-level entry down to this value.
+    pub label: Vec<String>,
     /// How to show each mapping key on the way, outermost first.
     pub keys: Vec<ValueKind>,
     /// The array indices on the way, outermost first.
@@ -154,35 +154,15 @@ pub struct Hit {
 impl Hit {
     /// The labels joined by `.`: the name evidence is kept under.
     pub fn name(&self) -> String {
-        let mut name = self.entry.clone();
-        for label in &self.labels {
-            name.push('.');
-            name.push_str(label);
-        }
-        name
+        self.label.join(".")
     }
-}
-
-/// How a hit's value is read out of its slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Read {
-    /// `bits` bits from bit `lo`.
-    Field,
-    /// A Vyper `intN`, sign-extended to the whole slot.
-    VyperInt,
-    /// The whole slot as a length.
-    Length,
-    /// The base slot of a Solidity `string` or `bytes`.
-    SolidityHead,
-    /// One 32-byte slot of string or bytes content.
-    Data,
 }
 
 /// The values of one slot write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decoded {
     /// One value per hit, sorted by lowest bit.
-    pub values: Vec<DecodedValue>,
+    pub values: Vec<NamedValue>,
     /// Changed bits that exactly one value covers.
     pub explained: U256,
     /// Changed bits that no value covers.
@@ -191,18 +171,16 @@ pub struct Decoded {
     pub double_explained: U256,
 }
 
-/// One value read out of a slot.
+/// One named value read out of a slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecodedValue {
-    /// The top-level label, then the labels below it.
-    pub name: String,
-    /// The labels below the entry.
-    pub labels: Vec<String>,
+pub struct NamedValue {
+    /// The labels from the top-level entry down to this value.
+    pub label: Vec<String>,
     /// How the value is shown.
     pub kind: ValueKind,
-    /// The lowest bit of the value in the slot.
+    /// The lowest bit, counted from the least significant bit of the slot.
     pub lo: u16,
-    /// The width of the value in bits.
+    /// The width in bits.
     pub bits: u16,
     /// The new value, big-endian. For [`ValueKind::String`] and a short
     /// [`ValueKind::Bytes`] this is the content.
@@ -218,58 +196,14 @@ pub struct DecodedValue {
     pub enum_name: Option<String>,
 }
 
-/// A mapping that can be reached without hashing, which is where a key search
-/// starts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MappingRoot {
-    /// The Slot Path of the mapping's own slot.
-    pub path: SlotPath,
-    /// The order the mapping hashes its key and slot in.
-    pub order: HashOrder,
-    /// How a key enters the hash.
-    pub enc: KeyEnc,
-    /// How a key is shown.
-    pub key: ValueKind,
-    /// The width of a value-type key in bytes.
-    pub key_bytes: u8,
-}
-
-impl MappingRoot {
-    /// Whether `key` is a 32-byte word the mapping can be keyed by: a value
-    /// of its key type, padded as `abi.encode` pads it. A mapping keyed by a
-    /// byte string takes no word.
-    ///
-    /// This is the check [`Layout::locate`] applies to a path, so a search
-    /// that asks first never hashes a key the layout would then refuse.
-    pub fn takes(&self, key: U256) -> bool {
-        let decode = match self.key {
-            ValueKind::Uint => Scalar::Uint,
-            ValueKind::Int => Scalar::Int,
-            ValueKind::Address => Scalar::Address,
-            ValueKind::Bool => Scalar::Bool,
-            ValueKind::Bytes => Scalar::Bytes,
-            ValueKind::String | ValueKind::Length => return false,
-        };
-        self.enc == KeyEnc::Word && is_padded(decode, u64::from(self.key_bytes), key)
+impl NamedValue {
+    /// The labels joined by `.`: the name evidence is kept under.
+    pub fn name(&self) -> String {
+        self.label.join(".")
     }
 }
 
-/// The most mappings and arrays [`Layout::roots`] returns.
-pub const ROOT_LIMIT: usize = 1024;
-/// The most types [`Layout::roots`] walks into. Nested fixed arrays multiply,
-/// so a file of a few lines can describe billions of places.
-const VISIT_LIMIT: usize = 8192;
-
-/// Where a layout's hashed storage starts.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Roots {
-    /// Every mapping reachable without a hash.
-    pub mappings: Vec<MappingRoot>,
-    /// The slot of every dynamic array whose data sits behind a hash.
-    pub arrays: Vec<SlotPath>,
-}
-
-fn ones(bits: u16) -> U256 {
+pub(crate) fn ones(bits: u16) -> U256 {
     if bits >= 256 {
         U256::MAX
     } else {
@@ -277,179 +211,97 @@ fn ones(bits: u16) -> U256 {
     }
 }
 
-fn kind_of(decode: Scalar) -> ValueKind {
-    match decode {
-        Scalar::Uint => ValueKind::Uint,
-        Scalar::Int => ValueKind::Int,
-        Scalar::Address => ValueKind::Address,
-        Scalar::Bool => ValueKind::Bool,
-        Scalar::Bytes => ValueKind::Bytes,
-    }
-}
-
-/// Whether `word` is how `abi.encode` pads a value of this type.
-fn is_padded(decode: Scalar, bytes: u64, word: U256) -> bool {
-    let width = (bytes * 8) as usize;
-    if width >= 256 {
-        return decode != Scalar::Bool || word <= U256::from(1);
-    }
-    match decode {
-        Scalar::Uint | Scalar::Address => word >> width == U256::ZERO,
-        Scalar::Bool => word <= U256::from(1),
-        Scalar::Int => {
-            let high = word >> (width - 1);
-            high == U256::ZERO || high == U256::MAX >> (width - 1)
-        }
-        Scalar::Bytes => word << width == U256::ZERO,
-    }
-}
-
 impl Layout {
-    /// How a mapping of this family hashes a key of type `key`.
-    fn key_form(&self, key: usize, family: Family) -> (HashOrder, KeyEnc, ValueKind) {
-        let order = match family {
-            Family::Solidity => HashOrder::KeySlot,
-            Family::Vyper | Family::VyperLegacy => HashOrder::SlotKey,
-        };
-        match &self.types[key].kind {
-            Kind::Inplace { decode, .. } => (order, KeyEnc::Word, kind_of(*decode)),
-            Kind::Bytes { string } => (
-                order,
-                // Solidity hashes the bytes as they are, Vyper their hash.
-                if family == Family::Solidity {
-                    KeyEnc::Raw
-                } else {
-                    KeyEnc::Hashed
-                },
-                if *string {
-                    ValueKind::String
-                } else {
-                    ValueKind::Bytes
-                },
-            ),
-            // `Layout::parse` allows no other key type.
-            _ => (order, KeyEnc::Word, ValueKind::Bytes),
-        }
-    }
-
-    fn key_fits(&self, key: usize, bytes: &[u8]) -> bool {
-        match &self.types[key].kind {
-            Kind::Inplace { decode, .. } => {
-                bytes.len() == 32
-                    && is_padded(*decode, self.types[key].bytes, U256::from_be_slice(bytes))
-            }
-            _ => true,
-        }
-    }
-
-    /// The slot of element `index` relative to the start of an array's data,
-    /// and its byte offset there.
-    fn element(&self, elem: usize, family: Family, index: U256) -> Option<(U256, u8)> {
-        let elem_bytes = self.types[elem].bytes;
-        Some(match family {
-            Family::Solidity if elem_bytes <= 32 => {
-                let per_slot = U256::from(32 / elem_bytes);
-                let offset = (index % per_slot).to::<u64>() * elem_bytes;
-                (index / per_slot, offset as u8)
-            }
-            Family::VyperLegacy => (index, 0),
-            _ => (index.checked_mul(U256::from(elem_bytes.div_ceil(32)))?, 0),
-        })
-    }
-
     /// Forward: the Slot Path of the slot where a named value starts.
     ///
     /// The name may stop at a struct, an array or a mapping, and the path is
     /// then the place where that begins. A dynamic array with no index gives
     /// its length slot, and a `string` or `bytes` value gives the slot that
     /// holds its length or its short content.
-    pub fn slot_of(&self, entry: &EntryPath) -> Result<SlotPath, PathError> {
-        let mut labels = entry.labels.iter();
+    pub fn slot_of(&self, name: &EntryPath) -> Result<SlotPath, PathError> {
+        let mut labels = name.labels.iter();
         let top = labels.next().map(String::as_str).unwrap_or_default();
-        let found = self
+        let entry = self
             .entries
             .iter()
-            .find(|candidate| candidate.label == top)
+            .find(|entry| entry.label == top)
             .ok_or_else(|| PathError::UnknownLabel(top.into()))?;
-        let family = found.family;
-        let mut path = found.path();
-        let mut ty = found.ty;
-        let mut keys = entry.keys.iter().enumerate();
-        let mut indices = entry.indices.iter();
+        let mut path = entry.path();
+        let mut place = &self.places[entry.place];
+        let mut keys = name.keys.iter().enumerate();
+        let mut indices = name.indices.iter();
         loop {
-            match &self.types[ty].kind {
-                Kind::Inplace { .. } => break,
-                Kind::Bytes { .. } => {
-                    // Before Vyper 0.2.13 the declared slot holds nothing:
-                    // the length sits behind its hash.
-                    if family == Family::VyperLegacy {
-                        path = path.deref();
-                    }
+            if let Behind::Mapping { key, value } = &place.behind {
+                let Some((position, bytes)) = keys.next() else {
                     break;
+                };
+                if !key.fits(bytes) {
+                    return Err(PathError::Key(position));
                 }
-                Kind::Bitfield { ranges } => {
-                    if let Some(label) = labels.next()
-                        && !ranges.iter().any(|range| range.label == *label)
-                    {
-                        return Err(PathError::UnknownLabel(label.clone()));
-                    }
-                    break;
+                path = match key.enc.bytes() {
+                    None => path.word_key(U256::from_be_slice(bytes), key.order),
+                    Some(enc) => path.bytes_key(bytes, enc, key.order),
+                };
+                place = &self.places[*value];
+                continue;
+            }
+            let Some((parts, hashed)) = place.inside() else {
+                // Where nothing is declared in place, the value starts behind
+                // the hash.
+                if matches!(&place.behind, Behind::Data(parts) if place.here.is_empty() && !parts.is_empty())
+                {
+                    path = path.deref();
                 }
-                Kind::Struct { members } => {
+                if let Some(label) = labels.next()
+                    && !place.has_leaf(label)
+                {
+                    return Err(match place.shares {
+                        Some(_) if !place.is_scalar() => PathError::UnknownLabel(label.clone()),
+                        _ => PathError::LeftOver("labels"),
+                    });
+                }
+                break;
+            };
+            let (at, next) = match parts {
+                Inside::Members(members) => {
                     let Some(label) = labels.next() else { break };
-                    let member = members
+                    members
                         .iter()
-                        .find(|member| member.label == *label)
-                        .ok_or_else(|| PathError::UnknownLabel(label.clone()))?;
-                    if family == Family::VyperLegacy {
-                        path = path.deref();
-                    }
-                    path = path.plus(U256::from(member.slot));
-                    ty = member.ty;
+                        .find_map(|part| match part {
+                            Part::Member {
+                                label: known,
+                                slot,
+                                place,
+                                ..
+                            } if known == label => Some((U256::from(*slot), *place)),
+                            _ => None,
+                        })
+                        .ok_or_else(|| PathError::UnknownLabel(label.clone()))?
                 }
-                Kind::Array { elem, length } => {
+                Inside::Elements {
+                    first,
+                    elem,
+                    shape,
+                    length,
+                } => {
                     let Some(index) = indices.next() else { break };
-                    if *index >= U256::from(*length) {
+                    if let Some(length) = length.filter(|length| *index >= U256::from(*length)) {
                         return Err(PathError::Index {
                             index: *index,
-                            length: *length,
+                            length,
                         });
                     }
-                    if family == Family::VyperLegacy {
-                        path = path.deref();
-                    }
-                    let (slot, _) = self.element(*elem, family, *index).unwrap_or_default();
-                    path = path.plus(slot);
-                    ty = *elem;
-                }
-                Kind::Mapping { key, value } => {
-                    let Some((position, bytes)) = keys.next() else {
-                        break;
-                    };
-                    if !self.key_fits(*key, bytes) {
-                        return Err(PathError::Key(position));
-                    }
-                    let (order, enc, _) = self.key_form(*key, family);
-                    path = match enc.bytes() {
-                        None => path.word_key(U256::from_be_slice(bytes), order),
-                        Some(enc) => path.bytes_key(bytes, enc, order),
-                    };
-                    ty = *value;
-                }
-                Kind::DynArray { elem } => {
-                    let Some(index) = indices.next() else { break };
-                    let (slot, _) = self
-                        .element(*elem, family, *index)
+                    let (slot, _) = shape
+                        .at(*index)
                         .ok_or(PathError::LeftOver("an index past the last storage slot"))?;
-                    path = if family == Family::Solidity {
-                        path.deref().plus(slot)
-                    } else {
-                        // Vyper keeps the length first and the data after it.
-                        path.plus(U256::from(1)).plus(slot)
-                    };
-                    ty = *elem;
+                    (slot.wrapping_add(U256::from(first)), elem)
                 }
+            };
+            if hashed {
+                path = path.deref();
             }
+            path = path.plus(at);
+            place = &self.places[next];
         }
         if labels.next().is_some() {
             return Err(PathError::LeftOver("labels"));
@@ -457,12 +309,9 @@ impl Layout {
         if indices.next().is_some() {
             return Err(PathError::LeftOver("indices"));
         }
-        let used = keys
-            .next()
-            .map_or(entry.keys.len(), |(position, _)| position);
-        if used != entry.keys.len() {
+        if let Some((used, _)) = keys.next() {
             return Err(PathError::Keys {
-                given: entry.keys.len(),
+                given: name.keys.len(),
                 used,
             });
         }
@@ -480,50 +329,45 @@ impl Layout {
     /// its place: an entry the file roots at an ERC-7201 namespace is located
     /// there, and never at the number that namespace hashes to.
     pub fn locate(&self, slot: U256, path: Option<&SlotPath>) -> Located {
+        let stops = path.map_or_else(|| [Stop::fixed(slot)].into(), stops);
+        let mut found = Located {
+            path: None,
+            hits: Vec::new(),
+        };
+        // The path is hashed once, here, and the walk below only compares.
+        let Some(first) = stops
+            .first()
+            .filter(|_| stops.last().is_some_and(|last| last.at == slot))
+        else {
+            return found;
+        };
         let mut walk = Walk {
             layout: self,
+            stops: &stops,
             hits: Vec::new(),
-            trail: Trail::default(),
-        };
-        let (target, steps) = match path {
-            None => (slot, &[][..]),
-            Some(path) if path.eval() == slot => match path.steps().split_first() {
-                Some((Step::Add(n), rest)) => (path.root().eval().wrapping_add(*n), rest),
-                _ => (path.root().eval(), path.steps()),
-            },
-            Some(_) => {
-                return Located {
-                    path: None,
-                    hits: Vec::new(),
-                };
-            }
+            entry: 0,
+            labels: Vec::new(),
+            keys: Vec::new(),
+            indices: Vec::new(),
         };
         let mut fixed = None;
         for (index, entry) in self.entries.iter().enumerate() {
-            let size = U256::from(self.slots(entry.ty, entry.family));
-            if target < entry.slot || target - entry.slot >= size {
+            let place = &self.places[entry.place];
+            if first.at < entry.slot || first.at - entry.slot >= U256::from(place.slots) {
                 continue;
             }
-            walk.trail.entry = index;
+            walk.entry = index;
             let before = walk.hits.len();
-            walk.visit(
-                entry.ty,
-                entry.family,
-                entry.slot,
-                entry.offset,
-                target,
-                steps,
-            );
+            walk.visit(place, entry.slot, entry.offset, 0);
             if fixed.is_none() && walk.hits.len() > before {
-                fixed = Some(entry.path().plus(target - entry.slot));
+                fixed = Some(entry.path().plus(first.at - entry.slot));
             }
         }
         walk.hits.sort_by_key(|hit| hit.lo);
         let hashed = path.filter(|path| path.has_hash_step());
-        Located {
-            path: hashed.cloned().or(fixed).or_else(|| path.cloned()),
-            hits: walk.hits,
-        }
+        found.path = hashed.cloned().or(fixed).or_else(|| path.cloned());
+        found.hits = walk.hits;
+        found
     }
 
     /// Reads the values at a located slot out of its new value, and out of
@@ -549,13 +393,12 @@ impl Layout {
                 .then(|| usize::try_from(U256::from_be_slice(&new_bytes)).ok())
                 .flatten()
                 .and_then(|value| hit.enum_values.get(value).cloned());
-            values.push(DecodedValue {
-                name: hit.name(),
-                labels: hit.labels.clone(),
+            values.push(NamedValue {
+                label: hit.label.clone(),
                 kind,
                 lo: hit.lo,
                 bits: hit.bits,
-                changed: old.map(|old| (old ^ new) & hit.mask != U256::ZERO),
+                changed: old.map(|old| !((old ^ new) & hit.mask).is_zero()),
                 new: new_bytes,
                 old: old_bytes,
                 valid,
@@ -569,403 +412,244 @@ impl Layout {
             double_explained: changed & twice,
         }
     }
+}
 
-    /// Where the layout's hashed storage starts: every mapping and every
-    /// hashed dynamic array that sits at a position known from the file alone.
-    ///
-    /// The walk is in file order and stops at [`ROOT_LIMIT`] roots, so the
-    /// same file always gives the same roots and no file gives more.
-    pub fn roots(&self) -> Roots {
-        let mut roots = Roots::default();
-        let mut visits = VISIT_LIMIT;
-        for entry in &self.entries {
-            self.collect_roots(
-                entry.ty,
-                entry.family,
-                entry.path(),
-                0,
-                &mut visits,
-                &mut roots,
-            );
-        }
-        roots
+/// What a name has to choose from inside a place.
+enum Inside<'a> {
+    Members(&'a [Part]),
+    Elements {
+        first: u64,
+        elem: usize,
+        shape: Stride,
+        length: Option<u64>,
+    },
+}
+
+impl Place {
+    /// The members or the elements of the place, and whether they sit behind
+    /// the hash of its slot. `None` for a value with neither.
+    fn inside(&self) -> Option<(Inside<'_>, bool)> {
+        let of = |parts| Self::choice(parts);
+        let behind = match &self.behind {
+            Behind::Data(parts) => of(parts),
+            _ => None,
+        };
+        of(&self.here)
+            .map(|inside| (inside, false))
+            .or_else(|| behind.map(|inside| (inside, true)))
     }
 
-    fn collect_roots(
-        &self,
-        ty: usize,
-        family: Family,
-        path: SlotPath,
-        depth: u8,
-        visits: &mut usize,
-        out: &mut Roots,
-    ) {
-        /// Fixed arrays are walked this far, so one huge array of mappings
-        /// cannot flood a search.
-        const ELEMENTS: u64 = 16;
-        // One budget for the whole walk: a limit per array or per level
-        // multiplies through nested arrays.
-        let full = out.mappings.len() + out.arrays.len() >= ROOT_LIMIT;
-        if depth > 8 || full || *visits == 0 {
-            return;
-        }
-        *visits -= 1;
-        let inner = |path: SlotPath| {
-            if family == Family::VyperLegacy {
-                path.deref()
-            } else {
-                path
-            }
-        };
-        match &self.types[ty].kind {
-            Kind::Mapping { key, .. } => {
-                let (order, enc, kind) = self.key_form(*key, family);
-                out.mappings.push(MappingRoot {
-                    path,
-                    order,
-                    enc,
-                    key: kind,
-                    key_bytes: self.types[*key].bytes.min(32) as u8,
-                });
-            }
-            Kind::DynArray { .. } if family == Family::Solidity => out.arrays.push(path),
-            Kind::Struct { members } => {
-                for member in members {
-                    let at = inner(path.clone()).plus(U256::from(member.slot));
-                    self.collect_roots(member.ty, family, at, depth + 1, visits, out);
-                }
-            }
-            Kind::Array { elem, length } => {
-                for index in 0..(*length).min(ELEMENTS) {
-                    if let Some((slot, _)) = self.element(*elem, family, U256::from(index)) {
-                        let at = inner(path.clone()).plus(slot);
-                        self.collect_roots(*elem, family, at, depth + 1, visits, out);
-                    }
-                }
-            }
-            _ => {}
+    fn choice(parts: &[Part]) -> Option<Inside<'_>> {
+        parts.iter().find_map(|part| match part {
+            Part::Leaf { .. } => None,
+            Part::Member { .. } => Some(Inside::Members(parts)),
+            Part::Elements {
+                first,
+                elem,
+                shape,
+                length,
+            } => Some(Inside::Elements {
+                first: *first,
+                elem: *elem,
+                shape: *shape,
+                length: *length,
+            }),
+        })
+    }
+
+    fn has_leaf(&self, label: &str) -> bool {
+        self.here.iter().any(
+            |part| matches!(part, Part::Leaf { leaf, .. } if leaf.label.as_deref() == Some(label)),
+        )
+    }
+}
+
+/// A slot on the way along a path: the root or a hash, then the slot an
+/// `Add` step moves to from there.
+struct Stop<'a> {
+    /// The hashing step that led here. `None` at the root.
+    step: Option<&'a Step>,
+    start: U256,
+    at: U256,
+}
+
+impl Stop<'_> {
+    fn fixed(slot: U256) -> Self {
+        Self {
+            step: None,
+            start: slot,
+            at: slot,
         }
     }
 }
 
-#[derive(Default)]
-struct Trail {
-    entry: usize,
-    labels: Vec<String>,
-    keys: Vec<ValueKind>,
-    indices: Vec<U256>,
+/// Folds a path once, keeping every slot it passes.
+fn stops(path: &SlotPath) -> Vec<Stop<'_>> {
+    let mut last = Stop::fixed(path.root().eval());
+    let mut all = Vec::with_capacity(path.steps().len() + 1);
+    for step in path.steps() {
+        let at = step.apply(last.at);
+        if matches!(step, Step::Add(_)) {
+            last.at = at;
+        } else {
+            all.push(core::mem::replace(
+                &mut last,
+                Stop {
+                    step: Some(step),
+                    start: at,
+                    at,
+                },
+            ));
+        }
+    }
+    all.push(last);
+    all
 }
 
 struct Walk<'a> {
     layout: &'a Layout,
+    stops: &'a [Stop<'a>],
     hits: Vec<Hit>,
-    trail: Trail,
+    entry: usize,
+    labels: Vec<&'a str>,
+    keys: Vec<ValueKind>,
+    indices: Vec<U256>,
 }
 
-/// The slot after an optional `Add` step, and the steps that remain.
-fn after_hash(hash: U256, steps: &[Step]) -> (U256, &[Step]) {
-    match steps.split_first() {
-        Some((Step::Add(n), rest)) => (hash.wrapping_add(*n), rest),
-        _ => (hash, steps),
-    }
-}
-
-impl Walk<'_> {
-    fn push(
-        &mut self,
-        kind: ValueKind,
-        lo: u16,
-        bits: u16,
-        mask: U256,
-        read: Read,
-        enums: &[String],
-    ) {
-        let entry = &self.layout.entries[self.trail.entry];
-        self.hits.push(Hit {
-            layout: entry.source,
-            entry: entry.label.clone(),
-            labels: self.trail.labels.clone(),
-            keys: self.trail.keys.clone(),
-            indices: self.trail.indices.clone(),
-            kind,
-            lo,
-            bits,
-            enum_values: enums.to_vec(),
-            mask,
-            read,
-        });
-    }
-
-    /// Before Vyper 0.2.13 a struct, an array or a string sits behind the
-    /// hash of the slot where it is declared.
-    fn relocate(start: U256, target: U256, steps: &[Step]) -> Option<(U256, U256, &[Step])> {
-        match steps.split_first() {
-            Some((Step::Deref, rest)) if target == start => {
-                let base = hash_slot(start);
-                let (target, rest) = after_hash(base, rest);
-                Some((base, target, rest))
+impl<'a> Walk<'a> {
+    /// Finds the innermost values of `place`, which starts at `start`, that
+    /// sit at stop number `stop` or behind it.
+    fn visit(&mut self, place: &'a Place, start: U256, offset: u8, stop: usize) {
+        self.parts(&place.here, start, offset, stop);
+        let (Some(next), true) = (self.stops.get(stop + 1), self.stops[stop].at == start) else {
+            return;
+        };
+        match (&place.behind, next.step) {
+            (Behind::Data(parts), Some(Step::Deref)) => {
+                self.parts(parts, next.start, 0, stop + 1);
             }
-            _ => None,
+            (
+                Behind::Mapping { key, value },
+                Some(Step::Key {
+                    key: bytes,
+                    enc,
+                    order,
+                }),
+            ) if *enc == key.enc && *order == key.order && key.fits(bytes) => {
+                self.keys.push(key.kind);
+                self.visit(&self.layout.places[*value], next.start, 0, stop + 1);
+                self.keys.pop();
+            }
+            _ => {}
         }
     }
 
-    /// Finds the innermost values of a value of type `ty` that starts at
-    /// `start`, at the slot `target` and then through `steps`.
-    fn visit(
-        &mut self,
-        ty: usize,
-        family: Family,
-        start: U256,
-        offset: u8,
-        target: U256,
-        steps: &[Step],
-    ) {
+    fn parts(&mut self, parts: &'a [Part], start: U256, offset: u8, stop: usize) {
         let layout = self.layout;
-        let declared = &layout.types[ty];
-        let lo = u16::from(offset) * 8;
-        let width = (declared.bytes.min(32) * 8) as u16;
-        match &declared.kind {
-            Kind::Inplace { decode, enums } => {
-                if !steps.is_empty() || target != start {
-                    return;
-                }
-                let kind = kind_of(*decode);
-                match family {
-                    Family::Solidity => {
-                        self.push(
-                            kind,
-                            lo,
-                            width,
-                            ones(width) << usize::from(lo),
-                            Read::Field,
-                            enums,
-                        );
-                    }
-                    // A Vyper value explains its whole slot. `bytesN` sits in
-                    // the high bytes, everything else in the low bytes.
-                    _ => {
-                        let lo = if *decode == Scalar::Bytes {
-                            256 - width
-                        } else {
-                            0
-                        };
-                        let read = if *decode == Scalar::Int {
-                            Read::VyperInt
-                        } else {
-                            Read::Field
-                        };
-                        self.push(kind, lo, width, U256::MAX, read, enums);
+        let relative = self.stops[stop].at.wrapping_sub(start);
+        let last = stop + 1 == self.stops.len();
+        for part in parts {
+            match part {
+                Part::Leaf { first, slots, leaf } => {
+                    let first = U256::from(*first);
+                    let inside = relative >= first
+                        && slots.is_none_or(|slots| relative - first < U256::from(slots));
+                    if last && inside {
+                        self.push(leaf, offset);
                     }
                 }
-            }
-            Kind::Bitfield { ranges } => {
-                if !steps.is_empty() || target != start {
-                    return;
-                }
-                for range in ranges {
-                    self.trail.labels.push(range.label.clone());
-                    let at = lo + range.lo;
-                    self.push(
-                        kind_of(range.decode),
-                        at,
-                        range.bits,
-                        ones(range.bits) << usize::from(at),
-                        Read::Field,
-                        &[],
-                    );
-                    self.trail.labels.pop();
-                }
-            }
-            Kind::Struct { members } => {
-                let (base, target, steps) = if family == Family::VyperLegacy {
-                    match Self::relocate(start, target, steps) {
-                        Some(moved) => moved,
-                        None => return,
-                    }
-                } else {
-                    (start, target, steps)
-                };
-                let relative = target.wrapping_sub(base);
-                for member in members {
-                    let first = U256::from(member.slot);
-                    let size = U256::from(layout.slots(member.ty, family));
-                    if relative < first || relative - first >= size {
+                Part::Member {
+                    label,
+                    slot,
+                    offset,
+                    place,
+                } => {
+                    let first = U256::from(*slot);
+                    let place = &layout.places[*place];
+                    if relative < first || relative - first >= U256::from(place.slots) {
                         continue;
                     }
-                    self.trail.labels.push(member.label.clone());
-                    self.visit(
-                        member.ty,
-                        family,
-                        base.wrapping_add(first),
-                        member.offset,
-                        target,
-                        steps,
-                    );
-                    self.trail.labels.pop();
+                    self.labels.push(label);
+                    self.visit(place, start.wrapping_add(first), *offset, stop);
+                    self.labels.pop();
                 }
-            }
-            Kind::Array { elem, length } => {
-                let (base, target, steps) = if family == Family::VyperLegacy {
-                    match Self::relocate(start, target, steps) {
-                        Some(moved) => moved,
-                        None => return,
+                Part::Elements {
+                    first,
+                    elem,
+                    shape,
+                    length,
+                } => {
+                    let first = U256::from(*first);
+                    if relative < first {
+                        continue;
                     }
-                } else {
-                    (start, target, steps)
-                };
-                self.elements(*elem, family, base, target, steps, Some(*length));
-            }
-            Kind::Mapping { key, value } => {
-                let Some((
-                    Step::Key {
-                        key: bytes,
-                        enc,
-                        order,
-                    },
-                    rest,
-                )) = steps.split_first()
-                else {
-                    return;
-                };
-                let (wanted_order, wanted_enc, kind) = layout.key_form(*key, family);
-                if target != start
-                    || *order != wanted_order
-                    || *enc != wanted_enc
-                    || !layout.key_fits(*key, bytes)
-                {
-                    return;
-                }
-                let hash = hash_key(start, bytes, *enc, *order);
-                let (target, rest) = after_hash(hash, rest);
-                self.trail.keys.push(kind);
-                self.visit(*value, family, hash, 0, target, rest);
-                self.trail.keys.pop();
-            }
-            Kind::DynArray { elem } => match family {
-                Family::Solidity => {
-                    if target != start {
-                        return;
-                    }
-                    match steps.split_first() {
-                        None => self.push(ValueKind::Length, 0, 256, U256::MAX, Read::Length, &[]),
-                        Some((Step::Deref, rest)) => {
-                            let data = hash_slot(start);
-                            let (target, rest) = after_hash(data, rest);
-                            self.elements(*elem, family, data, target, rest, None);
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {
-                    if target == start {
-                        if steps.is_empty() {
-                            self.push(ValueKind::Length, 0, 256, U256::MAX, Read::Length, &[]);
-                        }
-                        return;
-                    }
-                    let elem_slots = layout.types[*elem].bytes.div_ceil(32);
-                    let capacity = (declared.bytes / 32).saturating_sub(1) / elem_slots.max(1);
-                    self.elements(
-                        *elem,
-                        family,
-                        start.wrapping_add(U256::from(1)),
-                        target,
-                        steps,
-                        Some(capacity),
-                    );
-                }
-            },
-            Kind::Bytes { string } => {
-                let content = if *string {
-                    ValueKind::String
-                } else {
-                    ValueKind::Bytes
-                };
-                let data = |walk: &mut Self| {
-                    walk.push(ValueKind::Bytes, 0, 256, U256::MAX, Read::Data, &[])
-                };
-                let length = |walk: &mut Self| {
-                    walk.push(ValueKind::Length, 0, 256, U256::MAX, Read::Length, &[])
-                };
-                match family {
-                    Family::Solidity => {
-                        if target != start {
-                            return;
-                        }
-                        match steps {
-                            [] => self.push(content, 0, 256, U256::MAX, Read::SolidityHead, &[]),
-                            [Step::Deref] | [Step::Deref, Step::Add(_)] => data(self),
-                            _ => {}
-                        }
-                    }
-                    Family::Vyper => {
-                        if !steps.is_empty() {
-                            return;
-                        }
-                        if target == start {
-                            length(self)
-                        } else {
-                            data(self)
-                        }
-                    }
-                    Family::VyperLegacy => {
-                        if target != start {
-                            return;
-                        }
-                        match steps {
-                            [Step::Deref] => length(self),
-                            [Step::Deref, Step::Add(_)] => data(self),
-                            _ => {}
-                        }
-                    }
+                    self.elements(*elem, *shape, *length, start.wrapping_add(first), stop);
                 }
             }
         }
     }
 
-    /// Visits the array elements with bits in `target`, for data that starts
+    /// Visits the array elements with bits in the slot, for data that starts
     /// at `base`.
     fn elements(
         &mut self,
         elem: usize,
-        family: Family,
-        base: U256,
-        target: U256,
-        steps: &[Step],
+        shape: Stride,
         length: Option<u64>,
+        base: U256,
+        stop: usize,
     ) {
-        let layout = self.layout;
-        let relative = target.wrapping_sub(base);
-        let elem_bytes = layout.types[elem].bytes;
-        let packed = family == Family::Solidity && elem_bytes <= 32;
-        let (first, count, stride) = if packed {
-            let per_slot = 32 / elem_bytes;
-            match relative.checked_mul(U256::from(per_slot)) {
-                Some(first) => (first, per_slot, U256::ZERO),
-                None => return,
+        let relative = self.stops[stop].at.wrapping_sub(base);
+        let (index, count) = match shape {
+            Stride::Packed(bytes) => {
+                let per_slot = U256::from(32 / bytes);
+                match relative.checked_mul(per_slot) {
+                    Some(index) => (index, 32 / bytes),
+                    None => return,
+                }
             }
-        } else {
-            let elem_slots = if family == Family::VyperLegacy {
-                1
-            } else {
-                elem_bytes.div_ceil(32)
-            };
-            (relative / U256::from(elem_slots), 1, U256::from(elem_slots))
+            Stride::Slots(slots) => (relative / U256::from(slots.max(1)), 1),
         };
-        for position in 0..count {
-            let index = first + U256::from(position);
+        for index in (0..count).map(|position| index + U256::from(position)) {
             if length.is_some_and(|length| index >= U256::from(length)) {
                 break;
             }
-            let (at, offset) = if packed {
-                (target, (position * elem_bytes) as u8)
-            } else {
-                (base.wrapping_add(index * stride), 0)
+            let Some((slot, offset)) = shape.at(index) else {
+                break;
             };
-            self.trail.indices.push(index);
-            self.visit(elem, family, at, offset, target, steps);
-            self.trail.indices.pop();
+            self.indices.push(index);
+            self.visit(
+                &self.layout.places[elem],
+                base.wrapping_add(slot),
+                offset,
+                stop,
+            );
+            self.indices.pop();
         }
+    }
+
+    fn push(&mut self, leaf: &Leaf, offset: u8) {
+        let entry = &self.layout.entries[self.entry];
+        let labels = core::iter::once(entry.label.as_str())
+            .chain(self.labels.iter().copied())
+            .chain(leaf.label.as_deref());
+        let lo = leaf.lo + u16::from(offset) * 8;
+        self.hits.push(Hit {
+            layout: entry.source,
+            label: labels.map(String::from).collect(),
+            keys: self.keys.clone(),
+            indices: self.indices.clone(),
+            kind: leaf.kind,
+            lo,
+            bits: leaf.bits,
+            enum_values: leaf.enums.clone(),
+            mask: if leaf.whole {
+                U256::MAX
+            } else {
+                ones(leaf.bits) << usize::from(lo)
+            },
+            read: leaf.read,
+        });
     }
 }
 
@@ -990,11 +674,8 @@ impl Hit {
             }
             Read::VyperInt => {
                 let value = slot & ones(self.bits);
-                (
-                    self.kind,
-                    field(value, self.bits),
-                    is_padded(Scalar::Int, u64::from(self.bits / 8), slot),
-                )
+                let valid = is_padded(ValueKind::Int, (self.bits / 8) as u8, slot);
+                (self.kind, field(value, self.bits), valid)
             }
             Read::Length => (ValueKind::Length, Bytes::copy_from_slice(&word), true),
             Read::Data => (ValueKind::Bytes, Bytes::copy_from_slice(&word), true),

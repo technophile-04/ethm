@@ -6,7 +6,7 @@
 
 use alloc::{string::String, vec::Vec};
 
-use alloy_primitives::{B256, Bytes, U256, keccak256};
+use alloy_primitives::{B256, Bytes, Keccak256, U256, keccak256};
 
 /// Where a Slot Path starts.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -307,32 +307,15 @@ pub fn hash_key(base: U256, key: &[u8], enc: KeyEnc, order: HashOrder) -> U256 {
             hashed.as_slice()
         }
     };
-    let mut input = Vec::with_capacity(key.len() + 32);
-    match order {
-        HashOrder::KeySlot => {
-            input.extend_from_slice(key);
-            input.extend_from_slice(&base.to_be_bytes::<32>());
-        }
-        HashOrder::SlotKey => {
-            input.extend_from_slice(&base.to_be_bytes::<32>());
-            input.extend_from_slice(key);
-        }
-    }
-    word(keccak256(&input))
-}
-
-/// The slot of one mapping level under `base` for a key that is one 32-byte
-/// word. The same hash as [`hash_key`] with [`KeyEnc::Word`], without the
-/// allocation, for a search that hashes millions of candidates.
-pub fn hash_word_key(base: U256, key: U256, order: HashOrder) -> U256 {
+    let base = base.to_be_bytes::<32>();
     let (first, second) = match order {
-        HashOrder::KeySlot => (key, base),
-        HashOrder::SlotKey => (base, key),
+        HashOrder::KeySlot => (key, &base[..]),
+        HashOrder::SlotKey => (&base[..], key),
     };
-    let mut input = [0u8; 64];
-    input[..32].copy_from_slice(&first.to_be_bytes::<32>());
-    input[32..].copy_from_slice(&second.to_be_bytes::<32>());
-    word(keccak256(input))
+    let mut hash = Keccak256::new();
+    hash.update(first);
+    hash.update(second);
+    word(hash.finalize())
 }
 
 /// `keccak256(slot)`: where the data of a dynamic array or a long string

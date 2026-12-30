@@ -6,7 +6,8 @@ mod common;
 use alloy_primitives::{U256, address, hex};
 use common::{file, parse, slot, solidity};
 use ethm_eip8317::{
-    BytesKeyEnc, EntryPath, HashOrder, KeyEnc, Layout, PathError, ROOT_LIMIT, Step, ValueKind,
+    BytesKeyEnc, EntryPath, HashOrder, HashStep, KeyEnc, Layout, PathError, ROOT_LIMIT, SearchPlan,
+    Step, ValueKind,
 };
 use serde_json::json;
 
@@ -29,11 +30,7 @@ fn round_trip(layout: &Layout, name: EntryPath) -> U256 {
     let hit = located
         .hits
         .iter()
-        .find(|hit| {
-            hit.entry == name.labels[0]
-                && hit.labels[..] == name.labels[1..]
-                && hit.indices == name.indices
-        })
+        .find(|hit| hit.label == name.labels && hit.indices == name.indices)
         .unwrap_or_else(|| panic!("{} is not at its own slot: {located:?}", name.name()));
     assert_eq!(hit.keys.len(), name.keys.len());
     slot
@@ -383,34 +380,76 @@ fn a_name_with_parts_left_over_or_missing_is_refused() {
     );
 }
 
-#[test]
-fn roots_list_every_mapping_and_hashed_array_that_needs_no_key_to_reach() {
-    let roots = layout().roots();
-
-    let mut mappings: Vec<u64> = roots
-        .mappings
+/// The slots of a plan's roots whose next step is `wanted`, lowest first.
+fn root_slots(plan: &SearchPlan, wanted: impl Fn(&HashStep) -> bool) -> Vec<u64> {
+    let mut slots: Vec<u64> = plan
+        .roots
         .iter()
-        .map(|root| root.path.eval().to::<u64>())
+        .filter(|(_, node)| wanted(&plan.nodes[*node].step))
+        .map(|(path, _)| path.eval().to::<u64>())
         .collect();
-    mappings.sort();
-    assert_eq!(mappings, [3, 4, 6, 9, 10]);
-    let ticks = roots
-        .mappings
-        .iter()
-        .find(|root| root.path.eval() == U256::from(4))
-        .unwrap();
+    slots.sort();
+    slots
+}
+
+#[test]
+fn a_plan_starts_from_every_hashed_place_that_needs_no_key_to_reach() {
+    let layout = layout();
+    let plan = layout.search_plan();
+
     assert_eq!(
-        (ticks.key, ticks.key_bytes, ticks.order),
+        root_slots(plan, |step| matches!(step, HashStep::Key(_))),
+        [3, 4, 6, 9, 10]
+    );
+    // The string at slot 2 and the arrays at 5 and 7: a long string keeps its
+    // text behind the hash of its slot, as an array keeps its elements.
+    assert_eq!(root_slots(plan, |step| *step == HashStep::Deref), [2, 5, 7]);
+
+    let step_at = |slot: u64| {
+        let root = plan
+            .roots
+            .iter()
+            .find(|(path, _)| path.eval() == U256::from(slot));
+        &plan.nodes[root.unwrap().1]
+    };
+    let HashStep::Key(ticks) = step_at(4).step else {
+        panic!("slot 4 is a mapping");
+    };
+    assert_eq!(
+        (ticks.kind, ticks.bytes, ticks.order),
         (ValueKind::Int, 3, HashOrder::KeySlot)
     );
+    // `allowed` maps to a mapping at the hash itself, and `minus` to a struct
+    // with nothing hashed in it.
+    let [(at, inner)] = step_at(10).inner[..] else {
+        panic!("slot 10 is a nested mapping");
+    };
+    assert_eq!(at, U256::ZERO);
+    assert!(matches!(plan.nodes[inner].step, HashStep::Key(_)));
+    assert!(step_at(4).inner.is_empty());
+}
 
-    let mut arrays: Vec<u64> = roots
-        .arrays
-        .iter()
-        .map(|path| path.eval().to::<u64>())
-        .collect();
-    arrays.sort();
-    assert_eq!(arrays, [5, 7]);
+/// A struct that maps to itself is one node that leads back to itself, at the
+/// distance of the member that maps.
+#[test]
+fn a_type_that_maps_to_itself_is_a_plan_with_a_loop() {
+    let layout = parse(&solidity(
+        json!([{ "label": "root", "slot": "3", "type": "t_node" }]),
+        json!({
+            "t_node": { "encoding": "inplace_struct", "label": "struct Node", "numberOfBytes": "64", "members": [
+                { "label": "value", "slot": "0", "type": "t_uint256" },
+                { "label": "next", "slot": "1", "type": "t_next" }
+            ] },
+            "t_next": mapping("t_address", "t_node"),
+        }),
+    ));
+    let plan = layout.search_plan();
+
+    let [(root, node)] = &plan.roots[..] else {
+        panic!("one mapping, found {plan:?}");
+    };
+    assert_eq!(root.eval(), U256::from(4));
+    assert_eq!(plan.nodes[*node].inner[..], [(U256::from(1), *node)]);
 }
 
 /// Eight arrays of sixteen, one inside the other, around one mapping: four
@@ -441,11 +480,9 @@ fn nested_arrays_around_a_mapping_stay_inside_the_root_budget() {
         types,
     ));
 
-    let roots = layout.roots();
-    assert_eq!(roots.mappings.len(), ROOT_LIMIT);
-    assert!(roots.arrays.is_empty());
+    let roots = &layout.search_plan().roots;
+    assert_eq!(roots.len(), ROOT_LIMIT);
     // File order: the walk spends its budget on the first entry, and the
     // first root is its first element.
-    assert_eq!(roots.mappings[0].path.eval(), U256::ZERO);
-    assert_eq!(layout.roots(), roots);
+    assert_eq!(roots[0].0.eval(), U256::ZERO);
 }

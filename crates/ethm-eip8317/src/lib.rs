@@ -12,6 +12,8 @@
 //! Start at [`Layout::parse`]. From a valid layout, [`Layout::slot_of`] goes
 //! from a name to a place, [`Layout::locate`] from a place to the values that
 //! sit there, and [`Layout::decode`] reads them out of a slot.
+//! [`Layout::search_plan`] says where the hashed storage starts and what keys
+//! it takes, for a search that starts from slots alone.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -24,17 +26,16 @@ mod jcs;
 mod layout;
 mod locate;
 mod path;
+mod place;
 
 pub use envelope::{
     Contradiction, ContradictionKind, EnvelopeError, Finding, LayoutEnvelope, NameGrade,
     NameGrades, Observation, Seen, Status, TESTED_BLOCKS, TESTED_WRITES,
 };
 pub use layout::{Clash, ComposeError, Layout, LayoutError, LayoutId, LayoutPart, PartRole};
-pub use locate::{
-    Decoded, DecodedValue, EntryPath, Hit, Located, MappingRoot, PathError, ROOT_LIMIT, Roots,
-    ValueKind,
-};
+pub use locate::{Decoded, EntryPath, Hit, Located, NamedValue, PathError, ValueKind};
 pub use path::{
     BytesKeyEnc, Erc1967Role, HashOrder, KeyEnc, PathFormError, Root, SlotPath, Step, hash_key,
-    hash_slot, hash_word_key,
+    hash_slot,
 };
+pub use place::{HashNode, HashStep, KeyType, ROOT_LIMIT, SearchPlan};

@@ -397,8 +397,7 @@ fn p4_slot_of_then_locate_returns_the_entry() {
                     });
                     let located = layout.locate(path.eval(), Some(&path));
                     let found = located.hits.iter().any(|hit| {
-                        hit.entry == name.labels[0]
-                            && hit.labels[..] == name.labels[1..]
+                        hit.label == name.labels
                             && hit.indices == name.indices
                             && hit.keys.len() == name.keys.len()
                     });

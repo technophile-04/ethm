@@ -82,6 +82,7 @@ pub(crate) fn run() -> Result {
         ("ethm-cli", "skills"),
         ("ethm-daemon", "sessions"),
         ("ethm-views", "follow"),
+        ("ethm-views", "getters"),
     ] {
         let passed = Command::new(env!("CARGO"))
             .args([

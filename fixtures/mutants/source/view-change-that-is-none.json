@@ -1,0 +1,9 @@
+{
+  "about": "A value that an unproven list says moved, and the state says did not, is told as a change.",
+  "file": "crates/ethm-views/src/why.rs",
+  "find": "is_some_and(|steps| !steps.is_empty())",
+  "replace": "is_none_or(|steps| !steps.is_empty())",
+  "package": "ethm-views",
+  "test": "follow",
+  "caught_by": "a_change_that_only_an_unproven_list_has_is_not_believed"
+}

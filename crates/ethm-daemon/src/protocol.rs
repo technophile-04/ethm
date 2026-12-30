@@ -399,6 +399,17 @@ pub struct LiveValue {
     pub grades: NameGrades,
 }
 
+impl LiveValue {
+    /// Where it sits.
+    pub fn place(&self) -> ValuePlace {
+        ValuePlace {
+            slot: self.slot,
+            lo: self.lo,
+            bits: self.bits,
+        }
+    }
+}
+
 /// A change of the code an account runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upgrade {
@@ -521,11 +532,22 @@ pub struct Token {
     pub decimals: u8,
     /// The answer of `symbol()`. Anyone can give a token any symbol.
     pub symbol: Option<String>,
-    /// The slot and the lowest bit that `totalSupply()` is a getter of. The
-    /// value there is an amount of the token.
-    pub supply: Option<(U256, u16)>,
+    /// Where the value is that `totalSupply()` is a getter of. It is an
+    /// amount of the token.
+    pub supply: Option<ValuePlace>,
     /// Whether everything these ran on was checked.
     pub checked: bool,
+}
+
+/// Where one value sits in a contract's storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValuePlace {
+    /// The slot.
+    pub slot: U256,
+    /// The lowest bit in the slot.
+    pub lo: u16,
+    /// The width in bits.
+    pub bits: u16,
 }
 
 /// Blocks that were undone.

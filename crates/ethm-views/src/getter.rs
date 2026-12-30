@@ -1,27 +1,32 @@
 //! Whether a public function is a getter of one slot, and which.
 //!
 //! A name for a slot has to be earned. The function is run once, which shows
-//! what it reads and how each slot was hashed. Then the identity test: the
-//! slot is read as random values, and what the function returns must be that
-//! value every time, whole or in one fixed range of its bits. A function that
-//! computes anything fails, and stays a View.
+//! what it reads and how each slot was hashed. Then the identity test, in two
+//! parts. The slot is read as other values, and what the function returns
+//! must be that value every time, whole or in one fixed range of its bits.
+//! And each other slot the function reads is changed too, while the slot
+//! holds something: what comes back must still be the slot's own value.
+//!
+//! The second part is what tells a getter from arithmetic that changes
+//! nothing today, such as a balance at a rate of one. A function that computes
+//! anything fails, and stays a View.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{B256, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use ethm_eip8317::{BytesKeyEnc, HashOrder, SlotPath};
 use ethm_state::StateReader;
 
 use crate::{
     env::BlockEnv,
-    record::Overrides,
-    run::{Outcome, ViewError, ViewEval, ViewSpec, eval, eval_with},
+    record::Within,
+    run::{Outcome, ViewError, ViewEval, ViewSpec, eval, trial},
 };
 
 /// Random values per slot. One range of bits out of 256 agrees with a `bool`
 /// by chance half the time, so a wrong one is left with odds of 2^-56.
 const TRIALS: u64 = 64;
-/// Random values for each other slot the function reads.
+/// Random values among the changes of each other slot the function reads.
 const OTHERS: u64 = 4;
 /// How far from a hash a slot can be and still count from it: the largest
 /// struct a getter returns a part of.
@@ -64,6 +69,10 @@ pub enum NotGetter {
         /// The accounts it read any of.
         accounts: usize,
     },
+    /// It returns a slot unchanged, and says nothing once another one it
+    /// reads is changed. What that one decides is then not known.
+    #[error("it gives no answer after any change of another slot it reads")]
+    Unsettled,
     /// It returns a slot unchanged, and more than one reading fits how that
     /// slot was hashed.
     #[error("how its slot is reached can be read in more than one way")]
@@ -84,8 +93,9 @@ pub struct GetterProbe {
 ///
 /// A function can read other slots and still be a getter, if they only decide
 /// whether it answers: USDT looks at `deprecated` before every read. So each
-/// of them is read as random values too. The answer must stay the same or
-/// fail to come.
+/// of them is changed too. An answer that comes must be the slot's value, and
+/// one that does not come says nothing: a function that answers after no
+/// change of a slot is not taken for a getter.
 pub fn probe_getter(
     state: StateReader<'_>,
     env: &BlockEnv,
@@ -94,6 +104,18 @@ pub fn probe_getter(
     let eval = eval(state, env, call)?;
     let getter = test(state, env, call, &eval)?;
     Ok(GetterProbe { eval, getter })
+}
+
+/// What a run with made-up values says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Said {
+    /// One word.
+    Word(U256),
+    /// Something of another shape.
+    Other,
+    /// Nothing: it failed, returned no bytes, or left for an account that
+    /// only the made-up value names.
+    Nothing,
 }
 
 /// The one word a run returned.
@@ -121,9 +143,19 @@ fn test(
         return Ok(Err(NotGetter::MoreThanStorage));
     }
     let seed = state.point().block;
-    let run = |slot, value| {
-        let changed = Overrides::from([(slot, value)]);
-        eval_with(state, env, call, &changed).map(|eval| eval.outcome)
+    let within = Within {
+        accounts: reads.accounts(),
+        slots: &reads.slots,
+    };
+    let run = |changed: &[((Address, U256), U256)]| -> Result<Said, ViewError> {
+        let slots = changed.iter().copied().collect();
+        Ok(match trial(state, env, call, slots, &within)? {
+            Some(Outcome::Returned(bytes)) if bytes.is_empty() => Said::Nothing,
+            Some(ref returned @ Outcome::Returned(_)) => {
+                word(returned).map_or(Said::Other, Said::Word)
+            }
+            _ => Said::Nothing,
+        })
     };
     let mut found = None;
     for (account, slot) in &reads.slots {
@@ -133,9 +165,9 @@ fn test(
         let mut ranges = Ranges::all();
         for trial in 0..TRIALS {
             let value = random(seed, *slot, trial);
-            match word(&run((*account, *slot), value)?) {
-                Some(returned) => ranges.keep(value, returned),
-                None => ranges = Ranges::default(),
+            match run(&[((*account, *slot), value)])? {
+                Said::Word(returned) => ranges.keep(value, returned),
+                Said::Other | Said::Nothing => ranges = Ranges::default(),
             }
             if ranges.0.is_empty() {
                 break;
@@ -148,24 +180,47 @@ fn test(
     }
     let computed = NotGetter::Computed {
         slots: reads.slots.len(),
-        accounts: reads.accounts().len(),
+        accounts: within.accounts.len(),
     };
     let Some((slot, lo, bits)) = found else {
         return Ok(Err(computed));
     };
+    let place = (call.target, slot);
+
+    // A random value is nearly always a huge one. What a contract holds is
+    // not, and there a floor or a subtraction can show that a huge one hides.
+    let held = [bits / 4, bits / 2].map(|size| sized(seed, slot, lo, bits, size.max(1)));
+    for (value, part) in held {
+        if run(&[(place, value)])? != Said::Word(part) {
+            return Ok(Err(computed));
+        }
+    }
+    // Zero can stand for "not set", and be refused.
+    if !matches!(
+        run(&[(place, U256::ZERO)])?,
+        Said::Word(U256::ZERO) | Said::Nothing
+    ) {
+        return Ok(Err(computed));
+    }
+
     for other in &reads.slots {
-        if *other == (call.target, slot) {
+        if *other == place {
             continue;
         }
-        for trial in 0..OTHERS {
-            let outcome = run(*other, random(seed, other.1, trial))?;
-            let silent = match &outcome {
-                Outcome::Returned(bytes) => bytes.is_empty(),
-                Outcome::Reverted(_) | Outcome::Halted(_) => true,
-            };
-            if !silent && outcome != eval.outcome {
-                return Ok(Err(computed));
+        let mut agreed = false;
+        for changed in changes(state.slot(other.0, other.1)?, seed, other.1) {
+            // With zero in the slot a product would be zero whatever the
+            // other one holds.
+            for (value, part) in held {
+                match run(&[(place, value), (*other, changed)])? {
+                    Said::Word(word) if word == part => agreed = true,
+                    Said::Nothing => {}
+                    Said::Word(_) | Said::Other => return Ok(Err(computed)),
+                }
             }
+        }
+        if !agreed {
+            return Ok(Err(NotGetter::Unsettled));
         }
     }
     Ok(match path(slot, &eval.preimages, &call.call, LEVELS) {
@@ -177,6 +232,35 @@ fn test(
         }),
         None => Err(NotGetter::Path),
     })
+}
+
+/// What another slot is changed to: the values next to the one it has, those
+/// that mean "none" and "one", and a bit in each byte, since nothing that
+/// shares a slot is smaller. Large changes alone would not do: a subtraction
+/// fails on them, and a limit that far away does not bind.
+fn changes(real: U256, seed: B256, slot: U256) -> impl Iterator<Item = U256> {
+    let one = U256::from(1);
+    [
+        U256::ZERO,
+        one,
+        real.wrapping_sub(one),
+        real.wrapping_add(one),
+    ]
+    .into_iter()
+    .chain((0..256).step_by(8).map(move |bit| real ^ (one << bit)))
+    .chain((0..OTHERS).map(move |trial| random(seed, slot, trial)))
+    .filter(move |changed| *changed != real)
+}
+
+/// A value whose range of bits holds a number of exactly `size` bits, and
+/// that number. The bits around it are random.
+fn sized(seed: B256, slot: U256, lo: u16, bits: u16, size: u16) -> (U256, U256) {
+    let mask = U256::MAX >> (256 - usize::from(bits));
+    let value = random(seed, slot, TRIALS + u64::from(size));
+    let top = U256::from(1) << usize::from(size - 1);
+    let part = (value & (top - U256::from(1))) | top;
+    let lo = usize::from(lo);
+    ((value & !(mask << lo)) | (part << lo), part)
 }
 
 /// A value nobody chose. It is made from the block's hash, so a second probe

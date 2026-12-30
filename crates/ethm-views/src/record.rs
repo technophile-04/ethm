@@ -31,13 +31,37 @@ const PREIMAGE: usize = 1_024;
 /// The most hashes kept of one run.
 const PREIMAGES: usize = 10_000;
 
-/// A slot read as another value than the one it has.
-pub(crate) type Overrides = BTreeMap<(Address, U256), U256>;
+/// What a run takes for true that the state does not say.
+#[derive(Default)]
+pub(crate) struct Assumed<'a> {
+    /// Slots read as another value than the one they have.
+    pub(crate) slots: BTreeMap<(Address, U256), U256>,
+    /// What the run has to do with. A made-up value can lead it anywhere,
+    /// and nothing is fetched for that.
+    pub(crate) within: Option<&'a Within<'a>>,
+}
+
+/// What an earlier run read.
+pub(crate) struct Within<'a> {
+    /// A run that loads another account ends there.
+    pub(crate) accounts: BTreeSet<Address>,
+    /// Another slot of these accounts holds a made-up value too, so an answer
+    /// that is taken from it is seen to be another one.
+    pub(crate) slots: &'a BTreeSet<(Address, U256)>,
+}
 
 /// A failed read, on its way through the EVM.
 #[derive(Debug, thiserror::Error)]
-#[error(transparent)]
-pub(crate) struct Unread(#[from] pub(crate) StateError);
+pub(crate) enum Unread {
+    #[error(transparent)]
+    State(#[from] StateError),
+    /// Code that cannot be run.
+    #[error("the code {code_hash} cannot be run: {problem}")]
+    Code { code_hash: B256, problem: String },
+    /// The run went to an account it may not go to.
+    #[error("the run left the accounts it may read")]
+    Outside,
+}
 
 impl DBErrorMarker for Unread {}
 
@@ -45,7 +69,7 @@ impl DBErrorMarker for Unread {}
 pub(crate) struct Recorded<'a> {
     state: StateReader<'a>,
     env: &'a BlockEnv,
-    overrides: &'a Overrides,
+    assumed: &'a Assumed<'a>,
     slots: BTreeSet<(Address, U256)>,
     /// Each account that was loaded, with its code hash, or `None` when it
     /// was not there.
@@ -55,11 +79,11 @@ pub(crate) struct Recorded<'a> {
 }
 
 impl<'a> Recorded<'a> {
-    pub(crate) fn new(state: StateReader<'a>, env: &'a BlockEnv, overrides: &'a Overrides) -> Self {
+    pub(crate) fn new(state: StateReader<'a>, env: &'a BlockEnv, assumed: &'a Assumed<'a>) -> Self {
         Self {
             state,
             env,
-            overrides,
+            assumed,
             slots: BTreeSet::new(),
             accounts: BTreeMap::new(),
             delegates: BTreeMap::new(),
@@ -102,6 +126,13 @@ impl Database for Recorded<'_> {
     type Error = Unread;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Unread> {
+        if self
+            .assumed
+            .within
+            .is_some_and(|known| !known.accounts.contains(&address))
+        {
+            return Err(Unread::Outside);
+        }
         let info = AccountInfo {
             balance: self.state.balance(address)?,
             nonce: self.state.nonce(address)?,
@@ -120,13 +151,14 @@ impl Database for Recorded<'_> {
         if code_hash == KECCAK256_EMPTY {
             return Ok(Bytecode::default());
         }
+        let unusable = |problem: String| Unread::Code { code_hash, problem };
         // Only code of an account that was loaded is asked for.
-        let holder = self
-            .accounts
-            .iter()
+        let mut loaded = self.accounts.iter();
+        let (holder, _) = loaded
             .find(|(_, hash)| **hash == Some(code_hash))
-            .map_or(Address::ZERO, |(account, _)| *account);
-        let code = Bytecode::new_raw(self.state.code(holder)?);
+            .ok_or_else(|| unusable("no account that was read has it".into()))?;
+        let code = Bytecode::new_raw_checked(self.state.code(*holder)?)
+            .map_err(|error| unusable(error.to_string()))?;
         if let Some(delegate) = code.eip7702_address() {
             self.delegates.insert(code_hash, delegate);
         }
@@ -135,8 +167,14 @@ impl Database for Recorded<'_> {
 
     fn storage(&mut self, address: Address, slot: U256) -> Result<U256, Unread> {
         self.slots.insert((address, slot));
-        if let Some(value) = self.overrides.get(&(address, slot)) {
+        if let Some(value) = self.assumed.slots.get(&(address, slot)) {
             return Ok(*value);
+        }
+        if let Some(known) = self.assumed.within
+            && !known.slots.contains(&(address, slot))
+        {
+            let place = [address.into_word(), slot.into()].concat();
+            return Ok(keccak256(place).into());
         }
         Ok(self.state.slot(address, slot)?)
     }
@@ -218,5 +256,36 @@ impl<CTX> Inspector<CTX, EthInterpreter> for Watch {
             self.balances.insert(inputs.caller());
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::Path, sync::Arc};
+
+    use ethm_state::{BlockId, FixtureBackend, Network, RecordedHead, State, StatePoint, Store};
+
+    use super::*;
+
+    #[test]
+    fn code_of_no_account_that_was_read_is_an_error() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/chains/hoodi-views");
+        let chain = Arc::new(FixtureBackend::open(dir, Network::Hoodi).unwrap());
+        let trust = Arc::new(RecordedHead(chain.clone()));
+        let nowhere = Store::new("/nowhere");
+        let state = State::new(Network::Hoodi, chain.clone(), trust, chain, nowhere);
+        let header = state.find(BlockId::Latest).unwrap();
+        let env = BlockEnv::of(&state, &header).unwrap();
+        let assumed = Assumed::default();
+        let at = state.at(StatePoint::end(header.hash())).unwrap();
+        let mut recorded = Recorded::new(at, &env, &assumed);
+        let hash = keccak256([1]);
+        let found = recorded.code_by_hash(hash);
+        assert!(
+            matches!(&found, Err(Unread::Code { code_hash, .. }) if *code_hash == hash),
+            "{found:?}"
+        );
+        // An account with no code has some all the same: none.
+        assert!(recorded.code_by_hash(KECCAK256_EMPTY).unwrap().is_empty());
     }
 }

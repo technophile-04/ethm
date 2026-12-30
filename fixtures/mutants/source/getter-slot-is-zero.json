@@ -1,0 +1,9 @@
+{
+  "about": "The other slots of a getter are changed while its own slot holds zero, so a product with them looks like the slot.",
+  "file": "crates/ethm-views/src/getter.rs",
+  "find": "let held = [bits / 4, bits / 2].map(|size| sized(seed, slot, lo, bits, size.max(1)));",
+  "replace": "let held = [(U256::ZERO, U256::ZERO); 2];",
+  "package": "ethm-views",
+  "test": "getters",
+  "caught_by": "arithmetic_that_changes_nothing_right_now_is_no_getter"
+}

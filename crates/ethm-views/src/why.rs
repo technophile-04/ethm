@@ -95,7 +95,7 @@ pub fn advance<E: From<ViewError>>(
     // It mostly reads what it read last time.
     before.fetch_ahead(&prev.reads.slots, &prev.reads.accounts());
 
-    // The state from before the block, in the block: the clock's share.
+    // The state from before the block, in the block: the clock's step.
     let mut now = eval(before, &env, spec)?;
     let mut steps = Vec::new();
     if now.outcome != prev.outcome {
@@ -212,7 +212,10 @@ pub fn follow<E: From<ViewError>>(
             facts(block, accounts)
         })?;
         followed.last = last;
-        if delta.old != delta.new || delta.steps.as_ref().is_none_or(|steps| !steps.is_empty()) {
+        // A value that a list says moved and the state says did not has no
+        // steps, and there is nothing to tell.
+        let stepped = delta.steps.as_ref().is_some_and(|steps| !steps.is_empty());
+        if delta.old != delta.new || stepped {
             followed.deltas.push(delta);
         }
     }

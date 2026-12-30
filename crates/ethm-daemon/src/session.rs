@@ -82,12 +82,20 @@ impl Table {
 
     fn give(&mut self, network: Network, thing: Thing, now: u64) -> u32 {
         let key = (network, key(network, &thing));
-        let held = Held {
+        let mut held = Held {
             network,
             thing,
             used: now,
         };
         if let Some(number) = self.numbers.get(&key) {
+            // A call written without its return types is the same View, and
+            // says nothing against those that are known.
+            if let Thing::View(view) = &mut held.thing
+                && view.function.outputs.is_empty()
+                && let Some(Thing::View(known)) = self.held.get(number).map(|held| &held.thing)
+            {
+                view.function.outputs = known.function.outputs.clone();
+            }
             self.held.insert(*number, held);
             return *number;
         }
@@ -450,6 +458,30 @@ mod tests {
             [format!("@c{}", all + 2)]
         );
         assert_eq!(session.handles(), MAX_HANDLES);
+    }
+
+    /// `resolve` is what `why @v1` runs, so what a View returns is printed
+    /// by the types that are kept here.
+    #[test]
+    fn a_view_asked_again_without_its_types_keeps_them() {
+        let view = |signature: &str| {
+            let function = ethm_views::function(signature, 0, None).unwrap();
+            let call = ethm_views::ViewCall::new(Address::ZERO, function, &[]).unwrap();
+            Thing::View(Box::new(call))
+        };
+        let (typed, bare) = (view("supply()(uint256)"), view("supply()"));
+        let mut session = Session::default();
+        let mut mint = |thing: &Thing| {
+            let handle = session.mint(Network::Hoodi, vec![thing.clone()]);
+            assert_eq!(handle, ["@v1"]);
+            session.resolve("@v1", Network::Hoodi).unwrap()
+        };
+        assert_eq!(mint(&bare), bare);
+        assert_eq!(mint(&typed), typed);
+        assert_eq!(mint(&bare), typed);
+        // Other types do replace them.
+        let other = view("supply()(address)");
+        assert_eq!(mint(&other), other);
     }
 
     #[test]

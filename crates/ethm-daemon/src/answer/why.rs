@@ -1,23 +1,24 @@
 //! `why`, and what a contract's own functions say of it.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
 };
 
 use alloy_primitives::{Address, B256};
 use ethm_core::{Fact, Header, ValueGrade, Verdict};
+use ethm_eip8317::Contradiction;
 use ethm_state::{BlockId, CodeIdentity, ProofBudget, StatePoint, in_parallel};
 use ethm_views::{
-    BlockEnv, CallError, Cause, JsonAbi, Value, ViewCall, ViewDelta, ViewError, ViewEval, called,
-    eval, eval_at, follow, function, probe_getter,
+    BlockEnv, CallError, Cause, JsonAbi, ReadSet, Value, ViewCall, ViewDelta, ViewError, ViewEval,
+    called, eval, eval_at, follow, function, probe_getter,
 };
 
 use super::{RANGE, Reader, Result, Subject, line, missing, transaction_at, used_and_wrong};
 use crate::{
     protocol::{
         Answer, Asked, Baseline, Cursor, Failed, FailedKind, LogCheck, Moved, Sent, Target, Thing,
-        Token, Viewed, Why, Written,
+        Token, ValuePlace, Viewed, Why, Written,
     },
     session::{Note, Watched, key, usage},
 };
@@ -31,7 +32,7 @@ impl From<ViewError> for Failed {
     fn from(error: ViewError) -> Self {
         match error {
             ViewError::State(error) => error.into(),
-            ViewError::Evm(_) => Self {
+            ViewError::Evm(_) | ViewError::Code { .. } => Self {
                 kind: FailedKind::Internal,
                 message: error.to_string(),
             },
@@ -51,6 +52,15 @@ struct Path {
     moves: Vec<Moved>,
     untouched: usize,
     gap: Option<String>,
+}
+
+/// What naming the causes of a View showed about the layouts it used.
+#[derive(Default)]
+struct Naming {
+    /// What the blocks show wrong about them.
+    wrong: RefCell<Vec<(B256, Contradiction)>>,
+    /// Whether one that was given describes an account whose write is a cause.
+    given: Cell<bool>,
 }
 
 fn cursor(header: &Header) -> Cursor {
@@ -177,9 +187,9 @@ impl Reader<'_> {
             None => None,
         };
         let after = start.as_ref().map(|(from, _)| cursor(from));
-        let wrong = RefCell::default();
+        let naming = Naming::default();
         let path = match start {
-            Some((from, prev)) => self.follow(&call, &from, prev, &to, &wrong)?,
+            Some((from, prev)) => self.follow(&call, &from, prev, &to, &naming)?,
             None => Path {
                 last: eval_at(self.state, &to, &call.spec)?,
                 moves: Vec::new(),
@@ -187,6 +197,9 @@ impl Reader<'_> {
                 gap: None,
             },
         };
+        let end = StatePoint::end(to.hash());
+        let read = &path.last.reads;
+        self.uses_given(naming.given.get() || self.given_reads(read, end)?)?;
         if moves_on {
             let seen = Watched::new(cursor(&to), &path.last);
             self.note(Note::Watched(of, Box::new(seen)));
@@ -209,11 +222,30 @@ impl Reader<'_> {
             moves: path.moves,
             untouched: path.untouched,
             gap: path.gap,
-            names: self.names(&accounts, StatePoint::end(to.hash()))?,
-            contradictions: wrong.into_inner(),
+            names: self.names(&accounts, end)?,
+            contradictions: naming.wrong.into_inner(),
             source_problem: self.layouts.problem(),
             call,
         })
+    }
+
+    /// Whether a given layout is for an account that a View reads. When the
+    /// code of one is not served, nothing says that it is for another.
+    fn given_reads(&self, reads: &ReadSet, at: StatePoint) -> Result<bool> {
+        if self.layouts.given().is_empty() {
+            return Ok(true);
+        }
+        for account in reads.accounts() {
+            let identity = self.state.code_identity(account, at).map_err(Failed::from);
+            let Some(identity) = served(identity)? else {
+                return Ok(true);
+            };
+            let described = self.layouts.describe(&identity)?;
+            if described.is_some_and(|described| self.layouts.is_given(&described.layout)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Takes a View from the end of `from` to the end of `to`. When the
@@ -225,13 +257,13 @@ impl Reader<'_> {
         from: &Header,
         prev: ViewEval,
         to: &Header,
-        wrong: &RefCell<Vec<(B256, ethm_eip8317::Contradiction)>>,
+        naming: &Naming,
     ) -> Result<Path> {
         let apart = to.number() - from.number();
         let gap = if apart > RANGE {
             format!("{apart} blocks is more than the {RANGE} that are followed")
         } else {
-            match self.followed(call, from, prev.clone(), to, wrong) {
+            match self.followed(call, from, prev.clone(), to, naming) {
                 Err(error) if error.kind == FailedKind::Missing => error.message,
                 other => return other,
             }
@@ -265,9 +297,17 @@ impl Reader<'_> {
         from: &Header,
         prev: ViewEval,
         to: &Header,
-        wrong: &RefCell<Vec<(B256, ethm_eip8317::Contradiction)>>,
+        naming: &Naming,
     ) -> Result<Path> {
         let chain = self.state.range(from.number(), to)?;
+        // `to` can be named by its hash, or a reorg can come in between. The
+        // blocks before it then do not start where the old value holds.
+        if chain[0].hash() != from.hash() {
+            return Err(missing(format!(
+                "the block it is compared with, {}, is on another branch",
+                from.number()
+            )));
+        }
         let blocks = self.state.blocks(&chain[1..])?;
         let mut decoded: Vec<Fact> = Vec::new();
         let followed = follow(self.state, &call.spec, prev, &blocks, |block, accounts| {
@@ -276,7 +316,11 @@ impl Reader<'_> {
             let layouts = self.layouts.assign(block, &described)?;
             let stream = self.decode(block, &layouts, &accounts, ProofBudget::ASKED)?;
             let holds = |fact: &Fact| accounts.contains(&fact.account);
-            wrong
+            if self.given_describes(&layouts, &accounts) {
+                naming.given.set(true);
+            }
+            naming
+                .wrong
                 .borrow_mut()
                 .extend(used_and_wrong(&stream, &layouts, holds));
             decoded.extend(stream.facts.iter().filter(|fact| holds(fact)).cloned());
@@ -455,7 +499,11 @@ impl Reader<'_> {
         Ok(Some(Token {
             decimals: decimals.saturating_to(),
             symbol,
-            supply: supply.map(|getter| (getter.slot, getter.lo)),
+            supply: supply.map(|getter| ValuePlace {
+                slot: getter.slot,
+                lo: getter.lo,
+                bits: getter.bits,
+            }),
             checked: decimals_checked && symbol_checked,
         }))
     }

@@ -1,0 +1,9 @@
+{
+  "about": "A function that refuses after a change of another slot counts as one that still returns its own.",
+  "file": "crates/ethm-views/src/getter.rs",
+  "find": "Said::Nothing => {}",
+  "replace": "Said::Nothing => agreed = true,",
+  "package": "ethm-views",
+  "test": "getters",
+  "caught_by": "a_refusal_proves_nothing_about_another_slot"
+}

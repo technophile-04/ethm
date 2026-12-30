@@ -61,7 +61,7 @@ logs   log 0 Upgraded matched
 
 Prefer a function to a slot when you ask for a balance, a price or a share: the stored number can mean something else. More: `ethm skills get views`.
 
-**5. Why should I believe that line?** `inspect` a handle: whole hashes, and each hash step from the key to the slot.
+**5. Why should I believe that line?** `inspect` its handle: whole hashes, and each hash step from the key to the slot. For a View it is `why @v1 --all`.
 
 **6. What code is that?** `source <contract>` lists the verified files of the code that runs. Then `--file <path>`, `--abi` or `--layout`.
 
@@ -97,7 +97,7 @@ They are separate claims. No `chain` means nobody vouches for the value. The fir
 
 ## Handles
 
-`@c1` is a contract, `@tx1` a transaction, `@w1` a write, `@v1` a View. A handle works wherever a target does, and never comes to mean something else. After a reorg it exits 6 with `ref_reorged`: run `tail` and use the new one.
+`@c1` is a contract, `@tx1` a transaction, `@w1` a write, `@v1` a View. Only `why` takes a View. A handle never comes to mean something else. After a reorg it exits 6 with `ref_reorged`: run `tail` and use the new one.
 
 ## Rules
 

@@ -88,4 +88,4 @@ The contract, the calldata, the zero address as the caller, no value and 50 mill
 
 `show` asks a token for `decimals()` and `symbol()` and prints them on the `token` line, as what the contract calls itself. Anybody can call a token anything.
 
-A public function names a slot only when it returns that slot unchanged, for any value the slot could have. That earns the `getter` grade. A function that computes its answer stays a View: on mainnet block 26,745,932 stETH's `balanceOf` read 8 slots in 4 accounts, and no one of them is the balance.
+A public function names a slot only when it returns that slot unchanged, whatever the slot holds and however the other slots it reads are changed. That earns the `getter` grade. A function that computes its answer stays a View: on mainnet block 26,745,932 stETH's `balanceOf` read 8 slots in 4 accounts, and no one of them is the balance.

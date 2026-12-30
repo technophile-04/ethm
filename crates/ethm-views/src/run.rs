@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     env::BlockEnv,
     reads::ReadSet,
-    record::{Overrides, Recorded, Unread, Watch},
+    record::{Assumed, Recorded, Unread, Watch, Within},
 };
 
 /// Who every View is called by. Code can read it, so it is part of what a
@@ -106,6 +106,15 @@ pub enum ViewError {
     /// Something it reads could not be read.
     #[error(transparent)]
     State(#[from] StateError),
+    /// An account's code cannot be run. A chain does not have such code, so
+    /// this is about what was served or about this program.
+    #[error("the code {code_hash} cannot be run: {problem}")]
+    Code {
+        /// `keccak256` of it.
+        code_hash: B256,
+        /// Why not.
+        problem: String,
+    },
     /// The EVM itself failed, which says nothing about the contract.
     #[error("the local EVM failed: {0}")]
     Evm(String),
@@ -120,16 +129,47 @@ pub fn eval(
     env: &BlockEnv,
     spec: &ViewSpec,
 ) -> Result<ViewEval, ViewError> {
-    eval_with(state, env, spec, &Overrides::new())
+    Ok(run(state, env, spec, &Assumed::default())?)
 }
 
-/// The same, with some slots read as other values than they have.
-pub(crate) fn eval_with(
+/// How a run ends with some slots read as other values than they have, or
+/// `None` when that sends it to an account that is not `within`.
+pub(crate) fn trial(
     state: StateReader<'_>,
     env: &BlockEnv,
     spec: &ViewSpec,
-    overrides: &Overrides,
-) -> Result<ViewEval, ViewError> {
+    slots: BTreeMap<(Address, U256), U256>,
+    within: &Within<'_>,
+) -> Result<Option<Outcome>, ViewError> {
+    let assumed = Assumed {
+        slots,
+        within: Some(within),
+    };
+    match run(state, env, spec, &assumed) {
+        Ok(eval) => Ok(Some(eval.outcome)),
+        Err(EVMError::Database(Unread::Outside)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl From<EVMError<Unread>> for ViewError {
+    fn from(error: EVMError<Unread>) -> Self {
+        match error {
+            EVMError::Database(Unread::State(error)) => error.into(),
+            EVMError::Database(Unread::Code { code_hash, problem }) => {
+                Self::Code { code_hash, problem }
+            }
+            other => Self::Evm(other.to_string()),
+        }
+    }
+}
+
+fn run(
+    state: StateReader<'_>,
+    env: &BlockEnv,
+    spec: &ViewSpec,
+    assumed: &Assumed<'_>,
+) -> Result<ViewEval, EVMError<Unread>> {
     let tx = TxEnv {
         caller: FROM,
         kind: TxKind::Call(spec.target),
@@ -139,7 +179,7 @@ pub(crate) fn eval_with(
         ..TxEnv::default()
     };
     let mut evm = Context::mainnet()
-        .with_db(Recorded::new(state, env, overrides))
+        .with_db(Recorded::new(state, env, assumed))
         .with_block(env.evm.block_env.clone())
         .with_cfg(env.evm.cfg_env.clone())
         .with_tx(tx)
@@ -148,12 +188,10 @@ pub(crate) fn eval_with(
     // block's beneficiary. A View is only the call, so it takes the way of a
     // system call and reads nothing that its code does not ask for.
     let ran = MainnetHandler::<_, EVMError<Unread>, _>::default().inspect_run_system_call(&mut evm);
-    let outcome = match ran {
-        Ok(ExecutionResult::Success { output, .. }) => Outcome::Returned(output.into_data()),
-        Ok(ExecutionResult::Revert { output, .. }) => Outcome::Reverted(output),
-        Ok(ExecutionResult::Halt { reason, .. }) => Outcome::Halted(format!("{reason:?}")),
-        Err(EVMError::Database(Unread(error))) => return Err(error.into()),
-        Err(other) => return Err(ViewError::Evm(other.to_string())),
+    let outcome = match ran? {
+        ExecutionResult::Success { output, .. } => Outcome::Returned(output.into_data()),
+        ExecutionResult::Revert { output, .. } => Outcome::Reverted(output),
+        ExecutionResult::Halt { reason, .. } => Outcome::Halted(format!("{reason:?}")),
     };
     let watch = evm.inspector;
     let reads = evm.ctx.journaled_state.database.reads(&watch);

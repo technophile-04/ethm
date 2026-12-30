@@ -9,11 +9,7 @@
 
 mod common;
 
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::Decodable;
@@ -28,7 +24,7 @@ use ethm_views::{
 };
 use serde_json::json;
 
-use common::{call, recording, state, trusted};
+use common::{Dir, call, recording, scratch, state, trusted};
 
 const TOKEN: &str = "0x79a6e25e15181f8593b6f0c77e63665429d39312";
 const HOLDER: &str = "0x1b4b1811f172ef5c313228a1046f0264bc361c8c";
@@ -141,27 +137,6 @@ fn views() -> Vec<(&'static str, ViewCall)> {
 
 // --- The chain and its branch ---
 
-struct Dir(PathBuf);
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let from = entry.unwrap().path();
-        let to = to.join(from.file_name().unwrap());
-        if from.is_dir() {
-            copy(&from, &to);
-        } else {
-            std::fs::copy(&from, &to).unwrap();
-        }
-    }
-}
-
 /// One storage slot of the token as a Change List has it.
 fn slot(slot: U256, changes: &[(u32, u64)]) -> serde_json::Value {
     let changes: Vec<_> = changes
@@ -216,12 +191,7 @@ fn recorded() -> State {
 }
 
 fn chains(test: &str) -> Chains {
-    let to = std::env::temp_dir().join(format!("ethm-views-{test}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&to);
-    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/chains/hoodi-views");
-    copy(&from, &to);
-    let dir = Dir(to);
-    let backend = Arc::new(FixtureBackend::open(&dir.0, Network::Hoodi).unwrap());
+    let (dir, backend) = scratch("hoodi-views", test);
     let before = recorded();
 
     let at = |number| before.find(BlockId::Number(number)).unwrap();
@@ -715,9 +685,8 @@ fn a_change_that_only_an_unproven_list_has_is_not_believed() {
     words[63] = 2;
     let held = keccak256(words).into();
     let list = json!([account(USDT, &[slot(held, &[(0, 1)])], None)]);
-    let (deltas, _) = over(list, HELD);
-    assert!(
-        deltas.iter().all(|delta| delta.steps.is_none()),
-        "{deltas:?}"
-    );
+    // The state at the end is proven and is what it was, so nothing moved.
+    let (deltas, last) = over(list, HELD);
+    assert_eq!(deltas, []);
+    assert_eq!(number(&last.outcome), U256::from(HELD));
 }

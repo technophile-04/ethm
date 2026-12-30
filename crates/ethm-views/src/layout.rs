@@ -53,6 +53,10 @@ pub enum ProbeError {
     /// A run could not be made.
     #[error(transparent)]
     View(#[from] ViewError),
+    /// There is no contract to ask, it has no code, or nothing proven says
+    /// which code it runs. A file is bound to that code.
+    #[error("nothing says which code runs, so there is nothing to bind a layout to")]
+    Unbound,
     /// The entries do not make a valid file together. This is a bug.
     #[error("the probed layout is not valid: {0}")]
     Layout(String),
@@ -77,14 +81,14 @@ pub fn probe_layout(
     // The bits of each root slot that are taken, and whether by a mapping.
     let mut taken: BTreeSet<(U256, u16)> = BTreeSet::new();
     let block = env.header.number();
-    let running = match calls.first() {
-        Some(call) => state
-            .state()
-            .code_identity(call.spec.target, state.point())
-            .map_err(ViewError::from)?
-            .running(),
-        None => None,
-    };
+    let target = calls.first().ok_or(ProbeError::Unbound)?.spec.target;
+    let (running, code_hash) = state
+        .state()
+        .code_identity(target, state.point())
+        .map_err(ViewError::from)?
+        .running()
+        .filter(|(_, code_hash)| *code_hash != KECCAK256_EMPTY)
+        .ok_or(ProbeError::Unbound)?;
     for call in calls {
         let name = &call.function.name;
         let probe = probe_getter(state, env, &call.spec)?;
@@ -95,9 +99,9 @@ pub fn probe_layout(
                 continue;
             }
         };
-        let known = [Some(call.spec.target), running.map(|(account, _)| account)];
+        let known = [call.spec.target, running];
         let codes = &probe.eval.reads.codes;
-        if codes.iter().any(|account| !known.contains(&Some(*account))) {
+        if codes.iter().any(|account| !known.contains(account)) {
             left_out.push((name.clone(), LeftOut::Code));
             continue;
         }
@@ -128,7 +132,6 @@ pub fn probe_layout(
             }}),
         );
     }
-    let code_hash = running.map_or(KECCAK256_EMPTY, |(_, code_hash)| code_hash);
     // The format has mappings only for a named compiler, whose language says
     // how a key is hashed. Nothing here knows the version, and no formula of
     // Solidity depends on it.
@@ -146,7 +149,7 @@ pub fn probe_layout(
         "envelope": 1,
         "layout": layout.id().0,
         "code_hash": code_hash,
-        "part": "account",
+        "part": if running == target { "account" } else { "implementation" },
         "status": "active",
         "entries": evidence,
     });

@@ -460,7 +460,7 @@ pub(crate) fn card(network: Network, card: &Card, refusal: Option<&Failure>) -> 
         "token": card.token.as_ref().map(|token| json!({
             "decimals": token.decimals,
             "symbol": token.symbol.as_deref().map(untrusted),
-            "supply_slot": token.supply.map(|(slot, _)| word(slot)),
+            "supply_slot": token.supply.map(|place| word(place.slot)),
             "tokens": view_tokens(token.checked),
         })),
         "values": values,

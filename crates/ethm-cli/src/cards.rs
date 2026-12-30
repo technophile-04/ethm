@@ -102,20 +102,24 @@ pub(crate) fn value_name(value: &LiveValue) -> String {
     labels.join(".")
 }
 
-/// The supply of a token in whole tokens. The value in the slot is the
-/// integer, and `--json` gives that.
-fn supply(value: &LiveValue, bytes: &[u8], token: Option<&Token>) -> Option<String> {
-    let token = token.filter(|token| {
-        let unsigned = value.valid && value.kind == ValueKind::Uint;
-        unsigned && token.decimals > 0 && token.supply == Some((value.slot, value.lo))
-    })?;
-    let amount = text::scaled(U256::from_be_slice(bytes), token.decimals);
-    Some(format!("{amount} at {} decimals", token.decimals))
+/// The decimals of a value that is the supply of a token. It is printed in
+/// whole tokens. The slot has the integer, and `--json` gives that.
+fn supply(value: &LiveValue, token: Option<&Token>) -> Option<u8> {
+    let unsigned = value.valid && value.kind == ValueKind::Uint;
+    token
+        .filter(|token| unsigned && token.decimals > 0 && token.supply == Some(value.place()))
+        .map(|token| token.decimals)
 }
 
 fn value_line(value: &LiveValue, checked: bool, token: Option<&Token>) -> Line {
-    let shown =
-        |bytes: &[u8]| supply(value, bytes, token).unwrap_or_else(|| self::value(value, bytes));
+    let decimals = supply(value, token);
+    let shown = |bytes: &[u8]| match decimals {
+        Some(decimals) => text::scaled(U256::from_be_slice(bytes), decimals),
+        None => self::value(value, bytes),
+    };
+    let unit = decimals
+        .map(|decimals| format!(" at {}", plural(decimals.into(), "decimal")))
+        .unwrap_or_default();
     let mark = if value.grades.is_empty() { "?" } else { "" };
     let before = value
         .old
@@ -128,7 +132,7 @@ fn value_line(value: &LiveValue, checked: bool, token: Option<&Token>) -> Line {
         .chain(value.grades.iter().map(name_grade))
         .collect();
     Line::from(format!(
-        "  {}{mark}  {before}{}  ",
+        "  {}{mark}  {before}{}{unit}  ",
         value_name(value),
         shown(&value.value)
     ))
@@ -882,4 +886,59 @@ pub(crate) fn status(status: &Status) -> Vec<Line> {
 /// An account as an error message names it.
 pub(crate) fn named(card: &Card) -> String {
     address(card.account)
+}
+
+#[cfg(test)]
+mod tests {
+    use ethm_daemon::ValuePlace;
+    use ethm_eip8317::NameGrades;
+
+    use super::*;
+
+    #[test]
+    fn only_the_supply_itself_is_in_whole_tokens() {
+        let amount = |value: u128| value.to_be_bytes().into();
+        let mut value = LiveValue {
+            slot: U256::from(2),
+            label: vec!["_totalSupply".into()],
+            kind: ValueKind::Uint,
+            lo: 0,
+            bits: 128,
+            value: amount(2_500),
+            old: Some(amount(1_500)),
+            valid: true,
+            enum_name: None,
+            grades: NameGrades::default(),
+        };
+        let token = Token {
+            decimals: 3,
+            symbol: None,
+            supply: Some(value.place()),
+            checked: true,
+        };
+        let line = |value: &LiveValue| {
+            let line = value_line(value, true, Some(&token));
+            crate::line::write(&[line], &[], false)
+        };
+        // The unit is said once, for both amounts.
+        assert_eq!(
+            line(&value),
+            "  _totalSupply?  1.5 → 2.5 at 3 decimals  chain\n"
+        );
+
+        // Another width or place is another value.
+        let place = value.place();
+        for other in [
+            ValuePlace { bits: 256, ..place },
+            ValuePlace { lo: 128, ..place },
+            ValuePlace {
+                slot: U256::from(3),
+                ..place
+            },
+        ] {
+            (value.slot, value.lo, value.bits) = (other.slot, other.lo, other.bits);
+            let text = line(&value);
+            assert!(text.contains("1,500 → 2,500  "), "{other:?}: {text}");
+        }
+    }
 }

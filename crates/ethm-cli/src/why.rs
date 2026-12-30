@@ -65,8 +65,12 @@ fn ended(outcome: &Outcome) -> String {
     }
 }
 
-/// A View from one outcome to another: only the values that differ.
+/// A View from one outcome to another: only the values that differ. The two
+/// can be the same, when it moved and came back.
 fn change(call: &ViewCall, old: &Outcome, new: &Outcome) -> String {
+    if old == new {
+        return "back to what it was".into();
+    }
     let (Some(before), Some(after)) = (call.outputs(old), call.outputs(new)) else {
         let whole = |outcome: &Outcome| match call.outputs(outcome) {
             Some(values) => listed(&values),
@@ -208,9 +212,6 @@ fn changes(network: Network, viewed: &Viewed) -> Vec<Vec<Line>> {
             Some(steps) => {
                 let title = match steps.len() {
                     1 => format!("block {number}"),
-                    _ if first.delta.old == first.delta.new => {
-                        format!("block {number}  back to what it was")
-                    }
                     _ => format!("block {number}  {whole}"),
                 };
                 let mut lines = vec![title.into()];
@@ -370,7 +371,9 @@ pub(crate) fn viewed(network: Network, found: &Viewed, cap: Option<usize>) -> Ve
                 group.pop();
                 cut += 1;
             }
-        } else if !page.fits(&group) {
+        } else if cut > 0 || !page.fits(&group) {
+            // Older blocks after a newest one that is not whole would look
+            // like all there is.
             let rest: usize = groups.iter().map(Vec::len).sum();
             cut += (group.len() + rest) as u64;
             break;
@@ -417,6 +420,15 @@ pub(crate) fn things(found: &Viewed) -> Vec<Thing> {
     }
     things.truncate(200);
     things
+}
+
+/// That no log of a transaction is a standard event for a slot it wrote.
+fn no_event(logs: usize) -> String {
+    match logs {
+        0 => "none".into(),
+        1 => "its only log is no standard event for this slot".into(),
+        logs => format!("none of its {logs} logs is a standard event for this slot"),
+    }
 }
 
 /// Renders the daemon's answer to `why` for a write.
@@ -488,13 +500,7 @@ pub(crate) fn written(network: Network, found: &Written) -> Vec<Line> {
         (None, len) => to.text(format!(" with {}", plural(len as u64, "byte"))),
     });
     if found.logs.is_empty() {
-        lines.push(
-            format!(
-                "logs   none of its {} is a standard event for this slot",
-                by.logs
-            )
-            .into(),
-        );
+        lines.push(format!("logs   {}", no_event(by.logs)).into());
     }
     for check in &found.logs {
         let subject = match check.log {
@@ -509,4 +515,146 @@ pub(crate) fn written(network: Network, found: &Written) -> Vec<Line> {
         });
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::{Address, B256, U256};
+    use ethm_daemon::{BlockLine, Cursor, Names};
+    use ethm_state::StatePoint;
+    use ethm_views::{EnvReads, ReadSet, ViewDelta, function};
+
+    use super::*;
+
+    fn returned(value: U256) -> Outcome {
+        Outcome::Returned(value.to_be_bytes::<32>().into())
+    }
+
+    fn at(number: u64) -> Cursor {
+        Cursor {
+            number,
+            hash: B256::with_last_byte(number as u8),
+        }
+    }
+
+    /// A block that takes a View through these values, by the clock or by
+    /// one transaction after another.
+    fn block(number: u64, values: &[U256], clock: bool) -> Moved {
+        let steps = values.windows(2).enumerate().map(|(at, pair)| CauseStep {
+            cause: if clock {
+                Cause::Env(EnvReads::TIMESTAMP)
+            } else {
+                Cause::Writes {
+                    idx: at as u32 + 1,
+                    facts: Vec::new(),
+                }
+            },
+            before: returned(pair[0]),
+            after: returned(pair[1]),
+        });
+        Moved {
+            after: at(number - 1),
+            block: at(number),
+            committed: true,
+            delta: ViewDelta {
+                from: StatePoint::end(at(number - 1).hash),
+                to: StatePoint::end(at(number).hash),
+                old: returned(values[0]),
+                new: returned(values[values.len() - 1]),
+                steps: Some(steps.collect()),
+            },
+            facts: Vec::new(),
+            transactions: BTreeMap::new(),
+        }
+    }
+
+    fn text(moves: Vec<Moved>, cap: Option<usize>) -> String {
+        let function = function("phase()(uint256)", 0, None).unwrap();
+        let (first, last) = (&moves[0], &moves[moves.len() - 1]);
+        let found = Viewed {
+            block: BlockLine {
+                number: last.block.number,
+                hash: last.block.hash,
+                finalized: true,
+                standing: Standing::Checked,
+            },
+            call: ViewCall::new(Address::ZERO, function, &[]).unwrap(),
+            outcome: last.delta.new.clone(),
+            reads: ReadSet::default(),
+            checked: true,
+            after: Some(first.after),
+            resumed: true,
+            reorg: None,
+            moves,
+            untouched: 0,
+            gap: None,
+            names: Names::new(),
+            contradictions: Vec::new(),
+            source_problem: None,
+        };
+        crate::line::write(&viewed(Network::Hoodi, &found, cap), &[], false)
+    }
+
+    #[test]
+    fn a_clock_that_comes_around_says_so() {
+        let [one, two] = [1, 2].map(U256::from);
+        let around = vec![block(11, &[one, two], true), block(12, &[two, one], true)];
+        let text = text(around, None);
+        assert!(
+            text.contains("blocks 11..12  only the clock moved it\n  clock  back to what it was\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn writes_that_come_around_in_one_block_say_so() {
+        let [one, two] = [1, 2].map(U256::from);
+        let text = text(vec![block(11, &[one, two, one], false)], None);
+        assert!(text.contains("block 11  back to what it was\n"), "{text}");
+    }
+
+    #[test]
+    fn no_older_block_comes_after_a_newest_one_that_is_cut() {
+        let small = [1, 2].map(U256::from);
+        let large: Vec<U256> = (0..20).map(|bit| U256::MAX >> bit).collect();
+        let moves = || vec![block(11, &small, false), block(12, &large, false)];
+        let whole = text(moves(), None);
+        assert!(
+            whole.contains("block 11\n") && whole.contains("block 12  "),
+            "{whole}"
+        );
+        // Whatever the room, the older block shows only under a whole newer
+        // one, and every line is shown or counted.
+        let lines = whole.lines().count();
+        let mut cuts = 0;
+        for cap in (300..whole.len() + 200).step_by(7) {
+            let text = text(moves(), Some(cap));
+            let Some((_, cut)) = text.split_once("… not shown: ") else {
+                continue;
+            };
+            cuts += 1;
+            assert!(
+                !text.contains("block 11\n") || text.contains("tx 18"),
+                "{cap}: {text}"
+            );
+            let cut: usize = cut.split(' ').next().unwrap().parse().unwrap();
+            assert_eq!(text.lines().count() - 1 + cut, lines, "{cap}: {text}");
+        }
+        assert!(cuts > 50, "only {cuts} answers were cut");
+    }
+
+    #[test]
+    fn logs_are_counted_in_words() {
+        assert_eq!(no_event(0), "none");
+        assert_eq!(
+            no_event(1),
+            "its only log is no standard event for this slot"
+        );
+        assert_eq!(
+            no_event(3),
+            "none of its 3 logs is a standard event for this slot"
+        );
+    }
 }

@@ -758,6 +758,37 @@ fn a_view_on_a_dropped_block_starts_over_from_the_last_common_one() {
     assert_eq!(user.run(&["why", "@w1"]).code, 6);
 }
 
+/// Without trust a block of another branch can be asked for by its hash. The
+/// blocks before it do not start where the session last looked.
+#[test]
+fn a_view_is_not_followed_onto_another_branch() {
+    let moving = Moving::new();
+    let user = &moving.user;
+    let one = moving.child(moving.latest, 7, "one");
+    // A branch that changes nothing, so its state is the recorded one.
+    let empty = |parent, tag| moving.chain.add_child(parent, b"[]", tag).unwrap();
+    let other = empty(moving.latest, "other");
+    let next = empty(other, "next");
+    let look = |args: &[&str]| user.text(&[args, &["--beacon", "none"]].concat());
+    moving.head(one);
+    let first = look(&["why", PROXY, "owner"]);
+    assert!(first.contains("0x3734…bf83 → 0x0000…0007"), "{first}");
+    for block in [other, next] {
+        let text = look(&["why", "@v1", "--block", &block.to_string()]);
+        assert!(text.contains("@v1  0x3734…bf83  "), "{text}");
+        assert!(text.contains("is on another branch"), "{text}");
+        assert!(
+            text.contains("0x0000…0007 → 0x3734…bf83  nothing here says why"),
+            "{text}"
+        );
+        // The place is on the branch it was shown, and that is not the one
+        // everybody is on. So the next look says where it starts over.
+        let back = look(&["why", "@v1"]);
+        assert!(back.contains("!! reorg"), "{back}");
+        assert!(back.contains("0x3734…bf83 → 0x0000…0007"), "{back}");
+    }
+}
+
 /// A session file from before there were Views.
 #[test]
 fn an_older_session_goes_on() {
@@ -1075,6 +1106,72 @@ fn a_given_layout_is_found_by_the_code_it_is_for() {
             assert!(text.contains(name), "{line}: {text}");
         }
     }
+}
+
+/// A layout that is for none of the code a View reads names nothing, and a
+/// reader has to know.
+#[test]
+fn a_layout_for_other_code_is_refused_by_why() {
+    let user = User::on(HOODI);
+    let mut layout = deployed_layout(&user);
+    let mine = layout_file(&user, "mine", &layout, json!({}));
+    layout["context"] = json!({ "codeHashes": [B256::repeat_byte(0x11)] });
+    let other = user.home.join("other.json");
+    fs::write(&other, layout.to_string()).unwrap();
+    let other = other.display().to_string();
+    // With a write behind the answer, and with none.
+    for line in ["why P impl --block 4317229", "why P owner", "why @v1"] {
+        let args = arguments(line);
+        let ran = user.run(&[&args[..], &["--layout", &mine]].concat());
+        assert_eq!(ran.code, 0, "{line}: {}", ran.shown());
+        let ran = user.run(&[&args[..], &["--layout", &other]].concat());
+        assert_eq!(ran.code, 2, "{line}: {}", ran.shown());
+        assert!(ran.stderr.contains("the given layout names neither"));
+    }
+}
+
+/// The block of a cause writes to other contracts too, and a layout for one of
+/// those says nothing about this View.
+#[test]
+fn a_layout_for_another_contract_of_the_block_is_refused_by_why() {
+    let (user, dir) = User::on_copy(VIEWS);
+    let chain = FixtureBackend::open(dir, Network::Hoodi).unwrap();
+    let ask = ["why", TOKEN, "balanceOf", HOLDER];
+    let seen = user.run(&[&ask[..], &["--json"]].concat()).json();
+    let held = &seen["data"]["reads"]["slots"][TOKEN][0];
+    let other = user.run(&["show", MULTICALL, "--json"]).json();
+    let set = |account: &str, slot: &Value| {
+        json!({
+            "address": account,
+            "storageChanges": [{
+                "slot": slot,
+                "slotChanges": [{ "blockAccessIndex": "0x0", "postValue": "0x7" }],
+            }],
+            "storageReads": [], "balanceChanges": [], "nonceChanges": [], "codeChanges": [],
+        })
+    };
+    let list = json!([set(TOKEN, held), set(MULTICALL, &json!("0x5"))]);
+    let (latest, finalized) = chain.heads().unwrap();
+    let list = serde_json::to_vec(&list).unwrap();
+    let block = chain.add_child(latest, &list, "both").unwrap();
+    chain.set_heads(block, finalized);
+
+    let layout = json!({
+        "compiler": { "language": "Solidity", "version": "unknown" },
+        "context": { "codeHashes": [other["data"]["code"]["code_hash"]] },
+        "storage": [{ "label": "five", "slot": "5", "offset": 0, "type": "t_uint256" }],
+        "types": { "t_uint256": {
+            "encoding": "inplace", "decodeAs": "uint", "label": "uint256", "numberOfBytes": "32",
+        }},
+    });
+    let file = user.home.join("multicall.json");
+    fs::write(&file, layout.to_string()).unwrap();
+    let given = ["--layout", file.to_str().unwrap()];
+    // The file is good, and is for that contract.
+    let card = user.text(&[&["show", MULTICALL][..], &given].concat());
+    assert!(card.contains("five?  7"), "{card}");
+    let ran = user.run(&[&ask[..], &given].concat());
+    assert_eq!(ran.code, 2, "{}", ran.shown());
 }
 
 /// Evidence of every kind reaches the card, and not only the compiler's.

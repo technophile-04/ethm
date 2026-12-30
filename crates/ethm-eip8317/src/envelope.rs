@@ -87,7 +87,8 @@ impl NameGrades {
 }
 
 /// The ways a layout entry can be shown wrong.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContradictionKind {
     /// A write changed bits of a covered slot that no value explains.
     UnexplainedBits,
@@ -120,7 +121,7 @@ impl ContradictionKind {
 }
 
 /// One recorded contradiction.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Contradiction {
     /// What went wrong.
     pub kind: ContradictionKind,

@@ -67,15 +67,22 @@ pub(crate) fn run() -> Result {
     }
 
     // Stored mutants: changed bytes for `ethm-core`, and changed fixtures,
-    // layouts and a raised text cap for the `ethm` binary, whose tests also
-    // hold the text snapshots and the token budget. The raised cap is the
+    // layouts, stale examples and a raised text cap for the `ethm` binary,
+    // whose tests also hold the text snapshots, the examples and the token
+    // budget. The raised cap is the
     // mutant of the budget itself: its answers must fail the check that the
     // stored snapshots pass.
     let mutants = stored(&root().join("fixtures/mutants"))?;
     if mutants == 0 {
         violations.push("fixtures/mutants holds no stored mutant".into());
     }
-    for (package, test) in [("ethm-core", "mutants"), ("ethm-cli", "diff")] {
+    for (package, test) in [
+        ("ethm-core", "mutants"),
+        ("ethm-cli", "diff"),
+        ("ethm-cli", "chain"),
+        ("ethm-cli", "skills"),
+        ("ethm-daemon", "sessions"),
+    ] {
         let passed = Command::new(env!("CARGO"))
             .args([
                 "test",
@@ -91,13 +98,13 @@ pub(crate) fn run() -> Result {
             .success();
         if !passed {
             violations.push(format!(
-                "{package}: a stored mutant was not caught, or the text left its budget"
+                "{package} --test {test}: a stored mutant was not caught, the text left its budget, or an example is stale"
             ));
         }
     }
     if violations.is_empty() {
         println!(
-            "{mutants} stored mutants are caught, and the default text is inside its token budget"
+            "{mutants} stored mutants are caught, every example is what the binary prints, and the default text is inside its token budget"
         );
     }
 
@@ -266,7 +273,7 @@ mod tests {
     /// Edges the layer rule allows, used as the base that every mutant changes.
     const SOUND: [(&str, &str); 8] = [
         ("ethm-cli", "ethm-daemon"),
-        ("ethm-daemon", "tokio"),
+        ("ethm-daemon", "serde_json"),
         ("ethm-views", "revm"),
         ("ethm-views", "ethm-state"),
         ("ethm-state", "ethm-core"),

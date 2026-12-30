@@ -1,0 +1,7 @@
+$ ethm inspect @tx1
+@tx1 · hoodi block 4,317,229 0x8e84bacaef2e03f4c2af550d9d534585c7f31cb32de5a11e234850826a25d377 · checked · not final
+transaction 0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82, index 41
+to          0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d @c1
+calldata    36 bytes: 0x3659cfe600000000000000000000000033bea512f3cecd1327fbfdc95e1b96449cbaac66
+logs        1
+writes      1 write · named 0 (0%) located 1 (100%) dark 0 (0%)

@@ -1,6 +1,9 @@
 //! Client wire shapes normalise to the canonical bytes of EIP-7928.
 
-use ethm_core::wire;
+mod common;
+
+use alloy_primitives::{B256, keccak256};
+use ethm_core::{verify, wire};
 
 /// One account with one storage write, `slot 0x5ae = 0x2bc` at block access
 /// index 0, encoded by hand from the EIP-7928 layout
@@ -47,4 +50,25 @@ fn spec_field_names_with_padded_words_give_the_same_rlp() {
 #[test]
 fn json_that_is_not_a_block_access_list_is_refused() {
     assert!(wire::change_list_rlp(br#"{"result": null}"#).is_err());
+}
+
+/// The node's own `hash` and `parentHash` are the independent values: the
+/// RLP made here has to hash to the one, and a checked header has to name the
+/// other.
+#[test]
+fn a_block_object_becomes_the_rlp_its_hash_is_of() {
+    for name in common::BLOCKS {
+        let block = common::block(name);
+        let json = serde_json::to_vec(&block.header_json).unwrap();
+        let rlp = wire::header_rlp(&json).unwrap();
+        assert_eq!(keccak256(&rlp), block.hash, "{name}");
+        let parent: B256 = block.header_json["parentHash"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let header = verify::header(&rlp, block.hash).unwrap();
+        assert_eq!(header.parent_hash(), parent, "{name}");
+    }
+    assert!(wire::header_rlp(b"null").is_err());
 }

@@ -35,6 +35,12 @@ impl Header {
         self.fields.number
     }
 
+    /// The hash of the block before this one. A checked header vouches for
+    /// it, so a reader can walk back from one trusted block.
+    pub fn parent_hash(&self) -> B256 {
+        self.fields.parent_hash
+    }
+
     /// The block time in seconds since the Unix epoch.
     pub fn timestamp(&self) -> u64 {
         self.fields.timestamp

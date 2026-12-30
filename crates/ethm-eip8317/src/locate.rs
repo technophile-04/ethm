@@ -370,6 +370,47 @@ impl Layout {
         found
     }
 
+    /// The label of the top-level entry that is declared at or across a slot,
+    /// also when it is one, such as a mapping, that stores nothing there.
+    pub fn label_at(&self, slot: U256) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                let slots = U256::from(self.places[entry.place].slots.max(1));
+                slot >= entry.slot && slot - entry.slot < slots
+            })
+            .map(|entry| entry.label.as_str())
+    }
+
+    /// The slot of every value that sits at a fixed position outside an
+    /// array: top-level entries, struct members and the lengths of dynamic
+    /// arrays, sorted. It is what to read for the current state of a contract.
+    ///
+    /// Array elements are left out. Compilers reserve space with arrays of
+    /// unused slots, and a long array is not one value to look at.
+    pub fn scalar_slots(&self) -> Vec<U256> {
+        let mut slots = Vec::new();
+        let mut rest: Vec<(&Place, U256)> = self
+            .entries
+            .iter()
+            .map(|entry| (&self.places[entry.place], entry.slot))
+            .collect();
+        while let Some((place, at)) = rest.pop() {
+            for part in &place.here {
+                match part {
+                    Part::Leaf { first, .. } => slots.push(at.wrapping_add(U256::from(*first))),
+                    Part::Member { slot, place, .. } => {
+                        rest.push((&self.places[*place], at.wrapping_add(U256::from(*slot))))
+                    }
+                    Part::Elements { .. } => {}
+                }
+            }
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
     /// Reads the values at a located slot out of its new value, and out of
     /// its old value when that is known.
     ///

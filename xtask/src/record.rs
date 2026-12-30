@@ -8,8 +8,8 @@
 use std::fs;
 
 use alloy_primitives::{B256, hex};
-use alloy_rlp::Encodable;
 use ethm_core::{ChangeList, verify, wire};
+use ethm_state::Network;
 use serde_json::{Value, json};
 
 use crate::{Result, root};
@@ -17,7 +17,7 @@ use crate::{Result, root};
 #[derive(clap::Args)]
 pub(crate) struct Args {
     /// The network the endpoint must be on.
-    #[arg(long, value_enum)]
+    #[arg(long)]
     network: Network,
     /// A JSON-RPC endpoint that answers `eth_getBlockAccessList`.
     #[arg(long, value_name = "URL")]
@@ -32,31 +32,6 @@ pub(crate) struct Args {
     /// A storage slot of that account to prove. Repeatable.
     #[arg(long, value_name = "SLOT", requires = "prove")]
     slot: Vec<String>,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum Network {
-    Mainnet,
-    Sepolia,
-    Hoodi,
-}
-
-impl Network {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Mainnet => "mainnet",
-            Self::Sepolia => "sepolia",
-            Self::Hoodi => "hoodi",
-        }
-    }
-
-    fn chain_id(self) -> u64 {
-        match self {
-            Self::Mainnet => 1,
-            Self::Sepolia => 11_155_111,
-            Self::Hoodi => 560_048,
-        }
-    }
 }
 
 pub(crate) fn run(args: &Args) -> Result {
@@ -95,8 +70,7 @@ pub(crate) fn run(args: &Args) -> Result {
         .remove("transactions");
 
     let block_hash: B256 = serde_json::from_value(header["hash"].clone())?;
-    let mut header_rlp = Vec::new();
-    serde_json::from_value::<alloy_consensus::Header>(header.clone())?.encode(&mut header_rlp);
+    let header_rlp = wire::header_rlp(&serde_json::to_vec(&header)?)?;
     let checked_header = verify::header(&header_rlp, block_hash)?;
 
     let change_list_rlp = wire::change_list_rlp(&serde_json::to_vec(&change_list)?)?;
@@ -156,8 +130,7 @@ fn prove(
 ) -> Result {
     header["transactions"].take();
     let block_hash: B256 = serde_json::from_value(header["hash"].clone())?;
-    let mut header_rlp = Vec::new();
-    serde_json::from_value::<alloy_consensus::Header>(header)?.encode(&mut header_rlp);
+    let header_rlp = wire::header_rlp(&serde_json::to_vec(&header)?)?;
     let checked_header = verify::header(&header_rlp, block_hash)?;
 
     let proof = rpc("eth_getProof", json!([account, args.slot, block_id]))?;
@@ -192,7 +165,7 @@ fn prove(
     Ok(())
 }
 
-fn call(url: &str, method: &str, params: Value) -> Result<Value> {
+pub(crate) fn call(url: &str, method: &str, params: Value) -> Result<Value> {
     let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let mut response: Value = ureq::post(url)
         .send_json(&request)?

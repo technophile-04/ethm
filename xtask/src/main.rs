@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod chain;
 mod guardrails;
 mod record;
 mod wasm_size;
@@ -29,6 +30,8 @@ enum Task {
     WasmSize(wasm_size::Args),
     /// Record one live block as a fixture, after checking it against its header.
     Record(record::Args),
+    /// Record a stretch of a live chain, from its recording.json.
+    RecordChain(chain::Args),
     /// Measure the key search on recorded blocks kept outside the repo.
     Bench(bench::Args),
 }
@@ -40,6 +43,7 @@ fn main() -> ExitCode {
         Task::Guardrails => guardrails::run(),
         Task::WasmSize(args) => wasm_size::run(&args),
         Task::Record(args) => record::run(&args),
+        Task::RecordChain(args) => chain::run(&args),
         Task::Bench(args) => bench::run(&args),
     };
     match result {

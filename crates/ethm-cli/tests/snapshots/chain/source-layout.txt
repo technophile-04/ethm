@@ -1,0 +1,17 @@
+$ ethm source 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --layout
+hoodi 0xd5cb…fe1d @c1 runs 0x33be…ac66 @c2 at block 4,317,230 · code 0x4931…15bb · EtnaSignalService · exact match · checked · not final
+slot, byte offset, name, type · --json gives the EIP-8317 file
+  slot 0 +0  _initialized  t_uint8
+  slot 0 +1  _initializing  t_bool
+  slot 1 +0  __gap$1  t_array(t_uint256)50_storage
+  slot 51 +0  _owner  t_address
+  slot 52 +0  __gap$52  t_array(t_uint256)49_storage
+  slot 101 +0  _pendingOwner  t_address
+  slot 102 +0  __gap$102  t_array(t_uint256)49_storage
+  slot 151 +0  __gapFromOldAddressResolver  t_array(t_uint256)50_storage
+  slot 201 +0  __reentry  t_uint8
+  slot 201 +1  __paused  t_uint8
+  slot 202 +0  __gap$202  t_array(t_uint256)49_storage
+  slot 251 +0  _slotsUsedByPacaya  t_array(t_uint256)2_storage
+  slot 253 +0  _receivedSignals  t_mapping(t_uint256,t_mapping(t_bytes32,t_bool))
+… not shown: 2 entries · add --all to list them

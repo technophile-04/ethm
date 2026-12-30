@@ -15,10 +15,18 @@ use alloy_primitives::{Address, B256, Bytes, U64, U256};
 
 use crate::verify::{AccountProof, StorageProof};
 
-/// JSON that is not a block access list in any known client shape.
+/// JSON that is not in any shape a client serves for what was asked.
 #[derive(Debug, thiserror::Error)]
-#[error("not a block access list: {0}")]
+#[error("not what a client serves here: {0}")]
 pub struct WireError(#[from] serde_json::Error);
+
+/// Turns the block object of `eth_getBlockByNumber` or `eth_getBlockByHash`
+/// into the header's RLP. The object's own `hash` is a claim, so it is
+/// ignored: [`verify::header`](crate::verify::header) hashes these bytes.
+pub fn header_rlp(json: &[u8]) -> Result<Vec<u8>, WireError> {
+    let header: alloy_consensus::Header = serde_json::from_slice(json)?;
+    Ok(alloy_rlp::encode(header))
+}
 
 /// Turns the `result` of `eth_getBlockAccessList`, in any client shape, into
 /// the canonical RLP of EIP-7928.

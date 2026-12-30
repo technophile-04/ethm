@@ -1,0 +1,3 @@
+$ ethm inspect @w900
+error: no handle @w900 in this session: show, tail and diff print the ones there are
+hint: ethm <command> --help

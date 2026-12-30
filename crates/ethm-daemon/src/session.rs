@@ -1,0 +1,492 @@
+//! One reader's memory: handles, baselines and cursors.
+//!
+//! Everything a session's answers depend on besides the chain is here, and
+//! nothing here is shared. A session is written to disk after every request
+//! that changed it, so a daemon that was idle and stopped loses nothing.
+//!
+//! What a reader was shown is a [`Note`] until the reply is made. So a
+//! request that fails has not moved a baseline or a cursor.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs, io,
+    path::Path,
+};
+
+use alloy_primitives::{B256, Bytes, U256};
+use ethm_state::{Network, write_private};
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::{Cursor, Failed, FailedKind, Thing};
+
+/// The most handles of one kind. The one that was unused longest goes first.
+const MAX_HANDLES: usize = 10_000;
+/// The most things of one kind a session remembers to have looked at. The
+/// one whose block is oldest goes first, and then counts as never seen.
+const MAX_PLACES: usize = 1_000;
+
+/// What a handle names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Held {
+    network: Network,
+    thing: Thing,
+    /// The session's clock when it was last printed or used.
+    used: u64,
+}
+
+/// The handles of one kind. Numbers only go up, and none is used twice.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Table {
+    /// The last number given.
+    last: u32,
+    held: BTreeMap<u32, Held>,
+    /// The number of each thing, made again when the session is read.
+    #[serde(skip)]
+    numbers: HashMap<(Network, B256), u32>,
+}
+
+/// What a thing is, whatever is known about it. A write keeps its handle and
+/// its baseline when a layout gives it a name.
+pub(crate) fn key(thing: &Thing) -> B256 {
+    match thing {
+        Thing::Account(account) => account.into_word(),
+        Thing::Transaction(hash) => *hash,
+        Thing::Write(fact) => alloy_primitives::keccak256(
+            [
+                fact.at.block_hash.as_slice(),
+                &fact.at.idx.to_be_bytes(),
+                fact.account.as_slice(),
+                &[fact.kind.tag()],
+                &fact
+                    .storage()
+                    .map_or(U256::ZERO, |storage| storage.slot)
+                    .to_be_bytes::<32>(),
+            ]
+            .concat(),
+        ),
+    }
+}
+
+impl Table {
+    fn index(&mut self) {
+        self.numbers = self
+            .held
+            .iter()
+            .map(|(number, held)| ((held.network, key(&held.thing)), *number))
+            .collect();
+    }
+
+    fn give(&mut self, network: Network, thing: Thing, now: u64) -> u32 {
+        let key = (network, key(&thing));
+        let held = Held {
+            network,
+            thing,
+            used: now,
+        };
+        if let Some(number) = self.numbers.get(&key) {
+            self.held.insert(*number, held);
+            return *number;
+        }
+        self.last += 1;
+        self.held.insert(self.last, held);
+        self.numbers.insert(key, self.last);
+        if self.held.len() > MAX_HANDLES
+            && let Some(oldest) = self
+                .held
+                .iter()
+                .min_by_key(|(number, held)| (held.used, **number))
+                .map(|(number, _)| *number)
+            && let Some(gone) = self.held.remove(&oldest)
+        {
+            self.numbers.remove(&(gone.network, self::key(&gone.thing)));
+        }
+        self.last
+    }
+}
+
+/// Where a session last looked at something with `--delta`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Mark {
+    pub(crate) at: Cursor,
+    /// The values seen there, by a name of the verb's own.
+    pub(crate) values: BTreeMap<String, Bytes>,
+}
+
+/// Where a session has been.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Places {
+    /// How far each `tail` has read.
+    cursors: BTreeMap<String, Cursor>,
+    /// By verb and target.
+    marks: BTreeMap<String, Mark>,
+    /// The code each account ran when it was last shown, with the block.
+    ran: BTreeMap<String, (u64, B256)>,
+}
+
+/// Something an answer shows, for the session to remember once the reader
+/// has that answer. Until then a second try must find everything as it was.
+#[derive(Clone, Debug)]
+pub(crate) enum Note {
+    /// A `tail` read up to here.
+    Cursor(String, Cursor),
+    /// A verb with `--delta` looked at a target here.
+    Mark(String, Mark),
+    /// An account ran this code at the end of a block.
+    Ran(String, u64, B256),
+}
+
+/// One session.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Session {
+    clock: u64,
+    accounts: Table,
+    transactions: Table,
+    writes: Table,
+    #[serde(flatten)]
+    places: Places,
+    #[serde(skip)]
+    changed: bool,
+}
+
+/// Keeps a kind of place under its limit.
+fn trim<T>(places: &mut BTreeMap<String, T>, block: impl Fn(&T) -> u64) {
+    while places.len() > MAX_PLACES
+        && let Some(oldest) = places
+            .iter()
+            .min_by_key(|(_, place)| block(place))
+            .map(|(of, _)| of.clone())
+    {
+        places.remove(&oldest);
+    }
+}
+
+/// Whether a name can be a session's. It becomes a file name.
+pub(crate) fn check_name(name: &str) -> Result<(), Failed> {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
+    if (1..=64).contains(&name.len()) && name.bytes().all(plain) && !name.starts_with('.') {
+        return Ok(());
+    }
+    Err(usage(
+        "a session name is 1 to 64 letters, digits, dots, dashes and underscores, and does not start with a dot",
+    ))
+}
+
+pub(crate) fn usage(message: impl Into<String>) -> Failed {
+    Failed {
+        kind: FailedKind::Usage,
+        message: message.into(),
+    }
+}
+
+impl Session {
+    /// The session in a file, or a new one when there is no file.
+    ///
+    /// A file that is there and cannot be read is an error. A new session in
+    /// its place would give the old handles to other things, and a reader
+    /// that still holds one would be answered about the wrong contract.
+    pub(crate) fn open(file: &Path) -> Result<Self, Failed> {
+        let unreadable = |problem: String| Failed {
+            kind: FailedKind::Session,
+            message: format!("the session file {}: {problem}", file.display()),
+        };
+        let bytes = match fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(unreadable(error.to_string())),
+        };
+        let mut session: Self =
+            serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+        for table in [
+            &mut session.accounts,
+            &mut session.transactions,
+            &mut session.writes,
+        ] {
+            table.index();
+        }
+        Ok(session)
+    }
+
+    /// Writes the session when it changed.
+    pub(crate) fn save(&mut self, file: &Path) -> Result<(), Failed> {
+        if !self.changed {
+            return Ok(());
+        }
+        serde_json::to_vec(self)
+            .map_err(io::Error::from)
+            .and_then(|bytes| write_private(file, &bytes))
+            .map_err(|error| Failed {
+                kind: FailedKind::Session,
+                message: format!("the session file {}: {error}", file.display()),
+            })?;
+        self.changed = false;
+        Ok(())
+    }
+
+    /// Whether everything in it is on disk too.
+    pub(crate) fn is_saved(&self) -> bool {
+        !self.changed
+    }
+
+    /// Remembers what an answer showed, in memory and in the file or in
+    /// neither.
+    pub(crate) fn keep(&mut self, notes: Vec<Note>, file: &Path) -> Result<(), Failed> {
+        let before = self.places.clone();
+        for note in notes {
+            match note {
+                Note::Cursor(tail, cursor) => {
+                    self.places.cursors.insert(tail, cursor);
+                }
+                Note::Mark(of, mark) => {
+                    self.places.marks.insert(of, mark);
+                }
+                // A look at an older block says nothing new.
+                Note::Ran(account, block, code_hash) => {
+                    let seen = self.places.ran.get(&account);
+                    if seen.is_none_or(|(seen, _)| *seen <= block) {
+                        self.places.ran.insert(account, (block, code_hash));
+                    }
+                }
+            }
+        }
+        trim(&mut self.places.cursors, |cursor| cursor.number);
+        trim(&mut self.places.marks, |mark| mark.at.number);
+        trim(&mut self.places.ran, |(block, _)| *block);
+        self.changed |= self.places != before;
+        self.save(file).inspect_err(|_| self.places = before)
+    }
+
+    pub(crate) fn handles(&self) -> usize {
+        self.accounts.held.len() + self.transactions.held.len() + self.writes.held.len()
+    }
+
+    /// Gives each thing its handle: the one it has, or the next number.
+    pub(crate) fn mint(&mut self, network: Network, things: Vec<Thing>) -> Vec<String> {
+        self.changed |= !things.is_empty();
+        self.clock += 1;
+        let now = self.clock;
+        things
+            .into_iter()
+            .map(|thing| match thing {
+                Thing::Account(_) => format!("@c{}", self.accounts.give(network, thing, now)),
+                Thing::Transaction(_) => {
+                    format!("@tx{}", self.transactions.give(network, thing, now))
+                }
+                Thing::Write(_) => format!("@w{}", self.writes.give(network, thing, now)),
+            })
+            .collect()
+    }
+
+    /// What a handle names. Whether its block still stands is the caller's
+    /// question.
+    pub(crate) fn resolve(&mut self, handle: &str, network: Network) -> Result<Thing, Failed> {
+        let unknown = || {
+            usage(format!(
+                "no handle {handle} in this session: show, tail and diff print the ones there are"
+            ))
+        };
+        let name = handle.strip_prefix('@').ok_or_else(unknown)?;
+        let digits = name.trim_start_matches(|letter: char| letter.is_ascii_alphabetic());
+        let kind = &name[..name.len() - digits.len()];
+        let number: u32 = digits.parse().map_err(|_| unknown())?;
+        let table = match kind {
+            "c" => &mut self.accounts,
+            "tx" => &mut self.transactions,
+            "w" => &mut self.writes,
+            "v" => {
+                return Err(usage(
+                    "this build has no Views, so no handle starts with @v",
+                ));
+            }
+            _ => return Err(unknown()),
+        };
+        if number == 0 || number > table.last {
+            return Err(unknown());
+        }
+        let Some(held) = table.held.get_mut(&number) else {
+            return Err(Failed {
+                kind: FailedKind::RefExpired,
+                message: format!(
+                    "{handle} was not used for so long that it expired: a session keeps {MAX_HANDLES} of a kind"
+                ),
+            });
+        };
+        if held.network != network {
+            return Err(usage(format!(
+                "{handle} is on {}, and this command reads {network}",
+                held.network
+            )));
+        }
+        self.clock += 1;
+        held.used = self.clock;
+        self.changed = true;
+        Ok(held.thing.clone())
+    }
+
+    pub(crate) fn cursor(&self, tail: &str) -> Option<Cursor> {
+        self.places.cursors.get(tail).copied()
+    }
+
+    pub(crate) fn mark(&self, of: &str) -> Option<&Mark> {
+        self.places.marks.get(of)
+    }
+
+    /// What the last look at an account saw it run, when that was other code
+    /// and no later block.
+    pub(crate) fn ran(&self, account: &str, block: u64, code_hash: B256) -> Option<(u64, B256)> {
+        let before = self.places.ran.get(account).copied();
+        before.filter(|(seen, ran)| *seen <= block && *ran != code_hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::Address;
+
+    use super::*;
+
+    fn account(number: u64) -> Thing {
+        Thing::Account(Address::from_word(U256::from(number).into()))
+    }
+
+    #[test]
+    fn a_thing_keeps_its_handle_and_a_number_is_never_used_again() {
+        let mut session = Session::default();
+        let first = session.mint(Network::Hoodi, (0..3).map(account).collect());
+        assert_eq!(first, ["@c1", "@c2", "@c3"]);
+        assert_eq!(
+            session.mint(Network::Hoodi, vec![account(1), account(9)]),
+            ["@c2", "@c4"]
+        );
+        // The same address on another network is another account.
+        assert_eq!(session.mint(Network::Sepolia, vec![account(1)]), ["@c5"]);
+        assert_eq!(session.resolve("@c2", Network::Hoodi).unwrap(), account(1));
+        let other = session.resolve("@c5", Network::Hoodi).unwrap_err();
+        assert_eq!(other.kind, FailedKind::Usage);
+        for unknown in ["@c0", "@c6", "@tx1", "@v1", "@x1", "@c", "c1", "@c1x", "@"] {
+            let error = session.resolve(unknown, Network::Hoodi).unwrap_err();
+            assert_eq!(error.kind, FailedKind::Usage, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn the_handle_unused_for_longest_expires_and_says_so() {
+        let mut session = Session::default();
+        let all = MAX_HANDLES as u64;
+        session.mint(Network::Hoodi, (0..all).map(account).collect());
+        // The first one was just used, so the second one goes.
+        session.resolve("@c1", Network::Hoodi).unwrap();
+        let next = session.mint(Network::Hoodi, vec![account(all)]);
+        assert_eq!(next, [format!("@c{}", all + 1)]);
+        assert!(session.resolve("@c1", Network::Hoodi).is_ok());
+        let gone = session.resolve("@c2", Network::Hoodi).unwrap_err();
+        assert_eq!(gone.kind, FailedKind::RefExpired);
+        // Printed again, it is a new handle.
+        assert_eq!(
+            session.mint(Network::Hoodi, vec![account(1)]),
+            [format!("@c{}", all + 2)]
+        );
+        assert_eq!(session.handles(), MAX_HANDLES);
+    }
+
+    #[test]
+    fn a_session_name_is_only_ever_a_file_name() {
+        for good in ["default", "a", "agent-1.two_3"] {
+            assert!(check_name(good).is_ok(), "{good}");
+        }
+        for bad in ["", "..", ".hidden", "a/b", "a b", "é", &"a".repeat(65)] {
+            assert!(check_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ethm-session-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// `@c1` was an account that is now lost. It must not come to mean the
+    /// next one that is printed.
+    #[test]
+    fn a_session_that_cannot_be_read_is_never_started_over() {
+        let dir = scratch("unreadable");
+        let file = dir.join("default.json");
+        let mut session = Session::open(&file).unwrap();
+        session.mint(Network::Hoodi, vec![account(1)]);
+        session.save(&file).unwrap();
+        let whole = fs::read(&file).unwrap();
+
+        for broken in [&whole[..whole.len() / 2], b"", b"{}", b"\xff\xfe"] {
+            fs::write(&file, broken).unwrap();
+            let error = Session::open(&file).unwrap_err();
+            assert_eq!(error.kind, FailedKind::Session);
+            assert_eq!(fs::read(&file).unwrap(), broken, "the file is left alone");
+        }
+        fs::write(&file, &whole).unwrap();
+        let mut again = Session::open(&file).unwrap();
+        assert_eq!(again.mint(Network::Hoodi, vec![account(2)]), ["@c2"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_file_is_for_this_user_alone() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = scratch("private");
+        let file = dir.join("sessions/default.json");
+        let mut session = Session::default();
+        session.mint(Network::Hoodi, vec![account(1)]);
+        session.save(&file).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(file.parent().unwrap()), 0o700);
+
+        // A directory of sessions that leads somewhere else is not used.
+        let linked = dir.join("linked");
+        symlink(file.parent().unwrap(), &linked).unwrap();
+        session.mint(Network::Hoodi, vec![account(2)]);
+        let error = session.save(&linked.join("other.json")).unwrap_err();
+        assert_eq!(error.kind, FailedKind::Session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn cursor(number: u64) -> Cursor {
+        Cursor {
+            number,
+            hash: B256::from(U256::from(number)),
+        }
+    }
+
+    #[test]
+    fn what_was_seen_is_kept_on_disk_and_in_memory_or_in_neither() {
+        let dir = scratch("keep");
+        let file = dir.join("default.json");
+        let mut session = Session::default();
+        let note = |number| vec![Note::Cursor("hoodi".into(), cursor(number))];
+        session.keep(note(1), &file).unwrap();
+        // The place of the file is taken by a directory that is not empty.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir_all(file.join("in the way")).unwrap();
+        session.keep(note(2), &file).unwrap_err();
+        assert_eq!(session.cursor("hoodi"), Some(cursor(1)));
+        fs::remove_dir_all(&file).unwrap();
+        session.keep(note(3), &file).unwrap();
+        let kept = Session::open(&file).unwrap();
+        assert_eq!(kept.cursor("hoodi"), Some(cursor(3)));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing is left");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_forgets_the_oldest_places_first() {
+        let dir = scratch("places");
+        let mut session = Session::default();
+        let all = MAX_PLACES as u64 + 5;
+        let notes = (0..all).map(|of| Note::Cursor(format!("tail {of}"), cursor(of)));
+        session
+            .keep(notes.collect(), &dir.join("default.json"))
+            .unwrap();
+        assert_eq!(session.places.cursors.len(), MAX_PLACES);
+        assert_eq!(session.cursor("tail 4"), None);
+        assert_eq!(session.cursor("tail 5"), Some(cursor(5)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

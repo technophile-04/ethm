@@ -1,0 +1,9 @@
+$ ethm show ens.eth
+mainnet 0xfe89…44b7 @c1 TimelockController at block 26,745,351 · checked
+name    ens.eth · resolved by the node, not checked
+code    0x4b7f…46f2
+source  TimelockController · exact match · 0.8.7+commit.e28d00a7
+layout  0x66a3…8170 · the compiler's own for this code
+balance 49.789518485555923108 ETH
+values
+  _minDelay  172,800  chain build

@@ -1,0 +1,413 @@
+//! Lines of output: their pieces, their room, and what a terminal adds.
+//!
+//! A line is built from pieces before anything is known about where it goes.
+//! A terminal gets colour and links around the same characters a pipe gets,
+//! so there is one format, and a test of the plain text tests both.
+
+use std::{env, io::IsTerminal};
+
+use alloy_primitives::{Address, B256};
+use clap::ValueEnum;
+use ethm_daemon::Thing;
+use ethm_state::Network;
+
+use crate::words;
+
+/// The room a handle is given before its number is known: a space and up to
+/// six characters. The daemon gives a number only to what was printed.
+const HANDLE: usize = 7;
+/// The longest link, in bytes. Longer ones make some terminals slow.
+const MAX_LINK: usize = 512;
+
+/// When to decorate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Color {
+    /// On a terminal that did not ask for plain text.
+    #[default]
+    Auto,
+    /// Always.
+    Always,
+    /// Never.
+    Never,
+}
+
+impl Color {
+    /// The one place that decides whether output is decorated. The flag goes
+    /// before `NO_COLOR`, that before `CLICOLOR_FORCE`, that before
+    /// `TERM=dumb`, and that before what stdout is.
+    pub(crate) fn decorate(self) -> bool {
+        let set = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
+        self.decide(
+            set("NO_COLOR"),
+            set("CLICOLOR_FORCE") && env::var_os("CLICOLOR_FORCE").is_some_and(|it| it != "0"),
+            env::var_os("TERM").is_some_and(|term| term == "dumb"),
+            std::io::stdout().is_terminal(),
+        )
+    }
+
+    fn decide(self, no_color: bool, force: bool, dumb: bool, terminal: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto if no_color => false,
+            Self::Auto if force => true,
+            Self::Auto => terminal && !dumb,
+        }
+    }
+}
+
+/// What a piece of text is, for a terminal to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Style {
+    Plain,
+    /// What the answer is about.
+    Strong,
+    /// Grades and other small print.
+    Faint,
+    /// What is not known: dark writes, values nothing vouches for.
+    Warn,
+    /// What is wrong.
+    Bad,
+}
+
+impl Style {
+    fn code(self) -> Option<&'static str> {
+        match self {
+            Self::Plain => None,
+            Self::Strong => Some("1"),
+            Self::Faint => Some("2"),
+            Self::Warn => Some("33"),
+            Self::Bad => Some("31"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Span {
+    Text {
+        text: String,
+        style: Style,
+        link: Option<String>,
+    },
+    Handle(Thing),
+}
+
+/// One line of an answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Line(Vec<Span>);
+
+impl Line {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn text(self, text: impl Into<String>) -> Self {
+        self.styled(Style::Plain, text)
+    }
+
+    pub(crate) fn styled(mut self, style: Style, text: impl Into<String>) -> Self {
+        self.0.push(Span::Text {
+            text: text.into(),
+            style,
+            link: None,
+        });
+        self
+    }
+
+    fn linked(mut self, text: String, url: String) -> Self {
+        self.0.push(Span::Text {
+            text,
+            style: Style::Plain,
+            link: Some(url),
+        });
+        self
+    }
+
+    /// The handle of the piece before it.
+    pub(crate) fn handle(mut self, thing: Thing) -> Self {
+        self.0.push(Span::Handle(thing));
+        self
+    }
+
+    pub(crate) fn account(self, network: Network, account: Address, handle: bool) -> Self {
+        let url = format!("{}/address/{account:#x}", explorer(network));
+        let line = self.linked(words::address(account), url);
+        if handle {
+            line.handle(Thing::Account(account))
+        } else {
+            line
+        }
+    }
+
+    pub(crate) fn transaction(self, network: Network, text: String, hash: B256) -> Self {
+        let url = format!("{}/tx/{hash:#x}", explorer(network));
+        self.linked(text, url).handle(Thing::Transaction(hash))
+    }
+
+    pub(crate) fn then(mut self, more: Self) -> Self {
+        self.0.extend(more.0);
+        self
+    }
+
+    /// The characters it takes, with room for its handles.
+    pub(crate) fn width(&self) -> usize {
+        self.0
+            .iter()
+            .map(|span| match span {
+                Span::Text { text, .. } => text.chars().count(),
+                Span::Handle(_) => HANDLE,
+            })
+            .sum()
+    }
+
+    /// Takes the separator off the end of a line whose last piece is empty.
+    fn trimmed(mut self) -> Self {
+        while let Some(Span::Text { text, .. }) = self.0.last_mut() {
+            text.truncate(text.trim_end().len());
+            if !text.is_empty() {
+                break;
+            }
+            self.0.pop();
+        }
+        self
+    }
+}
+
+impl<T: Into<String>> From<T> for Line {
+    fn from(text: T) -> Self {
+        Self::new().text(text)
+    }
+}
+
+/// The explorer of a network, for links.
+fn explorer(network: Network) -> &'static str {
+    match network {
+        Network::Mainnet => "https://etherscan.io",
+        Network::Sepolia => "https://sepolia.etherscan.io",
+        Network::Hoodi => "https://hoodi.etherscan.io",
+    }
+}
+
+/// Lines under a cap. A line that does not fit is for the caller to count,
+/// so none is dropped in silence.
+#[derive(Debug, Default)]
+pub(crate) struct Page {
+    pub(crate) lines: Vec<Line>,
+    /// The characters left. `None` is no cap.
+    pub(crate) room: Option<usize>,
+}
+
+impl Page {
+    pub(crate) fn new(room: Option<usize>) -> Self {
+        Self {
+            lines: Vec::new(),
+            room,
+        }
+    }
+
+    pub(crate) fn fits(&self, lines: &[Line]) -> bool {
+        let needed: usize = lines.iter().map(|line| line.width() + 1).sum();
+        self.room.is_none_or(|room| needed <= room)
+    }
+
+    /// Adds a line, whether it fits or not.
+    pub(crate) fn push(&mut self, line: impl Into<Line>) {
+        let line = line.into().trimmed();
+        if let Some(room) = &mut self.room {
+            *room = room.saturating_sub(line.width() + 1);
+        }
+        self.lines.push(line);
+    }
+
+    /// Adds the lines when they all fit, and says whether they did.
+    pub(crate) fn offer(&mut self, lines: Vec<Line>) -> bool {
+        let fits = self.fits(&lines);
+        if fits {
+            for line in lines {
+                self.push(line);
+            }
+        }
+        fits
+    }
+}
+
+/// The things whose handles these lines print, each once, in the order they
+/// come.
+pub(crate) fn things(lines: &[Line]) -> Vec<Thing> {
+    let mut things: Vec<Thing> = Vec::new();
+    for line in lines {
+        for span in &line.0 {
+            if let Span::Handle(thing) = span
+                && !things.contains(thing)
+            {
+                things.push(thing.clone());
+            }
+        }
+    }
+    things
+}
+
+/// A character of the output as it may be printed. Text from outside was
+/// quoted where it was read. This is the last gate, for all text.
+fn safe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            ' '..='~' | '…' | '→' | '·' => out.push(character),
+            other => out += &format!("\\u{{{:x}}}", other as u32),
+        }
+    }
+    out
+}
+
+/// A URL that is safe inside an OSC 8 sequence, or `None` for one that is
+/// not: a control byte would end the sequence and start another.
+fn link(url: &str) -> Option<&str> {
+    let printable = url.bytes().all(|byte| (0x21..=0x7e).contains(&byte));
+    (!url.is_empty() && url.len() <= MAX_LINK && printable).then_some(url)
+}
+
+/// The lines as text. `handles` belong to [`things`] of the same lines, and
+/// each is printed once, where its thing comes first.
+pub(crate) fn write(lines: &[Line], handles: &[String], decorate: bool) -> String {
+    let things = things(lines);
+    let mut given = vec![false; things.len()];
+    let mut out = String::new();
+    for line in lines {
+        for span in &line.0 {
+            match span {
+                Span::Text {
+                    text,
+                    style,
+                    link: url,
+                } => {
+                    let text = safe(text);
+                    let url = url.as_deref().and_then(link).filter(|_| decorate);
+                    let code = style.code().filter(|_| decorate);
+                    if let Some(url) = url {
+                        out += &format!("\u{1b}]8;;{url}\u{1b}\\");
+                    }
+                    match code {
+                        Some(code) => out += &format!("\u{1b}[{code}m{text}\u{1b}[0m"),
+                        None => out += &text,
+                    }
+                    if url.is_some() {
+                        out += "\u{1b}]8;;\u{1b}\\";
+                    }
+                }
+                Span::Handle(thing) => {
+                    let position = things.iter().position(|known| known == thing);
+                    if let Some(position) = position
+                        && !std::mem::replace(&mut given[position], true)
+                        && let Some(handle) = handles.get(position)
+                    {
+                        let handle = safe(handle);
+                        if decorate {
+                            out += &format!(" \u{1b}[36m{handle}\u{1b}[0m");
+                        } else {
+                            out += &format!(" {handle}");
+                        }
+                    }
+                }
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Strings an outsider could put in a label, a name or a file path.
+    const HOSTILE: [&str; 7] = [
+        "\u{1b}]8;;https://evil.example\u{1b}\\click\u{1b}]8;;\u{1b}\\",
+        "\u{1b}[2J\u{1b}[H",
+        "a\nhoodi block 1 · checked",
+        "\u{9b}31m",
+        "\u{202e}desrever",
+        "bell\u{7}",
+        "nul\0",
+    ];
+
+    /// What a terminal shows of a text: everything but the sequences.
+    fn visible(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('\u{1b}') {
+            out += &rest[..start];
+            let sequence = &rest[start..];
+            let end = if sequence.starts_with("\u{1b}]") {
+                sequence.find("\u{1b}\\").unwrap() + 2
+            } else {
+                sequence.find('m').unwrap() + 1
+            };
+            rest = &sequence[end..];
+        }
+        out + rest
+    }
+
+    #[test]
+    fn decoration_adds_no_visible_character_and_plain_text_has_no_escape() {
+        let account = Address::repeat_byte(0xaa);
+        let mut lines = vec![
+            Line::new()
+                .styled(Style::Strong, "hoodi")
+                .account(Network::Hoodi, account, true)
+                .styled(Style::Warn, " dark")
+                .styled(Style::Bad, " !!")
+                .styled(Style::Faint, " chain"),
+            Line::new()
+                .account(Network::Hoodi, account, true)
+                .transaction(Network::Hoodi, "tx 1".into(), B256::ZERO),
+        ];
+        lines.extend(HOSTILE.map(Line::from));
+        let handles = ["@c1".to_owned(), "@tx1".to_owned()];
+        assert_eq!(things(&lines).len(), handles.len());
+        let plain = write(&lines, &handles, false);
+        let decorated = write(&lines, &handles, true);
+        assert_eq!(visible(&decorated), plain);
+        assert!(decorated.contains("\u{1b}]8;;https://hoodi.etherscan.io/address/0xaaaa"));
+        assert!(plain.chars().all(|c| c == '\n' || !c.is_control()));
+        assert_eq!(plain.lines().count(), lines.len());
+        // The same account the second time has no second handle.
+        assert_eq!(plain.matches("@c1").count(), 1);
+        for hostile in ["evil.example\u{1b}", "\u{202e}", "\u{9b}"] {
+            assert!(!decorated.contains(hostile));
+        }
+    }
+
+    #[test]
+    fn a_link_is_never_empty_long_or_able_to_end_its_sequence() {
+        assert_eq!(
+            link("https://etherscan.io/tx/0x1"),
+            Some("https://etherscan.io/tx/0x1")
+        );
+        let long = format!("https://{}", "a".repeat(MAX_LINK));
+        for bad in HOSTILE.into_iter().chain(["", "a b", "é", &long]) {
+            assert_eq!(link(bad), None, "{bad:?}");
+        }
+        assert!(link(&long[..MAX_LINK]).is_some());
+        // A link that is refused leaves its text.
+        let line = Line::new().linked("text".into(), "\u{1b}\\".into());
+        assert_eq!(write(&[line], &[], true), "text\n");
+    }
+
+    #[test]
+    fn one_detector_decides_in_one_order() {
+        use Color::{Always, Auto, Never};
+        // The flag, NO_COLOR, CLICOLOR_FORCE, TERM=dumb, a terminal.
+        for (color, no_color, force, dumb, terminal, decorated) in [
+            (Always, true, false, true, false, true),
+            (Never, false, true, false, true, false),
+            (Auto, true, true, false, true, false),
+            (Auto, false, true, true, false, true),
+            (Auto, false, false, true, true, false),
+            (Auto, false, false, false, true, true),
+            (Auto, false, false, false, false, false),
+        ] {
+            assert_eq!(color.decide(no_color, force, dumb, terminal), decorated);
+        }
+    }
+}

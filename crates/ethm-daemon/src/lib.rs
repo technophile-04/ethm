@@ -1,7 +1,37 @@
 //! The warm process behind the CLI.
 //!
-//! This crate owns sessions, the handle tables, baselines and cursors, and the
-//! head and reorg feed. It answers typed requests with typed data and never
-//! formats text.
+//! This crate owns sessions, the handles in them, `--delta` baselines and
+//! `tail` cursors, the protocol between the `ethm` binary and its daemon,
+//! and how one daemon per user is started, replaced and stopped.
+//!
+//! [`Client::connect`] gives a line to a running daemon of this same build.
+//! [`Client::ask`] sends one [`Request`] and gives typed data back. The
+//! daemon formats nothing: what a line looks like is the CLI's, and so the
+//! CLI says which things it printed, with [`Client::mint`], and gets their
+//! handles.
+//!
+//! No request in one session changes the answer to a request in another.
+//! What sessions share is checked chain data, which is the same for all. It
+//! can only add: what one session fetched is still there for another when the
+//! node has stopped serving it, and then an answer stands where "not
+//! available" would have.
 
 #![forbid(unsafe_code)]
+
+mod answer;
+mod client;
+mod home;
+mod protocol;
+mod server;
+mod session;
+mod wire;
+
+pub use client::{Build, Client, ConnectError};
+pub use home::Home;
+pub use protocol::{
+    Answer, Baseline, BlockLine, Card, Changes, Cursor, Endpoints, Failed, FailedKind, GivenLayout,
+    Inspected, LayoutLine, LiveValue, Names, NetworkLine, PROTOCOL, RangeDiff, Read, Reorg, Reply,
+    Request, Seen, SessionLine, Shown, Since, SlotCheck, SlotVerdict, SourceAnswer, SourceLine,
+    SourcePart, SourceWant, Standing, Status, Tail, TailBlock, Target, Thing, Upgrade, Verb,
+};
+pub use server::{ServeError, serve};

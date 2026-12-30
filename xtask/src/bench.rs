@@ -21,7 +21,6 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
-use alloy_rlp::Encodable;
 use ethm_core::{
     BlockInput, FIXED_BELOW, FactStream, HintSet, LayoutSet, PlaceGrade, Prestate, RawBlock, decode,
 };
@@ -111,8 +110,7 @@ fn blocks(args: &Args) -> Result<Vec<BlockInput>> {
         let mut header = entry[1].clone();
         let transactions = header["transactions"].take();
         let hash: B256 = serde_json::from_value(header["hash"].clone())?;
-        let mut header_rlp = Vec::new();
-        serde_json::from_value::<alloy_consensus::Header>(header)?.encode(&mut header_rlp);
+        let header_rlp = ethm_core::wire::header_rlp(&serde_json::to_vec(&header)?)?;
         let (input, _) = RawBlock {
             chain_id: args.chain_id,
             hash,

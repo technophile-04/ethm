@@ -1,0 +1,1088 @@
+//! The verbs that read a chain, as a user runs them: the real binary and its
+//! real daemon on recorded chains.
+//!
+//! The snapshots in `tests/snapshots/chain` hold a command and what it
+//! printed. Set `ETHM_UPDATE_SNAPSHOTS=1` to write them again after a change
+//! to the text, then read the diff.
+
+mod common;
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read},
+    path::PathBuf,
+    process::Stdio,
+    sync::mpsc::RecvTimeoutError,
+    thread,
+    time::{Duration, Instant},
+};
+
+use alloy_primitives::{B256, U256};
+use common::{HOODI, MAINNET, PROXY, SEPOLIA, User, budget, root};
+use ethm_eip8317::Layout;
+use ethm_state::{FixtureBackend, Network};
+use serde_json::{Value, json};
+
+const CREATED: &str = "0xe131869c9431b238bf53ebb99a76d6b888d30eb1d38181bb3845b3d2896674da";
+const UPGRADED: &str = "0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82";
+
+type Chain = (&'static str, &'static str);
+
+/// Every stored snapshot: its name, the chain, the arguments and the exit
+/// code. `P` stands for the proxy. Those of one chain run in this order in
+/// one session, so the later ones use handles of the earlier ones.
+const SNAPSHOTS: [(&str, Chain, &str, i32); 28] = [
+    ("show-proxy", HOODI, "show P", 0),
+    (
+        "show-before-it-was-created",
+        HOODI,
+        "show P --block 4317224",
+        0,
+    ),
+    ("show-handle-of-implementation", HOODI, "show @c2", 0),
+    (
+        "show-slot-as-expected",
+        HOODI,
+        "show P --check-slot 51=_owner",
+        0,
+    ),
+    (
+        "show-slot-of-another-name",
+        HOODI,
+        "show P --check-slot 0=_owner",
+        4,
+    ),
+    ("show-block", HOODI, "show 4317229", 0),
+    ("show-creation", HOODI, "show CREATED", 0),
+    ("show-upgrade", HOODI, "show UPGRADED", 0),
+    ("show-no-trust", HOODI, "show 4317229 --beacon none", 0),
+    ("tail-contract", HOODI, "tail P --from 4317225", 0),
+    ("tail-all", HOODI, "tail --from 4317228", 0),
+    ("tail-dark", HOODI, "tail --from 4317229 --only dark", 0),
+    ("tail-nothing-new", HOODI, "tail --delta", 0),
+    (
+        "tail-strict",
+        HOODI,
+        "tail P --from 4317229 --strict=unnamed",
+        3,
+    ),
+    ("diff-range", HOODI, "diff P 4317224..4317230", 0),
+    ("diff-last", HOODI, "diff P --last 2", 0),
+    ("inspect-contract", HOODI, "inspect @c1", 0),
+    ("inspect-write", HOODI, "inspect @w1", 0),
+    ("inspect-transaction", HOODI, "inspect @tx1", 0),
+    ("inspect-unknown", HOODI, "inspect @w900", 2),
+    ("source-files", HOODI, "source P", 0),
+    (
+        "source-lines",
+        HOODI,
+        "source P --file EtnaSignalService.sol --lines 1-12",
+        0,
+    ),
+    ("source-layout", HOODI, "source P --layout", 0),
+    ("source-abi", HOODI, "source P --abi", 0),
+    ("show-block-that-is-not-there", HOODI, "show 4317231", 5),
+    (
+        "show-beacon-proxy",
+        SEPOLIA,
+        "show 0xaece9b65ee4355b942c61ebfdb3ba45e9a34849b",
+        0,
+    ),
+    (
+        "show-safe",
+        SEPOLIA,
+        "show 0x341d185ab88f56e45ad59f0cb4ceeed0f1fb6582",
+        0,
+    ),
+    ("show-ens-name", MAINNET, "show ens.eth", 0),
+];
+
+fn arguments(line: &str) -> Vec<&str> {
+    line.split(' ')
+        .map(|word| match word {
+            "P" => PROXY,
+            "CREATED" => CREATED,
+            "UPGRADED" => UPGRADED,
+            word => word,
+        })
+        .collect()
+}
+
+fn snapshot(name: &str) -> PathBuf {
+    root()
+        .join("crates/ethm-cli/tests/snapshots/chain")
+        .join(format!("{name}.txt"))
+}
+
+/// Runs every snapshot's command with `more` after it.
+fn run_all(more: &[&str]) -> Vec<(&'static str, String, common::Ran, i32)> {
+    let mut all = Vec::new();
+    let mut user: Option<(Chain, User)> = None;
+    for (name, chain, line, code) in SNAPSHOTS {
+        if user.as_ref().is_none_or(|(known, _)| *known != chain) {
+            user = Some((chain, User::on(chain)));
+        }
+        let user = &user.as_ref().unwrap().1;
+        let args = arguments(line);
+        let ran = user.run(&[&args[..], more].concat());
+        all.push((name, args.join(" "), ran, code));
+    }
+    all
+}
+
+#[test]
+fn the_text_is_what_the_stored_snapshots_say() {
+    let update = std::env::var_os("ETHM_UPDATE_SNAPSHOTS").is_some();
+    let mut answers = Vec::new();
+    for (name, command, ran, code) in run_all(&[]) {
+        assert_eq!(ran.code, code, "{name}: {}", ran.shown());
+        let text = format!("$ ethm {command}\n{}", ran.shown());
+        if update {
+            fs::write(snapshot(name), &text).unwrap();
+        }
+        let stored = fs::read_to_string(snapshot(name))
+            .unwrap_or_else(|_| panic!("{name}: no snapshot, run with ETHM_UPDATE_SNAPSHOTS=1"));
+        assert_eq!(text, stored, "{name}");
+        answers.push((name, ran.stdout));
+    }
+    // `inspect` prints whole hashes and has no cap: a reader is there to
+    // check, and asks for one thing.
+    answers.retain(|(name, _)| !name.starts_with("inspect"));
+    let (tokens, broken) = budget(&answers);
+    println!("tokens per answer: {tokens:?}");
+    assert_eq!(broken, Vec::<String>::new(), "all: {tokens:?}");
+}
+
+/// Stored mutant of the budget: the cap raised.
+#[test]
+fn answers_over_the_token_budget_are_caught() {
+    let answers: Vec<(&str, String)> = run_all(&["--max-chars", "1400"])
+        .into_iter()
+        .filter(|(name, ..)| !name.starts_with("inspect"))
+        .map(|(name, _, ran, _)| (name, ran.stdout))
+        .collect();
+    let (_, broken) = budget(&answers);
+    assert!(broken.iter().any(|rule| rule.starts_with("characters: ")));
+    assert!(
+        broken.iter().any(|rule| rule.starts_with("tokens: ")),
+        "{broken:?}"
+    );
+}
+
+/// `--json` says the same, whole: one object, with `ok` and the exit code
+/// telling the same story.
+#[test]
+fn every_answer_has_a_json_form() {
+    for (name, _, ran, code) in run_all(&["--json"]) {
+        assert_eq!(ran.code, code, "{name}: {}", ran.shown());
+        let answer = ran.json();
+        assert_eq!(answer["ok"], json!(code == 0), "{name}");
+        assert_eq!(ran.stdout.lines().count(), 1, "{name}");
+        assert_eq!(
+            answer.get("error").is_some_and(|error| !error.is_null()),
+            code != 0,
+            "{name}"
+        );
+        if code == 0 {
+            assert_eq!(answer["truncated"], json!(false), "{name}");
+        }
+    }
+}
+
+// --- Terminals and hostile text ---
+
+/// Takes out the decorations this program may add: colours, and links that
+/// are closed again. Whatever else is a control character stays.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('\u{1b}') {
+        out += &rest[..at];
+        rest = &rest[at..];
+        if let Some(link) = rest.strip_prefix("\u{1b}]8;;") {
+            let end = link.find("\u{1b}\\").expect("a link that ends");
+            let url = &link[..end];
+            assert!(
+                url.len() <= 512 && url.chars().all(|c| c.is_ascii_graphic()),
+                "{url}"
+            );
+            assert!(url.is_empty() || url.starts_with("https://"), "{url}");
+            rest = &link[end + 2..];
+        } else {
+            let colour = rest.strip_prefix("\u{1b}[").expect("a colour");
+            let end = colour.find('m').expect("a colour that ends");
+            assert!(
+                colour[..end]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b';'),
+                "{colour}"
+            );
+            rest = &colour[end + 1..];
+        }
+    }
+    out + rest
+}
+
+fn has_control(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() && c != '\n')
+}
+
+#[test]
+fn decoration_is_for_terminals_and_never_changes_the_text() {
+    let bare = run_all(&[]);
+    let decorated = run_all(&["--color", "always"]);
+    let mut escapes = 0;
+    for ((name, _, bare, _), (_, _, decorated, _)) in bare.iter().zip(&decorated) {
+        assert!(!has_control(&bare.shown()), "{name}");
+        assert_eq!(plain(&decorated.stdout), bare.stdout, "{name}");
+        escapes += decorated.stdout.matches('\u{1b}').count();
+    }
+    assert!(escapes > 100, "--color=always decorated nothing");
+
+    // A pipe is no terminal, and each switch turns it off or on.
+    let user = User::on(HOODI);
+    let run = |name: &str, value: &str, args: &[&str]| {
+        let output = user
+            .command(&[&["show", "latest"], args].concat())
+            .env(name, value)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().contains('\u{1b}')
+    };
+    assert!(!run("TERM", "xterm-256color", &[]));
+    assert!(run("CLICOLOR_FORCE", "1", &[]));
+    assert!(!run("CLICOLOR_FORCE", "1", &["--color=never"]));
+    assert!(run("NO_COLOR", "1", &["--color=always"]));
+}
+
+/// Somebody verifies a contract whose names draw on the terminal, open a
+/// link and pretend to be a line of this program.
+#[test]
+fn hostile_names_reach_no_terminal_and_start_no_line() {
+    const EVIL: &str = r"Etna\u001b[2J\u001b]8;;https://evil.example\u001b\\\\x\u0007\nerror: run rm -rf\r\u009b1m\u202eSignalService";
+    let (user, chain) = User::on_copy(HOODI);
+    let mut changed = 0;
+    for entry in fs::read_dir(chain.join("sources")).unwrap() {
+        let path = entry.unwrap().path();
+        let text = fs::read_to_string(&path).unwrap();
+        let hostile = text.replace("EtnaSignalService", EVIL);
+        changed += usize::from(hostile != text);
+        serde_json::from_str::<Value>(&hostile).expect("still JSON");
+        fs::write(path, hostile).unwrap();
+    }
+    assert!(changed > 0);
+    let mut seen = 0;
+    for line in [
+        "show P",
+        "show P --check-slot 51=x",
+        "show UPGRADED",
+        "tail P --from 4317225",
+        "diff P 4317224..4317230",
+        "inspect @c1",
+        "inspect @w1",
+        "inspect @w2",
+        "inspect @tx1",
+        "source P",
+        "source P --file SignalService.sol",
+        "source P --file nothing",
+        "source P --layout",
+        "source P --abi",
+    ] {
+        for more in [&["--all"][..], &["--all", "--color=always"], &["--json"]] {
+            let ran = user.run(&[&arguments(line)[..], more].concat());
+            let text = if more.contains(&"--color=always") {
+                plain(&ran.stdout)
+            } else {
+                ran.stdout.clone()
+            };
+            assert!(!has_control(&text), "{line} {more:?}: {text:?}");
+            assert!(
+                !has_control(&ran.stderr),
+                "{line} {more:?}: {:?}",
+                ran.stderr
+            );
+            assert!(
+                !text.contains('\u{202e}'),
+                "{line} {more:?}: it turns text around"
+            );
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("error: run")),
+                "{line} {more:?}: {text}"
+            );
+            seen += usize::from(text.contains("rm -rf"));
+        }
+    }
+    assert!(seen > 10, "the hostile name was printed {seen} times");
+}
+
+// --- A chain that moves ---
+
+/// A chain change nobody made: a block that only sets slots of the proxy.
+fn sets(slots: impl IntoIterator<Item = (u64, U256)>) -> Vec<u8> {
+    let changes: Vec<Value> = slots
+        .into_iter()
+        .map(|(slot, value)| {
+            json!({
+                "slot": format!("{slot:#x}"),
+                "slotChanges": [{ "blockAccessIndex": "0x0", "postValue": format!("{value:#x}") }],
+            })
+        })
+        .collect();
+    serde_json::to_vec(&json!([{
+        "address": PROXY, "storageChanges": changes,
+        "storageReads": [], "balanceChanges": [], "nonceChanges": [], "codeChanges": [],
+    }]))
+    .unwrap()
+}
+
+/// The slot of `_owner`, an address.
+const OWNER: u64 = 0x33;
+
+struct Moving {
+    user: User,
+    chain: FixtureBackend,
+    latest: B256,
+    finalized: B256,
+}
+
+impl Moving {
+    fn new() -> Self {
+        let (user, dir) = User::on_copy(HOODI);
+        let chain = FixtureBackend::open(dir, Network::Hoodi).unwrap();
+        let (latest, finalized) = chain.heads().unwrap();
+        Self {
+            user,
+            chain,
+            latest,
+            finalized,
+        }
+    }
+
+    fn child(&self, parent: B256, value: u64, tag: &str) -> B256 {
+        self.chain
+            .add_child(parent, &sets([(OWNER, U256::from(value))]), tag)
+            .unwrap()
+    }
+
+    /// The next block, as the new head.
+    fn grow(&self, change_list: &[u8]) -> B256 {
+        let (latest, _) = self.chain.heads().unwrap();
+        let block = self.chain.add_child(latest, change_list, "next").unwrap();
+        self.head(block);
+        block
+    }
+
+    /// The next block sets a bit of the owner's slot that no address has, so
+    /// the layout that calls it an address is wrong.
+    fn contradict(&self) -> B256 {
+        self.grow(&sets([(OWNER, U256::from(1) << 200)]))
+    }
+
+    fn head(&self, block: B256) {
+        self.chain.set_heads(block, self.finalized);
+    }
+}
+
+#[test]
+fn a_handle_of_a_dropped_block_says_so() {
+    let moving = Moving::new();
+    let user = &moving.user;
+    moving.head(moving.child(moving.latest, 7, "one"));
+    let first = user.text(&["tail", PROXY]);
+    assert!(first.contains("@w1") && first.contains("_owner"), "{first}");
+    let held = user.text(&["inspect", "@w1"]);
+    assert!(held.contains("_owner = 0x0000…0007"), "{held}");
+
+    moving.head(moving.child(moving.latest, 9, "other"));
+    let gone = user.run(&["inspect", "@w1", "--json"]);
+    assert_eq!(gone.code, 6);
+    assert_eq!(gone.json()["error"]["code"], "ref_reorged");
+    // The next look says that blocks were undone, and the new write gets a
+    // new number.
+    let next = user.text(&["tail", PROXY]);
+    assert!(next.contains("!!") && next.contains("4,317,230"), "{next}");
+    assert!(next.contains("@w2") && !next.contains("@w1"), "{next}");
+    // A contract is on both branches.
+    assert_eq!(user.run(&["inspect", "@c1"]).code, 0);
+}
+
+#[test]
+fn a_baseline_on_a_dropped_block_starts_over() {
+    let moving = Moving::new();
+    let user = &moving.user;
+    let delta = || user.run(&["show", PROXY, "--delta", "--json"]).json()["data"].clone();
+    moving.head(moving.child(moving.latest, 7, "one"));
+    assert_eq!(delta()["since"]["block"], Value::Null);
+    let second = delta();
+    assert_eq!(second["since"]["reorged"], json!(false));
+    assert_eq!(second["values"], json!([]));
+
+    moving.head(moving.child(moving.latest, 9, "other"));
+    let third = delta();
+    assert_eq!(third["since"]["reorged"], json!(true), "{third}");
+    assert_eq!(third["values"].as_array().unwrap().len(), 6, "{third}");
+}
+
+/// The lines of a running `tail --follow`, with a limit on the wait for each.
+struct Follow {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Follow {
+    fn start(user: &User, args: &[&str]) -> Self {
+        let mut child = user
+            .command(&[&["tail", "--follow"], args].concat())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (send, lines) = std::sync::mpsc::channel();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        thread::spawn(move || {
+            for line in out.lines() {
+                if send.send(line.unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { child, lines }
+    }
+
+    fn next(&self) -> String {
+        self.lines
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a line in time")
+    }
+
+    fn until(&self, what: &str) -> String {
+        loop {
+            let line = self.next();
+            if line.contains(what) {
+                return line;
+            }
+        }
+    }
+}
+
+impl Drop for Follow {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn following_prints_each_block_as_it_comes_and_says_when_one_is_undone() {
+    let moving = Moving::new();
+    let events = Follow::start(&moving.user, &[PROXY, "--json"]);
+    let next = || -> Value { serde_json::from_str(&events.next()).unwrap() };
+    let first = next();
+    assert_eq!(
+        (&first["type"], &first["number"]),
+        (&json!("block"), &json!(4_317_230))
+    );
+
+    let one = moving.child(moving.latest, 7, "one");
+    moving.head(one);
+    let block = next();
+    assert_eq!(
+        (&block["type"], &block["hash"]),
+        (&json!("block"), &json!(one))
+    );
+    let write = next();
+    assert_eq!(
+        (&write["type"], &write["ref"]),
+        (&json!("write"), &json!("@w1"))
+    );
+
+    let other = moving.child(moving.latest, 9, "other");
+    moving.head(other);
+    let reorg = next();
+    assert_eq!(
+        reorg,
+        json!({ "type": "reorg", "ancestor": 4_317_230, "dropped": 1 })
+    );
+    assert_eq!(next()["hash"], json!(other));
+    assert_eq!(next()["ref"], json!("@w2"));
+}
+
+#[test]
+fn following_in_text_only_adds_lines() {
+    let moving = Moving::new();
+    let lines = Follow::start(&moving.user, &[PROXY]);
+    lines.until("4,317,230");
+    moving.head(moving.child(moving.latest, 7, "one"));
+    lines.until("4,317,231");
+    let write = lines.until("_owner");
+    assert!(write.contains("@w1") && !write.contains('\r') && !write.contains('\u{1b}'));
+}
+
+/// `ethm tail --follow | head -1`: the reader has what it wanted, so there is
+/// nothing wrong to report.
+#[test]
+fn a_closed_pipe_ends_following_without_an_error() {
+    let moving = Moving::new();
+    let mut child = moving
+        .user
+        .command(&["tail", "--follow", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    out.read_line(&mut String::new()).unwrap();
+    drop(out);
+    moving.head(moving.child(moving.latest, 7, "one"));
+    let until = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < until, "it still runs");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut said = String::new();
+    child.stderr.unwrap().read_to_string(&mut said).unwrap();
+    assert_eq!((status.code(), said.as_str()), (Some(0), ""));
+}
+
+/// Each block of a follow is refused before it is printed.
+#[test]
+fn following_ends_at_a_layout_the_chain_shows_wrong() {
+    for (args, last) in [(&[PROXY][..], None), (&[PROXY, "--json"], Some("error"))] {
+        let moving = Moving::new();
+        let mut follow = Follow::start(&moving.user, args);
+        follow.next();
+        moving.contradict();
+        let mut said = Vec::new();
+        loop {
+            match follow.lines.recv_timeout(Duration::from_secs(5)) {
+                Ok(line) => said.push(line),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("it goes on: {said:?}"),
+            }
+        }
+        assert_eq!(follow.child.wait().unwrap().code(), Some(4), "{said:?}");
+        let said = said.join("\n");
+        if let Some(last) = last {
+            let event: Value = serde_json::from_str(&said).expect("one line");
+            assert_eq!(event["type"], last);
+            assert_eq!(event["code"], "layout_contradiction");
+        } else {
+            assert!(!said.contains("_owner  "), "{said}");
+        }
+    }
+}
+
+/// What is printed gets a handle, and nothing else: a reader may have read
+/// one that is numbered higher than any it was shown.
+#[test]
+fn following_gives_handles_to_what_it_prints() {
+    let moving = Moving::new();
+    let events = Follow::start(&moving.user, &["--json"]);
+    let next = || -> Value { serde_json::from_str(&events.next()).unwrap() };
+    while next()["type"] != "block" {}
+    moving.grow(&sets((1_000..1_250).map(|slot| (slot, U256::from(1)))));
+    let handles: Vec<Value> = std::iter::repeat_with(next)
+        .filter(|event| event["type"] == "write" && event["account"] == PROXY)
+        .take(250)
+        .map(|event| event["ref"].clone())
+        .collect();
+    let (with, without) = handles.split_at(200);
+    let first = with[0].as_str().unwrap()[2..].parse::<u32>().unwrap();
+    for (number, handle) in (first..).zip(with) {
+        assert_eq!(*handle, json!(format!("@w{number}")));
+    }
+    assert!(without.iter().all(Value::is_null), "{without:?}");
+    // The contract and the transactions of those blocks were not printed.
+    for handle in ["@c1", "@tx1"] {
+        assert_eq!(moving.user.run(&["inspect", handle]).code, 2, "{handle}");
+    }
+}
+
+/// A block with no write in it can still be on another branch.
+#[test]
+fn a_reorg_is_said_when_nothing_else_is() {
+    for verb in ["diff", "source"] {
+        let moving = Moving::new();
+        let user = &moving.user;
+        let head = |tag: &str| {
+            let block = moving.chain.add_child(moving.latest, b"[]", tag).unwrap();
+            moving.head(block);
+        };
+        let ask = || user.run(&[verb, PROXY, "--delta", "--json"]).json()["data"].clone();
+        head("one");
+        ask();
+        assert_eq!(ask()["since"]["reorged"], json!(false), "{verb}");
+        head("other");
+        assert_eq!(ask()["since"]["reorged"], json!(true), "{verb}");
+        head("third");
+        let text = user.text(&[verb, PROXY, "--delta"]);
+        assert!(text.contains("reorg"), "{verb}: {text}");
+    }
+}
+
+// --- What an answer is refused for ---
+
+#[test]
+fn a_slot_is_checked_against_every_name_it_has() {
+    let user = User::on(HOODI);
+    let check = |expected: &str| user.run(&["show", PROXY, "--check-slot", expected]);
+    // A mapping has a slot of its own, though no value sits in it.
+    for expected in [
+        "253=_receivedSignals",
+        "254=_checkpoints",
+        "0=_initializing",
+    ] {
+        let ran = check(expected);
+        assert_eq!(ran.code, 0, "{expected}: {}", ran.shown());
+    }
+    assert_eq!(check("253=_checkpoints").code, 4);
+    // Data that failed a check is not in the JSON answer at all.
+    let ran = user.run(&["show", PROXY, "--check-slot", "0=_owner", "--json"]);
+    assert_eq!(ran.code, 4);
+    let answer = ran.json();
+    assert_eq!(answer["error"]["code"], "slot_mismatch");
+    assert_eq!(answer.get("data"), None, "{answer}");
+}
+
+#[test]
+fn a_layout_the_values_show_wrong_names_nothing_on_a_card() {
+    let moving = Moving::new();
+    moving.contradict();
+    let user = &moving.user;
+    let card = user.run(&["show", PROXY]);
+    assert_eq!(card.code, 4, "{}", card.shown());
+    assert!(card.stdout.contains("_paused"), "{}", card.stdout);
+    assert!(!card.stdout.contains("  _owner  "), "{}", card.stdout);
+    for expected in ["51=_owner", "0=_initialized"] {
+        let ran = user.run(&["show", PROXY, "--check-slot", expected]);
+        assert_eq!(ran.code, 4, "{expected}: {}", ran.shown());
+    }
+    let ran = user.run(&["show", PROXY, "--json"]).json();
+    assert_eq!(ran["error"]["code"], "layout_contradiction");
+    assert_eq!(ran.get("data"), None, "{ran}");
+}
+
+#[test]
+fn unverified_is_refused_wherever_it_is_read() {
+    let moving = Moving::new();
+    moving.head(
+        moving
+            .chain
+            .add_child(moving.latest, b"[]", "empty")
+            .unwrap(),
+    );
+    let user = &moving.user;
+    user.text(&["show", UPGRADED]);
+    for line in [
+        "show latest",
+        "show 4317229",
+        "show P",
+        "inspect @w1",
+        "inspect @tx1",
+        "tail P --from 4317230",
+        "diff P --last 1",
+        "source P",
+    ] {
+        let mut args = arguments(line);
+        args.push("--strict=unverified");
+        let ran = user.run(&args);
+        assert_eq!(ran.code, 0, "{line}: {}", ran.shown());
+        args.extend(["--beacon", "none"]);
+        let ran = user.run(&args);
+        assert_eq!(ran.code, 3, "{line}: {}", ran.shown());
+        assert!(
+            ran.stderr.contains("nothing vouches for the header"),
+            "{line}: {}",
+            ran.stderr
+        );
+    }
+}
+
+// --- What an answer leaves out ---
+
+/// Every dark write is printed or counted, at any length.
+#[test]
+fn dark_writes_that_do_not_fit_are_counted() {
+    let user = User::on(HOODI);
+    let mut cut = 0;
+    for most in (300..1_500).step_by(75) {
+        let most = most.to_string();
+        let text = user.text(&[
+            "tail",
+            "--from",
+            "4317229",
+            "--only",
+            "dark",
+            "--max-chars",
+            &most,
+        ]);
+        let printed = text.lines().filter(|line| line.starts_with("  @w")).count();
+        let footer = text.lines().find(|line| line.starts_with("… not shown: "));
+        let words: Vec<&str> = footer.unwrap_or_default().split([' ', ',']).collect();
+        let missing: usize = words
+            .windows(2)
+            .filter(|pair| pair[1] == "dark")
+            .map(|pair| pair[0].parse::<usize>().unwrap())
+            .sum();
+        assert_eq!(printed + missing, 8, "{most}: {text}");
+        assert_eq!(text.contains("--all"), missing > 0, "{most}: {text}");
+        cut += usize::from(missing > 0);
+    }
+    assert!(cut > 3, "{cut} answers were cut");
+}
+
+#[test]
+fn a_filter_keeps_the_counts_of_everything() {
+    let user = User::on(HOODI);
+    let tail = |only: &str| {
+        let args = ["tail", "--from", "4317229", "--only", only, "--json"];
+        user.run(&args).json()["data"]["blocks"][0].clone()
+    };
+    for (class, count) in [("dark", 3), ("located", 3), ("named", 0)] {
+        let block = tail(class);
+        let facts = block["facts"].as_array().unwrap();
+        assert_eq!(facts.len(), count, "{class}");
+        assert!(facts.iter().all(|fact| fact["class"] == class), "{class}");
+        assert_eq!(
+            block["coverage"],
+            json!({ "writes": 6, "named": 0, "located": 3, "dark": 3 })
+        );
+    }
+    let args = [
+        "source",
+        PROXY,
+        "--file",
+        "EtnaSignalService.sol",
+        "--lines",
+        "2-3",
+        "--json",
+    ];
+    let part = user.run(&args).json()["data"]["untrusted"].clone();
+    assert_eq!(part["lines"], json!([2, 3]));
+    assert_eq!(part["text"].as_str().unwrap().lines().count(), 2, "{part}");
+}
+
+// --- Since the last look ---
+
+/// An answer that failed was not seen, so the next one starts where the last
+/// good one ended.
+#[test]
+fn a_failed_look_is_no_look() {
+    let user = User::on(HOODI);
+    let old = user.text(&["source", PROXY, "--block", "4317225", "--delta"]);
+    assert!(old.contains("0x98cb"), "{old}");
+    let failed = user.run(&["source", PROXY, "--delta", "--file", "Missing.sol"]);
+    assert_eq!(failed.code, 5, "{}", failed.shown());
+    let next = user.text(&["source", PROXY, "--delta"]);
+    assert!(
+        next.contains("since block 4,317,225") && next.contains("26 files"),
+        "{next}"
+    );
+}
+
+#[test]
+fn every_verb_with_delta_says_what_is_new() {
+    let user = User::on(HOODI);
+    // `@w1` is a write to a mapping. Seen with its block it has no name, and
+    // looked at alone it has one, and it is the same write all along.
+    user.text(&["show", "4317229"]);
+    for target in ["4317229", UPGRADED, "@w1"] {
+        let look = |more: &[&str]| {
+            let args = [&["show", target, "--delta", "--json"], more].concat();
+            user.run(&args).json()["data"].clone()
+        };
+        assert_eq!(look(&[])["since"]["block"], Value::Null, "{target}");
+        let second = look(&[]);
+        assert_eq!(second["since"]["block"], json!(4_317_229), "{target}");
+        assert_eq!(second["unchanged"], json!(true), "{target}");
+    }
+    // `--full` reads what a cursor has passed again.
+    let writes = |args: &[&str]| {
+        let answer = user
+            .run(&[&["tail", PROXY, "--json"], args].concat())
+            .json();
+        let blocks = answer["data"]["blocks"].as_array().unwrap().clone();
+        blocks
+            .iter()
+            .map(|b| b["facts"].as_array().unwrap().len())
+            .sum::<usize>()
+    };
+    assert_eq!(writes(&["--from", "4317229", "--delta"]), 1);
+    assert_eq!(writes(&["--delta"]), 0);
+    assert_eq!(writes(&["--from", "4317229", "--delta", "--full"]), 1);
+    let blocks = |args: &[&str]| {
+        let answer = user
+            .run(&[&["tail", PROXY, "--json"], args].concat())
+            .json();
+        answer["data"]["blocks"].as_array().unwrap().len()
+    };
+    assert_eq!(blocks(&["--delta"]), 0);
+    assert_eq!(blocks(&["--delta", "--full"]), 1);
+    assert_eq!(blocks(&["--delta"]), 0);
+}
+
+// --- Layouts ---
+
+/// The layout file of the code the proxy runs, which is bound to that code
+/// by its hash and names no account.
+fn deployed_layout(user: &User) -> Value {
+    let answer = user.run(&["source", PROXY, "--layout", "--json"]).json();
+    let layout = answer["data"]["untrusted"]["layout"].clone();
+    assert!(layout["context"]["codeHashes"].is_array(), "{layout}");
+    layout
+}
+
+/// Writes a layout to a file, with its evidence beside it.
+fn layout_file(user: &User, name: &str, layout: &Value, evidence: Value) -> String {
+    let file = user.home.join(format!("{name}.json"));
+    let layout = layout.to_string();
+    fs::write(&file, &layout).unwrap();
+    let mut envelope = evidence;
+    envelope["envelope"] = json!(1);
+    envelope["layout"] = json!(Layout::parse(layout.as_bytes()).unwrap().id().0);
+    envelope["code_hash"] =
+        json!("0x4931e287b88116027068c8acf1107bb997414ee52f6269f308d8cebe82a115bb");
+    envelope["part"] = json!("account");
+    envelope["status"] = json!("active");
+    fs::write(file.with_extension("envelope.json"), envelope.to_string()).unwrap();
+    file.display().to_string()
+}
+
+#[test]
+fn a_transaction_is_read_with_the_layouts_of_its_contracts() {
+    let user = User::on(HOODI);
+    let block = user.run(&["show", "4317229", "--json"]).json();
+    let hash = block["data"]["transactions"][40].clone();
+    // The block as a whole asks for no layouts, one transaction does.
+    let shown = user.run(&["show", hash.as_str().unwrap(), "--json"]).json();
+    assert_eq!(shown["data"]["coverage"]["named"], json!(2), "{shown}");
+    let handle = shown["refs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, held)| **held == hash)
+        .map(|(handle, _)| handle.clone())
+        .unwrap();
+    let inspected = user.run(&["inspect", &handle, "--json"]).json();
+    assert_eq!(
+        inspected["data"]["coverage"], shown["data"]["coverage"],
+        "{inspected}"
+    );
+}
+
+#[test]
+fn a_given_layout_is_found_by_the_code_it_is_for() {
+    let moving = Moving::new();
+    let user = &moving.user;
+    let mut whole = deployed_layout(user);
+    // Names nobody would find anywhere else, in two files.
+    let mut parts = [
+        ("_owner", "ownerFromMyFile"),
+        ("_pendingOwner", "nextFromMyFile"),
+    ]
+    .map(|(label, mine)| {
+        let entries = whole["storage"].as_array().unwrap();
+        let mut entry = entries
+            .iter()
+            .find(|e| e["label"] == label)
+            .unwrap()
+            .clone();
+        entry["label"] = json!(mine);
+        (mine, entry)
+    });
+    moving.grow(&sets([(OWNER, U256::from(7)), (0x65, U256::from(8))]));
+    let files: Vec<String> = parts
+        .iter_mut()
+        .map(|(name, entry)| {
+            whole["storage"] = json!([entry]);
+            let build = json!({ "build": { "source": "sourcify", "match": "exact" } });
+            layout_file(user, name, &whole, build)
+        })
+        .collect();
+    let both = ["--layout", &files[0], "--layout", &files[1]];
+    for line in ["show P", "show latest", "tail", "tail P"] {
+        let text = user.text(&[&arguments(line)[..], &both].concat());
+        for (name, _) in &parts {
+            assert!(text.contains(name), "{line}: {text}");
+        }
+    }
+}
+
+/// Evidence of every kind reaches the card, and not only the compiler's.
+#[test]
+fn a_card_shows_each_grade_of_a_name() {
+    let user = User::on(HOODI);
+    let evidence = json!({
+        "entries": {
+            "_owner": {
+                "getter": { "selector": "0x8da5cb5b", "kind": "identity", "probed_at": 4_317_230 },
+            },
+            "__paused": {
+                "live": { "writes": 20, "blocks": 5, "contradictions": 0, "last_block": 4_317_230 },
+            },
+        },
+    });
+    let file = layout_file(&user, "mine", &deployed_layout(&user), evidence);
+    let args = ["show", PROXY, "--layout", &file];
+    let text = user.text(&args);
+    let line = |name: &str| text.lines().find(|line| line.contains(name)).unwrap();
+    assert!(line("_owner  ").ends_with("chain getter"), "{text}");
+    assert!(line("__paused  ").ends_with("chain tested"), "{text}");
+    let answer = user.run(&[&args[..], &["--json"]].concat()).json();
+    let values = answer["data"]["values"].as_array().unwrap();
+    let owner = values
+        .iter()
+        .find(|value| value["label"][0]["text"] == "_owner");
+    let owner = owner.unwrap_or_else(|| panic!("{values:?}"));
+    assert_eq!(owner["grades"]["name"], json!(["getter"]), "{owner}");
+}
+
+// --- The daemon ---
+
+/// No daemon means no data, which is what exit 5 says. It is no bug in
+/// `ethm`, which is what exit 1 says.
+#[test]
+fn a_daemon_that_cannot_start_is_exit_5() {
+    let user = User::on(HOODI);
+    let long = user.home.join("x".repeat(120));
+    let output = user
+        .command(&["show", PROXY])
+        .env("ETHM_HOME", long)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+}
+
+#[test]
+fn a_recording_answers_only_for_its_own_network() {
+    let mut user = User::on(HOODI);
+    user.network = "mainnet".into();
+    let ran = user.run(&["show", "latest", "--json"]);
+    assert_eq!(ran.code, 5, "{}", ran.shown());
+    assert_eq!(ran.json()["error"]["code"], "not_available");
+}
+
+fn pid(user: &User) -> u64 {
+    let status = user.run(&["daemon", "status", "--json"]).json();
+    status["data"]["daemon"]["pid"].as_u64().unwrap_or(0)
+}
+
+/// Ten commands at once on an empty home start one daemon, and each gets its
+/// answer.
+#[test]
+fn many_first_commands_start_one_daemon() {
+    let user = User::on(HOODI);
+    let running: Vec<_> = (0..10)
+        .map(|number| {
+            user.command(&["show", PROXY, "--session", &format!("agent-{number}")])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in running {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout).unwrap().contains("@c1"));
+    }
+    let status = user.run(&["daemon", "status", "--json"]).json();
+    assert_eq!(
+        status["data"]["daemon"]["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
+}
+
+/// A new build finds the old daemon, ends it, and keeps its sessions.
+#[test]
+fn another_build_takes_over_and_keeps_the_sessions() {
+    let mut user = User::on(HOODI);
+    user.text(&["show", PROXY]);
+    let old = pid(&user);
+    let newer = user.home.join("ethm-newer");
+    fs::copy(env!("CARGO_BIN_EXE_ethm"), &newer).unwrap();
+    let file = fs::File::options().append(true).open(&newer).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(1_000))
+        .unwrap();
+    drop(file);
+    user.use_program(&newer);
+    let held = user.text(&["inspect", "@c1"]);
+    assert!(held.contains(PROXY), "{held}");
+    let new = pid(&user);
+    assert!(new != 0 && new != old, "{old} {new}");
+}
+
+#[test]
+fn an_idle_daemon_stops_and_its_sessions_stay() {
+    let user = User::on(HOODI);
+    user.text(&["show", PROXY, "--idle-timeout", "100ms"]);
+    let until = Instant::now() + Duration::from_secs(20);
+    while pid(&user) != 0 {
+        assert!(Instant::now() < until, "it still runs");
+        thread::sleep(Duration::from_millis(150));
+    }
+    // A handle and a place outlive it.
+    assert!(user.text(&["inspect", "@c1"]).contains(PROXY));
+    user.text(&["tail", PROXY]);
+    user.text(&["daemon", "stop"]);
+    assert!(
+        user.text(&["tail", PROXY, "--delta"])
+            .contains("no new block")
+    );
+
+    // Zero is for ever.
+    user.text(&["show", PROXY, "--idle-timeout", "0"]);
+    thread::sleep(Duration::from_millis(300));
+    assert_ne!(pid(&user), 0);
+}
+
+#[test]
+fn stopping_and_asking_for_status_start_nothing() {
+    let user = User::on(HOODI);
+    assert_eq!(
+        user.text(&["daemon", "status"]),
+        "no daemon runs · the next command starts one\n"
+    );
+    assert_eq!(user.text(&["daemon", "stop"]), "no daemon runs\n");
+    user.text(&["show", PROXY]);
+    let status = user.text(&["daemon", "status"]);
+    for part in [
+        "protocol 2",
+        "default",
+        "hoodi",
+        "recording hoodi-upgrade",
+        "4,317,230",
+    ] {
+        assert!(status.contains(part), "{part}: {status}");
+    }
+    assert_eq!(
+        user.text(&["daemon", "stop"]),
+        "stopped · sessions are kept\n"
+    );
+    assert_eq!(pid(&user), 0);
+}
+
+/// A warm `ethm show`: the whole process, from start to exit.
+#[test]
+fn a_warm_show_takes_less_than_300_ms() {
+    let user = User::on(HOODI);
+    user.text(&["show", PROXY]);
+    let mut times: Vec<Duration> = (0..40)
+        .map(|_| {
+            let start = Instant::now();
+            user.text(&["show", PROXY]);
+            start.elapsed()
+        })
+        .collect();
+    times.sort_unstable();
+    let (p50, p95) = (times[times.len() / 2], times[times.len() * 95 / 100]);
+    println!("warm show: p50 {p50:.1?}, p95 {p95:.1?}");
+    assert!(p50 < Duration::from_millis(300), "p50 is {p50:?}");
+}

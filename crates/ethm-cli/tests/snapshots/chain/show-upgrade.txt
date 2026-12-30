@@ -1,0 +1,5 @@
+$ ethm show 0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82
+hoodi block 4,317,229 tx 41 @tx1 · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%) · checked · not final
+0xd5cb…fe1d @c1  EtnaSignalService  1 write
+  @w3  tx 41  erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash
+logs  1 Upgraded matched their writes

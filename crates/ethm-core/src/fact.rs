@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use alloy_primitives::{Address, B256, U256};
 use ethm_eip8317::{
-    Contradiction, LayoutId, NameGrade, NameGrades, NamedValue, SlotPath, Step, ValueKind,
+    Contradiction, Layout, LayoutId, NameGrade, NameGrades, NamedValue, SlotPath, Step, ValueKind,
 };
 
 use crate::change_list::ValueGrade;
@@ -276,6 +276,34 @@ impl Class {
 }
 
 impl Fact {
+    /// This change counted from an earlier `old` value: the net change of
+    /// several blocks, given the Fact of the last write in them.
+    ///
+    /// `layout` is the one that named the write. The place, the names and
+    /// their grades stay, and the values are read again against `old`.
+    #[must_use]
+    pub fn since(mut self, old: Option<U256>, layout: Option<&Layout>) -> Self {
+        let new = self.new;
+        self.old = old;
+        let FactKind::Storage(storage) = &mut self.kind else {
+            return self;
+        };
+        let read = storage.naming.as_mut().zip(layout).map(|(naming, layout)| {
+            let located = layout.locate(storage.slot, storage.path.as_ref());
+            let decoded = layout.decode(&located, new, old);
+            naming.values = decoded.values;
+            decoded.unexplained | decoded.double_explained
+        });
+        match read {
+            Some(unexplained) => storage.unexplained = unexplained,
+            None => {
+                storage.naming = None;
+                storage.unexplained = old.map_or(new, |old| old ^ new);
+            }
+        }
+        self
+    }
+
     /// The storage write, when the Fact is one.
     pub fn storage(&self) -> Option<&StorageFact> {
         match &self.kind {

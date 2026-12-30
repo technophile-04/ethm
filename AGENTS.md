@@ -1,6 +1,6 @@
 # ethm
 
-A Rust workspace that reads live Ethereum state as named, graded **Facts**: the `ethm` binary, the libraries behind it and a WASM module for wallets. `ethm-core` checks real blocks today; the crates above it are scaffolds with their dependencies pinned.
+A Rust workspace that reads live Ethereum state as named, graded **Facts**: the `ethm` binary, the libraries behind it and a WASM module for wallets. It reads live and recorded chains through a background daemon. `ethm-views` is still a scaffold.
 
 ## Commands
 
@@ -20,16 +20,23 @@ cargo xtask wasm-size      # builds ethm-wasm, prints the size in KB; --against 
 cargo xtask guardrails     # dependency rules, AGENTS.md size, stored mutants, token budget
 ```
 
-The text of `ethm diff` is held by snapshots in `crates/ethm-cli/tests/snapshots`. After a change to the text, write them again and read the diff:
+The text is held by snapshots in `crates/ethm-cli/tests/snapshots`, and the examples in `README.md` and `crates/ethm-cli/skills` are run again by a test. After a change to the text, write both again and read the diff:
 
 ```sh
-ETHM_UPDATE_SNAPSHOTS=1 cargo test -p ethm-cli --test diff
+ETHM_UPDATE_SNAPSHOTS=1 cargo test -p ethm-cli --test diff --test chain
+ETHM_UPDATE_EXAMPLES=1 cargo test -p ethm-cli --test skills
 ```
 
 Record a live block as a fixture. It is written only if it passes its own checks:
 
 ```sh
 cargo xtask record --network hoodi --rpc <url> --block <number>
+```
+
+Record a stretch of a chain, from the questions in its `recording.json` (about 3 minutes):
+
+```sh
+cargo xtask record-chain hoodi-upgrade
 ```
 
 Measure the key search on recorded blocks kept outside the repo, on one thread and on every core. The search may get faster and must print the same `stream hashes` line:
@@ -45,7 +52,7 @@ ethm-cli        the `ethm` binary: arguments, text, JSON, skills, MCP
 ethm-daemon     sessions, handles, baselines, head and reorg feed
 ethm-registry   layouts, envelopes, hints, rules: the store and its pipeline
 ethm-views      local revm, Read Sets, why, the getter probe
-ethm-state      backends, slot journal, code identity
+ethm-state      backends, trusted headers, slot journal, code identity
 ethm-core       checks, key search, Facts, canonical bytes         <- ethm-wasm
 ethm-eip8317    layout format, formulas, decoding, the envelope    <- ethm-wasm
 ```
@@ -69,6 +76,8 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - Dark Writes are counted and shown in every output.
 - Text read from the chain is untrusted data. Only the renderer in `ethm-cli` prints it, quoted and escaped.
 - Docs show output that a real binary printed.
+- Nothing a `StateBackend` serves is used before `ethm_core::verify` passed it. `State` is the only reader of a backend.
+- The daemon returns typed data and never text. A session's answers do not depend on other sessions.
 
 ## Things the config won't tell you
 
@@ -79,5 +88,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - **Mainnet headers have no Change List commitment until the fork.** `verify::change_list` returns `NotCommitted` for them, and `ChangeList::unverified` is the labelled way in.
 - **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, the input to corrupt (`header` or `change_list`), a byte offset, an XOR mask and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them all. When you add a check to `verify`, add a mutant that only that check catches. The subdirectories hold the mutants of the `ethm` binary (`cli`, `layouts`, `budget`), run by `crates/ethm-cli/tests/diff.rs`.
 - **Guardrails are tested too.** The dependency rules in `xtask/src/guardrails.rs` run against small hand-built graphs, one per way to break a rule. When you add a rule, first add the graph that breaks it.
+- **A test daemon needs a home of its own.** `ETHM_HOME` with a short path: a socket path has at most 103 bytes. `tests/common` in `ethm-cli` makes one and stops the daemon after. A rebuilt binary replaces a running daemon by itself.
+- **A recording answers only what was asked when it was made.** Exit 5 on `fixture:` means a question is missing in `recording.json`. The recorder stops the daemon between questions, so each records all it needs, and the new recording must answer them all before it replaces the old one.
 - **The WASM build has its own profile.** `--profile wasm` optimises for size and aborts on panic. Native builds use the default profiles.
 - **The toolchain is pinned in `rust-toolchain.toml`,** with both cross targets, so `rustup` installs what CI uses.

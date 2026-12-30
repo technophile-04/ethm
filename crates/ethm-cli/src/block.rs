@@ -4,60 +4,30 @@
 use std::{fs, path::Path};
 
 use alloy_primitives::{B256, hex};
-use ethm_core::{BlockError, BlockInput, LayoutSet, RawBlock, ValueGrade};
+use ethm_core::{BlockError, BlockInput, LayoutSet, RawBlock, ValueGrade, verify};
 use ethm_eip8317::{Layout, LayoutEnvelope};
+use ethm_state::Network;
 use serde_json::Value;
 
-use crate::{Failure, text};
+use crate::{Failure, words};
 
-/// The networks a fixture may be from. The name is printed in the first
-/// line of every answer, so it is one of these words and never text from the
+/// Reads a fixture's `network` and checks it names the chain the fixture's
+/// transactions are signed for. The name is printed in the first line of
+/// every answer, so it is one of the known words and never text from the
 /// fixture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Network {
-    Mainnet,
-    Sepolia,
-    Hoodi,
-}
-
-impl Network {
-    const ALL: [Self; 3] = [Self::Mainnet, Self::Sepolia, Self::Hoodi];
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Mainnet => "mainnet",
-            Self::Sepolia => "sepolia",
-            Self::Hoodi => "hoodi",
-        }
+fn network(name: &str, chain_id: u64) -> Result<Network, Failure> {
+    let network: Network = name.parse().map_err(|_| {
+        Failure::usage(format!(
+            "the fixture's `network` is {}, not one of mainnet, sepolia, hoodi",
+            words::quoted(name)
+        ))
+    })?;
+    if network.chain_id() != chain_id {
+        return Err(Failure::usage(format!(
+            "the fixture's `network` is {name} and its `chain_id` is {chain_id}, which is another network"
+        )));
     }
-
-    fn chain_id(self) -> u64 {
-        match self {
-            Self::Mainnet => 1,
-            Self::Sepolia => 11_155_111,
-            Self::Hoodi => 560_048,
-        }
-    }
-
-    /// Reads a fixture's `network` and checks it names the chain the
-    /// fixture's transactions are signed for.
-    fn of(name: &str, chain_id: u64) -> Result<Self, Failure> {
-        let network = Self::ALL
-            .into_iter()
-            .find(|network| network.name() == name)
-            .ok_or_else(|| {
-                Failure::usage(format!(
-                    "the fixture's `network` is {}, not one of mainnet, sepolia, hoodi",
-                    text::quoted(name)
-                ))
-            })?;
-        if network.chain_id() != chain_id {
-            return Err(Failure::usage(format!(
-                "the fixture's `network` is {name} and its `chain_id` is {chain_id}, which is another network"
-            )));
-        }
-        Ok(network)
-    }
+    Ok(network)
 }
 
 /// A recorded block whose parts were checked against its header.
@@ -109,7 +79,14 @@ pub(crate) fn load(path: &Path) -> Result<Block, Failure> {
     let chain_id = field(&fixture, "chain_id")?
         .as_u64()
         .ok_or_else(|| Failure::usage("the fixture's `chain_id` is not a number".into()))?;
-    let network = Network::of(text("network")?, chain_id)?;
+    let network = self::network(text("network")?, chain_id)?;
+    // A header that does not hash to the block hash is refused below, with
+    // the parts that hang off it.
+    if let Ok(header) = verify::header(&header_rlp, hash)
+        && network.misses_commitment(&header)
+    {
+        return Err(Failure::no_commitment(header.number(), network));
+    }
 
     let (input, transactions) = RawBlock {
         chain_id,
@@ -147,14 +124,14 @@ pub(crate) fn layouts(files: &[impl AsRef<Path>], block: &Block) -> Result<Layou
         let name = file.display();
         let bytes = fs::read(file).map_err(|error| Failure::missing(format!("{name}: {error}")))?;
         let layout = Layout::parse(&bytes)
-            .map_err(|error| Failure::usage(format!("{name}: {}", text::layout_error(&error))))?;
+            .map_err(|error| Failure::usage(format!("{name}: {}", words::layout_error(&error))))?;
         let beside = file.with_extension("envelope.json");
         let envelope = match fs::read(&beside) {
             Ok(bytes) => Some(LayoutEnvelope::parse(&bytes).map_err(|error| {
                 Failure::usage(format!(
                     "{}: {}",
                     beside.display(),
-                    text::envelope_error(&error)
+                    words::envelope_error(&error)
                 ))
             })?),
             Err(_) => None,
@@ -169,7 +146,7 @@ pub(crate) fn layouts(files: &[impl AsRef<Path>], block: &Block) -> Result<Layou
                         Failure::usage(format!(
                             "{}: {}",
                             beside.display(),
-                            text::assign_error(&error)
+                            words::assign_error(&error)
                         ))
                     })?;
                 assigned = true;

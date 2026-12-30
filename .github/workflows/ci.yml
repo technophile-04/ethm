@@ -74,5 +74,5 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Dependency rules, AGENTS.md size, stored mutants and the token budget
+      - name: Dependency rules, AGENTS.md size, stored mutants, fresh examples and the token budget
         run: cargo xtask guardrails

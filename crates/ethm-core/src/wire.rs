@@ -8,7 +8,12 @@
 
 use alloc::vec::Vec;
 
+use alloy_consensus::{ReceiptEnvelope, TxEnvelope};
 use alloy_eip7928::AccountChanges;
+use alloy_eips::eip2718::Encodable2718;
+use alloy_primitives::{Address, B256, Bytes, U64, U256};
+
+use crate::verify::{AccountProof, StorageProof};
 
 /// JSON that is not a block access list in any known client shape.
 #[derive(Debug, thiserror::Error)]
@@ -26,4 +31,80 @@ pub fn change_list_rlp(json: &[u8]) -> Result<Vec<u8>, WireError> {
     let mut rlp = Vec::new();
     alloy_rlp::encode_list(&accounts, &mut rlp);
     Ok(rlp)
+}
+
+/// JSON that is not a list of transactions or receipts as `eth_getBlockByNumber`
+/// and `eth_getBlockReceipts` return them.
+fn encoded<T>(json: &[u8]) -> Result<Vec<Bytes>, WireError>
+where
+    T: serde::de::DeserializeOwned + Encodable2718,
+{
+    let items: Vec<T> = serde_json::from_slice(json)?;
+    Ok(items
+        .iter()
+        .map(|item| Bytes::from(item.encoded_2718()))
+        .collect())
+}
+
+/// Turns the `transactions` of a full block from `eth_getBlockByNumber` into
+/// the EIP-2718 bytes the header's `transactionsRoot` commits to.
+///
+/// Fields a node adds for convenience, such as `from` and `blockHash`, are
+/// dropped: nothing commits to them.
+pub fn transactions_2718(json: &[u8]) -> Result<Vec<Bytes>, WireError> {
+    encoded::<TxEnvelope>(json)
+}
+
+/// Turns the `result` of `eth_getBlockReceipts` into the EIP-2718 bytes the
+/// header's `receiptsRoot` commits to.
+pub fn receipts_2718(json: &[u8]) -> Result<Vec<Bytes>, WireError> {
+    encoded::<ReceiptEnvelope>(json)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProofResult {
+    address: Address,
+    account_proof: Vec<Bytes>,
+    balance: U256,
+    code_hash: B256,
+    nonce: U64,
+    storage_hash: B256,
+    #[serde(default)]
+    storage_proof: Vec<SlotProof>,
+}
+
+#[derive(serde::Deserialize)]
+struct SlotProof {
+    key: U256,
+    value: U256,
+    proof: Vec<Bytes>,
+}
+
+/// Turns the `result` of `eth_getProof` into the account's claim and the
+/// claim for each slot asked for, each with the trie nodes that back it.
+///
+/// Nothing here is checked: the claims go to
+/// [`verify::account`](crate::verify::account) and
+/// [`verify::storage`](crate::verify::storage).
+pub fn proof(json: &[u8]) -> Result<(AccountProof, Vec<StorageProof>), WireError> {
+    let result: ProofResult = serde_json::from_slice(json)?;
+    let account = AccountProof {
+        address: result.address,
+        nonce: result.nonce.to::<u64>(),
+        balance: result.balance,
+        storage_root: result.storage_hash,
+        code_hash: result.code_hash,
+        proof: result.account_proof,
+    };
+    let slots = result
+        .storage_proof
+        .into_iter()
+        .map(|slot| StorageProof {
+            slot: slot.key,
+            value: slot.value,
+            proof: slot.proof,
+        })
+        .collect();
+    Ok((account, slots))
 }

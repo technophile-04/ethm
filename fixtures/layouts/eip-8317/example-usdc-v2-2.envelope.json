@@ -1,0 +1,16 @@
+{
+  "envelope": 1,
+  "layout": "0x95c785cc10aa65981786f293cda0b9d734cf1fde4316cc40b3a74c796b6fe423",
+  "code_hash": "0xd80d4b7c890cb9d6a4893e6b52bc34b56b25335cb13716e0d1d31383e6b41505",
+  "part": "account",
+  "status": "active",
+  "build": {
+    "source": "sourcify",
+    "match": "partial",
+    "hand_written": [
+      "implementation",
+      "admin",
+      "balanceAndBlacklistStates"
+    ]
+  }
+}

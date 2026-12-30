@@ -1,0 +1,246 @@
+//! The checks beyond the Change List: transactions and receipts against the
+//! header's roots, accounts and slots against the state root, and the three
+//! ways to build a `BlockInput`.
+
+mod common;
+
+use alloy_primitives::{B256, Bytes, U256, address, b256};
+use common::{BLOCKS, HOODI_GETH, MAINNET_RETH, SEPOLIA_GETH, block, proof};
+use ethm_core::{BlockInput, ChangeList, InputError, ValueGrade, VerifyError, verify, wire};
+use serde_json::Value;
+
+const TEST_DOLLAR_PROOF: &str = "sepolia-12443495-0x4eef93356089c7997528b764cbd937416c259d61.json";
+const ABSENT_PROOF: &str = "sepolia-12443495-0x000000000000000000000000000000dead00be02.json";
+
+#[test]
+fn transactions_and_receipts_hash_to_the_roots_in_the_header() {
+    for name in BLOCKS {
+        let block = block(name);
+        let header = verify::header(&block.header_rlp, block.hash).unwrap();
+        let served: Vec<Value> = serde_json::from_slice(&block.transactions_json).unwrap();
+
+        let encoded = wire::transactions_2718(&block.transactions_json).unwrap();
+        let transactions = verify::transactions(&encoded, &header).unwrap();
+        let receipts =
+            verify::receipts(&wire::receipts_2718(&block.receipts_json).unwrap(), &header).unwrap();
+
+        assert_eq!(transactions.txs().len(), served.len(), "{name}");
+        assert_eq!(receipts.receipts().len(), served.len(), "{name}");
+        // The node's own `hash` field is the independent value.
+        for (tx, served) in transactions.txs().iter().zip(&served) {
+            let hash: B256 = served["hash"].as_str().unwrap().parse().unwrap();
+            assert_eq!(tx.hash, hash, "{name}");
+        }
+    }
+}
+
+#[test]
+fn one_changed_byte_in_a_transaction_or_a_receipt_is_refused() {
+    let block = block(SEPOLIA_GETH);
+    let header = verify::header(&block.header_rlp, block.hash).unwrap();
+    let flip = |mut items: Vec<Bytes>| {
+        let mut bytes = items[3].to_vec();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        items[3] = bytes.into();
+        items
+    };
+
+    let transactions = flip(wire::transactions_2718(&block.transactions_json).unwrap());
+    assert!(matches!(
+        verify::transactions(&transactions, &header),
+        Err(VerifyError::TransactionsRoot { .. })
+    ));
+    let receipts = flip(wire::receipts_2718(&block.receipts_json).unwrap());
+    assert!(matches!(
+        verify::receipts(&receipts, &header),
+        Err(VerifyError::ReceiptsRoot { .. })
+    ));
+}
+
+#[test]
+fn only_a_list_the_header_commits_to_gives_the_chain_grade() {
+    assert_eq!(block(SEPOLIA_GETH).input().value(), ValueGrade::Chain);
+    assert_eq!(block(HOODI_GETH).input().value(), ValueGrade::Chain);
+    // Mainnet before the fork: the header has no commitment.
+    assert_eq!(block(MAINNET_RETH).input().value(), ValueGrade::Unverified);
+}
+
+#[test]
+fn a_checked_input_refuses_parts_that_were_not_checked_against_its_header() {
+    let sepolia = block(SEPOLIA_GETH);
+    let header = verify::header(&sepolia.header_rlp, sepolia.hash).unwrap();
+    let transactions = verify::transactions(
+        &wire::transactions_2718(&sepolia.transactions_json).unwrap(),
+        &header,
+    )
+    .unwrap();
+    let receipts = verify::receipts(
+        &wire::receipts_2718(&sepolia.receipts_json).unwrap(),
+        &header,
+    )
+    .unwrap();
+    let rlp = wire::change_list_rlp(&sepolia.change_list_json).unwrap();
+    let list = || verify::change_list(&rlp, &header).unwrap();
+
+    // The same bytes, never checked.
+    let unchecked = ChangeList::unverified(&rlp).unwrap();
+    assert_eq!(
+        BlockInput::checked(
+            sepolia.chain_id,
+            &header,
+            unchecked,
+            &transactions,
+            &receipts
+        ),
+        Err(InputError::ChangeListNotChecked)
+    );
+
+    // A list checked against another block's header.
+    let hoodi = block(HOODI_GETH);
+    let other = verify::header(&hoodi.header_rlp, hoodi.hash).unwrap();
+    let other_list = verify::change_list(
+        &wire::change_list_rlp(&hoodi.change_list_json).unwrap(),
+        &other,
+    )
+    .unwrap();
+    assert_eq!(
+        BlockInput::checked(
+            sepolia.chain_id,
+            &header,
+            other_list,
+            &transactions,
+            &receipts
+        ),
+        Err(InputError::ChangeListNotChecked)
+    );
+
+    // Transactions checked against another block's header.
+    let other_transactions = verify::transactions(
+        &wire::transactions_2718(&hoodi.transactions_json).unwrap(),
+        &other,
+    )
+    .unwrap();
+    assert_eq!(
+        BlockInput::checked(
+            sepolia.chain_id,
+            &header,
+            list(),
+            &other_transactions,
+            &receipts
+        ),
+        Err(InputError::OtherBlock("transactions"))
+    );
+
+    // The right parts under the wrong chain.
+    assert_eq!(
+        BlockInput::checked(1, &header, list(), &transactions, &receipts),
+        Err(InputError::ChainId {
+            expected: 1,
+            found: sepolia.chain_id
+        })
+    );
+    assert!(
+        BlockInput::checked(sepolia.chain_id, &header, list(), &transactions, &receipts).is_ok()
+    );
+}
+
+#[test]
+fn an_account_and_its_slots_are_proven_against_the_state_root() {
+    let recorded = proof(TEST_DOLLAR_PROOF);
+    let header = verify::header(&recorded.header_rlp, recorded.hash).unwrap();
+    let (claim, slots) = wire::proof(&recorded.proof_json).unwrap();
+
+    let state = verify::account(&claim, header.state_root()).unwrap();
+    assert!(state.exists());
+    assert_eq!(
+        state.address(),
+        address!("4eef93356089c7997528b764cbd937416c259d61")
+    );
+    // `cast codehash` of the same account.
+    assert_eq!(
+        state.code_hash(),
+        b256!("a893523fa921e7ba83fee2bc943e6e9515db43b283be1c6c6ea57be0c6d7eda6")
+    );
+    assert_eq!(state.nonce(), 1);
+
+    // Slot 2 holds the supply, slot 5 is a mapping base and holds nothing.
+    assert_eq!(slots[0].slot, U256::from(2));
+    assert_eq!(
+        verify::storage(&slots[0], state.storage_root()).unwrap(),
+        U256::from(0x1ea26e9276065_u64)
+    );
+    assert_eq!(
+        verify::storage(&slots[1], state.storage_root()).unwrap(),
+        U256::ZERO
+    );
+}
+
+#[test]
+fn a_proof_for_another_claim_is_refused() {
+    let recorded = proof(TEST_DOLLAR_PROOF);
+    let header = verify::header(&recorded.header_rlp, recorded.hash).unwrap();
+    let (claim, slots) = wire::proof(&recorded.proof_json).unwrap();
+    let state = verify::account(&claim, header.state_root()).unwrap();
+    let refused = |result: Result<_, VerifyError>| matches!(result, Err(VerifyError::Proof(_)));
+
+    let mut richer = claim.clone();
+    richer.balance = U256::from(1);
+    assert!(refused(
+        verify::account(&richer, header.state_root()).map(|_| ())
+    ));
+
+    let mut other_root = claim.clone();
+    other_root.storage_root = B256::repeat_byte(1);
+    assert!(refused(
+        verify::account(&other_root, header.state_root()).map(|_| ())
+    ));
+
+    let mut cut = claim.clone();
+    cut.proof.pop();
+    assert!(refused(
+        verify::account(&cut, header.state_root()).map(|_| ())
+    ));
+
+    assert!(refused(
+        verify::account(&claim, B256::repeat_byte(2)).map(|_| ())
+    ));
+
+    let mut more = slots[0].clone();
+    more.value += U256::from(1);
+    assert!(refused(
+        verify::storage(&more, state.storage_root()).map(|_| ())
+    ));
+
+    // A slot that holds a value, claimed empty.
+    let mut empty = slots[0].clone();
+    empty.value = U256::ZERO;
+    assert!(refused(
+        verify::storage(&empty, state.storage_root()).map(|_| ())
+    ));
+
+    // An empty slot, claimed to hold a value.
+    let mut full = slots[1].clone();
+    full.value = U256::from(7);
+    assert!(refused(
+        verify::storage(&full, state.storage_root()).map(|_| ())
+    ));
+}
+
+#[test]
+fn an_account_that_does_not_exist_is_proven_absent() {
+    let recorded = proof(ABSENT_PROOF);
+    let header = verify::header(&recorded.header_rlp, recorded.hash).unwrap();
+    let (claim, _) = wire::proof(&recorded.proof_json).unwrap();
+
+    let state = verify::account(&claim, header.state_root()).unwrap();
+    assert!(!state.exists());
+
+    // The same nodes do not prove that it holds a balance.
+    let mut funded = claim.clone();
+    funded.balance = U256::from(1);
+    assert!(matches!(
+        verify::account(&funded, header.state_root()),
+        Err(VerifyError::Proof(_))
+    ));
+}

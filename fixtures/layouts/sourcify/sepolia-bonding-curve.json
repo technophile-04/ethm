@@ -1,0 +1,282 @@
+{
+  "$comment": "The compiler's storage layout of BondingCurve (solc 0.8.26+commit.8a97fa7a), as Sourcify serves it for chain 11155111 address 0x11935f80d8986cC9DEeEb97fa0D4C398A2504c81, where the source is an exact match. Converted to EIP-8317: the compiler's `astId` and `contract` members are dropped, a struct's encoding is `inplace_struct`, and each value type gets the `decodeAs` its Solidity type implies. `Currency` is `type Currency is address` in the verified source, which the compiler's layout does not say.",
+  "compiler": {
+    "language": "Solidity",
+    "version": "0.8.26"
+  },
+  "context": {
+    "deployments": [
+      {
+        "chainId": 11155111,
+        "address": "0x11935f80d8986cC9DEeEb97fa0D4C398A2504c81"
+      }
+    ]
+  },
+  "storage": [
+    {
+      "slot": "0",
+      "type": "t_mapping(t_address,t_uint256)",
+      "label": "_reentrancyLock",
+      "offset": 0
+    },
+    {
+      "slot": "1",
+      "type": "t_mapping(t_address,t_struct(BondingCurveState)7732_storage)",
+      "label": "_state",
+      "offset": 0
+    },
+    {
+      "slot": "2",
+      "type": "t_mapping(t_address,t_struct(PoolKey)4067_storage)",
+      "label": "_poolKey",
+      "offset": 0
+    },
+    {
+      "slot": "3",
+      "type": "t_mapping(t_address,t_uint256)",
+      "label": "_creatorFeeAccrued",
+      "offset": 0
+    },
+    {
+      "slot": "4",
+      "type": "t_mapping(t_address,t_uint256)",
+      "label": "_protocolFeeAccrued",
+      "offset": 0
+    }
+  ],
+  "types": {
+    "t_bool": {
+      "label": "bool",
+      "encoding": "inplace",
+      "numberOfBytes": "1",
+      "decodeAs": "bool"
+    },
+    "t_int24": {
+      "label": "int24",
+      "encoding": "inplace",
+      "numberOfBytes": "3",
+      "decodeAs": "int"
+    },
+    "t_uint24": {
+      "label": "uint24",
+      "encoding": "inplace",
+      "numberOfBytes": "3",
+      "decodeAs": "uint"
+    },
+    "t_uint64": {
+      "label": "uint64",
+      "encoding": "inplace",
+      "numberOfBytes": "8",
+      "decodeAs": "uint"
+    },
+    "t_uint96": {
+      "label": "uint96",
+      "encoding": "inplace",
+      "numberOfBytes": "12",
+      "decodeAs": "uint"
+    },
+    "t_address": {
+      "label": "address",
+      "encoding": "inplace",
+      "numberOfBytes": "20",
+      "decodeAs": "address"
+    },
+    "t_uint256": {
+      "label": "uint256",
+      "encoding": "inplace",
+      "numberOfBytes": "32",
+      "decodeAs": "uint"
+    },
+    "t_contract(IHooks)1047": {
+      "label": "contract IHooks",
+      "encoding": "inplace",
+      "numberOfBytes": "20",
+      "decodeAs": "address"
+    },
+    "t_enum(LifecycleState)7671": {
+      "label": "enum IBondingCurve.LifecycleState",
+      "encoding": "inplace",
+      "numberOfBytes": "1",
+      "decodeAs": "uint"
+    },
+    "t_struct(PoolKey)4067_storage": {
+      "label": "struct PoolKey",
+      "members": [
+        {
+          "slot": "0",
+          "type": "t_userDefinedValueType(Currency)3721",
+          "label": "currency0",
+          "offset": 0
+        },
+        {
+          "slot": "1",
+          "type": "t_userDefinedValueType(Currency)3721",
+          "label": "currency1",
+          "offset": 0
+        },
+        {
+          "slot": "1",
+          "type": "t_uint24",
+          "label": "fee",
+          "offset": 20
+        },
+        {
+          "slot": "1",
+          "type": "t_int24",
+          "label": "tickSpacing",
+          "offset": 23
+        },
+        {
+          "slot": "2",
+          "type": "t_contract(IHooks)1047",
+          "label": "hooks",
+          "offset": 0
+        }
+      ],
+      "encoding": "inplace_struct",
+      "numberOfBytes": "96"
+    },
+    "t_mapping(t_address,t_uint256)": {
+      "key": "t_address",
+      "label": "mapping(address => uint256)",
+      "value": "t_uint256",
+      "encoding": "mapping",
+      "numberOfBytes": "32"
+    },
+    "t_userDefinedValueType(Currency)3721": {
+      "label": "Currency",
+      "encoding": "inplace",
+      "numberOfBytes": "20",
+      "decodeAs": "address"
+    },
+    "t_struct(BondingCurveState)7732_storage": {
+      "label": "struct IBondingCurve.BondingCurveState",
+      "members": [
+        {
+          "slot": "0",
+          "type": "t_address",
+          "label": "baseAsset",
+          "offset": 0
+        },
+        {
+          "slot": "0",
+          "type": "t_enum(LifecycleState)7671",
+          "label": "lifecycle",
+          "offset": 20
+        },
+        {
+          "slot": "0",
+          "type": "t_uint64",
+          "label": "graduationTimestamp",
+          "offset": 21
+        },
+        {
+          "slot": "0",
+          "type": "t_bool",
+          "label": "v4CreatorFeeEnabled",
+          "offset": 29
+        },
+        {
+          "slot": "1",
+          "type": "t_address",
+          "label": "creatorFeeRecipient",
+          "offset": 0
+        },
+        {
+          "slot": "1",
+          "type": "t_uint96",
+          "label": "creatorFeeBps",
+          "offset": 20
+        },
+        {
+          "slot": "2",
+          "type": "t_address",
+          "label": "buybackEngine",
+          "offset": 0
+        },
+        {
+          "slot": "2",
+          "type": "t_uint96",
+          "label": "preGraduationReferenceBlock",
+          "offset": 20
+        },
+        {
+          "slot": "3",
+          "type": "t_address",
+          "label": "burnEngine",
+          "offset": 0
+        },
+        {
+          "slot": "3",
+          "type": "t_uint96",
+          "label": "_reserved2",
+          "offset": 20
+        },
+        {
+          "slot": "4",
+          "type": "t_address",
+          "label": "uniswapPool",
+          "offset": 0
+        },
+        {
+          "slot": "4",
+          "type": "t_uint96",
+          "label": "_reserved3",
+          "offset": 20
+        },
+        {
+          "slot": "5",
+          "type": "t_uint256",
+          "label": "realReserveX",
+          "offset": 0
+        },
+        {
+          "slot": "6",
+          "type": "t_uint256",
+          "label": "realReserveY",
+          "offset": 0
+        },
+        {
+          "slot": "7",
+          "type": "t_uint256",
+          "label": "realReserveStart",
+          "offset": 0
+        },
+        {
+          "slot": "8",
+          "type": "t_uint256",
+          "label": "finalPrice",
+          "offset": 0
+        },
+        {
+          "slot": "9",
+          "type": "t_uint256",
+          "label": "virtualReserveY",
+          "offset": 0
+        },
+        {
+          "slot": "10",
+          "type": "t_uint256",
+          "label": "preGraduationReferencePrice",
+          "offset": 0
+        }
+      ],
+      "encoding": "inplace_struct",
+      "numberOfBytes": "352"
+    },
+    "t_mapping(t_address,t_struct(PoolKey)4067_storage)": {
+      "key": "t_address",
+      "label": "mapping(address => struct PoolKey)",
+      "value": "t_struct(PoolKey)4067_storage",
+      "encoding": "mapping",
+      "numberOfBytes": "32"
+    },
+    "t_mapping(t_address,t_struct(BondingCurveState)7732_storage)": {
+      "key": "t_address",
+      "label": "mapping(address => struct IBondingCurve.BondingCurveState)",
+      "value": "t_struct(BondingCurveState)7732_storage",
+      "encoding": "mapping",
+      "numberOfBytes": "32"
+    }
+  }
+}

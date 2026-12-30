@@ -3,13 +3,8 @@
 mod common;
 
 use alloy_primitives::B256;
-use common::{Block, block};
+use common::{Block, HOODI_GETH, HOODI_NETHERMIND, MAINNET_RETH, SEPOLIA_GETH, block};
 use ethm_core::{ChangeList, ValueGrade, VerifyError, verify, wire};
-
-const HOODI_GETH: &str = "hoodi-4318120-geth.json";
-const HOODI_NETHERMIND: &str = "hoodi-4318120-nethermind.json";
-const SEPOLIA_GETH: &str = "sepolia-12443005-geth.json";
-const MAINNET_RETH: &str = "mainnet-26743249-reth.json";
 
 fn checked_change_list(block: &Block) -> Result<ChangeList, VerifyError> {
     let header = verify::header(&block.header_rlp, block.hash)?;

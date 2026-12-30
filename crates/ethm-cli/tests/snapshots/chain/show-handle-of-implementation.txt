@@ -1,0 +1,14 @@
+$ ethm show @c2
+hoodi 0x33be…ac66 @c2 EtnaSignalService at block 4,317,230 · checked · not final
+!! block 4,317,228 tx 4 @tx2  runs code 0x4931…15bb, before no code
+code    0x4931…15bb
+source  EtnaSignalService · exact match · 0.8.30+commit.73712a01
+layout  0x520f…861f · the compiler's own for this code
+recent  last 4 blocks: 1 write · named 1 (100%) located 0 (0%) dark 0 (0%)
+values
+  _initialized  255  chain build
+  _initializing  false  chain build
+  _owner  0x0000…0000  chain build
+  _pendingOwner  0x0000…0000  chain build
+  __reentry  0  chain build
+  __paused  0  chain build

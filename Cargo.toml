@@ -12,11 +12,13 @@ publish = false
 
 [workspace.dependencies]
 ethm-core = { path = "crates/ethm-core" }
+ethm-daemon = { path = "crates/ethm-daemon" }
 ethm-eip8317 = { path = "crates/ethm-eip8317" }
+ethm-registry = { path = "crates/ethm-registry" }
+ethm-state = { path = "crates/ethm-state" }
 
 # Verified together on Rust 1.95. Default features are off here so the two
 # `no_std` crates inherit bare-metal builds; `std` crates opt in per crate.
-alloy = { version = "2.10.0", default-features = false }
 alloy-consensus = { version = "2.10.0", default-features = false }
 alloy-eips = { version = "2.10.0", default-features = false }
 alloy-eip7928 = { version = "0.4.14", default-features = false, features = ["rlp", "serde"] }
@@ -25,6 +27,9 @@ alloy-primitives = { version = "1.8.1", default-features = false }
 alloy-rlp = { version = "0.3.17", default-features = false }
 alloy-trie = { version = "0.9.9", default-features = false }
 clap = { version = "4.6.10", features = ["derive"] }
+# The sync-committee checks of the Helios light client, at release 0.12.2. It
+# is not on crates.io, so the commit is pinned.
+helios-consensus-core = { git = "https://github.com/a16z/helios", rev = "499f2af7670830932eadd85c4319b0d8c7569781" }
 hybrid-array = { version = "0.4.16", default-features = false }
 keccak = { version = "0.2.4", default-features = false, features = ["parallel"] }
 revm = { version = "43.0.3", default-features = false }
@@ -33,8 +38,8 @@ serde = { version = "1.0.230", default-features = false, features = ["alloc", "d
 serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }
 thiserror = { version = "2.0.27", default-features = false }
 tiktoken-rs = "0.12.1"
-tokio = "1.55.1"
-ureq = "3.6.1"
+tree_hash = "0.10"
+ureq = { version = "3.6.1", default-features = false, features = ["rustls", "gzip"] }
 wasm-bindgen = "0.2.131"
 
 [workspace.lints.rust]

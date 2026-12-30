@@ -1,365 +1,148 @@
-//! The default text output and its budget.
+//! The default text output of writes, and its budget.
 //!
-//! This module owns what a line looks like, the order of lines, what is cut
-//! when the answer does not fit, and how text that came from outside is made
-//! safe to print. It decides nothing about trust: every grade it prints was
-//! set by `ethm-core`.
+//! This module owns what a line of a write looks like, the order of lines,
+//! and what is cut when the answer does not fit. It decides nothing about
+//! trust: every grade it prints was set by `ethm-core`.
 
 use std::collections::BTreeMap;
 
-use alloy_primitives::{Address, I256, U256, hex};
-use ethm_core::{
-    AssignError, Class, CrossCheck, Fact, FactKind, KeyOrigin, StorageFact, TrustGrade, Verdict,
+use alloy_primitives::{Address, B256, U256};
+use ethm_core::{Class, Coverage, CrossCheck, Fact, FactKind, StorageFact, Verdict};
+use ethm_daemon::{
+    BlockLine, Changes, RangeDiff, Since, Standing, Tail, TailBlock, Thing, Upgrade,
 };
-use ethm_eip8317::{
-    Contradiction, EnvelopeError, KeyEnc, LayoutError, NamedValue, Root, SlotPath, Step, ValueKind,
-};
+use ethm_eip8317::Contradiction;
+use ethm_state::{CodeIdentity, Delegate, Network};
 
-use crate::Scope;
+use crate::{
+    line::{Line, Page, Style},
+    scope::{Scope, Span},
+    words::{address, bit_range, escaped, grades, grouped, label, moved, name, path, shown, word},
+};
 
 /// The default cap on printed characters. An answer here is mostly hex and
 /// digits, which a tokenizer splits finely: measured on the stored snapshots,
 /// 1,000 characters stays under 400 tokens and 1,100 does not.
 pub(crate) const MAX_CHARS: usize = 1_000;
-/// The most characters of outside text printed in one place.
-const QUOTE_CHARS: usize = 64;
-/// The most characters of one error message.
-const MESSAGE_CHARS: usize = 400;
-/// The mark of text that was cut.
-const CUT: char = '…';
 /// How the last line says to get what a cap cut.
-const RERUN: &str = "add --all to list them";
+pub(crate) const RERUN: &str = "add --all to list them";
 /// Dark contracts listed one per line when the answer is capped. The rest
 /// are counted in the last line.
 const DARK_LINES: usize = 4;
+/// The least room worth giving to one block of several.
+const BLOCK_ROOM: usize = 160;
 
-/// Text that did not come from this program: a layout's label, a namespace
-/// id, a string read from storage. It is printed inside quotes, with every
-/// character that is not printable ASCII escaped, and cut at 64 characters,
-/// so it cannot draw on a terminal or pass for a line of output.
-pub(crate) fn quoted(text: &str) -> String {
-    let mut out = String::from("\"");
-    for character in text.chars().take(QUOTE_CHARS) {
-        match character {
-            '"' | '\\' => {
-                out.push('\\');
-                out.push(character);
-            }
-            ' '..='~' => out.push(character),
-            other => out += &format!("\\u{{{:x}}}", other as u32),
+/// How an answer is cut.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    /// The most characters, `None` for everything.
+    pub(crate) cap: Option<usize>,
+    /// Only writes of this class. The counts stay those of all.
+    pub(crate) only: Option<Class>,
+}
+
+/// What was left out of an answer.
+#[derive(Clone, Copy, Default)]
+struct Cut {
+    lines: usize,
+    named: u64,
+    located: u64,
+    dark: u64,
+    dark_contracts: usize,
+}
+
+impl Cut {
+    fn add(&mut self, more: Self) {
+        self.lines += more.lines;
+        self.named += more.named;
+        self.located += more.located;
+        self.dark += more.dark;
+        self.dark_contracts += more.dark_contracts;
+    }
+
+    /// The parts of the last line.
+    fn parts(self) -> Vec<String> {
+        let mut parts = Vec::new();
+        if self.lines > 0 {
+            parts.push(format!(
+                "{} contradictions, failed checks or code changes",
+                self.lines
+            ));
         }
-    }
-    out.push('"');
-    if text.chars().count() > QUOTE_CHARS {
-        out.push(CUT);
-    }
-    out
-}
-
-/// A whole message made safe to print on one line: every character that is
-/// not printable ASCII is escaped, and the message is cut at 400 characters.
-///
-/// Every error message goes through this once, where a failure is made. A
-/// message is built from file names, parser errors and pieces of files, and
-/// any of them may hold bytes an outsider chose. The pieces known to be
-/// outside text are also [`quoted`], which this leaves as it is.
-pub(crate) fn escaped(text: &str) -> String {
-    let mut out = String::new();
-    for character in text.chars().take(MESSAGE_CHARS) {
-        match character {
-            ' '..='~' | CUT => out.push(character),
-            other => out += &format!("\\u{{{:x}}}", other as u32),
+        if self.named > 0 {
+            parts.push(format!("{} named", self.named));
         }
-    }
-    if text.chars().count() > MESSAGE_CHARS {
-        out.push(CUT);
-    }
-    out
-}
-
-/// A label as a layout wrote it. A short identifier is printed bare,
-/// anything else quoted, so a label of any length is cut like other outside
-/// text.
-fn label(text: &str) -> String {
-    let plain = !text.is_empty()
-        && text.len() <= QUOTE_CHARS
-        && text
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "_$".contains(character));
-    if plain { text.into() } else { quoted(text) }
-}
-
-/// What a JSON parser said, with every name it puts between backticks quoted.
-/// Such a name may be a member of the file.
-fn parser_error(problem: &str) -> String {
-    problem
-        .split('`')
-        .enumerate()
-        .map(|(position, piece)| match position % 2 {
-            0 => piece.into(),
-            _ => quoted(piece),
-        })
-        .collect()
-}
-
-/// Why a Layout File was refused. The labels and type names in it are the
-/// file's own text.
-pub(crate) fn layout_error(error: &LayoutError) -> String {
-    match error {
-        LayoutError::Json(problem) => {
-            format!("not an EIP-8317 file: {}", parser_error(problem))
+        if self.located > 0 {
+            parts.push(format!("{} located", self.located));
         }
-        LayoutError::MemberTwice(name) => format!(
-            "not an EIP-8317 file: member {} is given twice",
-            quoted(name)
-        ),
-        LayoutError::Compiler(problem) => format!("compiler: {problem}"),
-        LayoutError::Context(problem) => format!("context: {problem}"),
-        LayoutError::Type { name, problem } => format!("type {}: {problem}", quoted(name)),
-        LayoutError::Entry { label, problem } => format!("entry {}: {problem}", quoted(label)),
-        LayoutError::Overlap {
-            first,
-            second,
-            slot,
-        } => format!(
-            "entries {} and {} both cover slot {slot}",
-            quoted(first),
-            quoted(second)
-        ),
-    }
-}
-
-/// Why an envelope was refused.
-pub(crate) fn envelope_error(error: &EnvelopeError) -> String {
-    match error {
-        EnvelopeError::DerivedEntry(entry) => format!(
-            "entry {} has a baseSlotDerivation, so no compiler emitted it: list it under build.hand_written",
-            quoted(entry)
-        ),
-        EnvelopeError::Json(problem) => {
-            format!("not a layout envelope: {}", parser_error(problem))
+        if self.dark > 0 {
+            parts.push(format!(
+                "{} dark in {} contracts",
+                self.dark, self.dark_contracts
+            ));
         }
-        EnvelopeError::OtherLayout { .. } => error.to_string(),
+        parts
     }
 }
 
-/// Why a layout was not assigned to an account.
-pub(crate) fn assign_error(error: &AssignError) -> String {
-    match error {
-        AssignError::Envelope(envelope) => envelope_error(envelope),
-        AssignError::EnvelopeTwice(_) => error.to_string(),
-    }
+pub(crate) fn plural(count: u64, one: &str) -> String {
+    format!(
+        "{} {one}{}",
+        grouped(&count.to_string()),
+        if count == 1 { "" } else { "s" }
+    )
 }
 
-/// A decimal number with a comma every three digits.
-pub(crate) fn grouped(digits: &str) -> String {
-    let mut out = String::new();
-    for (position, digit) in digits.chars().enumerate() {
-        if position > 0 && (digits.len() - position).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
-
-fn ends(hex: &str) -> String {
-    format!("0x{}…{}", &hex[..4], &hex[hex.len() - 4..])
-}
-
-pub(crate) fn address(address: Address) -> String {
-    ends(&hex::encode(address))
-}
-
-/// An unsigned integer: every digit while that stays readable, and its size
-/// otherwise. JSON output has the exact value.
-fn number(value: U256) -> String {
-    let digits = value.to_string();
-    if value == U256::MAX {
-        "2^256-1".into()
-    } else if digits.len() > 30 {
-        format!("{}.{}e{}", &digits[..1], &digits[1..4], digits.len() - 1)
-    } else {
-        grouped(&digits)
-    }
-}
-
-/// A 32-byte word nobody has typed: a small number in decimal, anything
-/// else by its first and last hex digits.
-fn word(value: U256) -> String {
-    if value >> 128 == U256::ZERO {
-        number(value)
-    } else if value >> 160 == U256::ZERO {
-        ends(&hex::encode(&value.to_be_bytes::<32>()[12..]))
-    } else {
-        ends(&hex::encode(value.to_be_bytes::<32>()))
-    }
-}
-
-/// Bytes as the hex they are: all of it when short, its ends otherwise.
-fn raw(value: &[u8]) -> String {
-    if value.len() <= 8 {
-        format!("0x{}", hex::encode(value))
-    } else {
-        ends(&hex::encode(value))
-    }
-}
-
-/// A two's complement integer of `bits` bits, read from big-endian bytes.
-pub(crate) fn signed(value: &[u8], bits: u16) -> I256 {
-    let number = U256::from_be_slice(value);
-    let width = usize::from(bits.clamp(1, 256));
-    let negative = number.bit(width - 1);
-    I256::from_raw(if negative && width < 256 {
-        number | (U256::MAX << width)
-    } else {
-        number
-    })
-}
-
-fn typed(value: &[u8], kind: ValueKind, bits: u16) -> String {
-    let number = U256::from_be_slice(value);
-    match kind {
-        ValueKind::Uint | ValueKind::Length => self::number(number),
-        ValueKind::Int => {
-            let signed = signed(value, bits);
-            let digits = grouped(&signed.unsigned_abs().to_string());
-            if signed.is_negative() {
-                format!("-{digits}")
-            } else {
-                digits
-            }
-        }
-        ValueKind::Address => {
-            let mut padded = [0u8; 20];
-            let tail = &value[value.len().saturating_sub(20)..];
-            padded[20 - tail.len()..].copy_from_slice(tail);
-            address(Address::from(padded))
-        }
-        ValueKind::Bool => (!number.is_zero()).to_string(),
-        ValueKind::Bytes => raw(value),
-        ValueKind::String => quoted(&String::from_utf8_lossy(value)),
-    }
-}
-
-/// The bytes of one named value as text. Bytes that are not a value of the
-/// type are printed as the hex they are: reading a `bool` of 2 as `true`
-/// would give a wrong slot a right-looking value.
-fn shown(value: &NamedValue, bytes: &[u8]) -> String {
-    if value.valid {
-        typed(bytes, value.kind, value.bits)
-    } else {
-        raw(bytes)
-    }
-}
-
-fn key(step_key: &[u8], enc: KeyEnc, kind: Option<ValueKind>) -> String {
-    match (enc, kind) {
-        (KeyEnc::Word, Some(kind)) => typed(step_key, kind, 256),
-        (KeyEnc::Word, None) => word(U256::from_be_slice(step_key)),
-        (_, Some(ValueKind::String)) => quoted(&String::from_utf8_lossy(step_key)),
-        _ => raw(step_key),
-    }
-}
-
-/// A path as text: `slot 9[0x9aae…fc51]`, `erc1967.implementation`,
-/// `slot 8[0xa3f5…fd74].items+355,047`.
-pub(crate) fn path(path: &SlotPath) -> String {
-    let mut out = match path.root() {
-        Root::Slot(slot) => format!("slot {}", word(*slot)),
-        Root::Erc1967(role) => format!("erc1967.{}", role.name()),
-        Root::Erc7201(id) => format!("erc7201({})", quoted(id)),
-        Root::Keccak(id) => format!("keccak({})", quoted(id)),
-    };
-    for step in path.steps() {
-        match step {
-            Step::Key {
-                key: bytes, enc, ..
-            } => out += &format!("[{}]", key(bytes, *enc, None)),
-            Step::Deref => out += ".items",
-            Step::Add(offset) => out += &format!("+{}", word(*offset)),
-        }
-    }
-    out
-}
-
-/// The name a layout gives the value at `position` in a slot: the entry, its
-/// keys from the path, the value's own indices, then the members down to it.
-fn name(storage: &StorageFact, position: usize) -> String {
-    let Some(naming) = &storage.naming else {
-        return String::new();
-    };
-    let Some(value) = naming.values.get(position) else {
-        return String::new();
-    };
-    let mut labels = value.label.iter();
-    let mut out = labels.next().map(|first| label(first)).unwrap_or_default();
-    let keys = storage
-        .path
-        .iter()
-        .flat_map(|path| path.steps())
-        .filter_map(|step| match step {
-            Step::Key { key, enc, .. } => Some((key, *enc)),
-            _ => None,
-        });
-    for (position, (bytes, enc)) in keys.enumerate() {
-        out += &format!("[{}]", key(bytes, enc, naming.keys.get(position).copied()));
-    }
-    for index in naming.indices_of(position) {
-        out += &format!("[{}]", grouped(&index.to_string()));
-    }
-    for member in labels {
-        out += &format!(".{}", label(member));
-    }
-    out
-}
-
-/// The span of a mask's set bits, lowest first: `160-183`.
-fn bit_range(mask: U256) -> String {
-    if mask.is_zero() {
-        return "none".into();
-    }
-    format!("{}-{}", mask.trailing_zeros(), 255 - mask.leading_zeros())
-}
-
-fn moved(old: Option<String>, new: String) -> String {
-    match old {
-        Some(old) => format!("{old} → {new}"),
-        None => format!("→ {new}"),
-    }
-}
-
-/// The grade tokens of a line. A place whose keys an outside hint supplied
-/// still prints `hash`, because the hash was checked, and `(hint)` right
-/// after it says where the keys came from.
-fn grades(fact: &Fact) -> String {
-    let supplied = fact
-        .storage()
-        .is_some_and(|storage| storage.key_origin == KeyOrigin::Supplied);
-    let tokens: Vec<String> = fact
-        .tokens()
-        .into_iter()
-        .map(|token| match token {
-            TrustGrade::Hash if supplied => format!("{} (hint)", token.token()),
-            _ => token.token().into(),
-        })
-        .collect();
-    tokens.join(" ")
-}
-
-fn when(scope: &Scope, idx: u32) -> String {
-    let transactions = scope.block.transactions.len() as u32;
+/// A block access index in words: a transaction by its index, or what runs
+/// before and after them all.
+fn at_idx(idx: u32, transactions: usize) -> String {
     match idx {
         0 => "pre".into(),
-        idx if idx > transactions => "post".into(),
+        idx if idx as usize > transactions => "post".into(),
         idx => format!("tx {}", idx - 1),
     }
 }
 
+/// When one Fact of a scope happened.
+fn when(scope: &Scope, position: usize) -> Line {
+    let fact = scope.facts[position];
+    let idx = fact.at.idx;
+    let (hash, text) = match scope.span {
+        Span::Block(transactions) => (
+            transactions.get((idx as usize).wrapping_sub(1)).copied(),
+            at_idx(idx, transactions.len()),
+        ),
+        Span::Range(by) => {
+            let by = by.get(position).copied().flatten();
+            let block = grouped(&fact.at.block_number.to_string());
+            // Without a transaction it ran before them all or after.
+            let within = at_idx(idx, if by.is_some() { idx as usize } else { 0 });
+            (by, format!("block {block} {within}"))
+        }
+    };
+    match hash {
+        Some(hash) if scope.handles => Line::new().transaction(scope.network, text, hash),
+        _ => text.into(),
+    }
+}
+
+fn account(scope: &Scope, account: Address) -> Line {
+    Line::new().account(scope.network, account, scope.handles)
+}
+
 /// The lines of one storage write: one per value a layout names in it, or
 /// one for the whole slot.
-fn write_lines(scope: &Scope, fact: &Fact, storage: &StorageFact) -> Vec<String> {
-    let at = when(scope, fact.at.idx);
+fn write_lines(scope: &Scope, position: usize, storage: &StorageFact) -> Vec<Line> {
+    let fact = scope.facts[position];
+    let start = if scope.handles {
+        // A handle comes with a space before it.
+        Line::from(" ")
+            .handle(Thing::Write(Box::new(fact.clone())))
+            .text("  ")
+    } else {
+        Line::from("  ")
+    };
+    let start = start.then(when(scope, position));
     let trust = grades(fact);
     // A name with no grade is the claim of a layout nothing has proven yet,
     // and the mark says so. A name the block shows wrong is not here at all:
@@ -369,6 +152,12 @@ fn write_lines(scope: &Scope, fact: &Fact, storage: &StorageFact) -> Vec<String>
         ""
     } else {
         "?"
+    };
+    let line = |body: String| {
+        start
+            .clone()
+            .text(format!("  {body}  "))
+            .styled(Style::Faint, trust.clone())
     };
     let mut lines = Vec::new();
     let values = storage.naming.iter().flat_map(|naming| &naming.values);
@@ -381,24 +170,24 @@ fn write_lines(scope: &Scope, fact: &Fact, storage: &StorageFact) -> Vec<String>
         } else {
             " (not a value of its type)"
         };
-        lines.push(format!(
-            "  {at}  {}{mark}  {}{invalid}  {trust}",
+        lines.push(line(format!(
+            "{}{mark}  {}{invalid}",
             name(storage, position),
             moved(
                 value.old.as_ref().map(|old| shown(value, old)),
                 shown(value, &value.new)
             ),
-        ));
+        )));
     }
     if lines.is_empty() {
         let place = match &storage.path {
             Some(found) => path(found),
             None => format!("slot {}", word(storage.slot)),
         };
-        lines.push(format!(
-            "  {at}  {place}  {}  {trust}",
-            moved(fact.old.map(word), word(fact.new)),
-        ));
+        lines.push(line(format!(
+            "{place}  {}",
+            moved(fact.old.map(word), word(fact.new))
+        )));
     }
     lines
 }
@@ -406,9 +195,12 @@ fn write_lines(scope: &Scope, fact: &Fact, storage: &StorageFact) -> Vec<String>
 /// Where a write showed a layout wrong: the transaction, the account, the
 /// entry, and the slot and bits a layout author needs to fix the file.
 pub(crate) fn contradiction(scope: &Scope, found: &Contradiction) -> String {
+    let when = match scope.span {
+        Span::Block(transactions) => at_idx(found.idx, transactions.len()),
+        Span::Range(_) => format!("block {}", grouped(&found.block.to_string())),
+    };
     format!(
-        "{}  {}  layout entry {} contradicted: {} in slot {}, bits {}",
-        when(scope, found.idx),
+        "{when}  {}  layout entry {} contradicted: {} in slot {}, bits {}",
         address(found.account),
         label(&found.entry),
         found.kind.name(),
@@ -422,403 +214,600 @@ fn check_line(scope: &Scope, check: &CrossCheck) -> String {
         Some(_) => format!("log {} by", check.event.name()),
         None => format!("write to the {} slot of", check.event.name()),
     };
+    let transactions = match scope.span {
+        Span::Block(transactions) => transactions.len(),
+        Span::Range(_) => usize::MAX,
+    };
     format!(
         "{}  {subject} {}  {}",
-        when(scope, check.idx),
+        at_idx(check.idx, transactions),
         address(check.account),
         check.verdict.word()
     )
 }
 
-fn share(part: usize, whole: usize) -> String {
+fn share(part: u64, whole: u64) -> String {
     format!(
         "{part} ({}%)",
         (100 * part + whole / 2).checked_div(whole).unwrap_or(0)
     )
 }
 
-/// Lines under a cap. A line that does not fit is counted, never dropped in
-/// silence.
-struct Page {
-    out: String,
-    room: Option<usize>,
+/// The writes of a scope by class.
+pub(crate) fn counts(coverage: Coverage) -> String {
+    format!(
+        "{} · named {} located {} dark {}",
+        plural(coverage.writes, "write"),
+        share(coverage.named, coverage.writes),
+        share(coverage.located, coverage.writes),
+        share(coverage.dark, coverage.writes),
+    )
 }
 
-impl Page {
-    fn fits(&self, lines: &[String]) -> bool {
-        let needed: usize = lines.iter().map(|line| line.chars().count() + 1).sum();
-        self.room.is_none_or(|room| needed <= room)
-    }
-
-    fn push(&mut self, line: &str) {
-        // A line with no grade to print ends in its separator.
-        let line = line.trim_end();
-        if let Some(room) = &mut self.room {
-            *room = room.saturating_sub(line.chars().count() + 1);
-        }
-        self.out += line;
-        self.out.push('\n');
-    }
-}
-
-/// Renders one block or one transaction of it. `cap` is the most characters
-/// to print, `None` for everything.
-pub(crate) fn diff(scope: &Scope, cap: Option<usize>) -> String {
-    let input = &scope.block.input;
-    let writes: Vec<(&Fact, &StorageFact)> = scope
-        .facts()
-        .filter_map(|fact| Some((fact, fact.storage()?)))
-        .collect();
-    let count = |class: Class| {
-        writes
-            .iter()
-            .filter(|(fact, _)| fact.class() == Some(class))
-            .count()
+/// What stands behind a block, and whether it can still be undone.
+pub(crate) fn standing(block: BlockLine) -> Line {
+    let line = match block.standing {
+        Standing::Checked => Line::from("checked"),
+        Standing::NoCommitment => Line::new().styled(
+            Style::Warn,
+            "UNVERIFIED: this pre-fork header commits to no Change List, so no value has the chain grade",
+        ),
+        Standing::UntrustedHeader => Line::new().styled(
+            Style::Warn,
+            "UNVERIFIED: nothing vouches for this header, so no value has the chain grade",
+        ),
     };
-    let (named, located, dark) = (
-        count(Class::Named),
-        count(Class::Located),
-        count(Class::Dark),
-    );
-
-    // 1. The scope and its trust.
-    let mut header = format!(
-        "{} block {}",
-        scope.block.network.name(),
-        grouped(&input.number().to_string())
-    );
-    if let Some(tx) = scope.tx {
-        header += &format!(" tx {tx}");
-    }
-    header += &format!(
-        " · {} writes · named {} located {} dark {} · ",
-        writes.len(),
-        share(named, writes.len()),
-        share(located, writes.len()),
-        share(dark, writes.len()),
-    );
-    header += if scope.block.committed() {
-        "checked"
+    if block.finalized {
+        line
     } else {
-        "UNVERIFIED: this pre-fork header commits to no Change List, so no value has the chain grade"
-    };
-
-    let checks: Vec<&CrossCheck> = scope
-        .stream
-        .header
-        .checks
-        .iter()
-        .filter(|check| scope.holds(check.idx))
-        .collect();
-    let mut matched: BTreeMap<&str, usize> = BTreeMap::new();
-    for check in checks
-        .iter()
-        .filter(|check| check.verdict == Verdict::Matched)
-    {
-        *matched.entry(check.event.name()).or_default() += 1;
+        line.text(" · not final")
     }
-    let logs = (!matched.is_empty()).then(|| {
-        let parts: Vec<String> = matched
-            .iter()
-            .map(|(event, count)| format!("{count} {event}"))
-            .collect();
-        format!("logs  {} matched their writes", parts.join(", "))
-    });
+}
 
-    // The last line and the log line are always printed, so their room is
-    // taken first. The last line is sized for its longest form.
-    let reserve = 120 + RERUN.len() + logs.as_ref().map_or(0, |line| line.chars().count() + 1);
-    let mut page = Page {
-        out: String::new(),
-        room: cap.map(|cap| cap.saturating_sub(header.chars().count() + 1 + reserve)),
+/// What a `--delta` answer was compared with.
+pub(crate) fn since(since: Option<Since>) -> Line {
+    match since {
+        Some(Since {
+            block: Some(block), ..
+        }) => format!(" · since block {}", grouped(&block.to_string())).into(),
+        Some(Since { reorged: true, .. }) => Line::new().styled(
+            Style::Warn,
+            " · all of it: a reorg undid the block of the last look",
+        ),
+        Some(_) => " · the first look".into(),
+        None => Line::new(),
+    }
+}
+
+/// A change of the code an account runs. The line says in which block and of
+/// which account only when the lines around it do not.
+pub(crate) fn upgrade(network: Network, found: &Upgrade, block: bool, account: bool) -> Line {
+    let mut line = Line::new().styled(Style::Bad, "!! ");
+    if block {
+        line = line.text(format!("block {} ", grouped(&found.block.to_string())));
+    }
+    line = match found.transaction {
+        Some(hash) => line.transaction(network, format!("tx {}", found.idx - 1), hash),
+        None => line.text(if found.idx == 0 { "pre" } else { "post" }),
     };
-    page.push(&header);
-    let mut cut_lines = 0usize;
-    let mut offer = |page: &mut Page, lines: &[String]| -> bool {
-        if page.fits(lines) {
-            lines.iter().for_each(|line| page.push(line));
-            true
-        } else {
-            cut_lines += lines.len();
-            false
+    if account {
+        line = line.text("  ").account(network, found.after.account, true);
+    }
+    let runs = |line: Line, identity: &CodeIdentity| match identity.delegate {
+        Delegate::To(target) => line.account(network, target.address, true),
+        Delegate::Unresolved { ask, .. } => line
+            .text("what its beacon names, ")
+            .account(network, ask, true),
+        Delegate::None if identity.has_code() => {
+            line.text(format!("code {}", word(identity.code_hash.into())))
+        }
+        Delegate::None => line.text("no code"),
+    };
+    let line = runs(line.text("  runs "), &found.after).text(", before ");
+    runs(line, &found.before)
+}
+
+/// The lines of a scope, as many as fit.
+fn body(scope: &Scope, page: &mut Page, limits: Limits) -> Cut {
+    let mut cut = Cut::default();
+    let capped = limits.cap.is_some();
+    let wanted = |class: Class| limits.only.is_none_or(|only| only == class);
+    let mut offer = |page: &mut Page, line: Line| {
+        if !page.offer(vec![line]) {
+            cut.lines += 1;
         }
     };
 
-    // 2. What went wrong: a layout a write shows wrong, a log with no write.
+    // 1. What went wrong: a layout a write shows wrong, a log with no write.
+    let bad = |text: String| Line::new().styled(Style::Bad, format!("!! {text}"));
     for (_, found) in &scope.contradictions {
-        offer(&mut page, &[format!("!! {}", contradiction(scope, found))]);
+        offer(page, bad(contradiction(scope, found)));
     }
-    for check in checks
-        .iter()
-        .filter(|check| check.verdict != Verdict::Matched)
-    {
-        offer(&mut page, &[format!("!! {}", check_line(scope, check))]);
-    }
-
-    // 3. Code changes.
-    for fact in scope.facts().filter(|fact| fact.kind == FactKind::Code) {
-        offer(
-            &mut page,
-            &[format!(
-                "{}  {}  code changed  {}",
-                when(scope, fact.at.idx),
-                address(fact.account),
-                grades(fact)
-            )],
-        );
+    for check in &scope.checks {
+        if check.verdict != Verdict::Matched {
+            offer(page, bad(check_line(scope, check)));
+        }
     }
 
-    // 4. Dark writes, one line per contract.
-    let mut per_account: BTreeMap<Address, Vec<&(&Fact, &StorageFact)>> = BTreeMap::new();
-    for write in &writes {
-        per_account.entry(write.0.account).or_default().push(write);
+    // 2. Code changes.
+    let numbered = || scope.facts.iter().copied().enumerate();
+    let codes = numbered().filter(|(_, fact)| {
+        // An upgrade line says more of the same change.
+        fact.kind == FactKind::Code && !scope.upgraded.contains(&(fact.account, fact.at.idx))
+    });
+    for (position, fact) in codes {
+        let line = when(scope, position)
+            .text("  ")
+            .then(account(scope, fact.account))
+            .text("  code changed  ")
+            .styled(Style::Faint, grades(fact));
+        offer(page, line);
     }
-    let mut dark_accounts: Vec<(Address, usize)> = per_account
+
+    // 3. Dark writes, one line per contract.
+    let mut per_account: BTreeMap<Address, Vec<(usize, &Fact, &StorageFact)>> = BTreeMap::new();
+    for (position, fact) in numbered() {
+        if let Some(storage) = fact.storage() {
+            per_account
+                .entry(fact.account)
+                .or_default()
+                .push((position, fact, storage));
+        }
+    }
+    let mut dark_accounts: Vec<(Address, u64)> = per_account
         .iter()
         .map(|(account, writes)| {
             let dark = writes
                 .iter()
-                .filter(|(fact, _)| fact.class() == Some(Class::Dark))
-                .count();
+                .filter(|(_, fact, _)| fact.class() == Some(Class::Dark))
+                .count() as u64;
             (*account, dark)
         })
-        .filter(|(_, dark)| *dark > 0)
+        .filter(|(_, dark)| *dark > 0 && wanted(Class::Dark))
         .collect();
-    dark_accounts.sort_by_key(|(account, dark)| (usize::MAX - dark, *account));
-    let value_grade = if scope.block.committed() {
+    dark_accounts.sort_by_key(|(account, dark)| (u64::MAX - dark, *account));
+    let value_grade = if scope.block.standing == Standing::Checked {
         "chain dark"
     } else {
         "dark"
     };
-    let (mut dark_cut, mut dark_cut_accounts) = (0usize, 0usize);
-    for (position, (account, dark)) in dark_accounts.iter().enumerate() {
-        let line = format!(
-            "dark  {}  {dark} write{}  {value_grade}",
-            address(*account),
-            if *dark == 1 { "" } else { "s" }
-        );
-        let listed =
-            (cap.is_none() || position < DARK_LINES) && page.fits(std::slice::from_ref(&line));
-        if listed {
-            page.push(&line);
-        } else {
-            dark_cut += dark;
-            dark_cut_accounts += 1;
+    for (position, (dark_account, dark)) in dark_accounts.iter().enumerate() {
+        let line = Line::new()
+            .styled(Style::Warn, "dark")
+            .text("  ")
+            .then(account(scope, *dark_account))
+            .text(format!(
+                "  {dark} write{}  ",
+                if *dark == 1 { "" } else { "s" }
+            ))
+            .styled(Style::Faint, value_grade);
+        let listed = (!capped || position < DARK_LINES) && page.offer(vec![line]);
+        if !listed {
+            cut.dark += dark;
+            cut.dark_contracts += 1;
         }
     }
 
-    // 5. Each contract's writes: the ones with a proven name first, then the
+    // 4. Each contract's writes: the ones with a proven name first, then the
     //    ones with a place. With no cap, its dark writes too.
-    let mut accounts: Vec<(&Address, &Vec<&(&Fact, &StorageFact)>)> = per_account.iter().collect();
+    let mut accounts: Vec<_> = per_account.iter().collect();
     accounts.sort_by_key(|(account, writes)| {
         let named = writes
             .iter()
-            .any(|(fact, _)| fact.class() == Some(Class::Named));
-        let asked = writes.iter().any(|(_, storage)| storage.naming.is_some());
+            .any(|(_, fact, _)| fact.class() == Some(Class::Named));
+        let asked = writes
+            .iter()
+            .any(|(_, _, storage)| storage.naming.is_some());
         (!named, !asked, usize::MAX - writes.len(), **account)
     });
-    let (mut named_cut, mut located_cut) = (0usize, 0usize);
-    for (account, writes) in accounts {
+    for (written, writes) in accounts {
         let mut titled = false;
         for class in [Class::Named, Class::Located, Class::Dark] {
-            for (fact, storage) in writes
+            if !wanted(class) || (class == Class::Dark && capped && limits.only.is_none()) {
+                continue;
+            }
+            for (position, _, storage) in writes
                 .iter()
-                .filter(|(fact, _)| fact.class() == Some(class))
+                .filter(|(_, fact, _)| fact.class() == Some(class))
             {
-                if class == Class::Dark && cap.is_some() {
-                    continue;
-                }
-                let mut lines = write_lines(scope, fact, storage);
-                if !titled {
+                let mut lines = write_lines(scope, *position, storage);
+                // The first line of the answer names the only contract.
+                if !titled && scope.alone != Some(*written) {
                     let total = writes.len();
-                    lines.insert(
-                        0,
-                        format!(
-                            "{}  {total} write{}",
-                            address(*account),
-                            if total == 1 { "" } else { "s" }
-                        ),
-                    );
+                    let title = account(scope, *written).text(match scope.name_of(*written) {
+                        Some(name) => format!("  {name}"),
+                        None => String::new(),
+                    });
+                    let count = format!("  {total} write{}", if total == 1 { "" } else { "s" });
+                    lines.insert(0, title.text(count));
                 }
-                if page.fits(&lines) {
-                    lines.iter().for_each(|line| page.push(line));
+                if page.offer(lines) {
                     titled = true;
                 } else {
                     match class {
-                        Class::Named => named_cut += 1,
-                        Class::Located => located_cut += 1,
+                        Class::Named => cut.named += 1,
+                        Class::Located => cut.located += 1,
+                        // The contract's `dark` line counts them.
                         Class::Dark => {}
                     }
                 }
             }
         }
     }
-
-    // 6. Every log check, when nothing is capped.
-    if cap.is_none() {
-        for check in checks
-            .iter()
-            .filter(|check| check.verdict == Verdict::Matched)
-        {
-            page.push(&check_line(scope, check));
-        }
-    }
-
-    let mut out = page.out;
-    if let Some(logs) = logs {
-        out += &logs;
-        out.push('\n');
-    }
-    if cut_lines + named_cut + located_cut + dark_cut > 0 {
-        let mut parts = Vec::new();
-        if cut_lines > 0 {
-            parts.push(format!(
-                "{cut_lines} contradictions, failed checks or code changes"
-            ));
-        }
-        if named_cut > 0 {
-            parts.push(format!("{named_cut} named"));
-        }
-        if located_cut > 0 {
-            parts.push(format!("{located_cut} located"));
-        }
-        if dark_cut > 0 {
-            parts.push(format!("{dark_cut} dark in {dark_cut_accounts} contracts"));
-        }
-        out += &format!("… not shown: {} · {RERUN}\n", parts.join(", "));
-    }
-    out
+    cut
 }
 
-#[cfg(test)]
-mod tests {
-    use alloy_primitives::{B256, Bytes};
-    use ethm_core::{Coord, Naming, ValueGrade};
-    use ethm_eip8317::{HashOrder, LayoutId, NameGrades};
+/// The last line, when something was left out.
+fn cut_line(parts: &[String], more: &str) -> Option<Line> {
+    (!parts.is_empty()).then(|| {
+        Line::new().styled(
+            Style::Faint,
+            format!("… not shown: {} · {more}", parts.join(", ")),
+        )
+    })
+}
 
-    use super::*;
+/// What an answer is missing because something was not served.
+pub(crate) fn notes(unread: usize, source_problem: Option<&str>) -> Vec<Line> {
+    let mut notes = Vec::new();
+    if unread > 0 {
+        notes.push(format!(
+            "note  {} got no layout: the node does not serve the state before this block",
+            plural(unread as u64, "contract")
+        ));
+    }
+    if let Some(problem) = source_problem {
+        let problem: String = escaped(problem).chars().take(120).collect();
+        notes.push(format!("note  some source was not looked up: {problem}"));
+    }
+    notes.into_iter().map(Line::from).collect()
+}
 
-    fn value(label: &str, kind: ValueKind, bits: u16, new: &[u8], valid: bool) -> NamedValue {
-        NamedValue {
-            label: vec![label.into()],
-            kind,
-            lo: 0,
-            bits,
-            new: Bytes::copy_from_slice(new),
-            old: None,
-            changed: None,
-            valid,
-            enum_name: None,
+fn room(lines: &[Line]) -> usize {
+    let mut page = Page::new(Some(usize::MAX));
+    lines.iter().cloned().for_each(|line| page.push(line));
+    usize::MAX - page.room.unwrap_or_default()
+}
+
+/// Renders one block or one part of it.
+pub(crate) fn block(scope: &Scope, limits: Limits, after: Vec<Line>) -> Vec<Line> {
+    let mut header = Line::new().styled(
+        Style::Strong,
+        format!(
+            "{} block {}",
+            scope.network.name(),
+            grouped(&scope.block.number.to_string())
+        ),
+    );
+    if let (Some(tx), Span::Block(transactions)) = (scope.tx, scope.span) {
+        let text = format!("tx {tx}");
+        header = header.text(" ");
+        header = match transactions.get(tx as usize) {
+            Some(hash) if scope.handles => header.transaction(scope.network, text, *hash),
+            _ => header.text(text),
+        };
+    }
+    header = header
+        .text(format!(" · {} · ", counts(scope.coverage())))
+        .then(standing(scope.block));
+
+    let mut matched: BTreeMap<&str, usize> = BTreeMap::new();
+    for check in &scope.checks {
+        if check.verdict == Verdict::Matched {
+            *matched.entry(check.event.name()).or_default() += 1;
         }
     }
+    let mut last = Vec::new();
+    if !matched.is_empty() {
+        let parts: Vec<String> = matched
+            .iter()
+            .map(|(event, count)| format!("{count} {event}"))
+            .collect();
+        last.push(format!("logs  {} matched their writes", parts.join(", ")).into());
+    }
+    last.extend(after);
 
-    /// A located write at `slot 3[7]`, with the names `naming` gives it.
-    fn write(key_origin: KeyOrigin, naming: Option<Naming>) -> Fact {
-        let path = SlotPath::slot(U256::from(3)).word_key(U256::from(7), HashOrder::KeySlot);
-        Fact {
-            at: Coord {
-                chain_id: 1,
-                block_number: 1,
-                block_hash: B256::ZERO,
-                idx: 1,
+    // What comes last is always printed, so its room is taken first. The
+    // line that says what was cut is sized for its longest form.
+    // The first line counts twice: it is the densest in tokens.
+    let reserve = 120 + RERUN.len() + room(&last) + room(std::slice::from_ref(&header));
+    let mut page = Page::new(limits.cap);
+    page.push(header);
+    page.room = page.room.map(|room| room.saturating_sub(reserve));
+    let cut = body(scope, &mut page, limits);
+
+    // Every log check, when nothing is capped.
+    if limits.cap.is_none() {
+        for check in &scope.checks {
+            if check.verdict == Verdict::Matched {
+                page.push(check_line(scope, check));
+            }
+        }
+    }
+    let mut lines = page.lines;
+    lines.extend(last);
+    lines.extend(cut_line(&cut.parts(), RERUN));
+    lines
+}
+
+/// Renders the daemon's answer to `show` for a block, a transaction or a
+/// write.
+pub(crate) fn changes(scope: &Scope, changes: &Changes, limits: Limits) -> Vec<Line> {
+    let after = notes(changes.unread.len(), changes.source_problem.as_deref());
+    block(scope, limits, after)
+}
+
+/// The first line of a `tail`.
+fn tail_header(network: Network, tail: &Tail) -> Line {
+    let mut header = Line::new().styled(Style::Strong, network.name());
+    if let (Some(first), Some(last)) = (tail.blocks.first(), tail.blocks.last()) {
+        let (first, last) = (first.block.number, last.block.number);
+        header = header.styled(
+            Style::Strong,
+            if first == last {
+                format!(" block {}", grouped(&last.to_string()))
+            } else {
+                format!(
+                    " blocks {}..{}",
+                    grouped(&first.to_string()),
+                    grouped(&last.to_string())
+                )
             },
-            account: Address::repeat_byte(0xaa),
-            new: U256::from(2),
-            old: None,
-            value: ValueGrade::Chain,
-            kind: FactKind::Storage(StorageFact {
-                slot: path.eval(),
-                path: Some(path),
-                key_origin,
-                naming,
-                unexplained: U256::ZERO,
-            }),
+        );
+    }
+    for (position, contract) in tail.contracts.iter().enumerate() {
+        // The counts say how much there is, and these say of what.
+        if position == 3 {
+            let more = tail.contracts.len() - position;
+            header = header.text(format!(" and {more} more"));
+            break;
+        }
+        header = header
+            .text(if position == 0 { " · " } else { ", " })
+            .account(network, *contract, true);
+        if let Some(name) = tail.names.get(contract) {
+            header = header.text(format!(" {}", label(name)));
         }
     }
+    header
+}
 
-    fn naming(values: Vec<NamedValue>, indices: Vec<U256>) -> Naming {
-        Naming {
-            layout: LayoutId(B256::ZERO),
-            grades: NameGrades::none(),
-            keys: Vec::new(),
-            indices,
-            values,
+pub(crate) fn total(blocks: &[TailBlock]) -> Coverage {
+    let mut all = Coverage::default();
+    for block in blocks {
+        all.writes += block.coverage.writes;
+        all.named += block.coverage.named;
+        all.located += block.coverage.located;
+        all.dark += block.coverage.dark;
+    }
+    all
+}
+
+/// What a `tail` says before its blocks: blocks that were undone, and blocks
+/// that are too many to show.
+fn tail_breaks(tail: &Tail) -> Vec<Line> {
+    let mut lines = Vec::new();
+    if let Some(reorg) = tail.reorg {
+        lines.push(Line::new().styled(
+            Style::Bad,
+            format!(
+                "!! reorg: {} after block {} undone, what follows replaces them",
+                plural(reorg.dropped, "block"),
+                grouped(&reorg.ancestor.to_string())
+            ),
+        ));
+    }
+    if let Some((first, last)) = tail.skipped {
+        lines.push(
+            format!(
+                "… {} since the last look not read: {first}..{last} · ethm tail --from {first}",
+                plural(last - first + 1, "block")
+            )
+            .into(),
+        );
+    }
+    lines
+}
+
+/// The lines of one block of a `tail`: the changes of code, then the rest.
+fn tail_block(
+    network: Network,
+    tail: &Tail,
+    block: &TailBlock,
+    page: &mut Page,
+    limits: Limits,
+) -> Cut {
+    let scope = Scope::tail(network, block, tail);
+    let mut cut = Cut::default();
+    let mut warn = |page: &mut Page, line: Line| {
+        if !page.offer(vec![line]) {
+            cut.lines += 1;
+        }
+    };
+    for found in &block.upgrades {
+        warn(page, upgrade(network, found, false, scope.alone.is_none()));
+    }
+    if block.failed_checks > 0 {
+        let line = format!(
+            "!! {} not matched by writes · ethm show {}",
+            plural(u64::from(block.failed_checks), "standard event"),
+            block.block.number
+        );
+        warn(page, Line::new().styled(Style::Bad, line));
+    }
+    cut.add(body(&scope, page, limits));
+    cut
+}
+
+/// Renders the daemon's answer to `tail`.
+pub(crate) fn tail(network: Network, tail: &Tail, limits: Limits) -> Vec<Line> {
+    let mut page = Page::new(limits.cap);
+    let header = tail_header(network, tail);
+    let Some(newest) = tail.blocks.last() else {
+        let head = grouped(&tail.head.number.to_string());
+        page.push(header.text(format!(" · no new block since {head}")));
+        tail_breaks(tail)
+            .into_iter()
+            .for_each(|line| page.push(line));
+        return page.lines;
+    };
+    let shows = |block: &TailBlock| {
+        !block.facts.is_empty()
+            || !block.upgrades.is_empty()
+            || block.failed_checks > 0
+            || !block.contradictions.is_empty()
+    };
+    // The weakest block says what stands behind the whole.
+    let weakest = tail
+        .blocks
+        .iter()
+        .map(|block| block.block)
+        .find(|block| block.standing != Standing::Checked)
+        .unwrap_or(newest.block);
+    page.push(
+        header
+            .text(format!(" · {} · ", counts(total(&tail.blocks))))
+            .then(standing(BlockLine {
+                finalized: newest.block.finalized,
+                ..weakest
+            })),
+    );
+    tail_breaks(tail)
+        .into_iter()
+        .for_each(|line| page.push(line));
+    let last = notes(0, tail.source_problem.as_deref());
+    page.room = page
+        .room
+        .map(|left| left.saturating_sub(150 + RERUN.len() + room(&last)));
+
+    // The newest block matters most, so the room is given out from there,
+    // each block an equal part of what is left.
+    let blocks: Vec<&TailBlock> = tail.blocks.iter().filter(|block| shows(block)).collect();
+    let several = tail.blocks.len() > 1;
+    let mut sections: Vec<Vec<Line>> = Vec::new();
+    let mut cut = Cut::default();
+    let mut unlisted = Vec::new();
+    for (position, block) in blocks.iter().enumerate().rev() {
+        let part = page
+            .room
+            .map(|room| (room / (position + 1)).max(BLOCK_ROOM).min(room));
+        let mut section = Page::new(part);
+        if several {
+            let title = Line::new().styled(
+                Style::Strong,
+                format!("block {}", grouped(&block.block.number.to_string())),
+            );
+            let title = title.text(format!(" · {}", counts(block.coverage)));
+            if !section.offer(vec![title]) {
+                unlisted.push(*block);
+                continue;
+            }
+        }
+        cut.add(tail_block(network, tail, block, &mut section, limits));
+        page.room = page
+            .room
+            .map(|room| room - (part.unwrap_or_default() - section.room.unwrap_or_default()));
+        sections.push(section.lines);
+    }
+    let mut lines = page.lines;
+    lines.extend(sections.into_iter().rev().flatten());
+    lines.extend(last);
+    let mut parts = cut.parts();
+    if !unlisted.is_empty() {
+        let missed: Vec<TailBlock> = unlisted.into_iter().cloned().collect();
+        let all = total(&missed);
+        parts.push(format!(
+            "{} with {} writes, {} dark",
+            plural(missed.len() as u64, "older block"),
+            all.writes,
+            all.dark
+        ));
+    }
+    lines.extend(cut_line(&parts, RERUN));
+    lines
+}
+
+/// Renders the daemon's answer to `diff` for a contract.
+pub(crate) fn range(network: Network, range: &RangeDiff, limits: Limits) -> Vec<Line> {
+    let scope = Scope::range(network, range);
+    let (after, to) = (range.after.number, range.to.number);
+    let mut header = Line::new()
+        .styled(Style::Strong, network.name())
+        .text(" ")
+        .account(network, range.account, true);
+    if let Some(name) = scope.name_of(range.account) {
+        header = header.text(format!(" {name}"));
+    }
+    header = header.text(format!(
+        " · after block {} to {} · ",
+        grouped(&after.to_string()),
+        grouped(&to.to_string())
+    ));
+    let same = range.facts.is_empty() && range.upgrades.is_empty() && range.writes == 0;
+    if same {
+        return vec![header.text("nothing changed · ").then(standing(range.to))];
+    }
+    let places = scope.coverage();
+    header = header
+        .text(format!(
+            "{}, {} changed: named {} located {} dark {}",
+            plural(range.writes, "write"),
+            plural(places.writes, "place"),
+            places.named,
+            places.located,
+            places.dark,
+        ))
+        .text(if range.restored > 0 {
+            format!(", {} back to what it was", range.restored)
+        } else {
+            String::new()
+        })
+        .text(" · ")
+        .then(standing(range.to))
+        .then(since(range.since));
+
+    let last = notes(0, range.source_problem.as_deref());
+    let mut page = Page::new(limits.cap);
+    page.push(header);
+    page.room = page
+        .room
+        .map(|left| left.saturating_sub(120 + RERUN.len() + room(&last)));
+    let mut cut = Cut::default();
+    for found in &range.upgrades {
+        if !page.offer(vec![upgrade(network, found, true, false)]) {
+            cut.lines += 1;
         }
     }
-
-    /// A place whose keys came from a hint says so, right after the grade
-    /// the hint did earn. A place the block's own data gave does not.
-    #[test]
-    fn a_supplied_key_is_marked_as_a_hint() {
-        assert_eq!(
-            grades(&write(KeyOrigin::Supplied, None)),
-            "chain hash (hint)"
-        );
-        assert_eq!(grades(&write(KeyOrigin::Committed, None)), "chain hash");
+    for fact in &range.facts {
+        if fact.kind == FactKind::Balance {
+            let line = format!("balance  {}", moved(fact.old.map(ether), ether(fact.new)));
+            if !page.offer(vec![
+                Line::from(line + "  ").styled(Style::Faint, grades(fact)),
+            ]) {
+                cut.lines += 1;
+            }
+        }
     }
+    cut.add(body(&scope, &mut page, limits));
+    let mut lines = page.lines;
+    lines.extend(last);
+    lines.extend(cut_line(&cut.parts(), RERUN));
+    lines
+}
 
-    /// A `bool` slot that holds 2 is not `true`. Bytes that are not a value
-    /// of their type are printed as the bytes they are.
-    #[test]
-    fn bytes_that_are_not_a_value_of_the_type_print_as_hex() {
-        let two = value("paused", ValueKind::Bool, 8, &[2], false);
-        assert_eq!(shown(&two, &two.new), "0x02");
-        assert!(!shown(&two, &two.new).contains("true"));
-        let one = value("paused", ValueKind::Bool, 8, &[1], true);
-        assert_eq!(shown(&one, &one.new), "true");
-
-        // The same for text that is not UTF-8 and for a number: the bytes,
-        // never a reading of them.
-        let text = value("name", ValueKind::String, 16, &[0xff, 0xfe], false);
-        assert_eq!(shown(&text, &text.new), "0xfffe");
-        let number = value("count", ValueKind::Uint, 16, &[0x01, 0x00], false);
-        assert_eq!(shown(&number, &number.new), "0x0100");
+/// An amount of wei in ether, to the last digit.
+pub(crate) fn ether(wei: U256) -> String {
+    let digits = format!("{wei:0>19}");
+    let (whole, part) = digits.split_at(digits.len() - 18);
+    let part = part.trim_end_matches('0');
+    if part.is_empty() {
+        format!("{} ETH", grouped(whole))
+    } else {
+        format!("{}.{part} ETH", grouped(whole))
     }
+}
 
-    /// Four elements of a packed array in one slot are four names.
-    #[test]
-    fn each_packed_array_element_prints_its_own_index() {
-        let values = (0..4)
-            .map(|n| value("arr", ValueKind::Uint, 64, &[n], true))
-            .collect();
-        let fact = write(
-            KeyOrigin::Committed,
-            Some(naming(values, vec![U256::from(4)])),
-        );
-        let names: Vec<String> = (0..4)
-            .map(|position| name(fact.storage().unwrap(), position))
-            .collect();
-        assert_eq!(names, ["arr[7][4]", "arr[7][5]", "arr[7][6]", "arr[7][7]"]);
-    }
-
-    /// A label is cut like any other outside text, whatever it is made of.
-    #[test]
-    fn a_long_label_is_cut_even_when_it_is_an_identifier() {
-        assert_eq!(label("_balances"), "_balances");
-        assert_eq!(label(&"a".repeat(64)), "a".repeat(64));
-        let long = label(&"a".repeat(300));
-        assert_eq!(long, format!("\"{}\"…", "a".repeat(64)));
-        assert_eq!(long.chars().count(), 67);
-    }
-
-    #[test]
-    fn an_escaped_message_is_one_line_of_printable_text() {
-        let message = escaped("a\u{1b}[31m\nerror: forged\r\u{7}é");
-        assert_eq!(
-            message,
-            "a\\u{1b}[31m\\u{a}error: forged\\u{d}\\u{7}\\u{e9}"
-        );
-        // Text that was quoted already is left as it is.
-        let quoted = quoted(&"\u{1b}".repeat(70));
-        assert_eq!(escaped(&quoted), quoted);
-        // And a message of any length is cut.
-        assert_eq!(escaped(&"x".repeat(5_000)).chars().count(), 401);
-    }
-
-    #[test]
-    fn a_signed_value_is_read_at_its_own_width() {
-        assert_eq!(signed(&[0xff, 0xff, 0xfb], 24).to_string(), "-5");
-        assert_eq!(signed(&[0x00, 0x00, 0x05], 24).to_string(), "5");
-        assert_eq!(signed(&[0xff; 32], 256).to_string(), "-1");
-    }
+/// A hash by its ends.
+pub(crate) fn short(hash: B256) -> String {
+    word(hash.into())
 }

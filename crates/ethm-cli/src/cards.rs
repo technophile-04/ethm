@@ -1,0 +1,840 @@
+//! The text of what is not a list of writes: an account, the proof behind a
+//! handle, source, and the daemon.
+
+use alloy_primitives::{B256, U256, hex};
+use ethm_core::{Coverage, Fact, FactKind, KeyOrigin};
+use ethm_daemon::{
+    BlockLine, Card, Inspected, LayoutLine, LiveValue, SlotCheck, SlotVerdict, SourceAnswer,
+    SourceLine, SourcePart, Standing, Status, Thing,
+};
+use ethm_eip8317::{HashOrder, KeyEnc, SlotPath, Step};
+use ethm_registry::LayoutGrade;
+use ethm_state::{CodeIdentity, Delegate, HeadTrust, Network, ProxyPattern, SourceMatch};
+use serde_json::Value;
+
+use crate::{
+    line::{Line, Page, Style},
+    text::{self, ether, plural, short, standing},
+    words::{address, bit_range, escaped, grades, grouped, label, path, quoted, raw, typed, word},
+};
+
+/// How the last line of a card says to get the values a cap cut.
+const VALUES: &str = "add --all to list them";
+
+fn at_block(block: BlockLine) -> String {
+    format!(" at block {}", grouped(&block.number.to_string()))
+}
+
+/// The name of the code an account runs, when its source matches exactly.
+/// A name from a partial match could be another contract's.
+fn name(source: Option<&SourceLine>) -> Option<String> {
+    source
+        .filter(|source| source.matched == SourceMatch::Exact && !source.name.is_empty())
+        .map(|source| label(&source.name))
+}
+
+fn matched(source: &SourceLine) -> &'static str {
+    match source.matched {
+        SourceMatch::Exact => "exact match",
+        SourceMatch::Partial => "partial match, so its names may be another version's",
+    }
+}
+
+/// The code an account runs, on one line.
+fn code(network: Network, identity: &CodeIdentity, proxy: Option<&SourceLine>) -> Line {
+    let line = Line::from("code    ");
+    let own = |line: Line| {
+        let name = name(proxy)
+            .map(|name| format!("{name} "))
+            .unwrap_or_default();
+        line.text(format!(" · proxy {name}{}", short(identity.code_hash)))
+    };
+    match identity.delegate {
+        Delegate::None => line.text(short(identity.code_hash)),
+        Delegate::To(target) => {
+            let line = line.text(format!("{} → ", target.pattern.name())).account(
+                network,
+                target.address,
+                true,
+            );
+            let line = match target.beacon {
+                Some(beacon) => line.text(" named by ").account(network, beacon, true),
+                None => line,
+            };
+            let line = line.text(format!("  {}", short(target.code_hash)));
+            // A key's account and a minimal proxy have no code of their own
+            // to speak of.
+            match target.pattern {
+                ProxyPattern::Delegation | ProxyPattern::Minimal => line,
+                _ => own(line),
+            }
+        }
+        Delegate::Unresolved { pattern, ask } => own(line
+            .text(format!("{} → unknown: ", pattern.name()))
+            .account(network, ask, true)
+            .text(" has no verified source that says where it keeps the address")),
+    }
+}
+
+fn layout(layout: Option<&LayoutLine>, source: bool) -> String {
+    let grade = match layout.map(|layout| layout.grade) {
+        Some(LayoutGrade::Build) => "the compiler's own for this code",
+        Some(LayoutGrade::PartialSource) => "from a partial match, so no name has a grade",
+        Some(LayoutGrade::Given) => "given with --layout",
+        None if source => return "layout  none: the compiler gave none this build can read".into(),
+        None => return "layout  none: nothing describes this code, so its writes stay dark".into(),
+    };
+    let id = layout.map(|layout| short(layout.id)).unwrap_or_default();
+    format!("layout  {id} · {grade}")
+}
+
+fn value(value: &LiveValue, bytes: &[u8]) -> String {
+    let shown = if value.valid {
+        typed(bytes, value.kind, value.bits)
+    } else {
+        format!("{} (not a value of its type)", raw(bytes))
+    };
+    match &value.enum_name {
+        Some(name) if value.valid => format!("{shown} ({})", label(name)),
+        _ => shown,
+    }
+}
+
+pub(crate) fn value_name(value: &LiveValue) -> String {
+    let labels: Vec<String> = value.label.iter().map(|part| label(part)).collect();
+    labels.join(".")
+}
+
+fn value_line(value: &LiveValue, checked: bool) -> Line {
+    let mark = if value.build { "" } else { "?" };
+    let before = value
+        .old
+        .as_ref()
+        .map(|old| format!("{} → ", self::value(value, old)))
+        .unwrap_or_default();
+    let grade = match (checked, value.build) {
+        (true, true) => "chain build",
+        (true, false) => "chain",
+        (false, true) => "build",
+        (false, false) => "",
+    };
+    Line::from(format!(
+        "  {}{mark}  {before}{}  ",
+        value_name(value),
+        self::value(value, &value.value)
+    ))
+    .styled(Style::Faint, grade)
+}
+
+/// One `--check-slot`, and whether it holds.
+pub(crate) fn slot_check(check: &SlotCheck) -> String {
+    let (slot, name) = (word(check.slot), label(&check.expected));
+    match &check.verdict {
+        SlotVerdict::Match => format!("slot {slot} is {name}: matches the deployed layout"),
+        SlotVerdict::NoLayout => {
+            format!("slot {slot} is {name}: cannot tell, nothing describes the deployed code")
+        }
+        SlotVerdict::Mismatch { found, actual } => {
+            let found = match found.split_first() {
+                None => "nothing".into(),
+                Some((first, rest)) => {
+                    let first: Vec<String> = first.split('.').map(label).collect();
+                    let more = match rest.len() {
+                        0 => String::new(),
+                        more => format!(" and {more} more"),
+                    };
+                    first.join(".") + &more
+                }
+            };
+            let actual = match actual {
+                Some(actual) => format!("{name} is at slot {}", word(*actual)),
+                None => format!("no entry is called {name}"),
+            };
+            format!(
+                "slot {slot} is not {name}: the deployed layout has {found} there, and {actual}"
+            )
+        }
+    }
+}
+
+/// Renders the daemon's answer to `show` for an account.
+pub(crate) fn card(network: Network, card: &Card, cap: Option<usize>) -> Vec<Line> {
+    // Every value here is proven against the header's state root, which a
+    // header from before the fork has too.
+    let checked = card.block.standing != Standing::UntrustedHeader;
+    let block = BlockLine {
+        standing: if checked {
+            Standing::Checked
+        } else {
+            Standing::UntrustedHeader
+        },
+        ..card.block
+    };
+    let mut header = Line::new()
+        .styled(Style::Strong, network.name())
+        .text(" ")
+        .account(network, card.account, true);
+    if let Some(name) = name(card.source.as_ref()) {
+        header = header.styled(Style::Strong, format!(" {name}"));
+    }
+    header = header
+        .text(at_block(block))
+        .text(" · ")
+        .then(standing(block))
+        .then(text::since(card.since));
+    let news = !card.values.is_empty() || !card.upgrades.is_empty() || card.ran_before.is_some();
+    let compared = card.since.is_some_and(|since| since.block.is_some());
+    if compared && !news && card.slot_checks.is_empty() && card.contradictions.is_empty() {
+        let same = format!(
+            " · nothing changed in {}",
+            plural(card.unchanged as u64, "value")
+        );
+        return vec![header.text(same)];
+    }
+
+    let mut page = Page::new(cap);
+    page.push(header);
+    // What the command was asked for, and what is wrong, are always printed.
+    if let Some(name) = &card.name {
+        page.push(format!(
+            "name    {} · resolved by the node, not checked",
+            label_of_name(name)
+        ));
+    }
+    for check in &card.slot_checks {
+        let text = slot_check(check);
+        page.push(match check.verdict {
+            SlotVerdict::Match => Line::from(text),
+            _ => Line::new().styled(Style::Bad, format!("!! {text}")),
+        });
+    }
+    if !card.identity.has_code() {
+        page.push(format!("code    none · balance {}", ether(card.balance)));
+        return page.lines;
+    }
+    for found in &card.upgrades {
+        page.push(text::upgrade(network, found, true, false));
+    }
+    if let Some((block, before)) = card.ran_before
+        && card.upgrades.is_empty()
+    {
+        page.push(Line::new().styled(
+            Style::Bad,
+            format!(
+                "!! runs other code than at this session's last look, block {}: {} then",
+                grouped(&block.to_string()),
+                short(before)
+            ),
+        ));
+    }
+    for (_, found) in &card.contradictions {
+        page.push(Line::new().styled(
+            Style::Bad,
+            format!(
+                "!! layout entry {} contradicted: {} in slot {}, bits {}",
+                label(&found.entry),
+                found.kind.name(),
+                word(found.slot),
+                bit_range(found.mask)
+            ),
+        ));
+    }
+    if !compared {
+        page.push(code(network, &card.identity, card.proxy_source.as_ref()));
+        page.push(match &card.source {
+            Some(source) => {
+                let name = match name(Some(source)) {
+                    Some(name) => name,
+                    None => "source".into(),
+                };
+                format!(
+                    "source  {name} · {} · {}",
+                    matched(source),
+                    label_of_name(&source.compiler)
+                )
+            }
+            None => "source  no verified source for the code it runs".into(),
+        });
+        page.push(layout(card.layout.as_ref(), card.source.is_some()));
+    }
+    if let Some(recent) = card.recent
+        && !compared
+    {
+        let coverage = Coverage {
+            writes: recent.writes,
+            named: recent.named,
+            located: recent.located,
+            dark: recent.dark,
+        };
+        let blocks = plural(recent.to - recent.from + 1, "block");
+        let counts = match recent.writes {
+            0 => "no writes".into(),
+            _ => text::counts(coverage),
+        };
+        // Writes come from Change Lists, which is another question.
+        let lists = match card.block.standing {
+            Standing::NoCommitment => " · from lists no header commits to",
+            _ => "",
+        };
+        page.push(format!("recent  last {blocks}: {counts}{lists}"));
+    }
+    if card.balance != U256::ZERO && !compared {
+        page.push(format!("balance {}", ether(card.balance)));
+    }
+    for note in text::notes(0, card.source_problem.as_deref()) {
+        page.push(note);
+    }
+
+    // The values, as many as fit.
+    if !card.values.is_empty() {
+        let title = if compared { "changed" } else { "values" };
+        page.push(title);
+        page.room = page.room.map(|room| room.saturating_sub(70));
+        let mut cut = 0u64;
+        for value in &card.values {
+            if !page.offer(vec![value_line(value, checked)]) {
+                cut += 1;
+            }
+        }
+        if cut > 0 {
+            page.push(Line::new().styled(
+                Style::Faint,
+                format!("… not shown: {} · {VALUES}", plural(cut, "value")),
+            ));
+        }
+    }
+    page.lines
+}
+
+/// A name with dots in it, such as an ENS name or a compiler version, or a
+/// whole hash.
+fn label_of_name(name: &str) -> String {
+    let plain = name.len() <= 66
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_+".contains(&byte));
+    if plain { name.into() } else { quoted(name) }
+}
+
+fn whole(value: U256) -> String {
+    B256::from(value).to_string()
+}
+
+/// The path of a slot, one hash or sum at a time, with every input whole. A
+/// reader can do each step again with any keccak256.
+fn proof(place: &SlotPath, slot: U256) -> Vec<Line> {
+    let mut at = place.root().eval();
+    let mut lines = vec![Line::from(format!(
+        "  start       {} = {}",
+        path(&SlotPath::at(place.root().clone())),
+        whole(at)
+    ))];
+    for step in place.steps() {
+        let base = whole(at);
+        let next = step.apply(at);
+        let how = match step {
+            Step::Key { key, enc, order } => {
+                let key = match enc {
+                    KeyEnc::Word | KeyEnc::Raw => hex::encode_prefixed(key),
+                    KeyEnc::Hashed => format!("keccak256({})", hex::encode_prefixed(key)),
+                };
+                let (first, second) = match order {
+                    HashOrder::KeySlot => (key, base),
+                    HashOrder::SlotKey => (base, key),
+                };
+                format!("  keccak256   {first}\n            . {second}")
+            }
+            Step::Deref => format!("  keccak256   {base}"),
+            Step::Add(offset) => format!("  add         {offset}"),
+        };
+        lines.extend(how.lines().map(Line::from));
+        lines.push(format!("            = {}", whole(next)).into());
+        at = next;
+    }
+    lines.push(if at == slot {
+        "  that is the slot written, so the place is proven".into()
+    } else {
+        Line::new().styled(Style::Bad, "  !! that is not the slot written")
+    });
+    lines
+}
+
+fn ran(network: Network, identity: &CodeIdentity) -> Vec<Line> {
+    let mut lines = vec![Line::from(format!("code        {}", identity.code_hash))];
+    match identity.delegate {
+        Delegate::None => {}
+        Delegate::To(target) => {
+            lines.push(
+                Line::from(format!("runs        {:#x}", target.address))
+                    .handle(Thing::Account(target.address))
+                    .text(format!(", found by {}", target.pattern.name())),
+            );
+            if let Some(beacon) = target.beacon {
+                lines.push(
+                    Line::from(format!("beacon      {beacon:#x}")).handle(Thing::Account(beacon)),
+                );
+            }
+            lines.push(format!("its code    {}", target.code_hash).into());
+        }
+        Delegate::Unresolved { pattern, ask } => lines.push(
+            Line::from(format!("runs        unknown: {} asks ", pattern.name()))
+                .account(network, ask, true),
+        ),
+    }
+    lines
+}
+
+fn block_of(network: Network, block: BlockLine) -> Line {
+    Line::from(format!(
+        "{} block {} {} · ",
+        network.name(),
+        grouped(&block.number.to_string()),
+        block.hash
+    ))
+    .then(standing(block))
+}
+
+/// The evidence of a layout, from its envelope file.
+fn evidence(envelope: &[u8]) -> Vec<Line> {
+    let Ok(envelope) = serde_json::from_slice::<Value>(envelope) else {
+        return Vec::new();
+    };
+    let text = |value: &Value| value.as_str().map(label_of_name).unwrap_or_default();
+    let mut lines = Vec::new();
+    if envelope["build"].is_object() {
+        lines.push(
+            format!(
+                "evidence    build: source from {}, {} match for code {}",
+                text(&envelope["build"]["source"]),
+                text(&envelope["build"]["match"]),
+                text(&envelope["code_hash"]),
+            )
+            .into(),
+        );
+    }
+    if let Some(live) = envelope["live"].as_object() {
+        lines.push(
+            format!(
+                "evidence    live: {} writes seen, {} contradictions",
+                live["writes"], live["contradictions"]
+            )
+            .into(),
+        );
+    }
+    lines
+}
+
+/// Renders the daemon's answer to `inspect`. Nothing in it is shortened: a
+/// reader is here to check.
+pub(crate) fn inspected(network: Network, handle: &str, found: &Inspected) -> Vec<Line> {
+    match found {
+        Inspected::Write {
+            block,
+            transaction,
+            fact,
+            identity,
+            evidence: envelope,
+        } => {
+            let mut lines = vec![
+                Line::new()
+                    .styled(Style::Strong, handle)
+                    .text(" · ")
+                    .then(block_of(network, *block)),
+                format!("fact_id     {}", fact.id()).into(),
+                Line::from(format!("account     {:#x}", fact.account))
+                    .handle(Thing::Account(fact.account)),
+                match transaction {
+                    Some(hash) => Line::from(format!("written by  tx {} {hash}", fact.at.idx - 1))
+                        .handle(Thing::Transaction(*hash)),
+                    None if fact.at.idx == 0 => {
+                        "written by  the block itself, before its first transaction".into()
+                    }
+                    None => "written by  the block itself, after its last transaction".into(),
+                },
+            ];
+            lines.extend(write(fact));
+            lines.extend(match identity {
+                Some(identity) => ran(network, identity),
+                None => {
+                    vec!["code        not known: the node does not serve the state then".into()]
+                }
+            });
+            if let Some(envelope) = envelope {
+                lines.extend(evidence(envelope));
+            }
+            lines
+        }
+        Inspected::Account {
+            block,
+            identity,
+            source,
+            layout,
+        } => {
+            let mut lines = vec![
+                Line::new()
+                    .styled(Style::Strong, handle)
+                    .text(" · ")
+                    .then(block_of(network, *block)),
+                format!("account     {:#x}", identity.account).into(),
+            ];
+            lines.extend(ran(network, identity));
+            lines.push(match source {
+                Some(source) => format!(
+                    "source      {} · {} · {}",
+                    label_of_name(&source.name),
+                    matched(source),
+                    label_of_name(&source.compiler)
+                )
+                .into(),
+                None => "source      none verified".into(),
+            });
+            if let Some(layout) = layout {
+                lines.push(format!("layout      {}", layout.id).into());
+            }
+            lines
+        }
+        Inspected::Transaction {
+            block,
+            hash,
+            index,
+            to,
+            input,
+            logs,
+            coverage,
+        } => {
+            let to = match to {
+                Some(to) => Line::from(format!("to          {to:#x}")).handle(Thing::Account(*to)),
+                None => "to          nobody: it creates a contract".into(),
+            };
+            vec![
+                Line::new()
+                    .styled(Style::Strong, handle)
+                    .text(" · ")
+                    .then(block_of(network, *block)),
+                format!("transaction {hash}, index {index}").into(),
+                to,
+                format!(
+                    "calldata    {}: {}",
+                    plural(input.len() as u64, "byte"),
+                    hex::encode_prefixed(input)
+                )
+                .into(),
+                format!("logs        {logs}").into(),
+                format!("writes      {}", text::counts(*coverage)).into(),
+            ]
+        }
+    }
+}
+
+/// The value, the place and the name of one write, each with its grade.
+fn write(fact: &Fact) -> Vec<Line> {
+    let mut lines = vec![Line::from(format!("grades      {}", grades(fact)))];
+    let old = fact.old.map_or("not known".into(), whole);
+    lines.push(format!("old         {old}").into());
+    lines.push(format!("new         {}", whole(fact.new)).into());
+    let FactKind::Storage(storage) = &fact.kind else {
+        return lines;
+    };
+    lines.push(format!("slot        {}", whole(storage.slot)).into());
+    if let Some(naming) = &storage.naming {
+        for (position, value) in naming.values.iter().enumerate() {
+            let end = u32::from(value.lo) + u32::from(value.bits) - 1;
+            lines.push(
+                format!(
+                    "value       {} = {} · bits {}-{end}",
+                    crate::words::name(storage, position),
+                    crate::words::shown(value, &value.new),
+                    value.lo,
+                )
+                .into(),
+            );
+        }
+        lines.push(format!("layout      {}", naming.layout.0).into());
+    }
+    match &storage.path {
+        Some(place) if place.has_hash_step() => {
+            lines.push(format!("place       {}", path(place)).into());
+            lines.extend(proof(place, storage.slot));
+        }
+        Some(place) => lines.push(
+            format!(
+                "place       {}: a fixed slot, with no hash to check",
+                path(place)
+            )
+            .into(),
+        ),
+        None => lines.push(
+            "place       not found: no key in this block's data hashes to it, so the write is dark"
+                .into(),
+        ),
+    }
+    let keys = match storage.key_origin {
+        KeyOrigin::Committed => {
+            "keys        found in this block's calldata, logs or values, which the header commits to"
+        }
+        KeyOrigin::Supplied => "keys        supplied by a hint; the hash above checks them",
+        KeyOrigin::None => return lines,
+    };
+    lines.push(keys.into());
+    lines
+}
+
+/// The signature of one ABI item.
+fn signature(item: &Value) -> Option<String> {
+    let kind = item["type"].as_str()?;
+    if !["function", "event", "error"].contains(&kind) {
+        return None;
+    }
+    let types = |list: &Value| -> String {
+        let types: Vec<String> = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|input| {
+                let ty = input["type"].as_str().unwrap_or("?");
+                let plain = ty
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"[]".contains(&byte));
+                if plain && ty.len() <= 40 {
+                    ty.into()
+                } else {
+                    quoted(ty)
+                }
+            })
+            .collect();
+        types.join(",")
+    };
+    let name = label(item["name"].as_str()?);
+    let returns = types(&item["outputs"]);
+    let returns = if returns.is_empty() {
+        String::new()
+    } else {
+        format!(" → {returns}")
+    };
+    let mutability = match item["stateMutability"].as_str() {
+        Some("view" | "pure") => " view",
+        Some("payable") => " payable",
+        _ => "",
+    };
+    Some(format!(
+        "  {kind} {name}({}){returns}{mutability}",
+        types(&item["inputs"])
+    ))
+}
+
+/// Text of a file, one line at a time. A tab stays readable, and everything
+/// else that is not printable ASCII is escaped.
+fn file_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| {
+            let mut out = String::new();
+            for character in line.chars() {
+                match character {
+                    '\t' => out += "    ",
+                    ' '..='~' => out.push(character),
+                    other => out += &format!("\\u{{{:x}}}", other as u32),
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// Renders the daemon's answer to `source`. `lines` are the first and the
+/// last line of a file to print.
+pub(crate) fn source(
+    network: Network,
+    answer: &SourceAnswer,
+    cap: Option<usize>,
+    lines: Option<(usize, usize)>,
+) -> Vec<Line> {
+    let (address, code_hash) = answer
+        .identity
+        .running()
+        .unwrap_or((answer.identity.account, answer.identity.code_hash));
+    let mut header = Line::new()
+        .styled(Style::Strong, network.name())
+        .text(" ")
+        .account(network, answer.identity.account, true);
+    if address != answer.identity.account {
+        header = header.text(" runs ").account(network, address, true);
+    }
+    header = header
+        .text(at_block(answer.block))
+        .text(format!(" · code {}", short(code_hash)));
+    if let Some(block) = answer.unchanged_since {
+        let block = grouped(&block.to_string());
+        return vec![header.text(format!(" · the same code as at block {block}"))];
+    }
+    header = header
+        .text(format!(
+            " · {} · {} · ",
+            label_of_name(&answer.source.name),
+            matched(&answer.source)
+        ))
+        .then(standing(answer.block));
+
+    let mut page = Page::new(cap);
+    page.push(header);
+    let (all, more, first): (Vec<String>, &str, usize) = match &answer.part {
+        SourcePart::Files(files) => {
+            page.push(format!(
+                "{} · compiled with {}",
+                plural(files.len() as u64, "file"),
+                label_of_name(&answer.source.compiler)
+            ));
+            let lines = files
+                .iter()
+                .map(|(path, size)| format!("  {}  {size} bytes", file_path(path)));
+            (lines.collect(), "file", 1)
+        }
+        SourcePart::File { path, text } => {
+            let all = file_lines(text);
+            let (from, to) = lines.unwrap_or((1, all.len()));
+            let (from, to) = (from.max(1), to.min(all.len()));
+            page.push(format!(
+                "{} · lines {from}-{to} of {}",
+                file_path(path),
+                all.len()
+            ));
+            let shown = all.get(from - 1..to).unwrap_or_default().to_vec();
+            (shown, "line", from)
+        }
+        SourcePart::Abi(abi) => {
+            let items = abi.as_array().into_iter().flatten();
+            (items.filter_map(signature).collect(), "item", 1)
+        }
+        SourcePart::Layout(layout) => {
+            let entries = layout["storage"].as_array().into_iter().flatten();
+            let line = |entry: &Value| {
+                let slot = entry["slot"].as_str().map(label_of_name);
+                format!(
+                    "  slot {} +{}  {}  {}",
+                    slot.unwrap_or_else(|| "derived".into()),
+                    entry["offset"].as_u64().unwrap_or(0),
+                    label(entry["label"].as_str().unwrap_or("")),
+                    file_path(entry["type"].as_str().unwrap_or("")),
+                )
+            };
+            page.push("slot, byte offset, name, type · --json gives the EIP-8317 file");
+            (entries.map(line).collect(), "entry", 1)
+        }
+    };
+    page.room = page.room.map(|room| room.saturating_sub(90));
+    let mut shown = 0;
+    for line in &all {
+        if !page.offer(vec![Line::from(line.as_str())]) {
+            break;
+        }
+        shown += 1;
+    }
+    if shown < all.len() {
+        let left = all.len() - shown;
+        let hint = if more == "line" {
+            let next = first + shown;
+            format!("--lines {next}-{} for the next, or --all", next + 40)
+        } else {
+            text::RERUN.into()
+        };
+        let what = if more == "entry" && left != 1 {
+            format!("{left} entries")
+        } else {
+            plural(left as u64, more)
+        };
+        page.push(Line::new().styled(Style::Faint, format!("… not shown: {what} · {hint}")));
+    }
+    page.lines
+}
+
+/// A path or a type name: printed bare when it is made of what those are
+/// made of.
+fn file_path(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.len() <= 100
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-@+$()[], ".contains(&byte));
+    if plain { path.into() } else { quoted(path) }
+}
+
+fn duration(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        _ => format!("{}h{}m", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
+/// Renders the daemon's answer to `daemon status`.
+pub(crate) fn status(status: &Status) -> Vec<Line> {
+    let idle = match status.idle_ms {
+        0 => "never stops by itself".into(),
+        idle => format!("stops after {} idle", duration(idle / 1000)),
+    };
+    let mut lines = vec![
+        Line::new()
+            .styled(Style::Strong, "daemon running")
+            .text(format!(
+                " · pid {} · up {} · protocol {} · build {} · {idle}",
+                status.pid,
+                duration(status.uptime),
+                status.protocol,
+                escaped(&status.build)
+            )),
+    ];
+    if status.sessions.is_empty() {
+        lines.push("sessions  none".into());
+    }
+    for session in &status.sessions {
+        lines.push(
+            format!(
+                "session   {}  {}",
+                label_of_name(&session.name),
+                plural(session.handles as u64, "handle")
+            )
+            .into(),
+        );
+    }
+    if status.networks.is_empty() {
+        lines.push("networks  none read yet".into());
+    }
+    for network in &status.networks {
+        lines.push(
+            format!(
+                "network   {}  from {} · {} KB kept",
+                network.network.name(),
+                escaped(&network.backend),
+                network.store / 1024
+            )
+            .into(),
+        );
+        lines.push(match &network.head {
+            Ok(head) => Line::from(format!(
+                "  head    {} {} · ",
+                grouped(&head.number.to_string()),
+                short(head.hash)
+            ))
+            .then(standing(*head)),
+            Err(problem) => Line::from("  head    ").styled(Style::Bad, escaped(problem)),
+        });
+        lines.push(match &network.trust {
+            HeadTrust::Unchecked => "  trust   none: headers are what the node says".into(),
+            HeadTrust::Recorded => "  trust   the recording's own HEAD file".into(),
+            HeadTrust::SyncCommittee { checkpoint, slot } => format!(
+                "  trust   sync committee, signed to slot {} · started from {}",
+                grouped(&slot.to_string()),
+                escaped(checkpoint)
+            )
+            .into(),
+        });
+        if let Some(problem) = &network.problem {
+            lines.push(Line::from("  problem ").styled(Style::Bad, escaped(problem)));
+        }
+    }
+    lines
+}
+
+/// An account as an error message names it.
+pub(crate) fn named(card: &Card) -> String {
+    address(card.account)
+}

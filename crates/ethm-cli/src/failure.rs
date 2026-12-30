@@ -1,0 +1,145 @@
+//! Why a command did not succeed.
+
+use std::fmt::Display;
+
+use ethm_daemon::{ConnectError, Failed, FailedKind};
+use ethm_state::Network;
+
+use crate::words;
+
+/// A failure, with the exit code that says which kind.
+pub(crate) struct Failure {
+    pub(crate) exit: u8,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) hint: &'static str,
+}
+
+impl Failure {
+    /// Every failure is made here, so every message is escaped once: no
+    /// byte from a file, a node or an argument reaches stderr or a JSON
+    /// string as a control character or a new line.
+    fn new(exit: u8, code: &'static str, message: &str, hint: &'static str) -> Self {
+        Self {
+            exit,
+            code,
+            message: words::escaped(message),
+            hint,
+        }
+    }
+
+    pub(crate) fn usage(message: String) -> Self {
+        Self::new(2, "usage", &message, "ethm <command> --help")
+    }
+
+    pub(crate) fn strict(message: String) -> Self {
+        Self::new(
+            3,
+            "strict",
+            &message,
+            "the answer is complete; drop --strict to accept it",
+        )
+    }
+
+    pub(crate) fn check(error: impl Display) -> Self {
+        Self::new(
+            4,
+            "check_failed",
+            &error.to_string(),
+            "the data does not match what the block committed to; nothing from it was printed",
+        )
+    }
+
+    pub(crate) fn no_commitment(number: u64, network: Network) -> Self {
+        Self::check(format!(
+            "block {number} is after the {network} fork, and its header commits to no change list"
+        ))
+    }
+
+    pub(crate) fn contradiction(message: String) -> Self {
+        Self::new(
+            4,
+            "layout_contradiction",
+            &message,
+            "a write shows the layout wrong; its names are not printed",
+        )
+    }
+
+    pub(crate) fn slot_mismatch(message: String) -> Self {
+        Self::new(
+            4,
+            "slot_mismatch",
+            &message,
+            "the contract runs another layout than the one you read; `ethm source <contract> --layout` has the deployed one",
+        )
+    }
+
+    pub(crate) fn daemon(message: &str) -> Self {
+        Self::new(
+            1,
+            "daemon",
+            message,
+            "`ethm _daemon` runs it in the foreground and says more",
+        )
+    }
+
+    pub(crate) fn missing(message: String) -> Self {
+        Self::new(5, "not_available", &message, "check the path")
+    }
+
+    /// Whether a JSON answer holds the error alone. Data that failed a check
+    /// is not handed to a program that may not read `ok`.
+    pub(crate) fn withholds(&self) -> bool {
+        self.code == "layout_contradiction"
+    }
+
+    pub(crate) fn no_topic(message: String) -> Self {
+        Self::new(5, "not_available", &message, "ethm skills list")
+    }
+}
+
+impl From<Failed> for Failure {
+    fn from(failed: Failed) -> Self {
+        let (exit, code, hint) = match failed.kind {
+            FailedKind::Usage => (2, "usage", "ethm <command> --help"),
+            FailedKind::Check => return Self::check(failed.message),
+            FailedKind::Missing => (
+                5,
+                "not_available",
+                "the node does not have it; try a newer block, or another node with --rpc",
+            ),
+            FailedKind::RefExpired => (
+                6,
+                "ref_expired",
+                "run the command that printed it again, for a new handle",
+            ),
+            FailedKind::RefReorged => (
+                6,
+                "ref_reorged",
+                "it is not part of the chain any more; look at the new blocks",
+            ),
+            FailedKind::Internal => (1, "internal", "this is a bug in ethm"),
+        };
+        Self::new(exit, code, &failed.message, hint)
+    }
+}
+
+impl From<ConnectError> for Failure {
+    fn from(error: ConnectError) -> Self {
+        Self::daemon(&error.to_string())
+    }
+}
+
+/// A failure, and whether the answer was already written when it happened.
+pub(crate) enum Reported {
+    /// Nothing was written: the error is the whole answer.
+    Before(Failure),
+    /// The answer is on stdout. With `--json` the error is in that object.
+    After(Failure),
+}
+
+impl<T: Into<Failure>> From<T> for Reported {
+    fn from(failure: T) -> Self {
+        Self::Before(failure.into())
+    }
+}

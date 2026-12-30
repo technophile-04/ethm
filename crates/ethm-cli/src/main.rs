@@ -1,194 +1,41 @@
 //! The `ethm` binary.
 //!
 //! This crate owns the argument grammar, the text renderer and its budget,
-//! JSON output, exit codes, the embedded skills and the MCP server.
+//! JSON output, exit codes, and the embedded skills. Everything about a live
+//! chain is asked of the daemon, which knows nothing of how it is printed.
 
 #![forbid(unsafe_code)]
 
+mod args;
+mod ask;
 mod block;
+mod cards;
+mod failure;
 mod json;
+mod line;
+mod scope;
+mod skills;
 mod text;
+mod words;
 
-use std::{collections::BTreeSet, fmt::Display, io::Write, path::PathBuf, process::ExitCode};
+use std::{
+    io::{ErrorKind, Write},
+    path::Path,
+    process::{self, ExitCode},
+};
 
 use alloy_primitives::B256;
-use clap::{Parser, Subcommand, ValueEnum};
-use ethm_core::{Class, Fact, FactStream, HintSet, LayoutSet, Prestate, ValueGrade, decode};
-use ethm_eip8317::{Contradiction, Layout, LayoutId};
+use clap::Parser;
+use ethm_core::{HintSet, Prestate, decode};
+use ethm_daemon::{Build, Home, SourceWant};
 
-/// Reads live Ethereum state as named, graded facts.
-#[derive(Parser)]
-#[command(name = "ethm", version)]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// What one recorded block changed: every write with its place, its name
-    /// and the grade each has earned.
-    Diff(Diff),
-}
-
-#[derive(clap::Args)]
-struct Diff {
-    /// A block recorded by `cargo xtask record`.
-    #[arg(value_name = "FIXTURE")]
-    fixture: PathBuf,
-    /// Only this transaction: its index in the block, or its hash.
-    #[arg(long, value_name = "INDEX|HASH")]
-    tx: Option<String>,
-    /// Add a Layout File (EIP-8317). Evidence is read from
-    /// `<name>.envelope.json` beside it. Repeatable.
-    #[arg(long, value_name = "FILE")]
-    layout: Vec<PathBuf>,
-    /// One typed object on stdout, never truncated.
-    #[arg(long)]
-    json: bool,
-    /// Print every line: no character cap.
-    #[arg(long, conflicts_with = "max_chars")]
-    all: bool,
-    /// The most characters of text to print.
-    #[arg(long, value_name = "N", default_value_t = text::MAX_CHARS)]
-    max_chars: usize,
-    /// Exit 3 when the scope has a Dark Write (`dark`), a write with no
-    /// proven name, dark or located (`unnamed`), or a value the header does
-    /// not commit to (`unverified`). Each policy checks that one thing.
-    #[arg(
-        long,
-        value_name = "POLICY",
-        num_args = 0..=1,
-        require_equals = true,
-        default_missing_value = "dark"
-    )]
-    strict: Option<Strict>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Strict {
-    Dark,
-    Unnamed,
-    Unverified,
-}
-
-/// Why a command did not succeed, with the exit code that says which kind.
-struct Failure {
-    exit: u8,
-    code: &'static str,
-    message: String,
-    hint: &'static str,
-}
-
-impl Failure {
-    /// Every failure is made here, so every message is escaped once: no
-    /// byte from a file or an argument reaches stderr or a JSON string as a
-    /// control character or a new line.
-    fn new(exit: u8, code: &'static str, message: &str, hint: &'static str) -> Self {
-        Self {
-            exit,
-            code,
-            message: text::escaped(message),
-            hint,
-        }
-    }
-
-    fn usage(message: String) -> Self {
-        Self::new(2, "usage", &message, "ethm diff --help")
-    }
-
-    fn strict(message: String) -> Self {
-        Self::new(
-            3,
-            "strict",
-            &message,
-            "the answer is complete; drop --strict to accept it",
-        )
-    }
-
-    fn check(error: impl Display) -> Self {
-        Self::new(
-            4,
-            "check_failed",
-            &error.to_string(),
-            "the data does not match what the block committed to; nothing from it was printed",
-        )
-    }
-
-    fn contradiction(message: String) -> Self {
-        Self::new(
-            4,
-            "layout_contradiction",
-            &message,
-            "a write of this block shows the layout wrong; its names are not printed",
-        )
-    }
-
-    fn missing(message: String) -> Self {
-        Self::new(5, "not_available", &message, "check the path")
-    }
-}
-
-/// What a command looked at: one block, or one transaction of it.
-struct Scope<'a> {
-    block: &'a block::Block,
-    stream: &'a FactStream,
-    /// The transaction asked for, as its index in the block.
-    tx: Option<u32>,
-    /// What the block showed wrong about the layouts used in the scope.
-    contradictions: Vec<(LayoutId, &'a Contradiction)>,
-}
-
-impl<'a> Scope<'a> {
-    fn new(
-        block: &'a block::Block,
-        layouts: &LayoutSet,
-        stream: &'a FactStream,
-        tx: Option<u32>,
-    ) -> Self {
-        let mut scope = Self {
-            block,
-            stream,
-            tx,
-            contradictions: Vec::new(),
-        };
-        // One write that shows an entry wrong takes its names out of the
-        // whole block, and the stream keeps the first such write. So a
-        // transaction that wrote under the same layout is told about it,
-        // whichever transaction it was.
-        let used: BTreeSet<LayoutId> = scope
-            .facts()
-            .filter(|fact| fact.storage().is_some())
-            .filter_map(|fact| layouts.at(fact.account, fact.at.idx))
-            .flat_map(Layout::parts)
-            .copied()
-            .collect();
-        scope.contradictions = stream
-            .contradictions
-            .iter()
-            .filter(|(layout, _)| used.contains(layout))
-            .map(|(layout, contradiction)| (*layout, contradiction))
-            .collect();
-        scope
-    }
-
-    /// The block access index a transaction index maps to: index 0 of the
-    /// Change List is what runs before the first transaction.
-    fn idx(&self) -> Option<u32> {
-        self.tx.map(|tx| tx + 1)
-    }
-
-    fn holds(&self, idx: u32) -> bool {
-        self.idx().is_none_or(|scope| scope == idx)
-    }
-
-    fn facts(&self) -> impl Iterator<Item = &'a Fact> {
-        self.stream
-            .facts
-            .iter()
-            .filter(|fact| self.holds(fact.at.idx))
-    }
-}
+use crate::{
+    args::{Cli, Command, Daemon, Given, Globals, Skills},
+    ask::Ask,
+    failure::{Failure, Reported},
+    scope::Scope,
+    text::Limits,
+};
 
 fn transaction(wanted: &str, block: &block::Block) -> Result<u32, Failure> {
     let count = block.transactions.len();
@@ -199,127 +46,172 @@ fn transaction(wanted: &str, block: &block::Block) -> Result<u32, Failure> {
     found.map(|index| index as u32).ok_or_else(|| {
         Failure::missing(format!(
             "no transaction {} in this block of {count} transactions",
-            text::quoted(wanted)
+            words::quoted(wanted)
         ))
     })
 }
 
-/// What the answer itself gives to fail on, if anything: a layout the block
-/// shows wrong, then the reader's `--strict` policy.
-///
-/// Each policy is one predicate over the scope. `dark` asks for no Dark
-/// Write, `unnamed` for no write without a proven name, which is the dark
-/// and the located ones, and `unverified` for no value the header does not
-/// commit to. `unverified` says nothing about names, so a checked block
-/// passes it with any number of dark writes.
-fn refusal(scope: &Scope, policy: Option<Strict>) -> Option<Failure> {
-    let shown = &scope.contradictions;
-    if let Some((_, first)) = shown.first() {
-        return Some(Failure::contradiction(format!(
-            "{}: {}",
-            match shown.len() {
-                1 => "a layout contradiction".into(),
-                count => format!("{count} layout contradictions, the first"),
-            },
-            text::contradiction(scope, first),
-        )));
+/// `ethm diff` on a recorded block. It needs no daemon and no network.
+fn recorded(
+    file: &Path,
+    tx: Option<&str>,
+    given: &Given,
+    globals: &Globals,
+) -> Result<(), Reported> {
+    if globals.delta || globals.block.is_some() {
+        return Err(Failure::usage(
+            "a recorded block is one block, so not --delta or --block".into(),
+        )
+        .into());
     }
-    let count = |class: Class| {
-        scope
-            .facts()
-            .filter(|fact| fact.class() == Some(class))
-            .count()
-    };
-    let (dark, located) = (count(Class::Dark), count(Class::Located));
-    let unverified = scope
-        .facts()
-        .filter(|fact| fact.value != ValueGrade::Chain)
-        .count();
-    let message = match policy? {
-        Strict::Dark if dark > 0 => format!("{dark} dark writes in scope"),
-        Strict::Unnamed if dark + located > 0 => format!(
-            "{} writes in scope have no proven name: {dark} dark, {located} located",
-            dark + located
-        ),
-        Strict::Unverified if unverified > 0 => format!(
-            "{unverified} values in scope are not committed to: the header commits to no Change List"
-        ),
-        _ => return None,
-    };
-    Some(Failure::strict(message))
-}
-
-fn diff(args: &Diff) -> Result<(), Reported> {
-    let block = block::load(&args.fixture)?;
-    let layouts = block::layouts(&args.layout, &block)?;
-    let tx = args
-        .tx
-        .as_deref()
-        .map(|wanted| transaction(wanted, &block))
-        .transpose()?;
+    let block = block::load(file)?;
+    let layouts = block::layouts(&given.layout, &block)?;
+    let tx = tx.map(|wanted| transaction(wanted, &block)).transpose()?;
     let stream = decode(
         &block.input,
         &layouts,
         &HintSet::default(),
         &Prestate::empty(),
     );
-    let scope = Scope::new(&block, &layouts, &stream, tx);
+    let scope = Scope::recorded(&block, &layouts, &stream, tx);
 
-    let refusal = refusal(&scope, args.strict);
-    if args.json {
+    let refusal = scope::refusal([&scope], globals.strict);
+    if globals.json {
         // One object, whatever happened. A policy turns down an answer that
         // is whole, so its error sits beside the data. A contradicted layout
         // is a failed check, and a failed check prints no data.
         let answer = match &refusal {
-            Some(failure) if failure.exit != 3 => json::error(failure),
-            refusal => json::diff(&scope, refusal.as_ref()),
+            Some(failure) if failure.withholds() => json::error(failure),
+            refusal => json::recorded(&scope, stream.hash(), refusal.as_ref()),
         };
-        emit(&format!("{answer}\n"));
+        emit(&json::line(&answer));
     } else {
-        let cap = (!args.all).then_some(args.max_chars);
-        emit(&text::diff(&scope, cap));
+        let limits = Limits {
+            cap: (!globals.all).then_some(globals.max_chars),
+            only: None,
+        };
+        let lines = text::block(&scope, limits, Vec::new());
+        emit(&line::write(&lines, &[], globals.color.decorate()));
     }
-    match refusal {
-        Some(failure) => Err(Reported::After(failure)),
-        None => Ok(()),
+    refusal.map_or(Ok(()), |failure| Err(Reported::After(failure)))
+}
+
+fn run(command: Command, globals: &Globals) -> Result<(), Reported> {
+    match command {
+        Command::Show {
+            target,
+            check_slot,
+            given,
+        } => Ask::new(globals)?.show(&target, check_slot, &given.layout),
+        Command::Tail {
+            contracts,
+            from,
+            follow,
+            only,
+            given,
+        } => Ask::new(globals)?.tail(&contracts, from, only, follow, &given.layout),
+        Command::Diff {
+            target,
+            range,
+            last,
+            tx,
+            given,
+        } => {
+            // A target that names something on a chain is never a file.
+            let file = Path::new(&target);
+            if args::target(&target).is_err() || file.exists() {
+                if range.is_some() || last.is_some() {
+                    return Err(Failure::usage(
+                        "a recorded block is one block, so no range and not --last".into(),
+                    )
+                    .into());
+                }
+                return recorded(file, tx.as_deref(), &given, globals);
+            }
+            if tx.is_some() {
+                return Err(Failure::usage(
+                    "--tx is for a recorded block; `ethm show <hash>` shows a transaction".into(),
+                )
+                .into());
+            }
+            Ask::new(globals)?.diff(&target, range.as_deref(), last, &given.layout)
+        }
+        Command::Inspect { handle, given } => Ask::new(globals)?.inspect(&handle, &given.layout),
+        Command::Source {
+            contract,
+            file,
+            abi,
+            layout,
+            lines,
+        } => {
+            let want = match (file, abi, layout) {
+                (Some(file), ..) => SourceWant::File(file),
+                (None, true, _) => SourceWant::Abi,
+                (None, false, true) => SourceWant::Layout,
+                (None, false, false) => SourceWant::Files,
+            };
+            Ask::new(globals)?.source(&contract, want, lines)
+        }
+        Command::Skills { command } => {
+            let text = match command {
+                Skills::List => skills::list(),
+                Skills::Get { topic, full } => skills::get(&topic, full)?,
+            };
+            if globals.json {
+                let data = serde_json::json!({ "text": text });
+                emit(&json::line(&json::done(data)));
+            } else {
+                emit(&text);
+            }
+            Ok(())
+        }
+        Command::Daemon { command } => {
+            match command {
+                Daemon::Status => ask::status(globals)?,
+                Daemon::Stop => ask::stop(globals)?,
+            }
+            Ok(())
+        }
+        Command::Serve => Ok(serve()?),
     }
 }
 
-/// A failure, and whether the answer was already written when it happened.
-enum Reported {
-    /// Nothing was written: the error is the whole answer.
-    Before(Failure),
-    /// The answer is on stdout. With `--json` the error is in that object.
-    After(Failure),
+/// Runs the daemon in this process. What it says goes to its log.
+fn serve() -> Result<(), Failure> {
+    let served = || -> Result<(), Box<dyn std::error::Error>> {
+        ethm_daemon::serve(Home::from_env()?, &Build::this()?.id)?;
+        Ok(())
+    };
+    served().map_err(|error| Failure::daemon(&error.to_string()))
 }
 
-impl From<Failure> for Reported {
-    fn from(failure: Failure) -> Self {
-        Self::Before(failure)
-    }
-}
-
-/// Writes the answer. A reader that stops early, such as `head`, closes the
-/// pipe, and that is not an error of this program.
+/// Writes a piece of the answer. A reader that stops early, such as `head`,
+/// closes the pipe. That is not an error of this program, and there is
+/// nobody left to write to.
 fn emit(text: &str) {
-    let _ = std::io::stdout().lock().write_all(text.as_bytes());
+    let mut stdout = std::io::stdout().lock();
+    let written = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush());
+    if written.is_err_and(|error| error.kind() == ErrorKind::BrokenPipe) {
+        process::exit(0);
+    }
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let Command::Diff(args) = &cli.command;
-    let (failure, written) = match diff(args) {
+    let Cli { command, globals } = Cli::parse();
+    let (failure, written) = match run(command, &globals) {
         Ok(()) => return ExitCode::SUCCESS,
         Err(Reported::Before(failure)) => (failure, false),
         Err(Reported::After(failure)) => (failure, true),
     };
     // With `--json` stdout is one object and the error is in it: the object
-    // `diff` wrote, or this one when it wrote nothing. Text goes to stderr,
-    // so it cannot pass for a line of the answer.
-    if !args.json {
+    // of the answer, or this one when there is none. Text goes to stderr, so
+    // it cannot pass for a line of the answer.
+    if !globals.json {
         eprintln!("error: {}\nhint: {}", failure.message, failure.hint);
     } else if !written {
-        emit(&format!("{}\n", json::error(&failure)));
+        emit(&json::line(&json::error(&failure)));
     }
     ExitCode::from(failure.exit)
 }

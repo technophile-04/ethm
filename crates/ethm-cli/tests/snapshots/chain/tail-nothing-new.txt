@@ -1,0 +1,2 @@
+$ ethm tail --delta
+hoodi · no new block since 4,317,230

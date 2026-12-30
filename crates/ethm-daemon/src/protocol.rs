@@ -1,0 +1,794 @@
+//! What the CLI and the daemon say to each other: one JSON object per line.
+//!
+//! Both ends are the same binary, so the shapes are free to change with it.
+//! Only [`Request::Hello`] and [`Reply::Mismatch`] have to stay readable by
+//! every version, because they are how two versions find out.
+
+use std::collections::BTreeMap;
+
+use alloy_primitives::{Address, B256, Bytes, U256};
+use ethm_core::{Coverage, Fact, FactStream};
+use ethm_eip8317::{Contradiction, ValueKind};
+use ethm_registry::LayoutGrade;
+use ethm_state::{BlockId, CodeIdentity, HeadTrust, Network, SourceMatch};
+use serde::{Deserialize, Serialize};
+
+/// The version of the shapes below.
+pub const PROTOCOL: u32 = 1;
+
+/// One request of the CLI.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Request {
+    /// The first line on every connection.
+    Hello {
+        /// The sender's [`PROTOCOL`].
+        protocol: u32,
+        /// The sender's build.
+        build: String,
+        /// How long the daemon may be idle, when the user said so.
+        idle_ms: Option<u64>,
+    },
+    /// Reads something.
+    Read(Box<Read>),
+    /// Gives handles to what was printed of the last answer.
+    Mint {
+        /// The session they belong to.
+        session: String,
+        /// The network the things are on.
+        network: Network,
+        /// The things, in the order they were printed.
+        things: Vec<Thing>,
+    },
+    /// Asks about the daemon.
+    Status,
+    /// Stops the daemon.
+    Stop,
+}
+
+/// Where a network's data comes from. An address the user did not give is
+/// the network's default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Endpoints {
+    /// A JSON-RPC URL, or `fixture:<absolute path>` for a recording.
+    pub rpc: Option<String>,
+    /// Where Change Lists come from when not from `rpc`.
+    pub bal_rpc: Option<String>,
+    /// A beacon node URL for the light client, or `none` to trust no head.
+    pub beacon: Option<String>,
+    /// The beacon block root to start the light client from.
+    pub checkpoint: Option<B256>,
+}
+
+/// A Layout File the user gave, as bytes: the daemon may not see the same
+/// files.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GivenLayout {
+    /// The file.
+    pub file: Bytes,
+    /// The envelope beside it.
+    pub envelope: Option<Bytes>,
+}
+
+/// What every read verb has.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Read {
+    /// The session.
+    pub session: String,
+    /// The network.
+    pub network: Network,
+    /// Where its data comes from.
+    pub endpoints: Endpoints,
+    /// Layouts to try first.
+    pub layouts: Vec<GivenLayout>,
+    /// The block to read at, as the user named it.
+    #[serde(with = "block_id")]
+    pub block: BlockId,
+    /// How to use the session's baseline.
+    pub delta: Baseline,
+    /// The verb.
+    pub verb: Verb,
+}
+
+/// How an answer uses the baseline its session keeps for the verb and
+/// target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Baseline {
+    /// Not at all.
+    Ignore,
+    /// Only what changed since it, and then move it here.
+    Since,
+    /// Everything, and then move it here.
+    Reset,
+}
+
+/// What a user can point at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    /// An address.
+    Account(Address),
+    /// An ENS name.
+    Name(String),
+    /// A transaction hash.
+    Transaction(B256),
+    /// The block in [`Read::block`].
+    Block,
+    /// A handle of the session, such as `@c1`.
+    Handle(String),
+}
+
+/// One verb with its own arguments.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verb {
+    /// What is this?
+    Show {
+        /// What to show.
+        target: Target,
+        /// Slots with the name a reader expects there.
+        check_slots: Vec<(U256, String)>,
+    },
+    /// What happened since the last look?
+    Tail {
+        /// The contracts to look at, or every one.
+        contracts: Vec<Target>,
+        /// The first block, in place of the cursor.
+        from: Option<u64>,
+        /// The end of the last answer, for a reader that follows the head.
+        after: Option<Cursor>,
+        /// How long to wait for a new head when there is none.
+        wait_ms: u64,
+    },
+    /// What changed between two points?
+    Diff {
+        /// The contract.
+        contract: Target,
+        /// Count changes after the end of this block. `None` is the
+        /// session's baseline or, without one, the block before.
+        after: Option<u64>,
+        /// Count changes of this many blocks.
+        last: Option<u64>,
+    },
+    /// Everything behind a handle.
+    Inspect {
+        /// The handle.
+        handle: String,
+    },
+    /// What code runs here?
+    Source {
+        /// The contract.
+        contract: Target,
+        /// Which part of it.
+        want: SourceWant,
+    },
+}
+
+/// A part of a verified source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceWant {
+    /// The paths of the files and their sizes.
+    Files,
+    /// One file, by its path or the end of it.
+    File(String),
+    /// The ABI.
+    Abi,
+    /// The storage layout as an EIP-8317 file.
+    Layout,
+}
+
+/// A block a reader has seen up to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    /// The number.
+    pub number: u64,
+    /// The hash.
+    pub hash: B256,
+}
+
+/// One reply of the daemon.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    /// The builds match.
+    Welcome,
+    /// They do not, and this daemon stops now.
+    Mismatch,
+    /// The answer to `show`.
+    Shown(Shown),
+    /// The answer to `tail`.
+    Tail(Box<Tail>),
+    /// The answer to `diff`.
+    Diff(Box<RangeDiff>),
+    /// The answer to `inspect`.
+    Inspected(Box<Inspected>),
+    /// The answer to `source`.
+    Source(Box<SourceAnswer>),
+    /// A handle for each thing, in the order they were sent.
+    Minted(Vec<String>),
+    /// The answer to `daemon status`.
+    Status(Box<Status>),
+    /// The daemon stops.
+    Stopped,
+    /// There is no answer.
+    Failed(Failed),
+}
+
+/// Why there is no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailedKind {
+    /// The question has no answer, whatever the chain holds.
+    Usage,
+    /// Bytes did not pass their check.
+    Check,
+    /// The backend does not have it, or was not reached.
+    Missing,
+    /// The handle was unused for so long that its place was given away.
+    RefExpired,
+    /// A reorg dropped what the handle names.
+    RefReorged,
+    /// A bug.
+    Internal,
+}
+
+/// A failure, in words that are not yet safe to print.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    /// Which kind.
+    pub kind: FailedKind,
+    /// What was expected and what was found. It can hold text from outside.
+    pub message: String,
+}
+
+/// What stands behind the values of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    /// The header is trusted and commits to the Change List.
+    Checked,
+    /// The header is trusted and commits to no Change List.
+    NoCommitment,
+    /// Nothing vouches for the header.
+    UntrustedHeader,
+}
+
+/// The block an answer is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockLine {
+    /// The number.
+    pub number: u64,
+    /// The hash.
+    pub hash: B256,
+    /// Whether it can still be undone.
+    pub finalized: bool,
+    /// What stands behind it.
+    pub standing: Standing,
+}
+
+/// The answer to `show`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shown {
+    /// An account.
+    Contract(Box<Card>),
+    /// A block, a transaction or one write.
+    Changes(Box<Changes>),
+}
+
+/// The names of contracts, for those whose source matches exactly.
+pub type Names = BTreeMap<Address, String>;
+
+/// The changes of one block.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Changes {
+    /// The block.
+    pub block: BlockLine,
+    /// The hash of each of its transactions.
+    pub transactions: Vec<B256>,
+    /// The one transaction asked about, by its index.
+    pub tx: Option<u32>,
+    /// The one write asked about.
+    #[serde(with = "one_fact")]
+    pub write: Option<Fact>,
+    /// The whole block's Stream.
+    #[serde(with = "stream")]
+    pub stream: FactStream,
+    /// What the block shows wrong about layouts that were used, by layout.
+    pub contradictions: Vec<(B256, Contradiction)>,
+    /// What contracts are called.
+    pub names: Names,
+    /// Contracts that got no layout because the backend does not serve the
+    /// state from before the block.
+    pub unread: Vec<Address>,
+    /// Why some source could not be looked up.
+    pub source_problem: Option<String>,
+}
+
+/// Where the source of some code comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceLine {
+    /// The contract's name.
+    pub name: String,
+    /// The compiler with its version.
+    pub compiler: String,
+    /// How well it matches the code.
+    pub matched: SourceMatch,
+}
+
+/// The layout in use for a contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutLine {
+    /// Its id.
+    pub id: B256,
+    /// What stands behind its names.
+    pub grade: LayoutGrade,
+}
+
+/// One named value a contract holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveValue {
+    /// The slot.
+    pub slot: U256,
+    /// The labels down to the value.
+    pub label: Vec<String>,
+    /// How it is shown.
+    #[serde(with = "kind")]
+    pub kind: ValueKind,
+    /// The lowest bit in the slot.
+    pub lo: u16,
+    /// The width in bits.
+    pub bits: u16,
+    /// The value, big-endian.
+    pub value: Bytes,
+    /// The value at the baseline, when it was another one.
+    pub old: Option<Bytes>,
+    /// Whether the bytes are a value of the type.
+    pub valid: bool,
+    /// The enum member's name.
+    pub enum_name: Option<String>,
+    /// Whether the name has the `build` grade.
+    pub build: bool,
+}
+
+/// A change of the code an account runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Upgrade {
+    /// The block.
+    pub block: u64,
+    /// The block access index from which the new code runs.
+    pub idx: u32,
+    /// The transaction that did it, when one did.
+    pub transaction: Option<B256>,
+    /// What ran before.
+    pub before: CodeIdentity,
+    /// What runs from then on.
+    pub after: CodeIdentity,
+}
+
+/// Recent writes to a contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    /// The first block looked at.
+    pub from: u64,
+    /// The last one.
+    pub to: u64,
+    /// Every storage write.
+    pub writes: u64,
+    /// The named ones.
+    pub named: u64,
+    /// The located ones.
+    pub located: u64,
+    /// The dark ones.
+    pub dark: u64,
+}
+
+/// Whether a slot holds what a reader expects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotCheck {
+    /// The slot.
+    pub slot: U256,
+    /// The name the reader expects there.
+    pub expected: String,
+    /// What the layout of the running code says.
+    pub verdict: SlotVerdict,
+}
+
+/// What a layout says of a slot and a name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotVerdict {
+    /// The name is at the slot.
+    Match,
+    /// It is not.
+    Mismatch {
+        /// The names at the slot.
+        found: Vec<String>,
+        /// The slot the name is at, when there is such a name.
+        actual: Option<U256>,
+    },
+    /// Nothing describes the running code.
+    NoLayout,
+}
+
+/// What an answer was compared with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Since {
+    /// The baseline's block number. `None` when there was no baseline.
+    pub block: Option<u64>,
+    /// Whether a reorg dropped the baseline's block, so everything is here.
+    pub reorged: bool,
+}
+
+/// An account at a block.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Card {
+    /// The block.
+    pub block: BlockLine,
+    /// The account.
+    pub account: Address,
+    /// The ENS name it was asked by. A node resolved it and nothing checked
+    /// that.
+    pub name: Option<String>,
+    /// The balance in wei.
+    pub balance: U256,
+    /// What it runs.
+    pub identity: CodeIdentity,
+    /// The source of what it runs.
+    pub source: Option<SourceLine>,
+    /// The source of the proxy itself.
+    pub proxy_source: Option<SourceLine>,
+    /// Why some source could not be looked up.
+    pub source_problem: Option<String>,
+    /// The layout of what it runs.
+    pub layout: Option<LayoutLine>,
+    /// The values at fixed slots. After a baseline, the changed ones.
+    pub values: Vec<LiveValue>,
+    /// How many values are not in `values` because they did not change.
+    pub unchanged: usize,
+    /// Changes of its code in the recent blocks.
+    pub upgrades: Vec<Upgrade>,
+    /// The code it ran when this session last looked, when that was other
+    /// code, with the block of that look.
+    pub ran_before: Option<(u64, B256)>,
+    /// Writes to it in the recent blocks.
+    pub recent: Option<Seen>,
+    /// What those writes show wrong about its layout.
+    pub contradictions: Vec<(B256, Contradiction)>,
+    /// The slots a reader asked to check.
+    pub slot_checks: Vec<SlotCheck>,
+    /// What it was compared with, for `--delta`.
+    pub since: Option<Since>,
+}
+
+/// Blocks that were undone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reorg {
+    /// The last block that stands.
+    pub ancestor: u64,
+    /// How many blocks the reader saw after it.
+    pub dropped: u64,
+}
+
+/// One block of a `tail`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TailBlock {
+    /// The block.
+    pub block: BlockLine,
+    /// The hash of each of its transactions.
+    pub transactions: Vec<B256>,
+    /// The writes in scope by class.
+    #[serde(with = "coverage")]
+    pub coverage: Coverage,
+    /// The Facts in scope: of the contracts asked about, or of all.
+    #[serde(with = "facts")]
+    pub facts: Vec<Fact>,
+    /// What the block shows wrong about layouts that were used.
+    pub contradictions: Vec<(B256, Contradiction)>,
+    /// Standard events in scope that the writes do not bear out.
+    pub failed_checks: u32,
+    /// Code changes of the contracts asked about.
+    pub upgrades: Vec<Upgrade>,
+}
+
+/// The answer to `tail`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Tail {
+    /// The head it reached, which is where the next one starts.
+    pub head: Cursor,
+    /// The contracts asked about.
+    pub contracts: Vec<Address>,
+    /// What contracts are called.
+    pub names: Names,
+    /// The blocks, oldest first.
+    pub blocks: Vec<TailBlock>,
+    /// Blocks since the last look that are too many to show, first and last.
+    pub skipped: Option<(u64, u64)>,
+    /// The reorg since the last look.
+    pub reorg: Option<Reorg>,
+    /// Why some source could not be looked up.
+    pub source_problem: Option<String>,
+}
+
+/// The answer to `diff`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RangeDiff {
+    /// The contract.
+    pub account: Address,
+    /// The state that is compared with: the end of this block.
+    pub after: BlockLine,
+    /// The last block of the range.
+    pub to: BlockLine,
+    /// What contracts are called.
+    pub names: Names,
+    /// One Fact per place that holds another value: the last write there,
+    /// with the value from the start of the range as the old one.
+    #[serde(with = "facts")]
+    pub facts: Vec<Fact>,
+    /// The transaction of each of those writes, when one did it.
+    pub by: Vec<Option<B256>>,
+    /// Every storage write in the range.
+    pub writes: u64,
+    /// Places that were written and hold what they held.
+    pub restored: u64,
+    /// Changes of its code in the range.
+    pub upgrades: Vec<Upgrade>,
+    /// What the range shows wrong about its layouts.
+    pub contradictions: Vec<(B256, Contradiction)>,
+    /// Why some source could not be looked up.
+    pub source_problem: Option<String>,
+    /// What it was compared with, for `--delta`.
+    pub since: Option<Since>,
+}
+
+/// Everything behind a handle.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Inspected {
+    /// A write.
+    Write {
+        /// Its block.
+        block: BlockLine,
+        /// The transaction, when one did it.
+        transaction: Option<B256>,
+        /// The write.
+        #[serde(with = "fact")]
+        fact: Box<Fact>,
+        /// What the account ran when it wrote. `None` when the backend keeps
+        /// no state that old.
+        identity: Option<CodeIdentity>,
+        /// The evidence for the layout that named it, as its envelope file.
+        evidence: Option<Bytes>,
+    },
+    /// An account.
+    Account {
+        /// The block.
+        block: BlockLine,
+        /// What it runs.
+        identity: CodeIdentity,
+        /// The source of what it runs.
+        source: Option<SourceLine>,
+        /// The layout of what it runs.
+        layout: Option<LayoutLine>,
+    },
+    /// A transaction.
+    Transaction {
+        /// Its block.
+        block: BlockLine,
+        /// Its hash.
+        hash: B256,
+        /// Its index in the block.
+        index: u32,
+        /// The account called.
+        to: Option<Address>,
+        /// The calldata.
+        input: Bytes,
+        /// The number of events it logged.
+        logs: usize,
+        /// Its storage writes by class.
+        #[serde(with = "coverage")]
+        coverage: Coverage,
+    },
+}
+
+/// The answer to `source`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceAnswer {
+    /// The block.
+    pub block: BlockLine,
+    /// What the contract runs there.
+    pub identity: CodeIdentity,
+    /// Where the source comes from.
+    pub source: SourceLine,
+    /// The part asked for.
+    pub part: SourcePart,
+    /// Whether the code is the one of the baseline, for `--delta`. The part
+    /// is empty then.
+    pub unchanged_since: Option<u64>,
+}
+
+/// A part of a verified source, as its author wrote it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourcePart {
+    /// Paths and sizes in bytes.
+    Files(Vec<(String, usize)>),
+    /// One file.
+    File {
+        /// Its path.
+        path: String,
+        /// Its text.
+        text: String,
+    },
+    /// The ABI, as JSON.
+    Abi(serde_json::Value),
+    /// The storage layout, as an EIP-8317 file.
+    Layout(serde_json::Value),
+}
+
+/// The answer to `daemon status`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Status {
+    /// The daemon's [`PROTOCOL`].
+    pub protocol: u32,
+    /// Its build.
+    pub build: String,
+    /// Its process id.
+    pub pid: u32,
+    /// Seconds since it started.
+    pub uptime: u64,
+    /// How long it may be idle, in milliseconds. 0 is for ever.
+    pub idle_ms: u64,
+    /// The sessions it holds.
+    pub sessions: Vec<SessionLine>,
+    /// The networks it reads.
+    pub networks: Vec<NetworkLine>,
+}
+
+/// One session.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionLine {
+    /// Its name.
+    pub name: String,
+    /// The handles it holds.
+    pub handles: usize,
+}
+
+/// One network as the daemon reads it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NetworkLine {
+    /// The network.
+    pub network: Network,
+    /// What serves it, with no secret in it.
+    pub backend: String,
+    /// The head, or why there is none.
+    pub head: Result<BlockLine, String>,
+    /// How headers are trusted.
+    pub trust: HeadTrust,
+    /// Why they are not, when they should be.
+    pub problem: Option<String>,
+    /// The bytes kept on disk.
+    pub store: u64,
+}
+
+/// Something a handle can name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Thing {
+    /// An account: `@cN`.
+    Account(Address),
+    /// A transaction: `@txN`.
+    Transaction(B256),
+    /// A write: `@wN`.
+    Write(#[serde(with = "fact")] Box<Fact>),
+}
+
+/// How a value of another crate crosses the line: as its canonical bytes
+/// where it has them.
+macro_rules! canonical {
+    ($module:ident, $type:ty, $encode:expr, $decode:expr) => {
+        mod $module {
+            use super::*;
+
+            pub(super) fn serialize<S: serde::Serializer>(
+                value: &$type,
+                to: S,
+            ) -> Result<S::Ok, S::Error> {
+                let encode: fn(&$type) -> _ = $encode;
+                encode(value).serialize(to)
+            }
+
+            pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+                from: D,
+            ) -> Result<$type, D::Error> {
+                let decode = $decode;
+                decode(Deserialize::deserialize(from)?).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+canonical!(
+    fact,
+    Box<Fact>,
+    |fact| Bytes::from(fact.encode()),
+    |bytes: Bytes| Fact::decode(&bytes).map(Box::new)
+);
+canonical!(
+    one_fact,
+    Option<Fact>,
+    |fact| fact.as_ref().map(|fact| Bytes::from(fact.encode())),
+    |bytes: Option<Bytes>| bytes.map(|bytes| Fact::decode(&bytes)).transpose()
+);
+canonical!(
+    facts,
+    Vec<Fact>,
+    |facts| facts
+        .iter()
+        .map(|fact| Bytes::from(fact.encode()))
+        .collect::<Vec<_>>(),
+    |all: Vec<Bytes>| all
+        .iter()
+        .map(|bytes| Fact::decode(bytes))
+        .collect::<Result<Vec<_>, _>>()
+);
+canonical!(
+    stream,
+    FactStream,
+    |stream| Bytes::from(stream.encode()),
+    |bytes: Bytes| FactStream::decode(&bytes)
+);
+canonical!(
+    coverage,
+    Coverage,
+    |coverage| [
+        coverage.writes,
+        coverage.named,
+        coverage.located,
+        coverage.dark
+    ],
+    |[writes, named, located, dark]: [u64; 4]| Ok::<_, String>(Coverage {
+        writes,
+        named,
+        located,
+        dark
+    })
+);
+canonical!(
+    kind,
+    ValueKind,
+    |kind| KINDS.iter().position(|known| known == kind),
+    |position: Option<usize>| position
+        .and_then(|position| KINDS.get(position).copied())
+        .ok_or("no such kind of value")
+);
+canonical!(
+    block_id,
+    BlockId,
+    |id| match id {
+        BlockId::Latest => "latest".to_owned(),
+        BlockId::Finalized => "finalized".to_owned(),
+        BlockId::Number(number) => number.to_string(),
+        BlockId::Hash(hash) => hash.to_string(),
+    },
+    |text: String| Ok::<_, String>(match text.as_str() {
+        "latest" => BlockId::Latest,
+        "finalized" => BlockId::Finalized,
+        other => match other.parse() {
+            Ok(number) => BlockId::Number(number),
+            Err(_) => BlockId::Hash(other.parse().map_err(|_| "not a block".to_owned())?),
+        },
+    })
+);
+
+const KINDS: [ValueKind; 7] = [
+    ValueKind::Uint,
+    ValueKind::Int,
+    ValueKind::Address,
+    ValueKind::Bool,
+    ValueKind::Bytes,
+    ValueKind::String,
+    ValueKind::Length,
+];

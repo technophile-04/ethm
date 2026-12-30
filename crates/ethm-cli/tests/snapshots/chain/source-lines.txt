@@ -1,0 +1,15 @@
+$ ethm source 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --file EtnaSignalService.sol --lines 1-12
+hoodi 0xd5cb…fe1d @c1 runs 0x33be…ac66 @c2 at block 4,317,230 · code 0x4931…15bb · EtnaSignalService · exact match · checked · not final
+contracts/shared/signal/EtnaSignalService.sol · lines 1-12 of 119
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+
+import { SignalService } from "./SignalService.sol";
+
+/// @title EtnaSignalService
+/// @notice Verifies signals against counterpart chain state roots on either side of the bridge.
+/// It keeps no received-signal cache: every proof is checked against a root it resolves, and an
+/// empty proof is rejected, including for a signal an earlier implementation cached. The Bridge's
+/// message status, not this contract, keeps a message from being processed twice.
+/// @custom:security-contact security@taiko.xyz
+contract EtnaSignalService is SignalService {

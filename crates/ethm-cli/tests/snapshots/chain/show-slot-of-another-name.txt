@@ -1,0 +1,17 @@
+$ ethm show 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --check-slot 0=_owner
+hoodi 0xd5cb…fe1d @c1 EtnaSignalService at block 4,317,230 · checked · not final
+!! slot 0 is not _owner: the deployed layout has _initialized and 1 more there, and _owner is at slot 51
+!! block 4,317,229 tx 41 @tx1  runs 0x33be…ac66 @c2, before 0x98cb…1437 @c3
+code    erc1967 → 0x33be…ac66  0x4931…15bb · proxy ERC1967Proxy 0x6932…dab2
+source  EtnaSignalService · exact match · 0.8.30+commit.73712a01
+layout  0x5d56…d843 · the compiler's own for this code
+recent  last 4 blocks: 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
+values
+  _initialized  1  chain build
+  _initializing  false  chain build
+  _owner  0x3734…bf83  chain build
+  _pendingOwner  0x0000…0000  chain build
+  __reentry  0  chain build
+  __paused  1  chain build
+error: 0xd5cb…fe1d: slot 0 is not _owner: the deployed layout has _initialized and 1 more there, and _owner is at slot 51
+hint: the contract runs another layout than the one you read; `ethm source <contract> --layout` has the deployed one

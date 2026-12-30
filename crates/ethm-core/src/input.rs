@@ -195,6 +195,18 @@ impl BlockInput {
         })
     }
 
+    /// The same block for a caller who does not trust its hash, such as one
+    /// that has only a node's word for it. Every part still matches the
+    /// header, and no value is graded [`ValueGrade::Chain`]. There is no way
+    /// back.
+    #[must_use]
+    pub fn untrusted(self) -> Self {
+        Self {
+            value: ValueGrade::Unverified,
+            ..self
+        }
+    }
+
     /// A diff that is in no block, such as a wallet's own simulation of one
     /// transaction. Its coordinates are zero and its values are graded
     /// [`ValueGrade::Unverified`].

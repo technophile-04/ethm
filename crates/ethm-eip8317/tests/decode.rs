@@ -297,3 +297,41 @@ fn a_slot_the_layout_does_not_describe_explains_nothing() {
     assert_eq!(decoded.explained, U256::ZERO);
     assert_eq!(decoded.unexplained, U256::from(7));
 }
+
+/// Worked by hand from Solidity's rules: `config` is a struct over slots 1
+/// to 3 with a mapping in its middle, `list` keeps its length at slot 4, and
+/// the 40 reserved slots after it are no value anybody set.
+#[test]
+fn the_fixed_slots_of_a_layout_are_its_values_and_not_its_gaps() {
+    let layout = parse(&solidity(
+        json!([
+            { "label": "a", "slot": "0", "type": "t_uint8" },
+            { "label": "b", "slot": "0", "offset": 1, "type": "t_uint8" },
+            { "label": "config", "slot": "1", "type": "t_struct(Config)" },
+            { "label": "list", "slot": "4", "type": "t_array(t_uint256)dyn_storage" },
+            { "label": "__gap", "slot": "5", "type": "t_array(t_uint256)40_storage" },
+            { "label": "last", "slot": "45", "type": "t_address" }
+        ]),
+        json!({
+            "t_mapping(t_address,t_uint256)": { "encoding": "mapping", "key": "t_address", "value": "t_uint256", "label": "mapping(address => uint256)", "numberOfBytes": "32" },
+            "t_array(t_uint256)dyn_storage": { "encoding": "dynamic_array", "value": "t_uint256", "label": "uint256[]", "numberOfBytes": "32" },
+            "t_array(t_uint256)40_storage": { "encoding": "inplace_array", "value": "t_uint256", "length": 40, "label": "uint256[40]", "numberOfBytes": "1280" },
+            "t_struct(Config)": { "encoding": "inplace_struct", "label": "struct Config", "numberOfBytes": "96", "members": [
+                { "label": "limit", "slot": "0", "offset": 0, "type": "t_uint256" },
+                { "label": "used", "slot": "1", "offset": 0, "type": "t_mapping(t_address,t_uint256)" },
+                { "label": "open", "slot": "2", "offset": 0, "type": "t_bool" }
+            ] }
+        }),
+    ));
+    let slots: Vec<u64> = layout.scalar_slots().iter().map(|slot| slot.to()).collect();
+    assert_eq!(slots, [0, 1, 3, 4, 45]);
+
+    let at = |slot: u64| layout.label_at(U256::from(slot));
+    assert_eq!(at(0), Some("a"));
+    // The whole struct is its entry's, the mapping's own slot too.
+    assert_eq!([at(1), at(2), at(3)], [Some("config"); 3]);
+    assert_eq!(at(4), Some("list"));
+    assert_eq!([at(5), at(44)], [Some("__gap"); 2]);
+    assert_eq!(at(45), Some("last"));
+    assert_eq!(at(46), None);
+}

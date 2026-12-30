@@ -1,0 +1,114 @@
+//! The backend seam: raw bytes in, nothing trusted.
+
+use std::time::Duration;
+
+use alloy_primitives::{Address, B256, Bytes, U256};
+use ethm_core::{BlockError, BlockInput, RawBlock, verify::Transactions};
+
+/// Which block to ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockId {
+    /// The newest block the backend has.
+    Latest,
+    /// The newest block the backend says is final.
+    Finalized,
+    /// The block of this number on the backend's own chain.
+    Number(u64),
+    /// This block.
+    Hash(B256),
+}
+
+/// What a backend can do, for `ethm daemon status` and for the caller that
+/// decides what to keep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    /// What it is, with no secret in it: the scheme and host of a URL.
+    pub name: String,
+    /// Whether its data comes over a network and is worth keeping on disk.
+    pub live: bool,
+}
+
+/// One block as a backend served it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedBlock {
+    /// The header's RLP.
+    pub header_rlp: Bytes,
+    /// The `result` of `eth_getBlockAccessList`.
+    pub change_list: Vec<u8>,
+    /// The `transactions` of the full block.
+    pub transactions: Vec<u8>,
+    /// The `result` of `eth_getBlockReceipts`.
+    pub receipts: Vec<u8>,
+}
+
+impl ServedBlock {
+    /// Checks every part against the header, and the header against `hash`.
+    pub fn check(
+        &self,
+        chain_id: u64,
+        hash: B256,
+    ) -> Result<(BlockInput, Transactions), BlockError> {
+        RawBlock {
+            chain_id,
+            hash,
+            header_rlp: &self.header_rlp,
+            change_list: &self.change_list,
+            transactions: &self.transactions,
+            receipts: &self.receipts,
+        }
+        .check()
+    }
+}
+
+/// Why a backend gave no answer.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BackendError {
+    /// The backend answered that it does not have it.
+    #[error("{0}")]
+    NotFound(String),
+    /// The backend could not be reached, or its answer is not one.
+    #[error("{endpoint}: {problem}")]
+    Unreachable {
+        /// The scheme and host asked. A URL's path and query can hold a key,
+        /// so they are never here.
+        endpoint: String,
+        /// What went wrong.
+        problem: String,
+    },
+}
+
+/// A source of chain data.
+///
+/// Every answer is the bytes as served. [`State`](crate::State) checks them,
+/// and it asks by block hash wherever that is possible, so an answer is for
+/// the block it is about to be checked against even while the chain moves.
+pub trait StateBackend: Send + Sync {
+    /// What this backend is.
+    fn capabilities(&self) -> Capabilities;
+
+    /// The hash of the newest block.
+    fn head(&self) -> Result<B256, BackendError>;
+
+    /// The RLP of a header.
+    fn header(&self, id: BlockId) -> Result<Bytes, BackendError>;
+
+    /// A block with its Change List, transactions and receipts.
+    fn block(&self, hash: B256) -> Result<ServedBlock, BackendError>;
+
+    /// The `result` of `eth_getProof` at the end of a block.
+    fn proof(&self, account: Address, slots: &[U256], at: B256) -> Result<Vec<u8>, BackendError>;
+
+    /// The code with this hash, which `holder` has at the end of block `at`.
+    fn code(&self, code_hash: B256, holder: Address, at: B256) -> Result<Bytes, BackendError>;
+
+    /// The `result` of `eth_call` at the end of a block. Nothing can check
+    /// it.
+    fn call(&self, to: Address, data: &[u8], at: B256) -> Result<Bytes, BackendError>;
+
+    /// The hash of the block a transaction is in.
+    fn block_of(&self, transaction: B256) -> Result<B256, BackendError>;
+
+    /// Waits until the head is another block than `after`, for at most
+    /// `wait`, and gives the head then.
+    fn subscribe(&self, after: B256, wait: Duration) -> Result<B256, BackendError>;
+}

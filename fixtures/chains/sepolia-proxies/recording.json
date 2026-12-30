@@ -1,0 +1,12 @@
+{
+  "network": "sepolia",
+  "rpc": "https://rpc.sepolia.ethpandaops.io",
+  "about": "a beacon proxy and a Safe",
+  "latest": 12444754,
+  "finalized": 12444754,
+  "blocks": [],
+  "commands": [
+    "show 0xaece9b65ee4355b942c61ebfdb3ba45e9a34849b --block 12444754",
+    "show 0x341d185ab88f56e45ad59f0cb4ceeed0f1fb6582 --block 12444754"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "network": "mainnet",
+  "rpc": "https://ethereum-rpc.publicnode.com",
+  "about": "an ENS name, on a block from before the fork",
+  "latest": 26745351,
+  "finalized": 26745351,
+  "blocks": [],
+  "commands": [
+    "show ens.eth --block 26745351"
+  ]
+}

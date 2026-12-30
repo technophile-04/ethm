@@ -1,0 +1,11 @@
+$ ethm tail 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --from 4317225
+hoodi blocks 4,317,225..4,317,230 · 0xd5cb…fe1d @c1 EtnaSignalService · 5 writes · named 3 (60%) located 2 (40%) dark 0 (0%) · checked · not final
+block 4,317,225 · 4 writes · named 3 (75%) located 1 (25%) dark 0 (0%)
+!! tx 0 @tx4  runs 0x98cb…1437 @c3, before no code
+  @w4  tx 0  _initialized  0 → 1  chain build
+  @w5  tx 0  _owner  0x0000…0000 → 0x3734…bf83  chain build
+  @w6  tx 0  __paused  0 → 1  chain build
+  @w7  tx 0  erc1967.implementation  0 → 0x98cb…1437  chain hash
+block 4,317,229 · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
+!! tx 41 @tx1  runs 0x33be…ac66 @c2, before 0x98cb…1437
+  @w3  tx 41  erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash

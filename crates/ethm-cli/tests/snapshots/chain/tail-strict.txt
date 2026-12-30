@@ -1,0 +1,7 @@
+$ ethm tail 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --from 4317229 --strict=unnamed
+hoodi blocks 4,317,229..4,317,230 · 0xd5cb…fe1d @c1 EtnaSignalService · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%) · checked · not final
+block 4,317,229 · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
+!! tx 41 @tx1  runs 0x33be…ac66 @c2, before 0x98cb…1437 @c3
+  @w3  tx 41  erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash
+error: writes in scope with no proven name: 1 (0 dark, 1 located)
+hint: the answer is complete; drop --strict to accept it

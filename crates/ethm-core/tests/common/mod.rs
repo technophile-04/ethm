@@ -17,6 +17,8 @@ pub(crate) struct Block {
     /// The block hash, standing in for what a light client would supply.
     pub(crate) hash: B256,
     pub(crate) header_rlp: Vec<u8>,
+    /// The block object without its transactions, as the node served it.
+    pub(crate) header_json: Value,
     /// The `blockAccessListHash` field as the node printed it.
     pub(crate) header_commitment: Option<B256>,
     /// The `result` of `eth_getBlockAccessList`, in the client's own shape.
@@ -55,6 +57,7 @@ pub(crate) fn block(name: &str) -> Block {
     Block {
         hash: hash(&fixture["block_hash"]).unwrap(),
         header_rlp: hex::decode(fixture["header_rlp"].as_str().unwrap()).unwrap(),
+        header_json: fixture["header"].clone(),
         header_commitment: hash(&fixture["header"]["blockAccessListHash"]),
         change_list_json: serde_json::to_vec(&fixture["change_list"]).unwrap(),
         transactions_json: serde_json::to_vec(&fixture["transactions"]).unwrap(),

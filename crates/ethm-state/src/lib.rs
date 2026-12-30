@@ -1,9 +1,40 @@
-//! Where chain data comes from.
+//! Where chain data comes from, and what makes it safe to use.
 //!
-//! This crate owns every network and disk access for chain data: the backend
-//! seam, caching, the slot journal that supplies old values, rollback on a
-//! reorg, and which code an account runs at a point in a block. Backends hand
-//! over raw bytes, and nothing they say is trusted until `ethm-core` has
-//! checked it.
+//! This crate owns the backend seam ([`StateBackend`]), which block hashes
+//! are trusted ([`TrustedHead`]), the per-network constants ([`Network`]),
+//! the slot journal, prior values, and what code an account runs at a point
+//! inside a block ([`CodeIdentity`]).
+//!
+//! A backend hands over raw bytes and nothing it says is trusted. [`State`]
+//! is the only reader of a backend, and every byte it returns went through
+//! [`ethm_core::verify`] first. The one exception is an ENS name, which only
+//! a node can resolve here, and [`State::resolve_name`] says so.
+//!
+//! Everything blocks. A reader that waits on the network waits in its own
+//! thread, see ADR 0007.
 
 #![forbid(unsafe_code)]
+
+mod backend;
+mod beacon;
+mod fixture;
+mod identity;
+mod journal;
+mod network;
+mod rpc;
+mod source;
+mod state;
+mod store;
+mod trust;
+
+pub use backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend};
+pub use beacon::BeaconLightClient;
+pub use fixture::FixtureBackend;
+pub use identity::{CodeIdentity, Delegate, ProxyPattern, Target};
+pub use journal::{Advance, Field, Journal};
+pub use network::{Network, NetworkConfig, UnknownNetwork};
+pub use rpc::VerifiedRpc;
+pub use source::{Source, SourceMatch, SourceRepo, Sourcify};
+pub use state::{Block, HeadView, ProofBudget, State, StateError, StatePoint, in_parallel};
+pub use store::Store;
+pub use trust::{Anchor, HeadTrust, RecordedHead, RpcUntrusted, TrustError, TrustedHead};

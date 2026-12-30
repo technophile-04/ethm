@@ -1,0 +1,14 @@
+$ ethm source 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d
+hoodi 0xd5cb…fe1d @c1 runs 0x33be…ac66 @c2 at block 4,317,230 · code 0x4931…15bb · EtnaSignalService · exact match · checked · not final
+26 files · compiled with 0.8.30+commit.73712a01
+  contracts/shared/common/EssentialContract.sol  9120 bytes
+  contracts/shared/common/IResolver.sol  816 bytes
+  contracts/shared/libs/LibTrieProof.sol  2948 bytes
+  contracts/shared/signal/EtnaSignalService.sol  4702 bytes
+  contracts/shared/signal/ICheckpointStore.sol  1796 bytes
+  contracts/shared/signal/ISignalService.sol  4565 bytes
+  contracts/shared/signal/SignalService.sol  12380 bytes
+  contracts/shared/signal/SignalService_Layout.sol  2301 bytes
+  node_modules/@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol  2537 bytes
+  node_modules/@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol  3168 bytes
+… not shown: 16 files · add --all to list them

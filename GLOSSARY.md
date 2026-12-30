@@ -26,6 +26,24 @@ _Avoid_: ABI, storage map, schema dump
 A **Layout File** for one code hash, such as a proxy or one version of its implementation. Parts are joined into an account's layout at a point in a block.
 _Avoid_: Partial schema, proxy ABI
 
+### Reading a chain
+
+**Trusted Head**:
+The newest and the newest final block that something other than the data's own server vouches for: a sync committee, or whoever chose a recording. Every check starts from it.
+_Avoid_: Latest block, node head
+
+**Code Identity**:
+Which code an account runs at a block and a block access index: its own, or the code of the account a proxy names there. It is never asked at the head when the question is about an earlier point.
+_Avoid_: Current implementation, proxy target
+
+**Session**:
+One reader's memory: its **Handles**, its baselines for `--delta` and its place in `tail`. No session changes what another is told.
+_Avoid_: User, connection, profile
+
+**Handle**:
+A short name such as `@c1`, `@tx1` or `@w1` that a **Session** gives to a contract, a transaction or a write it printed. It never comes to name something else.
+_Avoid_: Alias, index, id
+
 ### Output and trust
 
 **Fact**:

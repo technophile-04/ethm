@@ -1,0 +1,8 @@
+$ ethm inspect @c1
+@c1 · hoodi block 4,317,230 0xdb487db49a25b0a7ab6e0bc2223d32c4bb3563427b4d5f91898bf1e61a2dca5f · checked · not final
+account     0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d
+code        0x69323f372883332e7c3b736f2ec1969dfc19e449cabd1edb5d95cb7fe6b9dab2
+runs        0x33bea512f3cecd1327fbfdc95e1b96449cbaac66 @c2, found by erc1967
+its code    0x4931e287b88116027068c8acf1107bb997414ee52f6269f308d8cebe82a115bb
+source      EtnaSignalService · exact match · 0.8.30+commit.73712a01
+layout      0x5d5664be809f9baca951d4c76a70f2230ac8f647c966fbfa44960e02f716d843

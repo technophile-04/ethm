@@ -1,0 +1,10 @@
+$ ethm show 4317229 --beacon none
+hoodi block 4,317,229 · 6 writes · named 0 (0%) located 3 (50%) dark 3 (50%) · UNVERIFIED: nothing vouches for this header, so no value has the chain grade · not final
+dark  0x000f…ac02 @c4  2 writes  dark
+dark  0x0000…2935 @c5  1 write  dark
+0x22a1…df1c @c6  2 writes
+  @w1  tx 40 @tx3  slot 3[1]  → 4,317,229  hash
+  @w2  tx 40  slot 2[1]+1  → 0xde61…f13d  hash
+0xd5cb…fe1d @c1  1 write
+  @w3  tx 41 @tx1  erc1967.implementation  → 0x33be…ac66  hash
+logs  1 Upgraded matched their writes

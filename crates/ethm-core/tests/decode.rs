@@ -1371,3 +1371,66 @@ fn a_contradiction_reaches_every_account_that_uses_the_file() {
         .record(&Observation::twin(&ethm_eip8317::EntryPath::named("flag")));
     assert_eq!(named(1, &assign(Some(known))), ([false, false], vec![]));
 }
+
+/// A caller with only a node's word for the block hash says so, and then no
+/// value anywhere in the Stream has the `chain` grade. The places and names
+/// do not depend on it.
+#[test]
+fn nothing_is_chain_in_a_block_nobody_vouches_for() {
+    let input = block(SEPOLIA_GETH).input();
+    let trusted = with(&input, &[BONDING_CURVE, TEST_DOLLAR]);
+    let unverified = with(&input.clone().untrusted(), &[BONDING_CURVE, TEST_DOLLAR]);
+    assert!(
+        trusted
+            .facts
+            .iter()
+            .all(|fact| fact.value == ValueGrade::Chain)
+    );
+    assert!(
+        unverified
+            .facts
+            .iter()
+            .all(|fact| fact.value == ValueGrade::Unverified)
+    );
+    assert_eq!(trusted.header.coverage, unverified.header.coverage);
+    for (one, other) in trusted.facts.iter().zip(&unverified.facts) {
+        assert_eq!(one.kind, other.kind);
+    }
+}
+
+/// A Fact counted from another old value is the Fact a decode with that old
+/// value gives.
+#[test]
+fn a_fact_counted_from_an_earlier_value_reads_as_if_decoded_with_it() {
+    let input = block(SEPOLIA_GETH).input();
+    let (dollar_layout, _) = layout(TEST_DOLLAR);
+    let dollar = address!("4eef93356089c7997528b764cbd937416c259d61");
+    let layouts = layouts(&[TEST_DOLLAR], &input);
+    let empty = decode(&input, &layouts, &HintSet::default(), &Prestate::empty());
+    let mut compared = 0;
+    for fact in empty.facts.iter().filter(|fact| fact.old.is_none()) {
+        let Some(slot) = slot_of(fact) else { continue };
+        let old = fact.new ^ U256::from(0x1234);
+        let prestate = Prestate::empty().with_slot(fact.account, slot, old);
+        let used = (fact.account == dollar).then_some(&dollar_layout);
+        if used.is_none() && compared % 20 != 0 {
+            compared += 1;
+            continue;
+        }
+        let expected = decode(&input, &layouts, &HintSet::default(), &prestate);
+        let expected = expected
+            .facts
+            .iter()
+            .find(|other| {
+                (other.account, slot_of(other), other.at.idx)
+                    == (fact.account, Some(slot), fact.at.idx)
+            })
+            .unwrap();
+        assert_eq!(&fact.clone().since(Some(old), used), expected);
+        compared += 1;
+        if compared > 60 {
+            break;
+        }
+    }
+    assert!(compared > 20, "{compared}");
+}

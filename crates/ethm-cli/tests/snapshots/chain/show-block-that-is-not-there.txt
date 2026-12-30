@@ -1,0 +1,3 @@
+$ ethm show 4317231
+error: block 4317231 is after the head, block 4317230
+hint: the node does not have it; try a newer block, or another node with --rpc

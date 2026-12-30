@@ -1,0 +1,1266 @@
+//! What each verb reads.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    thread,
+    time::Duration,
+};
+
+use alloy_primitives::{Address, B256, Bytes, U256};
+use ethm_core::{
+    Coverage, Fact, FactKind, FactStream, Header, HintSet, LayoutSet, Verdict, prepare,
+};
+use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId, NameGrade};
+use ethm_registry::{Described, Given, LayoutGrade, Layouts, from_source};
+use ethm_state::{
+    BackendError, Block, BlockId, CodeIdentity, HeadView, ProofBudget, Source, State, StateError,
+    StatePoint, in_parallel,
+};
+
+use crate::{
+    protocol::{
+        Baseline, BlockLine, Card, Changes, Cursor, Failed, FailedKind, Inspected, LayoutLine,
+        LiveValue, Names, RangeDiff, Read, Reorg, Reply, Seen, Shown, Since, SlotCheck,
+        SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, Tail, TailBlock,
+        Target, Thing, Upgrade, Verb,
+    },
+    session::{Mark, Session, usage},
+};
+
+/// The blocks a card counts writes and looks for upgrades in.
+const RECENT: u64 = 4;
+/// The most blocks one `tail` shows.
+const TAIL: u64 = 32;
+/// The most blocks one `diff` reads.
+const RANGE: u64 = 256;
+/// The most contracts of a transaction a layout is looked up for.
+const DESCRIBED: usize = 8;
+/// What a baseline calls the hash of the code that ran.
+const CODE: &str = "code";
+/// The most fixed slots a card reads.
+const CARD_SLOTS: usize = 256;
+
+type Result<T, E = Failed> = std::result::Result<T, E>;
+
+impl From<StateError> for Failed {
+    fn from(error: StateError) -> Self {
+        Self {
+            kind: if error.is_missing() {
+                FailedKind::Missing
+            } else {
+                FailedKind::Check
+            },
+            message: error.to_string(),
+        }
+    }
+}
+
+fn missing(message: String) -> Failed {
+    Failed {
+        kind: FailedKind::Missing,
+        message,
+    }
+}
+
+/// One request being answered.
+pub(crate) struct Reader<'a> {
+    state: &'a State,
+    /// Locked for a moment at a time, and never while something is fetched.
+    session: &'a Mutex<Session>,
+    read: &'a Read,
+    layouts: Layouts<'a>,
+}
+
+/// What a handle, an address or a name was resolved to.
+enum Subject {
+    Account(Address, Option<String>),
+    Transaction(B256),
+    Write(Box<Fact>),
+    Block,
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(
+        state: &'a State,
+        session: &'a Mutex<Session>,
+        read: &'a Read,
+    ) -> Result<Self> {
+        let given = read
+            .layouts
+            .iter()
+            .map(|given| {
+                let layout = Layout::parse(&given.file)
+                    .map_err(|error| usage(format!("a given layout: {error}")))?;
+                let envelope = given
+                    .envelope
+                    .as_ref()
+                    .map(|envelope| LayoutEnvelope::parse(envelope))
+                    .transpose()
+                    .map_err(|error| usage(format!("a given envelope: {error}")))?;
+                if let Some(envelope) = &envelope {
+                    envelope
+                        .check(&layout)
+                        .map_err(|error| usage(format!("a given envelope: {error}")))?;
+                }
+                Ok(Given { layout, envelope })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            state,
+            session,
+            read,
+            layouts: Layouts::new(state, given),
+        })
+    }
+
+    pub(crate) fn answer(&self) -> Result<Reply> {
+        Ok(match &self.read.verb {
+            Verb::Show {
+                target,
+                check_slots,
+            } => Reply::Shown(match self.subject(target)? {
+                Subject::Account(account, name) => {
+                    Shown::Contract(Box::new(self.card(account, name, check_slots)?))
+                }
+                _ if !check_slots.is_empty() => {
+                    return Err(usage("a slot can only be checked on a contract"));
+                }
+                Subject::Transaction(hash) => {
+                    let (block, index) = self.state.transaction(hash)?;
+                    Shown::Changes(Box::new(self.changes(&block, Some(index), None)?))
+                }
+                Subject::Write(fact) => {
+                    let block = self.state.block(fact.at.block_hash)?;
+                    Shown::Changes(Box::new(self.changes(&block, None, Some(*fact))?))
+                }
+                Subject::Block => {
+                    let header = self.state.find(self.read.block)?;
+                    let block = self.state.block(header.hash())?;
+                    Shown::Changes(Box::new(self.changes(&block, None, None)?))
+                }
+            }),
+            Verb::Tail {
+                contracts,
+                from,
+                after,
+                wait_ms,
+            } => Reply::Tail(Box::new(self.tail(
+                contracts,
+                *from,
+                *after,
+                Duration::from_millis(*wait_ms),
+            )?)),
+            Verb::Diff {
+                contract,
+                after,
+                last,
+            } => Reply::Diff(Box::new(self.diff(contract, *after, *last)?)),
+            Verb::Inspect { handle } => Reply::Inspected(Box::new(self.inspect(handle)?)),
+            Verb::Source { contract, want } => {
+                Reply::Source(Box::new(self.source(contract, want)?))
+            }
+        })
+    }
+
+    fn session(&self) -> MutexGuard<'_, Session> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // --- What was named ---
+
+    fn subject(&self, target: &Target) -> Result<Subject> {
+        Ok(match target {
+            Target::Account(account) => Subject::Account(*account, None),
+            Target::Name(name) => {
+                let at = self.state.find(self.read.block)?.hash();
+                let found = self.state.resolve_name(name, at)?.ok_or_else(|| {
+                    missing(format!(
+                        "{name} points to no address on {}",
+                        self.read.network
+                    ))
+                })?;
+                Subject::Account(found, Some(name.clone()))
+            }
+            Target::Transaction(hash) => Subject::Transaction(*hash),
+            Target::Block => Subject::Block,
+            Target::Handle(handle) => {
+                let thing = self.session().resolve(handle, self.read.network)?;
+                match thing {
+                    Thing::Account(account) => Subject::Account(account, None),
+                    Thing::Transaction(hash) => {
+                        // It may be in another block since, or in none.
+                        match self.state.transaction(hash) {
+                            Ok((block, _)) if self.stands(&block.header)? => {}
+                            Ok(_) => return Err(reorged(handle, "its block")),
+                            Err(error) if error.is_missing() => {
+                                return Err(match error {
+                                    StateError::Backend(BackendError::NotFound(_)) => {
+                                        reorged(handle, "the transaction")
+                                    }
+                                    other => other.into(),
+                                });
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                        Subject::Transaction(hash)
+                    }
+                    Thing::Write(fact) => {
+                        let at = fact.at;
+                        if !self.state.is_canonical(at.block_number, at.block_hash)? {
+                            let block = format!("block {} {}", at.block_number, at.block_hash);
+                            return Err(reorged(handle, &block));
+                        }
+                        Subject::Write(fact)
+                    }
+                }
+            }
+        })
+    }
+
+    fn account(&self, target: &Target) -> Result<(Address, Option<String>)> {
+        match self.subject(target)? {
+            Subject::Account(account, name) => Ok((account, name)),
+            _ => Err(usage("this command takes a contract")),
+        }
+    }
+
+    fn stands(&self, header: &Header) -> Result<bool> {
+        Ok(self.state.is_canonical(header.number(), header.hash())?)
+    }
+
+    fn line(&self, header: &Header) -> Result<BlockLine> {
+        let head = self.state.head()?;
+        Ok(line(&head, header, self.state.is_trusted(header)?))
+    }
+
+    // --- Decoding ---
+
+    /// Decodes a block with prior values for the accounts asked about.
+    fn decode(
+        &self,
+        block: &Block,
+        layouts: &LayoutSet,
+        asked: &[Address],
+        budget: ProofBudget,
+    ) -> Result<FactStream> {
+        let hints = HintSet::default();
+        let prepared = prepare(&block.input, layouts, &hints);
+        let prestate = self
+            .state
+            .prestate(block, &prepared.needs(), asked, budget)?;
+        Ok(prepared.decode(&prestate))
+    }
+
+    /// The accounts a given layout names by address, among those a block
+    /// wrote to.
+    fn named_by_file(&self, block: &Block) -> Vec<Address> {
+        let chain_id = self.read.network.chain_id();
+        block
+            .input
+            .change_list()
+            .accounts()
+            .iter()
+            .filter(|changed| !changed.storage_changes.is_empty())
+            .map(|changed| changed.address)
+            .filter(|account| {
+                self.layouts
+                    .given()
+                    .iter()
+                    .any(|given| given.layout.applies(chain_id, *account, None, None))
+            })
+            .collect()
+    }
+
+    /// Refuses a request whose given layouts are for other code: the reader
+    /// would take the answer for one that used them.
+    fn uses_given(&self, described: Option<LayoutGrade>) -> Result<()> {
+        if self.layouts.given().is_empty() || described == Some(LayoutGrade::Given) {
+            return Ok(());
+        }
+        Err(usage(
+            "the given layout names neither this contract nor the code it runs in its context",
+        ))
+    }
+
+    fn changes(&self, block: &Block, tx: Option<u32>, write: Option<Fact>) -> Result<Changes> {
+        let idx = tx.map(|tx| tx + 1);
+        let mut asked: Vec<Address> = Vec::new();
+        let mut unread: Vec<Address> = Vec::new();
+        // Whose code would name a write. State that is not served only leaves
+        // them without a name.
+        let mut subjects: Vec<Address> = write.iter().map(|fact| fact.account).collect();
+        if let Some(idx) = idx {
+            // The contracts the transaction wrote to most.
+            let mut wrote: Vec<(usize, Address)> = block
+                .input
+                .change_list()
+                .accounts()
+                .iter()
+                .map(|changed| {
+                    let writes = changed
+                        .storage_changes
+                        .iter()
+                        .filter(|slot| {
+                            slot.changes
+                                .iter()
+                                .any(|change| change.block_access_index.0 == u64::from(idx))
+                        })
+                        .count();
+                    (writes, changed.address)
+                })
+                .filter(|(writes, _)| *writes > 0)
+                .collect();
+            wrote.sort_by_key(|(writes, account)| (usize::MAX - writes, *account));
+            subjects.extend(
+                wrote
+                    .into_iter()
+                    .take(DESCRIBED)
+                    .map(|(_, account)| account),
+            );
+        }
+        let served = in_parallel(&subjects, |account| {
+            match self.state.code_timeline(*account, block) {
+                Ok(_) => Ok(true),
+                Err(error) if error.is_missing() => Ok(false),
+                Err(error) => Err(error),
+            }
+        });
+        for (account, served) in subjects.into_iter().zip(served) {
+            if served? {
+                asked.push(account);
+            } else {
+                unread.push(account);
+            }
+        }
+        let mut described = asked.clone();
+        for account in self.named_by_file(block) {
+            if !described.contains(&account) {
+                described.push(account);
+            }
+        }
+        if !self.layouts.given().is_empty() && described.is_empty() {
+            self.uses_given(None)?;
+        }
+        let layouts = self.layouts.assign(block, &described)?;
+        let stream = self.decode(block, &layouts, &asked, ProofBudget::ASKED)?;
+        // The write as it reads with today's evidence.
+        let write = write.map(|held| {
+            stream
+                .facts
+                .iter()
+                .find(|fact| same_place(fact, &held))
+                .cloned()
+                .unwrap_or(held)
+        });
+        Ok(Changes {
+            block: self.line(&block.header)?,
+            transactions: block.transactions.clone(),
+            tx,
+            write,
+            contradictions: used_and_wrong(&stream, &layouts, |fact| {
+                idx.is_none_or(|idx| fact.at.idx == idx)
+            }),
+            names: self.names(&described, StatePoint::end(block.header.hash()))?,
+            unread,
+            source_problem: self.layouts.problem(),
+            stream,
+        })
+    }
+
+    fn names(&self, accounts: &[Address], at: StatePoint) -> Result<Names> {
+        let mut names = Names::new();
+        let found = in_parallel(accounts, |account| {
+            let identity = self.state.code_identity(*account, at)?;
+            self.layouts.name(&identity)
+        });
+        for (account, name) in accounts.iter().zip(found) {
+            if let Some(name) = name? {
+                names.insert(*account, name);
+            }
+        }
+        Ok(names)
+    }
+
+    // --- show <contract> ---
+
+    fn card(
+        &self,
+        account: Address,
+        name: Option<String>,
+        check_slots: &[(U256, String)],
+    ) -> Result<Card> {
+        let header = self.state.find(self.read.block)?;
+        let at = StatePoint::end(header.hash());
+        let identity = self.state.code_identity(account, at)?;
+        let block = self.line(&header)?;
+        self.fetch_ahead(&identity, &header);
+
+        let source = self.layouts.source(&identity)?;
+        let proxied =
+            identity.has_code() && identity.running().map(|(running, _)| running) != Some(account);
+        let proxy_source = if proxied {
+            self.layouts.source_of(account, identity.code_hash)?
+        } else {
+            None
+        };
+        let described = self.layouts.describe(&identity)?;
+        self.uses_given(described.as_ref().map(|described| described.grade))?;
+
+        let (upgrades, recent, wrong) = self.recent(account, &header, &identity)?;
+        let mut values = match &described {
+            Some(described) => self.values(account, described, at, &wrong)?,
+            None => Vec::new(),
+        };
+        let slot_checks = check_slots
+            .iter()
+            .map(|(slot, expected)| SlotCheck {
+                slot: *slot,
+                expected: expected.clone(),
+                verdict: described.as_ref().map_or(SlotVerdict::NoLayout, |d| {
+                    slot_verdict(&d.layout, *slot, expected)
+                }),
+            })
+            .collect();
+
+        let running = identity.running().map_or(B256::ZERO, |(_, code)| code);
+        let of = format!("{} {account:#x}", self.read.network);
+        let looked = self.session().ran(of.clone(), header.number(), running);
+        let compared = self.since(&format!("show {of}"), &header, running, &mut values)?;
+        // With a baseline, the last look is the baseline and not a look
+        // without `--delta` that came after it.
+        let (ran_before, upgrades) = match compared.since.and_then(|since| since.block) {
+            Some(block) => (
+                compared.ran_before,
+                upgrades
+                    .into_iter()
+                    .filter(|found: &Upgrade| found.block > block)
+                    .collect(),
+            ),
+            None => (looked, upgrades),
+        };
+        Ok(Card {
+            block,
+            account,
+            name,
+            balance: self.state.balance(account, at)?,
+            identity,
+            source: source.as_deref().map(source_line),
+            proxy_source: proxy_source.as_deref().map(source_line),
+            source_problem: self.layouts.problem(),
+            layout: described.as_ref().map(layout_line),
+            values,
+            unchanged: compared.unchanged,
+            upgrades,
+            ran_before,
+            recent,
+            contradictions: wrong,
+            slot_checks,
+            since: compared.since,
+        })
+    }
+
+    /// Asks for what a card needs at the same time, for the first look at a
+    /// contract. Each answer is kept, and a problem comes back when the card
+    /// asks for it.
+    fn fetch_ahead(&self, identity: &CodeIdentity, header: &Header) {
+        if !identity.has_code() {
+            return;
+        }
+        let own = (identity.account, identity.code_hash);
+        thread::scope(|scope| {
+            scope.spawn(|| self.layouts.source_of(own.0, own.1));
+            if let Some((running, code_hash)) = identity.running().filter(|it| *it != own) {
+                scope.spawn(move || self.layouts.source_of(running, code_hash));
+            }
+            scope.spawn(|| self.state.recent(header, RECENT));
+        });
+    }
+
+    /// The values at the fixed slots of a layout.
+    fn values(
+        &self,
+        account: Address,
+        described: &Described,
+        at: StatePoint,
+        wrong: &[(B256, Contradiction)],
+    ) -> Result<Vec<LiveValue>> {
+        let layout = &described.layout;
+        let mut slots = layout.scalar_slots();
+        slots.truncate(CARD_SLOTS);
+        let held = self.state.slots(account, &slots, at)?;
+        let mut values = Vec::new();
+        for (slot, held) in slots.into_iter().zip(held) {
+            let located = layout.locate(slot, None);
+            let decoded = layout.decode(&located, held, None);
+            for (hit, value) in located.hits.iter().zip(decoded.values) {
+                let entry = hit.label.first().map_or("", String::as_str);
+                let contradicted = wrong
+                    .iter()
+                    .any(|(file, shown)| *file == hit.layout.0 && shown.entry == entry);
+                if contradicted {
+                    continue;
+                }
+                let graded = described
+                    .envelopes
+                    .iter()
+                    .find(|envelope| envelope.layout() == hit.layout)
+                    .is_some_and(|envelope| {
+                        envelope.name_grades(&hit.name()).contains(NameGrade::Build)
+                    });
+                values.push(LiveValue {
+                    slot,
+                    label: value.label,
+                    kind: value.kind,
+                    lo: value.lo,
+                    bits: value.bits,
+                    value: value.new,
+                    old: None,
+                    valid: value.valid,
+                    enum_name: value.enum_name,
+                    // Bits in the slot that no value covers show the layout
+                    // wrong there, whichever write put them.
+                    build: graded && decoded.unexplained.is_zero(),
+                });
+            }
+        }
+        Ok(values)
+    }
+
+    /// Keeps the values that changed since the session's baseline, and moves
+    /// the baseline here.
+    fn since(
+        &self,
+        of: &str,
+        header: &Header,
+        running: B256,
+        values: &mut Vec<LiveValue>,
+    ) -> Result<Compared> {
+        if self.read.delta == Baseline::Ignore {
+            return Ok(Compared::default());
+        }
+        let key = |value: &LiveValue| format!("{:#x}:{}", value.slot, value.lo);
+        let mut seen: BTreeMap<String, Bytes> = values
+            .iter()
+            .map(|value| (key(value), value.value.clone()))
+            .collect();
+        seen.insert(CODE.into(), Bytes::copy_from_slice(running.as_slice()));
+        let mark = Mark {
+            at: Cursor {
+                number: header.number(),
+                hash: header.hash(),
+            },
+            values: seen,
+        };
+        let (before, reorged) = self.baseline(of)?;
+        self.session().set_mark(of.into(), mark);
+        let mut compared = Compared {
+            since: Some(Since {
+                block: before.as_ref().map(|mark| mark.at.number),
+                reorged,
+            }),
+            ..Compared::default()
+        };
+        let Some(before) = before else {
+            return Ok(compared);
+        };
+        compared.ran_before = before
+            .values
+            .get(CODE)
+            .filter(|code| code[..] != running[..] && code.len() == 32)
+            .map(|code| (before.at.number, B256::from_slice(code)));
+        let all = values.len();
+        values.retain_mut(|value| {
+            let old = before.values.get(&key(value));
+            let changed = old != Some(&value.value);
+            value.old = old.filter(|_| changed).cloned();
+            changed
+        });
+        compared.unchanged = all - values.len();
+        Ok(compared)
+    }
+
+    /// The session's baseline for something, when it asked for one and its
+    /// block still stands, and whether a reorg took it.
+    fn baseline(&self, of: &str) -> Result<(Option<Mark>, bool)> {
+        if self.read.delta != Baseline::Since {
+            return Ok((None, false));
+        }
+        let mark = self.session().mark(of).cloned();
+        let Some(mark) = mark else {
+            return Ok((None, false));
+        };
+        if self.state.is_canonical(mark.at.number, mark.at.hash)? {
+            Ok((Some(mark), false))
+        } else {
+            Ok((None, true))
+        }
+    }
+
+    /// Upgrades and writes in the last few blocks, and what those writes
+    /// show wrong about the layout.
+    #[allow(clippy::type_complexity)]
+    fn recent(
+        &self,
+        account: Address,
+        last: &Header,
+        identity: &CodeIdentity,
+    ) -> Result<(Vec<Upgrade>, Option<Seen>, Vec<(B256, Contradiction)>)> {
+        let blocks = if identity.has_code() {
+            self.state.recent(last, RECENT)?
+        } else {
+            Vec::new()
+        };
+        let Some(first) = blocks.first() else {
+            return Ok((Vec::new(), None, Vec::new()));
+        };
+        let mut coverage = Coverage::default();
+        let mut upgrades = Vec::new();
+        let mut wrong = Vec::new();
+        for block in &blocks {
+            let steps = self.steps(account, block)?;
+            upgrades.extend(steps);
+            let wrote =
+                block.input.change_list().accounts().iter().any(|changed| {
+                    changed.address == account && !changed.storage_changes.is_empty()
+                });
+            if !wrote {
+                continue;
+            }
+            let layouts = self.layouts.assign(block, &[account])?;
+            let stream = self.decode(block, &layouts, &[account], ProofBudget::ASKED)?;
+            add(
+                &mut coverage,
+                Coverage::of(stream.facts.iter().filter(|fact| fact.account == account)),
+            );
+            wrong.extend(used_and_wrong(&stream, &layouts, |fact| {
+                fact.account == account
+            }));
+        }
+        upgrades.reverse();
+        Ok((
+            upgrades,
+            Some(Seen {
+                from: first.header.number(),
+                to: last.number(),
+                writes: coverage.writes,
+                named: coverage.named,
+                located: coverage.located,
+                dark: coverage.dark,
+            }),
+            wrong,
+        ))
+    }
+
+    /// The changes of the code an account runs in one block.
+    fn steps(&self, account: Address, block: &Block) -> Result<Vec<Upgrade>> {
+        let timeline = match self.state.code_timeline(account, block) {
+            Ok(timeline) => timeline,
+            // The state before the block is gone, so there is nothing to
+            // compare with.
+            Err(error) if error.is_missing() => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(timeline
+            .windows(2)
+            .map(|pair| Upgrade {
+                block: block.header.number(),
+                idx: pair[1].0,
+                transaction: transaction_at(&block.transactions, pair[1].0),
+                before: pair[0].1,
+                after: pair[1].1,
+            })
+            .collect())
+    }
+
+    // --- tail ---
+
+    fn tail(
+        &self,
+        contracts: &[Target],
+        from: Option<u64>,
+        after: Option<Cursor>,
+        wait: Duration,
+    ) -> Result<Tail> {
+        let mut asked: Vec<Address> = contracts
+            .iter()
+            .map(|contract| Ok(self.account(contract)?.0))
+            .collect::<Result<_>>()?;
+        asked.sort_unstable();
+        asked.dedup();
+        // A reader who looks at one contract has not looked at another.
+        let of = std::iter::once(self.read.network.to_string())
+            .chain(asked.iter().map(|account| format!("{account:#x}")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cursor = after.or_else(|| self.session().cursor(&of));
+
+        let mut head = self.state.head()?;
+        if from.is_none()
+            && let Some(cursor) = cursor
+            && head.latest.hash() == cursor.hash
+            && !wait.is_zero()
+        {
+            head = self.state.wait_head(cursor.hash, wait)?;
+        }
+        let last = match self.read.block {
+            BlockId::Latest => head.latest.clone(),
+            other => self.state.find(other)?,
+        };
+        let (mut first, reorg) = match (from, cursor) {
+            (Some(from), _) => (from, None),
+            (None, None) => (last.number(), None),
+            (None, Some(cursor)) => self.resume(cursor)?,
+        };
+        let mut skipped = None;
+        let mut blocks = Vec::new();
+        if first <= last.number() {
+            if last.number() - first >= TAIL {
+                let shown = last.number() - TAIL + 1;
+                skipped = Some((first, shown - 1));
+                first = shown;
+            }
+            let chain = self.state.range(first, &last)?;
+            for block in self.state.blocks(&chain)? {
+                blocks.push(self.tail_block(&head, &block, &asked)?);
+            }
+        }
+        let reached = Cursor {
+            number: last.number(),
+            hash: last.hash(),
+        };
+        self.session().set_cursor(of, reached);
+        Ok(Tail {
+            head: reached,
+            names: self.names(&asked, StatePoint::end(last.hash()))?,
+            contracts: asked,
+            blocks,
+            skipped,
+            reorg,
+            source_problem: self.layouts.problem(),
+        })
+    }
+
+    /// The first block after a cursor. When a reorg dropped the cursor's
+    /// block, that is the one after the last block that still stands.
+    fn resume(&self, cursor: Cursor) -> Result<(u64, Option<Reorg>)> {
+        if self.state.is_canonical(cursor.number, cursor.hash)? {
+            return Ok((cursor.number + 1, None));
+        }
+        let mut at = self.state.header(cursor.hash)?;
+        while !self.stands(&at)? {
+            at = self.state.header(at.parent_hash())?;
+        }
+        let reorg = Reorg {
+            ancestor: at.number(),
+            dropped: cursor.number - at.number(),
+        };
+        Ok((at.number() + 1, Some(reorg)))
+    }
+
+    fn tail_block(&self, head: &HeadView, block: &Block, asked: &[Address]) -> Result<TailBlock> {
+        let mut described = asked.to_vec();
+        for account in self.named_by_file(block) {
+            if !described.contains(&account) {
+                described.push(account);
+            }
+        }
+        let layouts = self.layouts.assign(block, &described)?;
+        let budget = if asked.is_empty() {
+            ProofBudget::TAIL
+        } else {
+            ProofBudget::ASKED
+        };
+        let stream = self.decode(block, &layouts, asked, budget)?;
+        let holds = |account: Address| asked.is_empty() || asked.contains(&account);
+        let failed_checks = stream
+            .header
+            .checks
+            .iter()
+            .filter(|check| holds(check.account) && check.verdict != Verdict::Matched)
+            .count() as u32;
+        let contradictions = used_and_wrong(&stream, &layouts, |fact| holds(fact.account));
+        let facts: Vec<Fact> = stream
+            .facts
+            .into_iter()
+            .filter(|fact| holds(fact.account))
+            .collect();
+        let mut upgrades = Vec::new();
+        for account in asked {
+            upgrades.extend(self.steps(*account, block)?);
+        }
+        Ok(TailBlock {
+            block: line(head, &block.header, block.trusted),
+            transactions: block.transactions.clone(),
+            coverage: Coverage::of(&facts),
+            facts,
+            contradictions,
+            failed_checks,
+            upgrades,
+        })
+    }
+
+    // --- diff ---
+
+    fn diff(
+        &self,
+        contract: &Target,
+        after: Option<u64>,
+        last_blocks: Option<u64>,
+    ) -> Result<RangeDiff> {
+        let (account, _) = self.account(contract)?;
+        let to = self.state.find(self.read.block)?;
+        let of = format!("diff {} {account:#x}", self.read.network);
+        let (mark, reorged) = self.baseline(&of)?;
+        let before_all = || usage("there is no block before the first one");
+        let start = match (after, last_blocks, &mark) {
+            (Some(after), _, _) => after,
+            (None, Some(last), _) => to.number().checked_sub(last).ok_or_else(before_all)?,
+            (None, None, Some(mark)) => mark.at.number,
+            (None, None, None) => to.number().checked_sub(1).ok_or_else(before_all)?,
+        };
+        if start > to.number() {
+            return Err(usage(format!(
+                "the range starts at block {start}, after its end at block {}",
+                to.number()
+            )));
+        }
+        if to.number() - start > RANGE {
+            return Err(usage(format!(
+                "the range is {} blocks, and at most {RANGE} are read at once",
+                to.number() - start
+            )));
+        }
+        let since = (self.read.delta != Baseline::Ignore).then_some(Since {
+            block: mark.as_ref().map(|mark| mark.at.number),
+            reorged,
+        });
+
+        let chain = self.state.range(start, &to)?;
+        let from = chain[0].clone();
+        let blocks = self.state.blocks(&chain[1..])?;
+        let net = self.net(account, &from, &blocks)?;
+        if self.read.delta != Baseline::Ignore {
+            let at = Cursor {
+                number: to.number(),
+                hash: to.hash(),
+            };
+            let values = BTreeMap::new();
+            self.session().set_mark(of, Mark { at, values });
+        }
+        Ok(RangeDiff {
+            account,
+            after: self.line(&from)?,
+            to: self.line(&to)?,
+            names: self.names(&[account], StatePoint::end(to.hash()))?,
+            facts: net.facts,
+            by: net.by,
+            writes: net.writes,
+            restored: net.restored,
+            upgrades: net.upgrades,
+            contradictions: net.contradictions,
+            source_problem: self.layouts.problem(),
+            since,
+        })
+    }
+
+    /// The net changes of an account over a chain of blocks that starts
+    /// after `from`.
+    fn net(&self, account: Address, from: &Header, blocks: &[Arc<Block>]) -> Result<Net> {
+        // Every slot the range writes, proven once at its start. The rest of
+        // the way the journal knows them.
+        let start = StatePoint::end(from.hash());
+        let written: BTreeSet<U256> = blocks
+            .iter()
+            .flat_map(|block| block.input.change_list().accounts())
+            .filter(|changed| changed.address == account)
+            .flat_map(|changed| &changed.storage_changes)
+            .map(|slot| slot.slot)
+            .collect();
+        let written: Vec<U256> = written.into_iter().collect();
+        let base: BTreeMap<U256, U256> = written
+            .iter()
+            .copied()
+            .zip(self.state.slots(account, &written, start)?)
+            .collect();
+
+        let mut net = Net::default();
+        let mut last: BTreeMap<(u8, U256), LastWrite> = BTreeMap::new();
+        let mut used_given = false;
+        for block in blocks {
+            let layouts = self.layouts.assign(block, &[account])?;
+            used_given |= self.layouts.given().iter().any(|given| {
+                layouts
+                    .at(account, u32::MAX)
+                    .is_some_and(|layout| layout.id() == given.layout.id())
+            });
+            let stream = self.decode(block, &layouts, &[account], ProofBudget::ASKED)?;
+            net.contradictions
+                .extend(used_and_wrong(&stream, &layouts, |fact| {
+                    fact.account == account
+                }));
+            net.upgrades.extend(self.steps(account, block)?);
+            for fact in stream.facts {
+                if fact.account != account {
+                    continue;
+                }
+                let slot = match &fact.kind {
+                    FactKind::Storage(storage) => {
+                        net.writes += 1;
+                        storage.slot
+                    }
+                    FactKind::Balance => U256::ZERO,
+                    // An upgrade says more than a code hash, and a nonce
+                    // only counts.
+                    FactKind::Nonce | FactKind::Code => continue,
+                };
+                let layout = layouts.at(account, fact.at.idx).cloned();
+                let by = transaction_at(&block.transactions, fact.at.idx);
+                last.insert((fact.kind.tag(), slot), LastWrite { fact, layout, by });
+            }
+        }
+        if !blocks.is_empty() {
+            self.uses_given(used_given.then_some(LayoutGrade::Given))?;
+        }
+        for ((_, slot), LastWrite { fact, layout, by }) in last {
+            let old = match fact.kind {
+                FactKind::Storage(_) => base[&slot],
+                _ => self.state.balance(account, start)?,
+            };
+            if fact.new == old {
+                net.restored += u64::from(fact.storage().is_some());
+                continue;
+            }
+            // One block that shows an entry wrong takes its name out of the
+            // whole range.
+            let contradicted =
+                fact.storage()
+                    .and_then(|s| s.naming.as_ref())
+                    .is_some_and(|naming| {
+                        net.contradictions.iter().any(|(file, shown)| {
+                            *file == naming.layout.0 && Some(shown.entry.as_str()) == naming.entry()
+                        })
+                    });
+            let layout = layout.as_ref().filter(|_| !contradicted);
+            net.facts.push(fact.since(Some(old), layout));
+            net.by.push(by);
+        }
+        Ok(net)
+    }
+
+    // --- inspect ---
+
+    fn inspect(&self, handle: &str) -> Result<Inspected> {
+        match self.subject(&Target::Handle(handle.into()))? {
+            Subject::Account(account, _) => {
+                let header = self.state.find(self.read.block)?;
+                let at = StatePoint::end(header.hash());
+                let identity = self.state.code_identity(account, at)?;
+                let source = self.layouts.source(&identity)?;
+                Ok(Inspected::Account {
+                    block: self.line(&header)?,
+                    identity,
+                    source: source.as_deref().map(source_line),
+                    layout: self.layouts.describe(&identity)?.as_ref().map(layout_line),
+                })
+            }
+            Subject::Transaction(hash) => {
+                let (block, index) = self.state.transaction(hash)?;
+                let view = &block.input.txs()[index as usize];
+                let stream = self.decode(&block, &LayoutSet::empty(), &[], ProofBudget::ASKED)?;
+                Ok(Inspected::Transaction {
+                    block: self.line(&block.header)?,
+                    hash,
+                    index,
+                    to: view.to,
+                    input: view.input.clone(),
+                    logs: view.logs.len(),
+                    coverage: Coverage::of(
+                        stream.facts.iter().filter(|fact| fact.at.idx == index + 1),
+                    ),
+                })
+            }
+            Subject::Write(fact) => {
+                let block = self.state.block(fact.at.block_hash)?;
+                let shown = self.changes(&block, None, Some(*fact.clone()))?;
+                let fact = Box::new(shown.write.unwrap_or(*fact));
+                let at = StatePoint {
+                    block: fact.at.block_hash,
+                    after: fact.at.idx,
+                };
+                // The write is known without it, so a node that keeps no state
+                // that old takes only this line away.
+                let identity = match self.state.code_identity(fact.account, at) {
+                    Ok(identity) => Some(identity),
+                    Err(error) if error.is_missing() => None,
+                    Err(error) => return Err(error.into()),
+                };
+                let named = fact
+                    .storage()
+                    .and_then(|storage| storage.naming.as_ref())
+                    .map(|naming| naming.layout);
+                let evidence = match (named, &identity) {
+                    (Some(LayoutId(id)), Some(identity)) => {
+                        self.layouts.describe(identity)?.and_then(|described| {
+                            described
+                                .envelopes
+                                .iter()
+                                .find(|envelope| envelope.layout().0 == id)
+                                .map(|envelope| Bytes::from(envelope.to_json()))
+                        })
+                    }
+                    _ => None,
+                };
+                Ok(Inspected::Write {
+                    block: shown.block,
+                    transaction: transaction_at(&block.transactions, fact.at.idx),
+                    fact,
+                    identity,
+                    evidence,
+                })
+            }
+            Subject::Block => Err(usage("no handle names a block")),
+        }
+    }
+
+    // --- source ---
+
+    fn source(&self, contract: &Target, want: &SourceWant) -> Result<SourceAnswer> {
+        let (account, _) = self.account(contract)?;
+        let header = self.state.find(self.read.block)?;
+        let identity = self
+            .state
+            .code_identity(account, StatePoint::end(header.hash()))?;
+        if !identity.has_code() {
+            return Err(missing(format!(
+                "{account} has no code at block {}",
+                header.number()
+            )));
+        }
+        let Some((running, code_hash)) = identity.running() else {
+            return Err(missing(format!(
+                "{account} is a proxy whose beacon has no verified source, so what it runs is not known"
+            )));
+        };
+        let source = self.state.source(running, code_hash)?.ok_or_else(|| {
+            missing(format!(
+                "no verified source for {running}, whose code hash is {code_hash}"
+            ))
+        })?;
+        let of = format!("source {} {account:#x} {want:?}", self.read.network);
+        let mut unchanged_since = None;
+        if self.read.delta != Baseline::Ignore {
+            let ran = Bytes::copy_from_slice(code_hash.as_slice());
+            let (before, _) = self.baseline(&of)?;
+            unchanged_since = before
+                .filter(|mark| mark.values.get(CODE) == Some(&ran))
+                .map(|mark| mark.at.number);
+            let mark = Mark {
+                at: Cursor {
+                    number: header.number(),
+                    hash: header.hash(),
+                },
+                values: BTreeMap::from([(CODE.into(), ran)]),
+            };
+            self.session().set_mark(of, mark);
+        }
+        let part = if unchanged_since.is_some() {
+            SourcePart::Files(Vec::new())
+        } else {
+            source_part(&source, want)?
+        };
+        Ok(SourceAnswer {
+            block: self.line(&header)?,
+            identity,
+            source: source_line(&source),
+            part,
+            unchanged_since,
+        })
+    }
+}
+
+/// A card held against the session's baseline.
+#[derive(Default)]
+struct Compared {
+    since: Option<Since>,
+    unchanged: usize,
+    ran_before: Option<(u64, B256)>,
+}
+
+/// The last write of a range to one slot or balance.
+struct LastWrite {
+    fact: Fact,
+    /// The layout in force at the write.
+    layout: Option<Layout>,
+    /// The transaction that made it.
+    by: Option<B256>,
+}
+
+#[derive(Default)]
+struct Net {
+    facts: Vec<Fact>,
+    by: Vec<Option<B256>>,
+    writes: u64,
+    restored: u64,
+    upgrades: Vec<Upgrade>,
+    contradictions: Vec<(B256, Contradiction)>,
+}
+
+fn reorged(handle: &str, what: &str) -> Failed {
+    Failed {
+        kind: FailedKind::RefReorged,
+        message: format!("{handle}: a reorg dropped {what}"),
+    }
+}
+
+pub(crate) fn line(head: &HeadView, header: &Header, trusted: bool) -> BlockLine {
+    BlockLine {
+        number: header.number(),
+        hash: header.hash(),
+        finalized: header.number() <= head.finalized.number(),
+        standing: match (trusted, header.change_list_hash()) {
+            (false, _) => Standing::UntrustedHeader,
+            (true, None) => Standing::NoCommitment,
+            (true, Some(_)) => Standing::Checked,
+        },
+    }
+}
+
+fn add(to: &mut Coverage, more: Coverage) {
+    to.writes += more.writes;
+    to.named += more.named;
+    to.located += more.located;
+    to.dark += more.dark;
+}
+
+fn transaction_at(transactions: &[B256], idx: u32) -> Option<B256> {
+    transactions.get(idx.checked_sub(1)? as usize).copied()
+}
+
+/// Whether two Facts are of the same write, whatever each knows about it.
+fn same_place(one: &Fact, other: &Fact) -> bool {
+    one.at == other.at
+        && one.account == other.account
+        && one.kind.tag() == other.kind.tag()
+        && one.storage().map(|storage| storage.slot) == other.storage().map(|storage| storage.slot)
+}
+
+/// What a block shows wrong about the layouts of the Facts in scope. The
+/// block keeps the first such write of an entry, which can be another
+/// account's.
+fn used_and_wrong(
+    stream: &FactStream,
+    layouts: &LayoutSet,
+    holds: impl Fn(&Fact) -> bool,
+) -> Vec<(B256, Contradiction)> {
+    if stream.contradictions.is_empty() {
+        return Vec::new();
+    }
+    let used: BTreeSet<LayoutId> = stream
+        .facts
+        .iter()
+        .filter(|fact| fact.storage().is_some() && holds(fact))
+        .filter_map(|fact| layouts.at(fact.account, fact.at.idx))
+        .flat_map(Layout::parts)
+        .copied()
+        .collect();
+    stream
+        .contradictions
+        .iter()
+        .filter(|(file, _)| used.contains(file))
+        .map(|(file, shown)| (file.0, shown.clone()))
+        .collect()
+}
+
+fn source_line(source: &Source) -> SourceLine {
+    SourceLine {
+        name: source.name.clone(),
+        compiler: source.compiler.clone(),
+        matched: source.matched,
+    }
+}
+
+fn layout_line(described: &Described) -> LayoutLine {
+    LayoutLine {
+        id: described.layout.id().0,
+        grade: described.grade,
+    }
+}
+
+/// Compares the name a reader expects at a slot with the layout.
+fn slot_verdict(layout: &Layout, slot: U256, expected: &str) -> SlotVerdict {
+    let mut found: Vec<String> = Vec::new();
+    for hit in layout.locate(slot, None).hits {
+        let name = hit.label.join(".");
+        if !found.contains(&name) {
+            found.push(name);
+        }
+    }
+    let entry = |name: &str| name.split('.').next().map(str::to_owned);
+    if found
+        .iter()
+        .any(|name| name == expected || entry(name).as_deref() == Some(expected))
+    {
+        return SlotVerdict::Match;
+    }
+    SlotVerdict::Mismatch {
+        // A mapping and a dynamic array keep nothing at their own slot that
+        // has a name of its own.
+        found: if found.is_empty() {
+            layout
+                .label_at(slot)
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        } else {
+            found
+        },
+        actual: layout
+            .slot_of(&EntryPath::named(expected))
+            .ok()
+            .map(|path| path.eval()),
+    }
+}
+
+fn source_part(source: &Source, want: &SourceWant) -> Result<SourcePart> {
+    Ok(match want {
+        SourceWant::Files => SourcePart::Files(
+            source
+                .files
+                .iter()
+                .map(|(path, text)| (path.clone(), text.len()))
+                .collect(),
+        ),
+        SourceWant::Abi => SourcePart::Abi(source.abi.clone()),
+        SourceWant::Layout => {
+            let converted = from_source(source).map_err(|error| missing(error.to_string()))?;
+            SourcePart::Layout(serde_json::from_slice(&converted.file).unwrap_or_default())
+        }
+        SourceWant::File(wanted) => {
+            // The end of a path is enough when only one file has it.
+            let ends = |path: &str| {
+                path == wanted
+                    || path
+                        .strip_suffix(wanted.as_str())
+                        .is_some_and(|before| before.ends_with('/'))
+            };
+            let exact = source.files.get_key_value(wanted);
+            let mut matching = source.files.iter().filter(|(path, _)| ends(path));
+            let (path, text) = match (exact, matching.next(), matching.next()) {
+                (Some(exact), _, _) | (None, Some(exact), None) => exact,
+                (None, None, _) => {
+                    return Err(missing(format!("the source has no file {wanted}")));
+                }
+                (None, Some((one, _)), Some((other, _))) => {
+                    return Err(usage(format!(
+                        "{wanted} can be {one} or {other}, give more of the path"
+                    )));
+                }
+            };
+            SourcePart::File {
+                path: path.clone(),
+                text: text.clone(),
+            }
+        }
+    })
+}

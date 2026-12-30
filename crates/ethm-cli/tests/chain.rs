@@ -18,7 +18,7 @@ use std::{
 };
 
 use alloy_primitives::{B256, U256};
-use common::{HOODI, MAINNET, PROXY, SEPOLIA, User, budget, root};
+use common::{HOODI, LEGACY, MAINNET, PROXY, SEPOLIA, User, VIEWS, budget, root};
 use ethm_eip8317::Layout;
 use ethm_state::{FixtureBackend, Network};
 use serde_json::{Value, json};
@@ -26,12 +26,21 @@ use serde_json::{Value, json};
 const CREATED: &str = "0xe131869c9431b238bf53ebb99a76d6b888d30eb1d38181bb3845b3d2896674da";
 const UPGRADED: &str = "0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82";
 
+/// A token with a balance that moves in blocks 4,320,590, 594 and 596.
+const TOKEN: &str = "0x79a6e25e15181f8593b6f0c77e63665429d39312";
+const HOLDER: &str = "0x1b4b1811f172ef5c313228a1046f0264bc361c8c";
+const MULTICALL: &str = "0xca11bde05977b3631167028862be2a173976ca11";
+const STETH: &str = "0xae7ab96520de3a18e5e111b5eaab095312d7fe84";
+const WHALE: &str = "0xf977814e90da44bfa03b6295a0616a897441acec";
+/// The block's time and the holder's tokens, in one call.
+const BOTH: &str = "[(0xca11bde05977b3631167028862be2a173976ca11,true,0x0f28c97d),(0x79a6e25e15181f8593b6f0c77e63665429d39312,true,0x70a082310000000000000000000000001b4b1811f172ef5c313228a1046f0264bc361c8c)]";
+
 type Chain = (&'static str, &'static str);
 
 /// Every stored snapshot: its name, the chain, the arguments and the exit
-/// code. `P` stands for the proxy. Those of one chain run in this order in
+/// code. Words in capitals stand for the constants here. Those of one chain run in this order in
 /// one session, so the later ones use handles of the earlier ones.
-const SNAPSHOTS: [(&str, Chain, &str, i32); 28] = [
+const SNAPSHOTS: [(&str, Chain, &str, i32); 44] = [
     ("show-proxy", HOODI, "show P", 0),
     (
         "show-before-it-was-created",
@@ -82,6 +91,41 @@ const SNAPSHOTS: [(&str, Chain, &str, i32); 28] = [
     ("source-layout", HOODI, "source P --layout", 0),
     ("source-abi", HOODI, "source P --abi", 0),
     ("show-block-that-is-not-there", HOODI, "show 4317231", 5),
+    ("why-upgrade", HOODI, "why P impl --block 4317229", 0),
+    ("why-upgrade-write", HOODI, "why @w3", 0),
+    ("show-token", VIEWS, "show TOKEN", 0),
+    (
+        "why-balance",
+        VIEWS,
+        "why TOKEN balanceOf HOLDER --block 4320590",
+        0,
+    ),
+    ("why-balance-since", VIEWS, "why @v1", 0),
+    ("why-balance-again", VIEWS, "why @v1", 0),
+    ("why-write", VIEWS, "why @w2", 0),
+    (
+        "why-clock",
+        VIEWS,
+        "why MULTICALL getCurrentBlockTimestamp()(uint256) --block 4320590",
+        0,
+    ),
+    ("why-clock-since", VIEWS, "why @v2", 0),
+    (
+        "why-clock-and-write",
+        VIEWS,
+        "why MULTICALL aggregate3((address,bool,bytes)[])((bool,bytes)[]) BOTH --block 4320594",
+        0,
+    ),
+    ("inspect-view", VIEWS, "inspect @v1", 2),
+    ("why-no-such-function", VIEWS, "why TOKEN nothing", 2),
+    ("why-contract", VIEWS, "why @c1", 2),
+    ("why-transaction", VIEWS, "why @tx1", 2),
+    (
+        "why-reverts",
+        VIEWS,
+        "why TOKEN transfer(address,uint256)(bool) HOLDER 1",
+        0,
+    ),
     (
         "show-beacon-proxy",
         SEPOLIA,
@@ -95,6 +139,12 @@ const SNAPSHOTS: [(&str, Chain, &str, i32); 28] = [
         0,
     ),
     ("show-ens-name", MAINNET, "show ens.eth", 0),
+    (
+        "why-computed-balance",
+        LEGACY,
+        "why STETH balanceOf(address)(uint256) WHALE",
+        0,
+    ),
 ];
 
 fn arguments(line: &str) -> Vec<&str> {
@@ -103,6 +153,12 @@ fn arguments(line: &str) -> Vec<&str> {
             "P" => PROXY,
             "CREATED" => CREATED,
             "UPGRADED" => UPGRADED,
+            "TOKEN" => TOKEN,
+            "HOLDER" => HOLDER,
+            "MULTICALL" => MULTICALL,
+            "STETH" => STETH,
+            "WHALE" => WHALE,
+            "BOTH" => BOTH,
             word => word,
         })
         .collect()
@@ -147,7 +203,8 @@ fn the_text_is_what_the_stored_snapshots_say() {
     }
     // `inspect` prints whole hashes and has no cap: a reader is there to
     // check, and asks for one thing.
-    answers.retain(|(name, _)| !name.starts_with("inspect"));
+    // An error goes to the other stream, so nothing was answered.
+    answers.retain(|(name, text)| !name.starts_with("inspect") && !text.is_empty());
     let (tokens, broken) = budget(&answers);
     println!("tokens per answer: {tokens:?}");
     assert_eq!(broken, Vec::<String>::new(), "all: {tokens:?}");
@@ -287,6 +344,9 @@ fn hostile_names_reach_no_terminal_and_start_no_line() {
         "source P --file nothing",
         "source P --layout",
         "source P --abi",
+        "why P impl --block 4317229",
+        "why @w1",
+        "why P VERSION --block 4317229",
     ] {
         for more in [&["--all"][..], &["--all", "--color=always"], &["--json"]] {
             let ran = user.run(&[&arguments(line)[..], more].concat());
@@ -625,6 +685,107 @@ fn a_reorg_is_said_when_nothing_else_is() {
     }
 }
 
+// --- Views ---
+
+/// What moved a View in one look: each block, with the causes of its steps.
+fn moves(answer: &Value) -> Vec<(u64, Vec<String>)> {
+    let moves = answer["data"]["moves"].as_array().unwrap();
+    moves
+        .iter()
+        .map(|moved| {
+            let steps = moved["steps"].as_array().unwrap();
+            let causes = steps
+                .iter()
+                .map(|step| match step["idx"].as_u64() {
+                    Some(idx) => format!("idx {idx}"),
+                    None => "clock".into(),
+                })
+                .collect();
+            (moved["block"]["number"].as_u64().unwrap(), causes)
+        })
+        .collect()
+}
+
+#[test]
+fn a_view_is_followed_from_where_the_session_last_saw_it() {
+    let user = User::on(VIEWS);
+    let look = |args: &[&str]| user.run(&[&["why"], args, &["--json"]].concat()).json();
+    let ask = [TOKEN, "balanceOf", HOLDER, "--block", "4320591"];
+    let first = look(&ask);
+    assert_eq!(first["refs"]["@v1"], first["data"]["view"]["id"], "{first}");
+    assert_eq!(moves(&first), []);
+
+    // Another process has it, and another session does not.
+    user.text(&["daemon", "stop"]);
+    let other = user.run(&["why", "@v1", "--session", "other"]);
+    assert_eq!(other.code, 2, "{}", other.shown());
+    let next = look(&["@v1"]);
+    // Transactions 1 and 8: index 0 is before the first one.
+    let expected = [
+        (4_320_594, vec!["idx 2".to_owned()]),
+        (4_320_596, vec!["idx 9".to_owned()]),
+    ];
+    assert_eq!(moves(&next), expected, "{next}");
+    assert_eq!(moves(&look(&["@v1"])), []);
+    // An older block is only looked at, and the place stays.
+    assert_eq!(moves(&look(&["@v1", "--block", "4320594"])).len(), 1);
+    assert_eq!(moves(&look(&["@v1"])), []);
+
+    // Asked by its name it is about one block, unless `--delta` is there.
+    let by_name = [TOKEN, "balanceOf", HOLDER];
+    assert_eq!(moves(&look(&by_name)).len(), 1);
+    let since = look(&[&by_name[..], &["--delta"]].concat());
+    assert_eq!(moves(&since), []);
+}
+
+#[test]
+fn a_view_on_a_dropped_block_starts_over_from_the_last_common_one() {
+    let moving = Moving::new();
+    let user = &moving.user;
+    moving.head(moving.child(moving.latest, 7, "one"));
+    let first = user.text(&["why", PROXY, "owner"]);
+    assert!(first.contains("0x3734…bf83 → 0x0000…0007"), "{first}");
+
+    moving.head(moving.child(moving.latest, 9, "other"));
+    let next = user.text(&["why", "@v1"]);
+    assert!(
+        next.contains("!! reorg: 1 block after block 4,317,230 undone"),
+        "{next}"
+    );
+    assert!(next.contains("0x3734…bf83 → 0x0000…0009"), "{next}");
+    assert!(!next.contains("0x0000…0007"), "{next}");
+    // The write behind the first change is gone with its block.
+    assert_eq!(user.run(&["why", "@w1"]).code, 6);
+}
+
+/// A session file from before there were Views.
+#[test]
+fn an_older_session_goes_on() {
+    let user = User::on(HOODI);
+    user.text(&["show", PROXY]);
+    user.text(&["daemon", "stop"]);
+    let file = user.home.join("state/sessions/default.json");
+    let mut kept: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let kept = kept.as_object_mut().unwrap();
+    assert!(kept.remove("view_handles").is_some() && kept.remove("views").is_some());
+    fs::write(&file, serde_json::to_vec(&kept).unwrap()).unwrap();
+    let text = user.text(&["why", "@c1", "owner"]);
+    assert!(text.contains("@c1") && text.contains("@v1"), "{text}");
+}
+
+/// A View reads the contract itself, so a wrong layout changes no value and
+/// still must not name a cause.
+#[test]
+fn a_cause_is_not_named_by_a_layout_the_chain_shows_wrong() {
+    let moving = Moving::new();
+    moving.contradict();
+    let ran = moving.user.run(&["why", PROXY, "owner"]);
+    assert_eq!(ran.code, 4, "{}", ran.shown());
+    assert!(ran.stdout.contains("slot 51"), "{}", ran.stdout);
+    let named = |line: &str| line.contains("@w") && line.contains("_owner");
+    assert!(!ran.stdout.lines().any(named), "{}", ran.stdout);
+}
+
 // --- What an answer is refused for ---
 
 #[test]
@@ -687,6 +848,9 @@ fn unverified_is_refused_wherever_it_is_read() {
         "tail P --from 4317230",
         "diff P --last 1",
         "source P",
+        "why P owner",
+        "why @v1",
+        "why @w1",
     ] {
         let mut args = arguments(line);
         args.push("--strict=unverified");
@@ -1054,7 +1218,7 @@ fn stopping_and_asking_for_status_start_nothing() {
     user.text(&["show", PROXY]);
     let status = user.text(&["daemon", "status"]);
     for part in [
-        "protocol 2",
+        "protocol 3",
         "default",
         "hoodi",
         "recording hoodi-upgrade",

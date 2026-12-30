@@ -1,0 +1,46 @@
+{
+  "network": "mainnet",
+  "rpc": "https://ethereum-rpc.publicnode.com",
+  "about": "four tokens from before compilers gave storage layouts: three keep a balance in one slot, and stETH computes it",
+  "latest": 26745932,
+  "finalized": 26745932,
+  "blocks": [],
+  "commands": [],
+  "probes": [
+    {
+      "contract": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "calls": [
+        "balanceOf(address)(uint256) 0xf977814e90da44bfa03b6295a0616a897441acec",
+        "allowance(address,address)(uint256) 0xf977814e90da44bfa03b6295a0616a897441acec 0x7a250d5630b4cf539739df2c5dacb4c659f2488d",
+        "totalSupply()(uint256)",
+        "decimals()(uint8)"
+      ]
+    },
+    {
+      "contract": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "calls": [
+        "balanceOf(address)(uint256) 0xf977814e90da44bfa03b6295a0616a897441acec",
+        "totalSupply()(uint256)",
+        "owner()(address)",
+        "paused()(bool)",
+        "deprecated()(bool)",
+        "decimals()(uint256)"
+      ]
+    },
+    {
+      "contract": "0x6b175474e89094c44da98b954eedeac495271d0f",
+      "calls": [
+        "balanceOf(address)(uint256) 0xf977814e90da44bfa03b6295a0616a897441acec",
+        "totalSupply()(uint256)",
+        "nonces(address)(uint256) 0xf977814e90da44bfa03b6295a0616a897441acec"
+      ]
+    },
+    {
+      "contract": "0xae7ab96520de3a18e5e111b5eaab095312d7fe84",
+      "calls": [
+        "balanceOf(address)(uint256) 0xf977814e90da44bfa03b6295a0616a897441acec",
+        "sharesOf(address)(uint256) 0xf977814e90da44bfa03b6295a0616a897441acec"
+      ]
+    }
+  ]
+}

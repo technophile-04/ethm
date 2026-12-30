@@ -12,8 +12,12 @@
 
 ```console
 $ ethm inspect @w900 --json
-{"error":{"code":"usage","hint":"ethm <command> --help","message":"no handle @w900 in this session: show, tail and diff print the ones there are"},"ok":false}
+{"error":{"code":"usage","hint":"ethm <command> --help","message":"no handle @w900 in this session: show, tail, diff and why print the ones there are"},"ok":false}
 ```
+
+## Views
+
+`why` for a View has its value in `answer`, all it read in `reads`, and in `moves` each block that moved it. A step of a move has a `cause`: `writes`, with the `idx`, the `transaction` and the `fact_ids` of its `facts`; `clock`; or `fork`, when the rules of the EVM changed. `idx` is the block access index: 0 is before the first transaction, and transaction `n` is `n + 1`. A move whose `steps` is null did happen, and nothing says why.
 
 ## Exit codes
 

@@ -11,12 +11,13 @@ use alloy_primitives::{B256, U256};
 use ethm_core::{Class, Coverage, FORMAT, Fact, FactKind, KeyOrigin, PlaceGrade, ValueGrade};
 use ethm_daemon::{
     BlockLine, Card, Changes, Inspected, Names, RangeDiff, SlotVerdict, SourceAnswer, SourceLine,
-    SourcePart, Standing, Status, Tail, TailBlock, Thing, Upgrade,
+    SourcePart, Standing, Status, Tail, TailBlock, Thing, Upgrade, Viewed, Written,
 };
 use ethm_eip8317::{
     Contradiction, HashOrder, KeyEnc, NameGrades, NamedValue, Root, SlotPath, Step, ValueKind,
 };
 use ethm_state::{CodeIdentity, Delegate, Network};
+use ethm_views::{Cause, EnvReads, Outcome, Output, ViewCall};
 use serde_json::{Value, json};
 
 use crate::{Failure, cards, scope::Scope, words};
@@ -263,12 +264,18 @@ pub(crate) fn named<'a>(
 }
 
 /// Puts the handles of an answer in it: each with what it names.
-pub(crate) fn with_refs(mut answer: Value, things: &[Thing], handles: &[String]) -> Value {
+pub(crate) fn with_refs(
+    network: Network,
+    mut answer: Value,
+    things: &[Thing],
+    handles: &[String],
+) -> Value {
     for (thing, handle) in things.iter().zip(handles) {
         answer["refs"][handle] = match thing {
             Thing::Account(account) => json!(account),
             Thing::Transaction(hash) => json!(hash),
             Thing::Write(fact) => json!(fact.id()),
+            Thing::View(view) => json!(view.spec.id(network.chain_id())),
         };
     }
     answer
@@ -450,6 +457,12 @@ pub(crate) fn card(network: Network, card: &Card, refusal: Option<&Failure>) -> 
         "proxy_source": card.proxy_source.as_ref().map(source_line),
         "source_problem": card.source_problem.as_deref().map(untrusted),
         "layout": card.layout,
+        "token": card.token.as_ref().map(|token| json!({
+            "decimals": token.decimals,
+            "symbol": token.symbol.as_deref().map(untrusted),
+            "supply_slot": token.supply.map(|(slot, _)| word(slot)),
+            "tokens": view_tokens(token.checked),
+        })),
         "values": values,
         "unchanged": card.unchanged,
         "upgrades": upgrades(&card.upgrades),
@@ -660,6 +673,160 @@ pub(crate) fn inspected(network: Network, found: &Inspected, refusal: Option<&Fa
         ),
     };
     answer(network.name(), trust(at), data, refusal)
+}
+
+/// What a value that was run and not read is worth: its own grade, and that
+/// everything it read was checked.
+fn view_tokens(checked: bool) -> Vec<&'static str> {
+    if checked {
+        vec!["view", "chain"]
+    } else {
+        vec!["view"]
+    }
+}
+
+/// A decoded value: its type in one word, and the value whole. Integers are
+/// decimal strings.
+fn view_value(value: &ethm_views::Value) -> Value {
+    use ethm_views::Value as V;
+    match value {
+        V::Uint(value) => json!({ "uint": value.to_string() }),
+        V::Int(value) => json!({ "int": value.to_string() }),
+        V::Address(value) => json!({ "address": value }),
+        V::Bool(value) => json!({ "bool": value }),
+        V::Bytes(value) => json!({ "bytes": value }),
+        V::String(value) => json!({ "string": untrusted(value) }),
+        V::List(values) => json!({ "list": values.iter().map(view_value).collect::<Vec<_>>() }),
+    }
+}
+
+fn outputs(all: &[Output]) -> Vec<Value> {
+    all.iter()
+        .map(
+            |output| json!({ "name": untrusted(&output.name), "value": view_value(&output.value) }),
+        )
+        .collect()
+}
+
+fn outcome(call: &ViewCall, outcome: &Outcome) -> Value {
+    let (ended, data) = match outcome {
+        Outcome::Returned(data) => ("returned", json!(data)),
+        Outcome::Reverted(data) => ("reverted", json!(data)),
+        Outcome::Halted(why) => ("halted", json!(why)),
+    };
+    json!({
+        "ended": ended,
+        "data": data,
+        "values": call.outputs(outcome).as_deref().map(outputs),
+        "reason": outcome.reason().as_deref().map(untrusted),
+    })
+}
+
+fn env(reads: EnvReads) -> Vec<&'static str> {
+    reads.names().collect()
+}
+
+/// The answer to `why` for a View.
+pub(crate) fn viewed(network: Network, found: &Viewed, refusal: Option<&Failure>) -> Value {
+    let call = &found.call;
+    let mut slots = serde_json::Map::new();
+    for (account, slot) in &found.reads.slots {
+        let of = slots.entry(format!("{account:#x}")).or_insert(json!([]));
+        if let Some(of) = of.as_array_mut() {
+            of.push(word(*slot));
+        }
+    }
+    let moves: Vec<Value> = found
+        .moves
+        .iter()
+        .map(|moved| {
+            let steps = moved.delta.steps.as_ref().map(|steps| {
+                let step = |step: &ethm_views::CauseStep| {
+                    let mut value = match &step.cause {
+                        Cause::Env(reads) if reads.is_empty() => json!({ "cause": "fork" }),
+                        Cause::Env(reads) => json!({ "cause": "clock", "reads": env(*reads) }),
+                        Cause::Writes { idx, facts } => json!({
+                            "cause": "writes",
+                            "idx": idx,
+                            "transaction": moved.transactions.get(idx),
+                            "fact_ids": facts,
+                        }),
+                    };
+                    value["before"] = outcome(call, &step.before);
+                    value["after"] = outcome(call, &step.after);
+                    value
+                };
+                steps.iter().map(step).collect::<Vec<_>>()
+            });
+            json!({
+                "after_block": moved.after,
+                "block": moved.block,
+                "change_list": if moved.committed { "committed" } else { "unverified" },
+                "old": outcome(call, &moved.delta.old),
+                "new": outcome(call, &moved.delta.new),
+                "steps": steps,
+                "facts": moved.facts.iter().map(placed).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let data = json!({
+        "block": block(found.block),
+        "view": {
+            "id": call.spec.id(network.chain_id()),
+            "contract": call.spec.target,
+            "function": untrusted_up_to(200, &call.function.signature()),
+            "args": call.args().as_deref().map(outputs),
+            "calldata": call.spec.call,
+        },
+        "answer": outcome(call, &found.outcome),
+        "tokens": view_tokens(found.checked),
+        "reads": {
+            "slots": slots,
+            "balances": found.reads.balances,
+            "codes": found.reads.codes,
+            "absent": found.reads.absent,
+            "block": env(found.reads.env),
+        },
+        "after_block": found.after,
+        "since_last_look": found.resumed,
+        "reorg": found.reorg,
+        "moves": moves,
+        "untouched_blocks": found.untouched,
+        "gap": found.gap.as_deref().map(|gap| untrusted_up_to(200, gap)),
+        "names": names(&found.names),
+        "contradictions": contradictions(&found.contradictions),
+        "source_problem": found.source_problem.as_deref().map(untrusted),
+    });
+    answer(network.name(), trust(found.block), data, refusal)
+}
+
+/// The answer to `why` for a write.
+pub(crate) fn written(network: Network, found: &Written, refusal: Option<&Failure>) -> Value {
+    let data = json!({
+        "block": block(found.block),
+        "fact": placed(&found.fact),
+        "transaction": found.by.as_ref().map(|by| json!({
+            "hash": by.hash,
+            "index": by.index,
+            "from": by.from,
+            "to": by.to,
+            "input": by.input,
+            "call": by.call.as_ref().map(|call| json!({
+                "function": untrusted(&call.function),
+                "args": outputs(&call.args),
+            })),
+            "logs": by.logs,
+        })),
+        "logs": found.logs.iter().map(|check| json!({
+            "event": check.event,
+            "log": check.log,
+            "verdict": check.verdict,
+        })).collect::<Vec<_>>(),
+        "names": names(&found.names),
+        "contradictions": contradictions(&found.contradictions),
+        "source_problem": found.source_problem.as_deref().map(untrusted),
+    });
+    answer(network.name(), trust(found.block), data, refusal)
 }
 
 /// The slot after the root of a path and after each of its steps.

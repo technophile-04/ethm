@@ -41,27 +41,29 @@ block 4,317,229 · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
 
 **3. What changed between two points?** `diff <contract> <after>..<to>`, or `--last <n>` blocks. The first block is the state compared with; its own changes do not count.
 
-**4. Why should I believe that line?** `inspect` a handle: whole hashes, and each hash step from the key to the slot.
+**4. Why did it move?** `why <contract> <function> [args...]` runs the contract's own function here, on checked state, and lists the writes that moved its answer. `why @v1` says what moved it since you last looked, and `why @w1` who made a write and with which call.
 
 ```console
-$ ethm inspect @w1
-@w1 · hoodi block 4,317,229 0x8e84bacaef2e03f4c2af550d9d534585c7f31cb32de5a11e234850826a25d377 · checked · not final
-fact_id     0x46d2308c5040c1fe0d52494b1a224b35b794fc4dc339e8023b683c828e61710f
-account     0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d @c1
-written by  tx 41 0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82 @tx1
-grades      chain hash
-old         0x00000000000000000000000098cbc62f99ee1eac611b314712f4f80798451437
-new         0x00000000000000000000000033bea512f3cecd1327fbfdc95e1b96449cbaac66
-slot        0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
-place       erc1967.implementation
-  start       erc1967.implementation = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
-  that is the slot written, so the place is proven
-code        0x69323f372883332e7c3b736f2ec1969dfc19e449cabd1edb5d95cb7fe6b9dab2
-runs        0x33bea512f3cecd1327fbfdc95e1b96449cbaac66 @c2, found by erc1967
-its code    0x4931e287b88116027068c8acf1107bb997414ee52f6269f308d8cebe82a115bb
+$ ethm why 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d impl --block 4317229
+hoodi 0xd5cb…fe1d @c1 EtnaSignalService at block 4,317,229 · checked · not final
+impl() @v1  0x33be…ac66  view chain · reads 1 slot in 2 accounts
+block 4,317,229
+  tx 41 @tx1  0x98cb…1437 → 0x33be…ac66
+    @w1 erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash
+$ ethm why @w1
+hoodi block 4,317,229 tx 41 @tx1 · checked · not final
+write @w1 0xd5cb…fe1d @c1 EtnaSignalService
+  erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash
+from   0x3734…bf83 @c4, who signed it
+calls  0xd5cb…fe1d EtnaSignalService upgradeTo(newImplementation 0x33be…ac66)
+logs   log 0 Upgraded matched
 ```
 
-**5. What code is that?** `source <contract>` lists the verified files of the code that runs. Then `--file <path>`, `--abi` or `--layout`.
+Prefer a function to a slot when you ask for a balance, a price or a share: the stored number can mean something else. More: `ethm skills get views`.
+
+**5. Why should I believe that line?** `inspect` a handle: whole hashes, and each hash step from the key to the slot.
+
+**6. What code is that?** `source <contract>` lists the verified files of the code that runs. Then `--file <path>`, `--abi` or `--layout`.
 
 ## Before you use a slot number from a repo
 
@@ -89,12 +91,13 @@ Exit 4 means the slot holds something else. The answer says what is there, and w
 - `build`: the name comes from source that compiles to the code that runs.
 - `dark`: nothing explains the write. It is counted and never hidden.
 - `name?`: a layout places the value and nothing proves the name.
+- `view`: a function of the contract ran here and gave the value.
 
 They are separate claims. No `chain` means nobody vouches for the value. The first line says so in capitals: `UNVERIFIED`. More: `ethm skills get grades`.
 
 ## Handles
 
-`@c1` is a contract, `@tx1` a transaction, `@w1` a write. A handle works wherever a target does, and never comes to mean something else. After a reorg it exits 6 with `ref_reorged`: run `tail` and use the new one.
+`@c1` is a contract, `@tx1` a transaction, `@w1` a write, `@v1` a View. A handle works wherever a target does, and never comes to mean something else. After a reorg it exits 6 with `ref_reorged`: run `tail` and use the new one.
 
 ## Rules
 

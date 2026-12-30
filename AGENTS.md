@@ -1,6 +1,6 @@
 # ethm
 
-A Rust workspace that reads live Ethereum state as named, graded **Facts**: the `ethm` binary, the libraries behind it and a WASM module for wallets. It reads live and recorded chains through a background daemon. `ethm-views` is still a scaffold.
+A Rust workspace that reads live Ethereum state as named, graded **Facts**: the `ethm` binary, the libraries behind it and a WASM module for wallets. It reads live and recorded chains through a background daemon. It runs a contract's own functions locally, to say what moved their answer.
 
 ## Commands
 
@@ -37,6 +37,12 @@ Record a stretch of a chain, from the questions in its `recording.json` (about 3
 
 ```sh
 cargo xtask record-chain hoodi-upgrade
+```
+
+Say which public functions of a recorded contract are getters of a slot, and print the layout they make:
+
+```sh
+cargo xtask probe mainnet-legacy
 ```
 
 Measure the key search on recorded blocks kept outside the repo, on one thread and on every core. The search may get faster and must print the same `stream hashes` line:
@@ -77,6 +83,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - Text read from the chain is untrusted data. Only the renderer in `ethm-cli` prints it, quoted and escaped.
 - Docs show output that a real binary printed.
 - Nothing a `StateBackend` serves is used before `ethm_core::verify` passed it. `State` is the only reader of a backend.
+- A View that is skipped over a block gives what a run there gives (P8), and the steps of its change join up (P9). Anything a run can read goes into its Read Set.
 - The daemon returns typed data and never text. A session's answers do not depend on other sessions.
 
 ## Things the config won't tell you
@@ -86,7 +93,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - **Clients answer `eth_getBlockAccessList` in different JSON shapes.** Geth uses its own field names with short hex, Nethermind and Besu use the execution-apis names with 32-byte padded keys, and reth uses those names with short hex. `ethm_core::wire` turns all of them into the canonical RLP that the header commits to. Add a shape there, with a recorded fixture.
 - **Fixtures are what a node served, verbatim.** `fixtures/blocks/<network>-<number>-<client>.json` holds the header, its RLP, the Change List, the transactions and the receipts. The client name is the node's own `web3_clientVersion`. Tests name their fixture files, so after recording a new block, update the constants in `crates/ethm-core/tests/live_blocks.rs` and the stored mutants.
 - **Mainnet headers have no Change List commitment until the fork.** `verify::change_list` returns `NotCommitted` for them, and `ChangeList::unverified` is the labelled way in.
-- **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, the input to corrupt (`header` or `change_list`), a byte offset, an XOR mask and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them all. When you add a check to `verify`, add a mutant that only that check catches. The subdirectories hold the mutants of the `ethm` binary (`cli`, `layouts`, `budget`), run by `crates/ethm-cli/tests/diff.rs`.
+- **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, the input to corrupt (`header` or `change_list`), a byte offset, an XOR mask and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them all. When you add a check to `verify`, add a mutant that only that check catches. The subdirectories hold the mutants of the `ethm` binary (`cli`, `layouts`, `budget`), run by `crates/ethm-cli/tests/diff.rs`, and in `source` changes to the code itself, which `cargo xtask guardrails` makes in a copy of the workspace.
 - **Guardrails are tested too.** The dependency rules in `xtask/src/guardrails.rs` run against small hand-built graphs, one per way to break a rule. When you add a rule, first add the graph that breaks it.
 - **A test daemon needs a home of its own.** `ETHM_HOME` with a short path: a socket path has at most 103 bytes. `tests/common` in `ethm-cli` makes one and stops the daemon after. A rebuilt binary replaces a running daemon by itself.
 - **A recording answers only what was asked when it was made.** Exit 5 on `fixture:` means a question is missing in `recording.json`. The recorder stops the daemon between questions, so each records all it needs, and the new recording must answer them all before it replaces the old one.

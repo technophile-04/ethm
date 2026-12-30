@@ -78,6 +78,23 @@ pub(crate) enum Command {
         #[command(flatten)]
         given: Given,
     },
+    /// Why did this move? A contract's own function, run here on checked
+    /// state, with the writes that moved its answer; or one write, with the
+    /// transaction behind it.
+    Why {
+        /// A contract, or a handle: a View such as @v1, or a write such as
+        /// @w1.
+        target: String,
+        /// The function, as `balanceOf(address)(uint256)`. Its name alone is
+        /// enough when the contract has verified source.
+        #[arg(value_name = "FUNCTION")]
+        function: Option<String>,
+        /// The function's arguments. @c1 stands for its address.
+        #[arg(value_name = "ARGUMENT", allow_negative_numbers = true)]
+        args: Vec<String>,
+        #[command(flatten)]
+        given: Given,
+    },
     /// The verified source of the code a contract runs.
     Source {
         /// The contract.

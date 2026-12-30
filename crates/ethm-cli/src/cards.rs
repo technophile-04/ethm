@@ -5,9 +5,9 @@ use alloy_primitives::{B256, U256, hex};
 use ethm_core::{Coverage, Fact, FactKind, KeyOrigin};
 use ethm_daemon::{
     BlockLine, Card, Inspected, LayoutLine, LiveValue, SlotCheck, SlotVerdict, SourceAnswer,
-    SourceLine, SourcePart, Standing, Status, Thing,
+    SourceLine, SourcePart, Standing, Status, Thing, Token,
 };
-use ethm_eip8317::{Contradiction, HashOrder, KeyEnc, SlotPath, Step};
+use ethm_eip8317::{Contradiction, HashOrder, KeyEnc, SlotPath, Step, ValueKind};
 use ethm_registry::LayoutGrade;
 use ethm_state::{CodeIdentity, Delegate, HeadTrust, Network, ProxyPattern, SourceMatch};
 use serde_json::Value;
@@ -102,12 +102,25 @@ pub(crate) fn value_name(value: &LiveValue) -> String {
     labels.join(".")
 }
 
-fn value_line(value: &LiveValue, checked: bool) -> Line {
+/// The supply of a token in whole tokens. The value in the slot is the
+/// integer, and `--json` gives that.
+fn supply(value: &LiveValue, bytes: &[u8], token: Option<&Token>) -> Option<String> {
+    let token = token.filter(|token| {
+        let unsigned = value.valid && value.kind == ValueKind::Uint;
+        unsigned && token.decimals > 0 && token.supply == Some((value.slot, value.lo))
+    })?;
+    let amount = text::scaled(U256::from_be_slice(bytes), token.decimals);
+    Some(format!("{amount} at {} decimals", token.decimals))
+}
+
+fn value_line(value: &LiveValue, checked: bool, token: Option<&Token>) -> Line {
+    let shown =
+        |bytes: &[u8]| supply(value, bytes, token).unwrap_or_else(|| self::value(value, bytes));
     let mark = if value.grades.is_empty() { "?" } else { "" };
     let before = value
         .old
         .as_ref()
-        .map(|old| format!("{} → ", self::value(value, old)))
+        .map(|old| format!("{} → ", shown(old)))
         .unwrap_or_default();
     let grade: Vec<&str> = checked
         .then_some("chain")
@@ -117,7 +130,7 @@ fn value_line(value: &LiveValue, checked: bool) -> Line {
     Line::from(format!(
         "  {}{mark}  {before}{}  ",
         value_name(value),
-        self::value(value, &value.value)
+        shown(&value.value)
     ))
     .styled(Style::Faint, grade.join(" "))
 }
@@ -247,6 +260,22 @@ pub(crate) fn card(network: Network, card: &Card, cap: Option<usize>) -> Vec<Lin
         });
         page.push(layout(card.layout.as_ref(), card.source.is_some()));
     }
+    if let Some(token) = &card.token
+        && !compared
+    {
+        let symbol = match &token.symbol {
+            Some(symbol) => format!("calls itself {} · ", quoted(symbol)),
+            None => String::new(),
+        };
+        let grade = if token.checked { "view chain" } else { "view" };
+        page.push(
+            Line::from(format!(
+                "token   {symbol}{}  ",
+                plural(token.decimals.into(), "decimal")
+            ))
+            .styled(Style::Faint, grade),
+        );
+    }
     if let Some(recent) = card.recent
         && !compared
     {
@@ -282,7 +311,7 @@ pub(crate) fn card(network: Network, card: &Card, cap: Option<usize>) -> Vec<Lin
         page.room = page.room.map(|room| room.saturating_sub(70));
         let mut cut = 0u64;
         for value in &card.values {
-            if !page.offer(vec![value_line(value, checked)]) {
+            if !page.offer(vec![value_line(value, checked, card.token.as_ref())]) {
                 cut += 1;
             }
         }

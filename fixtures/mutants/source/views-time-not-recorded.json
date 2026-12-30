@@ -1,0 +1,9 @@
+{
+  "about": "A run that asks for the block time does not say so, so its View looks untouched while the clock moves it.",
+  "file": "crates/ethm-views/src/reads.rs",
+  "find": "opcode::TIMESTAMP => Self::TIMESTAMP,",
+  "replace": "",
+  "package": "ethm-views",
+  "test": "follow",
+  "caught_by": "p8_skipping_untouched_blocks_gives_what_a_run_at_every_block_gives"
+}

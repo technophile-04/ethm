@@ -9,9 +9,23 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+alloy-dyn-abi = { workspace = true, features = ["std"] }
+alloy-eips = { workspace = true, features = ["std"] }
 alloy-evm = { workspace = true, features = ["std"] }
+alloy-hardforks.workspace = true
+alloy-json-abi = { workspace = true, features = ["std"] }
+alloy-primitives = { workspace = true, features = ["std", "serde"] }
+alloy-rlp = { workspace = true, features = ["std"] }
+ethm-core.workspace = true
+ethm-eip8317.workspace = true
+ethm-state.workspace = true
 revm = { workspace = true, features = ["std"] }
-revm-inspectors = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+alloy-consensus = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

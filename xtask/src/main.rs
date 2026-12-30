@@ -5,6 +5,8 @@
 mod bench;
 mod chain;
 mod guardrails;
+mod mutants;
+mod probe;
 mod record;
 mod wasm_size;
 
@@ -32,6 +34,8 @@ enum Task {
     Record(record::Args),
     /// Record a stretch of a live chain, from its recording.json.
     RecordChain(chain::Args),
+    /// Print what the getters of a recording say about slots.
+    Probe(probe::Args),
     /// Measure the key search on recorded blocks kept outside the repo.
     Bench(bench::Args),
 }
@@ -44,6 +48,7 @@ fn main() -> ExitCode {
         Task::WasmSize(args) => wasm_size::run(&args),
         Task::Record(args) => record::run(&args),
         Task::RecordChain(args) => chain::run(&args),
+        Task::Probe(args) => probe::run(&args),
         Task::Bench(args) => bench::run(&args),
     };
     match result {

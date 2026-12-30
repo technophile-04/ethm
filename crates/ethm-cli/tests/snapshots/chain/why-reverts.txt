@@ -1,0 +1,4 @@
+$ ethm why 0x79a6e25e15181f8593b6f0c77e63665429d39312 transfer(address,uint256)(bool) 0x1b4b1811f172ef5c313228a1046f0264bc361c8c 1
+hoodi 0x79a6…9312 @c1 ERC20Token at block 4,320,596 · checked · not final
+transfer(0x1b4b…1c8c, 1) @v4  reverts with 0x96c6…0000  view chain · reads 0 slots in 1 account
+unchanged since block 4,320,595: nothing it reads was written in 1 block

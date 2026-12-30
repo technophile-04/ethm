@@ -2,7 +2,7 @@
 
 Reads live Ethereum state as named, graded facts.
 
-`ethm` is a working codename. The project is early: it reads contracts, blocks and transactions on mainnet, Sepolia and Hoodi, follows the chain, and proves what it prints. Views, which run a contract's own read functions on checked state, are being built on top.
+`ethm` is a working codename. The project is early: it reads contracts, blocks and transactions on mainnet, Sepolia and Hoodi, follows the chain, runs a contract's own read functions on checked state, and proves what it prints.
 
 ## The problem
 
@@ -110,6 +110,26 @@ its code    0x9aea893d2a63b11d916cc7105610071d54d78aa1bf6fc8a0c1837f685f292828
 evidence    build: source from sourcify, exact match for code 0x9aea893d2a63b11d916cc7105610071d54d78aa1bf6fc8a0c1837f685f292828
 ```
 
+**Why did it move?** `why` runs one of the contract's own functions here, on checked state, and records everything it reads. When the answer moves, the writes that moved it are known. A write leads on to the transaction behind it:
+
+```console
+$ ethm why 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d impl --block 4317229
+hoodi 0xd5cb…fe1d @c1 EtnaSignalService at block 4,317,229 · checked · not final
+impl() @v1  0x33be…ac66  view chain · reads 1 slot in 2 accounts
+block 4,317,229
+  tx 41 @tx1  0x98cb…1437 → 0x33be…ac66
+    @w5 erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash
+$ ethm why @w5
+hoodi block 4,317,229 tx 41 @tx1 · checked · not final
+write @w5 0xd5cb…fe1d @c1 EtnaSignalService
+  erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash
+from   0x3734…bf83 @c6, who signed it
+calls  0xd5cb…fe1d EtnaSignalService upgradeTo(newImplementation 0x33be…ac66)
+logs   log 0 Upgraded matched
+```
+
+A function that reads the clock moves with no write at all, and `why` says so. `ethm skills get views` has examples of both.
+
 **Is the layout in my repo the one that is deployed?** A slot constant in a script or a test is a guess about the chain. This checks it, and exits 4 when it is wrong:
 
 ```console
@@ -132,6 +152,7 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | `ethm show <target>` | What is this? An address, an ENS name, a transaction, a block or a handle |
 | `ethm tail [<contract>...]` | What happened since my last look? `--follow` keeps printing |
 | `ethm diff <contract> <after>..<to>` | What is different between two blocks? |
+| `ethm why <contract> <function> [args...]` | What does the contract itself say, and what moved that? Also takes a View or a write by its handle |
 | `ethm inspect <handle>` | What proves this line? |
 | `ethm source <contract>` | What code runs here? `--file`, `--abi`, `--layout` |
 | `ethm skills get core` | What an agent should read first |
@@ -244,10 +265,10 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two.
 
 | Crate | Owns | State |
 | --- | --- | --- |
-| `ethm-cli` | The `ethm` binary: arguments, text, JSON, skills, MCP | `show`, `tail`, `diff`, `inspect`, `source`, `skills`, `daemon`. No MCP yet |
+| `ethm-cli` | The `ethm` binary: arguments, text, JSON, skills, MCP | `show`, `tail`, `diff`, `why`, `inspect`, `source`, `skills`, `daemon`. No MCP yet |
 | `ethm-daemon` | Sessions, handles, baselines, the head and reorg feed | All of it, on a Unix socket |
 | `ethm-registry` | The store for layouts, envelopes, hints and rules | Layouts from verified source. The store is next |
-| `ethm-views` | Local runs of read functions, Read Sets, attribution | Scaffold |
+| `ethm-views` | Local runs of read functions, Read Sets, attribution | All of it, and layouts made from getters, which no command uses yet |
 | `ethm-state` | Backends, trusted headers, the slot journal, code identity | A live and a recorded backend, a light client, six proxy patterns |
 | `ethm-core` | Input checks, key search, Facts, canonical bytes | Checks, key search (profile 1), Facts, canonical bytes, log cross-check |
 | `ethm-eip8317` | The layout format, slot formulas, decoding, the envelope | Parse, locate, decode, compose, envelope |
@@ -267,7 +288,7 @@ cargo xtask wasm-size
 cargo xtask guardrails
 ```
 
-`cargo xtask guardrails` checks what a compiler cannot: the layer rule, that the pure crates link no async runtime, EVM or network client, that every stored mutant in `fixtures/mutants` is still caught, that every example in this file and in the embedded skills is what the binary prints today, and that default answers stay under 400 tokens by a real tokenizer. A stored mutant is a recorded input with one thing wrong that a check must refuse: a flipped byte in a header, a Change List, a transaction, a receipt or a proof node, a stream that lost a Dark Write, a Layout File with a member moved inside its slot, an example with one digit changed, or a text cap raised until the answers leave the token budget.
+`cargo xtask guardrails` checks what a compiler cannot: the layer rule, that the pure crates link no async runtime, EVM or network client, that every stored mutant in `fixtures/mutants` is still caught, that every example in this file and in the embedded skills is what the binary prints today, and that default answers stay under 400 tokens by a real tokenizer. A stored mutant is an input, or a line of the source, with one thing wrong that a check must refuse: a flipped byte in a header, a Change List, a transaction, a receipt or a proof node, a stream that lost a Dark Write, a Layout File with a member moved inside its slot, an example with one digit changed, a text cap raised until the answers leave the token budget, or a Read Set that forgets the block time.
 
 ## Fixtures
 
@@ -280,7 +301,7 @@ cargo xtask guardrails
 | `sepolia-12443005-geth.json` | Geth 1.17.12 | Matches the header commitment |
 | `mainnet-26743249-reth.json` | reth 2.12.1 | Unverified: the header has no commitment yet |
 
-`fixtures/chains` holds stretches of live chains that `--rpc fixture:<directory>` reads: a Hoodi proxy from its creation to an upgrade in the middle of a block, a beacon proxy and a Safe on Sepolia, and an ENS name on mainnet. `fixtures/light-client` holds what a Hoodi beacon node served to a light client.
+`fixtures/chains` holds stretches of live chains that `--rpc fixture:<directory>` reads: a Hoodi proxy from its creation to an upgrade in the middle of a block, seven whole Hoodi blocks in which a token balance moves, a beacon proxy and a Safe on Sepolia, an ENS name on mainnet, and four mainnet tokens from before compilers gave storage layouts. `fixtures/light-client` holds what a Hoodi beacon node served to a light client.
 
 `fixtures/proofs` holds two `eth_getProof` answers with their headers: an account with two of its slots, and an account that does not exist.
 

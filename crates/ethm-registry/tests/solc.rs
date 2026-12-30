@@ -14,7 +14,11 @@ fn recorded() -> Vec<(B256, Vec<u8>)> {
     let chains = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/chains");
     let mut all = Vec::new();
     for chain in fs::read_dir(chains).unwrap() {
-        for file in fs::read_dir(chain.unwrap().path().join("sources")).unwrap() {
+        // A chain that no source was looked up on has none.
+        let Ok(files) = fs::read_dir(chain.unwrap().path().join("sources")) else {
+            continue;
+        };
+        for file in files {
             let path = file.unwrap().path();
             let hash = path.file_stem().unwrap().to_str().unwrap().parse().unwrap();
             all.push((hash, fs::read(path).unwrap()));

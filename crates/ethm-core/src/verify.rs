@@ -57,6 +57,12 @@ impl Header {
     pub fn state_root(&self) -> B256 {
         self.fields.state_root
     }
+
+    /// Every field of the header, all of them checked by the one hash. Code
+    /// that runs in the block reads its time, fees and beneficiary from here.
+    pub fn fields(&self) -> &alloy_consensus::Header {
+        &self.fields
+    }
 }
 
 /// What one transaction shows: who it calls and with what bytes.

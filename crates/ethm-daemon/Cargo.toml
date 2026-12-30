@@ -14,6 +14,7 @@ ethm-core.workspace = true
 ethm-eip8317.workspace = true
 ethm-registry.workspace = true
 ethm-state.workspace = true
+ethm-views.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }

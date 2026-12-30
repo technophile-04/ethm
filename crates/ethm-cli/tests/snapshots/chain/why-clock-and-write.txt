@@ -1,0 +1,7 @@
+$ ethm why 0xca11bde05977b3631167028862be2a173976ca11 aggregate3((address,bool,bytes)[])((bool,bytes)[]) [(0xca11bde05977b3631167028862be2a173976ca11,true,0x0f28c97d),(0x79a6e25e15181f8593b6f0c77e63665429d39312,true,0x70a082310000000000000000000000001b4b1811f172ef5c313228a1046f0264bc361c8c)] --block 4320594
+hoodi 0xca11…ca11 @c4 at block 4,320,594 · checked · not final
+aggregate3([[0xca11…ca11, true, 0x0f28c97d], [0x79a6…9312, true, 0x70a0…1c8c]]) @v3  [[true, 0x0000…7c34], [true, 0x0000…406d]]  view chain · reads 1 slot in 2 accounts, block time
+block 4,320,594  [[true, 0x0000…7c28], [true, 0x0000…3080]] → [[true, 0x0000…7c34], [true, 0x0000…406d]]
+  clock  [[true, 0x0000…7c28], [true, 0x0000…3080]] → [[true, 0x0000…7c34], [true, 0x0000…3080]]  block time
+  tx 1 @tx2  [[true, 0x0000…7c34], [true, 0x0000…3080]] → [[true, 0x0000…7c34], [true, 0x0000…406d]]
+    @w2 0x79a6…9312 @c1 ERC20Token _balances[0x1b4b…1c8c]  546,616,679,280,768 → 68,035,056,844,909  chain hash build

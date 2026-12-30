@@ -1,0 +1,6 @@
+$ ethm why 0x79a6e25e15181f8593b6f0c77e63665429d39312 balanceOf 0x1b4b1811f172ef5c313228a1046f0264bc361c8c --block 4320590
+hoodi 0x79a6…9312 @c1 ERC20Token at block 4,320,590 · checked
+balanceOf(0x1b4b…1c8c) @v1  546,616,679,280,768  view chain · reads 1 slot in 1 account
+block 4,320,590
+  tx 6 @tx1  478,581,622,435,859 → 546,616,679,280,768
+    @w1 _balances[0x1b4b…1c8c]  478,581,622,435,859 → 546,616,679,280,768  chain hash build

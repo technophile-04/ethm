@@ -39,6 +39,10 @@
     "show 4317230",
     "show 4317229 --session block",
     "inspect @w1 --session block",
-    "inspect @w2 --session block"
+    "inspect @w2 --session block",
+    "why 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d impl --block 4317227",
+    "why 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d impl --block 4317229",
+    "why 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d pendingOwner --block 4317227",
+    "why 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d owner"
   ]
 }

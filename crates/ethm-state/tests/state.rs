@@ -777,3 +777,29 @@ fn a_reorg_takes_blocks_off_the_chain() {
         other
     );
 }
+
+/// The senders are what the node says in `from`, which nothing in a block
+/// proves: they are recovered from the signatures. Both kinds of transaction
+/// in this block are here, with blobs and without.
+#[test]
+fn who_sent_a_transaction_is_read_from_its_signature() {
+    let chain = recording("hoodi-views");
+    let state = state(Network::Hoodi, chain.clone(), &chain);
+    let header = state.find(BlockId::Number(4_320_590)).unwrap();
+    let block = state.block(header.hash()).unwrap();
+    let expected = [
+        address!("d2b06c6630e5efba0147e603ae72752d361193af"),
+        address!("d661f9d6d758e797e6c6a99c2f120aa9bd17b000"),
+        address!("63ee5128f16e849b3862719a80ffdbc211149915"),
+        address!("fa68c0f1883de8d9920abf5c4cd2a1abf2ff6447"),
+        address!("7d8ed4ebcbacaacc11d293ee77a3f62108050b64"),
+        address!("40b4658b3f110aa5894ec3a71c0783db75caf568"),
+        address!("37316fbbba315e917c3f8900c7400d08edced97b"),
+        address!("ad3b1402b3ec6a23c3913258d3811f132e7e35e0"),
+    ];
+    assert_eq!(block.transactions.len(), expected.len());
+    for (index, sender) in (0..).zip(expected) {
+        assert_eq!(state.sender(&block, index).unwrap(), sender, "{index}");
+    }
+    assert!(state.sender(&block, 8).is_err());
+}

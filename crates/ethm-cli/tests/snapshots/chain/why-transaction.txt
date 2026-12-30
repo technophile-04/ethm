@@ -1,0 +1,3 @@
+$ ethm why @tx1
+error: @tx1 is a transaction: `why` takes one of its writes, and `ethm show @tx1` lists them
+hint: ethm <command> --help

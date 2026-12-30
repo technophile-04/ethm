@@ -1,0 +1,462 @@
+//! `why`, and what a contract's own functions say of it.
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use alloy_primitives::{Address, B256};
+use ethm_core::{Fact, Header, ValueGrade, Verdict};
+use ethm_state::{BlockId, CodeIdentity, ProofBudget, StatePoint, in_parallel};
+use ethm_views::{
+    BlockEnv, CallError, Cause, JsonAbi, Value, ViewCall, ViewDelta, ViewError, ViewEval, called,
+    eval, eval_at, follow, function, probe_getter,
+};
+
+use super::{RANGE, Reader, Result, Subject, line, missing, transaction_at, used_and_wrong};
+use crate::{
+    protocol::{
+        Answer, Asked, Baseline, Cursor, Failed, FailedKind, LogCheck, Moved, Sent, Target, Thing,
+        Token, Viewed, Why, Written,
+    },
+    session::{Note, Watched, key, usage},
+};
+
+/// Functions a card asks a token.
+const DECIMALS: &str = "decimals()(uint8)";
+const SYMBOL: &str = "symbol()(string)";
+const SUPPLY: &str = "totalSupply()(uint256)";
+
+impl From<ViewError> for Failed {
+    fn from(error: ViewError) -> Self {
+        match error {
+            ViewError::State(error) => error.into(),
+            ViewError::Evm(_) => Self {
+                kind: FailedKind::Internal,
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+impl From<CallError> for Failed {
+    fn from(error: CallError) -> Self {
+        usage(error.to_string())
+    }
+}
+
+/// A View taken from one block to a later one.
+struct Path {
+    last: ViewEval,
+    moves: Vec<Moved>,
+    untouched: usize,
+    gap: Option<String>,
+}
+
+fn cursor(header: &Header) -> Cursor {
+    Cursor {
+        number: header.number(),
+        hash: header.hash(),
+    }
+}
+
+/// The answer, or `None` when it takes something the node does not serve.
+fn served<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind == FailedKind::Missing => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+impl Reader<'_> {
+    pub(super) fn why(&self, why: &Why) -> Result<Answer> {
+        match why {
+            Why::Call {
+                contract,
+                signature,
+                args,
+            } => {
+                let (target, _) = self.account(contract)?;
+                let call = self.call(target, signature, args)?;
+                let resumes = self.read.delta == Baseline::Since;
+                Ok(Answer::Viewed(Box::new(self.viewed(call, resumes)?)))
+            }
+            Why::Handle(handle) => match self.subject(&Target::Handle(handle.clone()))? {
+                // A handle is of a View that was seen, so what happened since
+                // is what there is to say.
+                Subject::View(call) => {
+                    let resumes = self.read.delta != Baseline::Reset;
+                    Ok(Answer::Viewed(Box::new(self.viewed(*call, resumes)?)))
+                }
+                Subject::Write(fact) => Ok(Answer::Written(Box::new(self.written(*fact)?))),
+                Subject::Account(..) => Err(usage(format!(
+                    "{handle} is a contract, and `why` also takes one of its functions, such as `ethm why {handle} 'totalSupply()(uint256)'`"
+                ))),
+                _ => Err(usage(format!(
+                    "{handle} is a transaction: `why` takes one of its writes, and `ethm show {handle}` lists them"
+                ))),
+            },
+        }
+    }
+
+    /// The verified ABI of the code an account runs.
+    fn abi(&self, identity: &CodeIdentity) -> Result<Option<JsonAbi>> {
+        let source = self.layouts.source(identity)?;
+        // An ABI this cannot read only leaves a call without its names.
+        Ok(source.and_then(|source| serde_json::from_value(source.abi.clone()).ok()))
+    }
+
+    fn call(&self, target: Address, signature: &str, args: &[String]) -> Result<ViewCall> {
+        let header = self.state.find(self.read.block)?;
+        let at = StatePoint::end(header.hash());
+        let identity = self.state.code_identity(target, at)?;
+        if !identity.has_code() {
+            return Err(missing(format!(
+                "{target} has no code at block {}",
+                header.number()
+            )));
+        }
+        let args = args
+            .iter()
+            .map(|arg| {
+                if !arg.starts_with('@') {
+                    return Ok(arg.clone());
+                }
+                match self.session().resolve(arg, self.read.network)? {
+                    Thing::Account(account) => Ok(account.to_string()),
+                    _ => Err(usage(format!("{arg} is no address, so it is no argument"))),
+                }
+            })
+            .collect::<Result<Vec<String>>>()?;
+        let abi = self.abi(&identity)?;
+        let function = function(signature, args.len(), abi.as_ref())?;
+        Ok(ViewCall::new(target, function, &args)?)
+    }
+
+    // --- A View ---
+
+    /// Runs a View, and says what moved it. With `resumes` that is since
+    /// this session last saw it, and otherwise in the block asked about.
+    fn viewed(&self, call: ViewCall, resumes: bool) -> Result<Viewed> {
+        let to = self.state.find(self.read.block)?;
+        let view = Thing::View(Box::new(call.clone()));
+        let of = format!("{} {}", self.read.network, key(self.read.network, &view));
+        let seen = self.session().watched(&of).cloned();
+        let mut reorg = None;
+        let mut start: Option<(Header, Option<ViewEval>)> = None;
+        // The watch goes forward only, unless a reorg took its block.
+        let mut moves_on = true;
+        if let Some(seen) = &seen {
+            let (first, undone) = self.resume(seen.at)?;
+            let behind = first > to.number() + 1;
+            moves_on = !behind;
+            if resumes && !behind {
+                start = Some(if undone.is_some() {
+                    (self.state.find(BlockId::Number(first - 1))?, None)
+                } else {
+                    (self.state.header(seen.at.hash)?, Some(seen.eval()))
+                });
+                reorg = undone;
+            }
+        }
+        let resumed = start.is_some();
+        // The block before can be one that is not served.
+        let start = match start {
+            Some(start) => Some(start),
+            None => served(self.state.header(to.parent_hash()).map_err(Failed::from))?
+                .map(|before| (before, None)),
+        };
+        // And so can the state there.
+        let start = match start {
+            Some((from, Some(prev))) => Some((from, prev)),
+            Some((from, None)) => {
+                served(eval_at(self.state, &from, &call.spec).map_err(Failed::from))?
+                    .map(|prev| (from, prev))
+            }
+            None => None,
+        };
+        let after = start.as_ref().map(|(from, _)| cursor(from));
+        let wrong = RefCell::default();
+        let path = match start {
+            Some((from, prev)) => self.follow(&call, &from, prev, &to, &wrong)?,
+            None => Path {
+                last: eval_at(self.state, &to, &call.spec)?,
+                moves: Vec::new(),
+                untouched: 0,
+                gap: None,
+            },
+        };
+        if moves_on {
+            let seen = Watched::new(cursor(&to), &path.last);
+            self.note(Note::Watched(of, Box::new(seen)));
+        }
+        let mut accounts: BTreeSet<Address> = path
+            .moves
+            .iter()
+            .flat_map(|moved| moved.facts.iter().map(|fact| fact.account))
+            .collect();
+        accounts.insert(call.spec.target);
+        let accounts: Vec<Address> = accounts.into_iter().collect();
+        Ok(Viewed {
+            block: self.line(&to)?,
+            outcome: path.last.outcome,
+            reads: path.last.reads,
+            checked: path.last.inputs == ValueGrade::Chain,
+            after,
+            resumed,
+            reorg,
+            moves: path.moves,
+            untouched: path.untouched,
+            gap: path.gap,
+            names: self.names(&accounts, StatePoint::end(to.hash()))?,
+            contradictions: wrong.into_inner(),
+            source_problem: self.layouts.problem(),
+            call,
+        })
+    }
+
+    /// Takes a View from the end of `from` to the end of `to`. When the
+    /// blocks between them cannot be followed, the change is still told, and
+    /// that nothing says what made it.
+    fn follow(
+        &self,
+        call: &ViewCall,
+        from: &Header,
+        prev: ViewEval,
+        to: &Header,
+        wrong: &RefCell<Vec<(B256, ethm_eip8317::Contradiction)>>,
+    ) -> Result<Path> {
+        let apart = to.number() - from.number();
+        let gap = if apart > RANGE {
+            format!("{apart} blocks is more than the {RANGE} that are followed")
+        } else {
+            match self.followed(call, from, prev.clone(), to, wrong) {
+                Err(error) if error.kind == FailedKind::Missing => error.message,
+                other => return other,
+            }
+        };
+        let last = eval_at(self.state, to, &call.spec)?;
+        let moved = (last.outcome != prev.outcome).then(|| Moved {
+            after: cursor(from),
+            block: cursor(to),
+            committed: false,
+            delta: ViewDelta {
+                from: prev.at,
+                to: last.at,
+                old: prev.outcome,
+                new: last.outcome.clone(),
+                steps: None,
+            },
+            facts: Vec::new(),
+            transactions: BTreeMap::new(),
+        });
+        Ok(Path {
+            last,
+            moves: moved.into_iter().collect(),
+            untouched: 0,
+            gap: Some(gap),
+        })
+    }
+
+    fn followed(
+        &self,
+        call: &ViewCall,
+        from: &Header,
+        prev: ViewEval,
+        to: &Header,
+        wrong: &RefCell<Vec<(B256, ethm_eip8317::Contradiction)>>,
+    ) -> Result<Path> {
+        let chain = self.state.range(from.number(), to)?;
+        let blocks = self.state.blocks(&chain[1..])?;
+        let mut decoded: Vec<Fact> = Vec::new();
+        let followed = follow(self.state, &call.spec, prev, &blocks, |block, accounts| {
+            let accounts: Vec<Address> = accounts.iter().copied().collect();
+            let described = self.with_given(block, &accounts)?;
+            let layouts = self.layouts.assign(block, &described)?;
+            let stream = self.decode(block, &layouts, &accounts, ProofBudget::ASKED)?;
+            let holds = |fact: &Fact| accounts.contains(&fact.account);
+            wrong
+                .borrow_mut()
+                .extend(used_and_wrong(&stream, &layouts, holds));
+            decoded.extend(stream.facts.iter().filter(|fact| holds(fact)).cloned());
+            Ok::<_, Failed>(stream)
+        })?;
+        let numbers: BTreeMap<B256, u64> = chain
+            .iter()
+            .map(|header| (header.hash(), header.number()))
+            .collect();
+        let place = |point: StatePoint| Cursor {
+            number: numbers.get(&point.block).copied().unwrap_or_default(),
+            hash: point.block,
+        };
+        let moves = followed
+            .deltas
+            .into_iter()
+            .map(|delta| {
+                let block = blocks
+                    .iter()
+                    .find(|block| block.header.hash() == delta.to.block);
+                let mut cited: BTreeSet<B256> = BTreeSet::new();
+                let mut transactions = BTreeMap::new();
+                for step in delta.steps.iter().flatten() {
+                    if let Cause::Writes { idx, facts } = &step.cause {
+                        cited.extend(facts);
+                        let by = block.and_then(|it| transaction_at(&it.transactions, *idx));
+                        transactions.extend(by.map(|hash| (*idx, hash)));
+                    }
+                }
+                Moved {
+                    after: place(delta.from),
+                    block: place(delta.to),
+                    committed: block.is_some_and(|block| block.committed),
+                    facts: decoded
+                        .iter()
+                        .filter(|fact| cited.contains(&fact.id()))
+                        .cloned()
+                        .collect(),
+                    transactions,
+                    delta,
+                }
+            })
+            .collect();
+        Ok(Path {
+            last: followed.last,
+            moves,
+            untouched: followed.skipped,
+            gap: None,
+        })
+    }
+
+    // --- A write ---
+
+    fn written(&self, fact: Fact) -> Result<Written> {
+        let block = self.state.block(fact.at.block_hash)?;
+        // The same reading `show` gives.
+        let shown = self.changes(&block, None, Some(fact.clone()))?;
+        let fact = shown.write.unwrap_or(fact);
+        let by = match transaction_at(&block.transactions, fact.at.idx) {
+            Some(hash) => Some(self.sent(&block, fact.at.idx - 1, hash)?),
+            None => None,
+        };
+        let slot = fact.storage().map(|storage| storage.slot);
+        let checks = shown.stream.header.checks.iter().filter(|check| {
+            check.idx == fact.at.idx
+                && check.account == fact.account
+                && slot.is_some_and(|slot| check.slots.contains(&slot))
+        });
+        Ok(Written {
+            block: line(&self.state.head()?, &block.header, block.trusted),
+            logs: checks
+                .map(|check| LogCheck {
+                    event: check.event.name().into(),
+                    log: check.log,
+                    matched: check.verdict == Verdict::Matched,
+                    verdict: check.verdict.word().into(),
+                })
+                .collect(),
+            fact: Box::new(fact),
+            by,
+            names: shown.names,
+            contradictions: shown.contradictions,
+            source_problem: self.layouts.problem(),
+        })
+    }
+
+    fn sent(&self, block: &ethm_state::Block, index: u32, hash: B256) -> Result<Sent> {
+        let view = &block.input.txs()[index as usize];
+        // What the callee ran when the transaction began.
+        let before = StatePoint {
+            block: block.header.hash(),
+            after: index,
+        };
+        let asked = |to: Address| -> Result<Option<Asked>> {
+            let identity = self.state.code_identity(to, before)?;
+            let abi = self.abi(&identity)?;
+            Ok(abi
+                .and_then(|abi| called(&abi, &view.input))
+                .map(|(function, args)| Asked {
+                    function: function.name,
+                    args,
+                }))
+        };
+        let call = match view.to {
+            Some(to) if view.input.len() >= 4 => served(asked(to))?.flatten(),
+            _ => None,
+        };
+        Ok(Sent {
+            hash,
+            index,
+            from: served(self.state.sender(block, index).map_err(Failed::from))?,
+            to: view.to,
+            input: view.input.clone(),
+            call,
+            logs: view.logs.len(),
+        })
+    }
+
+    // --- A token ---
+
+    /// What a contract says of itself as a token: only when it has
+    /// `decimals()`, since without it no amount can be scaled.
+    ///
+    /// Nothing here is needed for a card, so what the node does not serve is
+    /// left out.
+    pub(super) fn token(&self, identity: &CodeIdentity, at: StatePoint) -> Result<Option<Token>> {
+        let Some((running, _)) = identity.running().filter(|_| identity.has_code()) else {
+            return Ok(None);
+        };
+        let state = self.state.at(at)?;
+        let Some(code) = served(state.code(running).map_err(Failed::from))? else {
+            return Ok(None);
+        };
+        let calls: Vec<ViewCall> = [DECIMALS, SYMBOL, SUPPLY]
+            .into_iter()
+            .map(|signature| {
+                let function = function(signature, 0, None)?;
+                ViewCall::new(identity.account, function, &[])
+            })
+            .collect::<Result<_, _>>()?;
+        // A dispatcher compares the selector with each one it has. Running a
+        // function that is not there would only cost requests.
+        let has = |call: &ViewCall| code.windows(4).any(|part| part == call.function.selector());
+        if !has(&calls[0]) {
+            return Ok(None);
+        }
+        let env = BlockEnv::of(self.state, &self.state.header(at.block)?)?;
+        let mut ran = in_parallel(&calls[..2], |call| -> Result<Option<(Value, bool)>> {
+            if !has(call) {
+                return Ok(None);
+            }
+            let ran = served(eval(state, &env, &call.spec).map_err(Failed::from))?;
+            Ok(ran.and_then(|eval| {
+                let value = call.outputs(&eval.outcome)?.pop()?.value;
+                Some((value, eval.inputs == ValueGrade::Chain))
+            }))
+        });
+        let symbol = ran.pop().transpose()?.flatten();
+        let decimals = ran.pop().transpose()?.flatten();
+        let Some((Value::Uint(decimals), decimals_checked)) = decimals else {
+            return Ok(None);
+        };
+        let (symbol, symbol_checked) = match symbol {
+            Some((Value::String(symbol), checked)) => (Some(symbol), checked),
+            _ => (None, true),
+        };
+        let probe = |call: &ViewCall| {
+            let probe = probe_getter(state, &env, &call.spec).map_err(Failed::from);
+            served(probe).map(|probe| probe.and_then(|probe| probe.getter.ok()))
+        };
+        let supply = if has(&calls[2]) {
+            probe(&calls[2])?
+        } else {
+            None
+        };
+        Ok(Some(Token {
+            decimals: decimals.saturating_to(),
+            symbol,
+            supply: supply.map(|getter| (getter.slot, getter.lo)),
+            checked: decimals_checked && symbol_checked,
+        }))
+    }
+}

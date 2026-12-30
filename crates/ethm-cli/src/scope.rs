@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use alloy_primitives::{Address, B256};
 use ethm_core::{Class, Coverage, CrossCheck, Fact, FactStream, LayoutSet, ValueGrade};
 use ethm_daemon::{
-    BlockLine, Card, Changes, Inspected, Names, RangeDiff, Standing, Tail, TailBlock,
+    BlockLine, Card, Changes, Inspected, Names, RangeDiff, Standing, Tail, TailBlock, Viewed,
+    Written,
 };
 use ethm_eip8317::{Contradiction, Layout, LayoutId};
 use ethm_state::Network;
@@ -357,6 +358,45 @@ pub(crate) fn inspect_refusal(found: &Inspected, policy: Option<Strict>) -> Opti
         }
     };
     tally.contradictions(Span::Range(&[]), wrong.iter().map(|(_, found)| found));
+    tally.refusal(policy)
+}
+
+/// The same for a View: its value, and the writes that moved it.
+pub(crate) fn viewed_refusal(viewed: &Viewed, policy: Option<Strict>) -> Option<Failure> {
+    let mut tally = Tally::default();
+    if viewed.checked {
+        tally.state(viewed.block, 1);
+    } else {
+        tally.block(BlockLine {
+            standing: Standing::UntrustedHeader,
+            ..viewed.block
+        });
+        tally.unverified += 1;
+    }
+    for moved in &viewed.moves {
+        // A change without steps is between two proven values.
+        if moved.delta.steps.is_some() && !moved.committed {
+            tally.block(BlockLine {
+                number: moved.block.number,
+                hash: moved.block.hash,
+                finalized: false,
+                standing: Standing::NoCommitment,
+            });
+        }
+        tally.facts(moved.facts.iter());
+    }
+    let wrong = viewed.contradictions.iter().map(|(_, found)| found);
+    tally.contradictions(Span::Range(&[]), wrong);
+    tally.refusal(policy)
+}
+
+/// The same for one write and the transaction behind it.
+pub(crate) fn written_refusal(written: &Written, policy: Option<Strict>) -> Option<Failure> {
+    let mut tally = Tally::default();
+    tally.block(written.block);
+    tally.facts(std::iter::once(&*written.fact));
+    let wrong = written.contradictions.iter().map(|(_, found)| found);
+    tally.contradictions(Span::Range(&[]), wrong);
     tally.refusal(policy)
 }
 

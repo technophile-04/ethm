@@ -16,6 +16,10 @@ use serde_json::Value;
 pub(crate) const HOODI: (&str, &str) = ("hoodi", "fixtures/chains/hoodi-upgrade");
 /// A beacon proxy and a Safe, at block 12,444,754.
 pub(crate) const SEPOLIA: (&str, &str) = ("sepolia", "fixtures/chains/sepolia-proxies");
+/// A token and Multicall3, over blocks 4,320,590 to 4,320,596.
+pub(crate) const VIEWS: (&str, &str) = ("hoodi", "fixtures/chains/hoodi-views");
+/// WETH, USDT, DAI and stETH at block 26,745,932, with no sources.
+pub(crate) const LEGACY: (&str, &str) = ("mainnet", "fixtures/chains/mainnet-legacy");
 /// `ens.eth`, at block 26,745,351. The header has no commitment yet.
 pub(crate) const MAINNET: (&str, &str) = ("mainnet", "fixtures/chains/mainnet-ens");
 
@@ -124,9 +128,11 @@ impl User {
         }
     }
 
-    /// Runs what a reader would type after `$ `, split at spaces.
+    /// Runs what a reader would type after `$ `, split at spaces. A word can
+    /// be in single quotes, which a shell needs around brackets.
     pub(crate) fn line(&self, line: &str) -> Ran {
-        let args: Vec<&str> = line.split_whitespace().skip(1).collect();
+        let words = line.split_whitespace().skip(1);
+        let args: Vec<&str> = words.map(|word| word.trim_matches('\'')).collect();
         self.run(&args)
     }
 

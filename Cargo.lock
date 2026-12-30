@@ -1954,6 +1954,9 @@ name = "ethm-eip8317"
 version = "0.0.0"
 dependencies = [
  "alloy-primitives",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

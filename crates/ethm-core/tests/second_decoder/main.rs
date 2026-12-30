@@ -3,7 +3,8 @@
 //! and it shares no search, path or RLP code with the crate. Two decoders
 //! that give one hash hold the page and the search to each other.
 //!
-//! It covers the bare stream: no layouts, no hints and no prior values.
+//! It covers the stream with no layouts and no hints, with and without
+//! supplied code.
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -11,9 +12,11 @@ mod crafted;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{Address, B256, U256, address, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
 use common::{BLOCKS, block};
-use ethm_core::{BlockInput, HintSet, LayoutSet, Prestate, ValueGrade, canon::encode_path, decode};
+use ethm_core::{
+    BlockInput, FactStream, HintSet, LayoutSet, Prestate, ValueGrade, canon::encode_path, decode,
+};
 
 const FIXED_BELOW: u64 = 1 << 32;
 const SPAN: u64 = 1 << 24;
@@ -521,6 +524,7 @@ enum At {
     Names,
     Roots,
     Inside(u64),
+    Code(u64),
 }
 use At::*;
 
@@ -593,6 +597,43 @@ const STAGES: &[(bool, &[At], Form)] = &[
     ),
 ];
 
+/// The table of the code stages.
+const CODE_STAGES: &[(bool, &[At], Form)] = &[
+    (
+        true,
+        &[Code(4)],
+        KeySlot(&[&[Named(512), Shown(512), Small(16)]]),
+    ),
+    (true, &[Code(4)], KeySlot(&[&[Own(12)], &[Own(12), Clock]])),
+    (true, &[Code(4)], Array),
+    (true, &[Inside(24)], Array),
+    (true, &[Inside(8)], KeySlot(&[&[Own(32), Clock, Small(16)]])),
+];
+
+/// The operands of `PUSH32` that may be where a contract keeps storage.
+fn constants(code: &[u8]) -> Vec<U256> {
+    let mut found = Vec::new();
+    let mut rest = code;
+    while let Some((op, after)) = rest.split_first() {
+        // PUSH1 is 0x60 and PUSH32 is 0x7f.
+        let operand = match op {
+            0x60..=0x7f => usize::from(*op) - 0x5f,
+            _ => 0,
+        };
+        if operand == 32 && after.len() >= 32 {
+            let value = U256::from_be_slice(&after[..32]);
+            let zeros = (0..256).filter(|bit| !value.bit(*bit)).count();
+            if value >= U256::from(1) << 128 && zeros > 64 {
+                add(&mut found, [value]);
+            }
+        }
+        rest = after.get(operand..).unwrap_or_default();
+    }
+    found.truncate(16);
+    found
+}
+
+type Codes = BTreeMap<Address, Bytes>;
 type Accounts = BTreeSet<Address>;
 
 struct Hit {
@@ -609,6 +650,7 @@ struct Remembered {
 
 struct Second<'a> {
     input: &'a BlockInput,
+    codes: &'a Codes,
     shows: Vec<Shows>,
     /// Every touched slot with the accounts that touched it.
     touched: BTreeMap<U256, Accounts>,
@@ -619,7 +661,7 @@ struct Second<'a> {
 }
 
 impl<'a> Second<'a> {
-    fn new(input: &'a BlockInput) -> Self {
+    fn new(input: &'a BlockInput, codes: &'a Codes) -> Self {
         let count = input.txs().len();
         let mut touched: BTreeMap<U256, Accounts> = BTreeMap::new();
         let mut targets = BTreeMap::new();
@@ -645,6 +687,7 @@ impl<'a> Second<'a> {
         }
         Self {
             input,
+            codes,
             shows: (0..count).map(|n| Shows::read(input, n)).collect(),
             touched,
             targets,
@@ -672,7 +715,11 @@ impl<'a> Second<'a> {
     }
 
     fn run(&mut self) {
-        for (open, places, form) in STAGES {
+        let with_code = match self.codes.is_empty() {
+            true => &[],
+            false => CODE_STAGES,
+        };
+        for (open, places, form) in STAGES.iter().chain(with_code) {
             let running: Vec<(usize, Accounts)> = (0..self.shows.len())
                 .map(|tx| (tx, self.open(Some(tx))))
                 .filter(|(_, accounts)| !open || !accounts.is_empty())
@@ -726,6 +773,20 @@ impl<'a> Second<'a> {
                     slots.iter().map(move |slot| root.plus(U256::from(*slot)))
                 });
                 return mappings.map(|path| (path, None)).collect();
+            }
+            Code(count) => {
+                // `open` is what this transaction wrote and nothing placed.
+                let mut starts = Vec::new();
+                for account in open {
+                    let code = self.codes.get(account);
+                    for constant in code.map(|code| constants(code)).unwrap_or_default() {
+                        for by in 0..count {
+                            let path = Path::fixed(constant).plus(U256::from(by));
+                            starts.push((path, Some(Accounts::from([*account]))));
+                        }
+                    }
+                }
+                return starts;
             }
             Inside(count) => count,
         };
@@ -931,6 +992,16 @@ impl<'a> Second<'a> {
                 fact(index, address, 3, U256::ZERO, new, None, Vec::new());
             }
         }
+        let codes = self
+            .codes
+            .iter()
+            .map(|(account, code)| {
+                List(vec![
+                    bytes(account.as_slice()),
+                    bytes(keccak256(code).as_slice()),
+                ])
+            })
+            .collect();
         // No layout names anything here, so a write is located or dark.
         let header = List(vec![
             small(1),
@@ -941,7 +1012,7 @@ impl<'a> Second<'a> {
             bytes(input.change_list().hash().as_slice()),
             bytes(keccak256(rlp(&List(Vec::new()))).as_slice()),
             bytes(keccak256(rlp(&List(Vec::new()))).as_slice()),
-            bytes(keccak256(rlp(&List(vec![List(Vec::new()), List(Vec::new())]))).as_slice()),
+            bytes(keccak256(rlp(&List(vec![List(Vec::new()), List(codes)]))).as_slice()),
             List([writes, 0, located, writes - located].map(small).to_vec()),
             List(self.checks()),
         ]);
@@ -1146,15 +1217,19 @@ impl<'a> Second<'a> {
     }
 }
 
+/// The crate's stream of a block, given the code of some accounts.
+fn with_codes(input: &BlockInput, codes: &Codes) -> FactStream {
+    let mut prestate = Prestate::empty();
+    for (account, code) in codes {
+        prestate = prestate.with_code(*account, code.clone());
+    }
+    decode(input, &LayoutSet::empty(), &HintSet::default(), &prestate)
+}
+
 /// Holds the crate's stream of a block against the second decoder's.
-fn compare(name: &str, input: &BlockInput) {
-    let first = decode(
-        input,
-        &LayoutSet::empty(),
-        &HintSet::default(),
-        &Prestate::empty(),
-    );
-    let mut second = Second::new(input);
+fn compare(name: &str, input: &BlockInput, codes: &Codes) {
+    let first = with_codes(input, codes);
+    let mut second = Second::new(input, codes);
     second.run();
     for fact in &first.facts {
         let Some(storage) = fact.storage() else {
@@ -1176,7 +1251,7 @@ fn compare(name: &str, input: &BlockInput) {
 #[test]
 fn a_decoder_written_from_the_format_document_gives_the_same_bytes() {
     for name in BLOCKS {
-        compare(name, &block(name).input());
+        compare(name, &block(name).input(), &Codes::new());
     }
 }
 
@@ -1185,12 +1260,7 @@ fn a_decoder_written_from_the_format_document_gives_the_same_bytes() {
 #[test]
 fn every_stage_places_the_write_made_for_it() {
     let crafted = crafted::block();
-    let stream = decode(
-        &crafted.input,
-        &LayoutSet::empty(),
-        &HintSet::default(),
-        &Prestate::empty(),
-    );
+    let stream = with_codes(&crafted.input, &crafted.codes);
     for (position, (account, path, placed)) in crafted.places.iter().enumerate() {
         let slot = path.eval();
         let found = stream
@@ -1206,5 +1276,6 @@ fn every_stage_places_the_write_made_for_it() {
             "write {position} of {account}"
         );
     }
-    compare("crafted", &crafted.input);
+    compare("crafted", &crafted.input, &crafted.codes);
+    compare("crafted without code", &crafted.input, &Codes::new());
 }

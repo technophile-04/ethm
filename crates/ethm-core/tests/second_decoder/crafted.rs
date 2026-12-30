@@ -3,6 +3,8 @@
 //! what is common, and a rule only a rare write needs could change there
 //! with nobody the wiser.
 
+use std::collections::BTreeMap;
+
 use alloy_eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange};
 use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
 use ethm_core::{BlockInput, ChangeList, TxView, ValueGrade, verify::Log};
@@ -19,14 +21,22 @@ struct Case {
     /// The same for [`second_contract`].
     others: Vec<(SlotPath, U256, bool)>,
     reads: Vec<SlotPath>,
+    /// The code of the first contract.
+    code: Bytes,
 }
 
 pub(crate) struct Crafted {
     pub(crate) input: BlockInput,
     /// Every written slot and the place it should get, `None` for a write
     /// that has to stay dark.
+    /// The search gets [`codes`](Self::codes) for it.
     pub(crate) places: Vec<(Address, SlotPath, bool)>,
+    /// The code of the contracts that have one.
+    pub(crate) codes: BTreeMap<Address, Bytes>,
 }
+
+/// An account that is read, and emits no log.
+const SILENT: Address = address!("00000000000000000000000000000000000000dd");
 
 /// The contract of the case at `position`.
 fn contract(position: usize) -> Address {
@@ -101,6 +111,17 @@ fn call(words: &[U256]) -> Bytes {
         .into()
 }
 
+/// Code that pushes these words. It starts with a `PUSH3` whose operand ends
+/// in the opcode of a `PUSH32`.
+fn pushes(words: &[U256]) -> Bytes {
+    let mut code = vec![0x62, 0, 0, 0x7f];
+    for word in words {
+        code.push(0x7f);
+        code.extend_from_slice(&word.to_be_bytes::<32>());
+    }
+    code.into()
+}
+
 /// A transaction that places every one of `writes`.
 fn case(input: Bytes, logs: Vec<Log>, writes: impl IntoIterator<Item = SlotPath>) -> Case {
     Case {
@@ -112,12 +133,14 @@ fn case(input: Bytes, logs: Vec<Log>, writes: impl IntoIterator<Item = SlotPath>
         writes: writes.into_iter().map(|path| (path, n(1), true)).collect(),
         others: Vec::new(),
         reads: Vec::new(),
+        code: Bytes::new(),
     }
 }
 
 /// One case per line of the profile, each given its own contract.
 fn cases() -> Vec<Box<dyn Fn(Address) -> Case>> {
     let stranger = address!("00000000000000000000000000000000000000ee");
+    let silent = U256::from_be_slice(SILENT.as_slice());
     let namespace = |id: &str| SlotPath::at(Root::Erc7201(id.into()));
     let erc20 = namespace("openzeppelin.storage.ERC20");
     let access = namespace("openzeppelin.storage.AccessControl");
@@ -319,7 +342,7 @@ fn cases() -> Vec<Box<dyn Fn(Address) -> Case>> {
                 at(4).word_key(person(16), KeySlot).word_key(part, KeySlot),
                 at(11)
                     .word_key(person(16), KeySlot)
-                    .word_key(U256::from_be_slice(stranger.as_slice()), KeySlot),
+                    .word_key(silent, KeySlot),
             ],
         )
     }));
@@ -426,6 +449,51 @@ fn cases() -> Vec<Box<dyn Fn(Address) -> Case>> {
         )
     }));
 
+    // Storage that starts at a constant in the contract's code: a mapping by
+    // each source of its keys, two levels, an array, and an array and a
+    // mapping inside a struct found that way.
+    add(Box::new(move |by| {
+        let base = SlotPath::slot(word(60));
+        let user = base.clone().word_key(person(61), KeySlot);
+        let mut case = case(
+            call(&[word(62)]),
+            vec![log(by, &[person(61), person(63)], &[word(64)])],
+            [
+                user.clone().plus(n(1)),
+                base.clone().plus(n(3)).word_key(word(62), KeySlot),
+                base.clone().plus(n(3)).word_key(n(15), KeySlot),
+                base.clone()
+                    .plus(n(3))
+                    .word_key(word(64), KeySlot)
+                    .word_key(person(63), KeySlot),
+                base.clone()
+                    .word_key(word(64), KeySlot)
+                    .word_key(n(0), KeySlot),
+                base.plus(n(2)).deref().plus(n(5)),
+                user.clone().plus(n(23)).deref().plus(n(5)),
+                user.plus(n(7)).word_key(word(64), KeySlot),
+            ],
+        );
+        case.code = pushes(&[word(60)]);
+        case
+    }));
+    // Which constants count: the first sixteen that are neither a small
+    // number nor a mask. They are only for the contract that has them.
+    add(Box::new(move |_| {
+        let small = U256::MAX >> 128;
+        let mask = U256::MAX << 64;
+        let mut words = vec![small, mask];
+        words.extend((100..117).map(word));
+        let array = |base: U256| SlotPath::slot(base).deref();
+        let mut case = case(Bytes::new(), vec![], [array(word(100)), array(word(115))]);
+        case.code = pushes(&words);
+        for dark in [small, mask, word(116)] {
+            case.writes.push((array(dark), n(1), false));
+        }
+        case.others.push((array(word(101)), n(1), false));
+        case
+    }));
+
     // The log cross-check.
     const TRANSFER: &str = "Transfer(address,address,uint256)";
     const APPROVAL: &str = "Approval(address,address,uint256)";
@@ -518,9 +586,11 @@ pub(crate) fn block() -> Crafted {
     let mut places = Vec::new();
     let mut txs = Vec::new();
     // The account that only emits logs and is read.
-    let mut accounts = vec![AccountChanges::new(address!(
-        "00000000000000000000000000000000000000ee"
-    ))];
+    let mut accounts = vec![
+        AccountChanges::new(address!("00000000000000000000000000000000000000ee")),
+        AccountChanges::new(SILENT),
+    ];
+    let mut codes = BTreeMap::new();
     for (position, make) in cases().iter().enumerate() {
         let account = contract(position);
         let case = make(account);
@@ -544,6 +614,9 @@ pub(crate) fn block() -> Crafted {
                 accounts.push(changes);
             }
         }
+        if !case.code.is_empty() {
+            codes.insert(account, case.code);
+        }
         txs.push(case.tx);
     }
     accounts.sort_by_key(|account| account.address);
@@ -552,5 +625,6 @@ pub(crate) fn block() -> Crafted {
     Crafted {
         input: BlockInput::simulated(1, list, txs),
         places,
+        codes,
     }
 }

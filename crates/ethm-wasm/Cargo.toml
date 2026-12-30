@@ -1,0 +1,19 @@
+[package]
+name = "ethm-wasm"
+description = "Browser bindings for the layout format and the Fact engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ethm-core.workspace = true
+wasm-bindgen.workspace = true
+
+[lints]
+workspace = true

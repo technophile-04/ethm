@@ -1,0 +1,16 @@
+# A stateless core, and trust decided by the data
+
+`ethm-eip8317` and `ethm-core` are `no_std`, hold no state and never touch a network, a clock or the EVM. State reaches them only as inputs that the `verify` functions have checked, behind one backend seam in `ethm-state`. The same decoder therefore runs in a CLI, in a browser wallet and in a second implementation's test.
+
+There is no mainnet mode. For every block, the grade comes from what the bytes prove: a Change List that hashes to the commitment in a checked header is `chain`, and a list that no header commits to is unverified. The per-network fork time has one use, which is to turn a missing commitment after the fork into an error so a node cannot hide it.
+
+## Considered Options
+
+- **A built-in node.** Syncing peers and keeping a state trie is a different product, and a partial node can plug in under the backend seam later.
+- **A mainnet mode switched by date.** A delayed fork would need a release, and a header that already carries the commitment would be ignored until the date.
+
+## Consequences
+
+- The grade is carried by types whose fields are private, so only `verify` can mint `chain`.
+- Mainnet needs no deploy on fork day. The first block whose header carries the commitment is checked like any block on a test network.
+- CI builds both crates for a bare-metal target, and `cargo xtask guardrails` fails when either links an async runtime, an EVM or a network client.

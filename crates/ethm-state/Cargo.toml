@@ -1,0 +1,15 @@
+[package]
+name = "ethm-state"
+description = "Where chain data comes from: backends, the slot journal and code identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy = { workspace = true, features = ["std", "provider-http", "rpc-types-eth"] }
+
+[lints]
+workspace = true

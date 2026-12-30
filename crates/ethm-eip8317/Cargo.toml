@@ -1,0 +1,15 @@
+[package]
+name = "ethm-eip8317"
+description = "EIP-8317 storage layouts: the format, slot formulas, value decoding and the evidence envelope"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+
+[lints]
+workspace = true

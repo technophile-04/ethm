@@ -1,0 +1,17 @@
+[package]
+name = "ethm-views"
+description = "Local runs of contract read functions, with every input recorded"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-evm = { workspace = true, features = ["std"] }
+revm = { workspace = true, features = ["std"] }
+revm-inspectors = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

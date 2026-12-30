@@ -1,0 +1,343 @@
+//! Rules a compiler cannot see: which crate may depend on which, how large
+//! `AGENTS.md` may grow, and that every stored mutant is still caught.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    process::Command,
+};
+
+use serde_json::Value;
+
+use crate::{Result, root};
+
+/// The layered crates, top to bottom. A crate may depend only on crates
+/// listed after it.
+const LAYERS: [&str; 7] = [
+    "ethm-cli",
+    "ethm-daemon",
+    "ethm-registry",
+    "ethm-views",
+    "ethm-state",
+    "ethm-core",
+    "ethm-eip8317",
+];
+
+/// Crates that stay pure: no async runtime, no EVM and no network client in
+/// anything they link.
+const PURE: [&str; 3] = ["ethm-core", "ethm-eip8317", "ethm-wasm"];
+
+/// What `ethm-wasm` binds.
+const WASM_BINDS: [&str; 2] = ["ethm-core", "ethm-eip8317"];
+
+/// Other decoders are design references and never dependencies.
+const REFERENCE_ONLY: [&str; 3] = ["balq", "skim", "evm-storage"];
+
+const AGENTS_MD_LIMIT: usize = 8 * 1024;
+
+pub(crate) fn run() -> Result {
+    let metadata = cargo(&["metadata", "--format-version", "1", "--locked"])?;
+    let mut violations = layer_violations(&serde_json::from_str(&metadata)?);
+
+    for krate in PURE {
+        // `cargo tree` resolves features for this crate alone. `cargo metadata`
+        // resolves them for the whole workspace, where another member's
+        // features would show up under a pure crate.
+        let tree = cargo(&[
+            "tree",
+            "--locked",
+            "--package",
+            krate,
+            "--edges",
+            "normal",
+            "--prefix",
+            "none",
+            "--target",
+            "all",
+        ])?;
+        violations.extend(purity_violations(krate, &tree));
+    }
+
+    let agents_md = fs::metadata(root().join("AGENTS.md"))?.len() as usize;
+    violations.extend(agents_md_violation(agents_md));
+
+    if violations.is_empty() {
+        println!("dependency rules hold");
+        println!("AGENTS.md is {agents_md} of {AGENTS_MD_LIMIT} bytes");
+    }
+
+    let mutants = fs::read_dir(root().join("fixtures/mutants"))?.count();
+    if mutants == 0 {
+        violations.push("fixtures/mutants holds no stored mutant".into());
+    } else {
+        let caught = Command::new(env!("CARGO"))
+            .args([
+                "test",
+                "--quiet",
+                "--locked",
+                "--package",
+                "ethm-core",
+                "--test",
+                "mutants",
+            ])
+            .current_dir(root())
+            .status()?;
+        if caught.success() {
+            println!("{mutants} stored mutants are caught");
+        } else {
+            violations.push("a stored mutant was not caught".into());
+        }
+    }
+
+    if violations.is_empty() {
+        return Ok(());
+    }
+    for violation in &violations {
+        eprintln!("violation: {violation}");
+    }
+    Err("guardrails failed".into())
+}
+
+fn cargo(args: &[&str]) -> Result<String> {
+    let ran = Command::new(env!("CARGO"))
+        .args(args)
+        .current_dir(root())
+        .output()?;
+    if ran.status.success() {
+        Ok(String::from_utf8(ran.stdout)?)
+    } else {
+        Err(String::from_utf8_lossy(&ran.stderr).into())
+    }
+}
+
+fn agents_md_violation(bytes: usize) -> Option<String> {
+    (bytes > AGENTS_MD_LIMIT)
+        .then(|| format!("AGENTS.md is {bytes} bytes, the limit is {AGENTS_MD_LIMIT}"))
+}
+
+/// Checks the layer rule against `cargo metadata` output. Every kind of
+/// dependency counts, so a test helper cannot reach upward either.
+fn layer_violations(metadata: &Value) -> Vec<String> {
+    let names: BTreeMap<&str, &str> = metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|package| Some((package["id"].as_str()?, package["name"].as_str()?)))
+        .collect();
+
+    let mut deps: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for node in metadata["resolve"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(from) = node["id"].as_str().and_then(|id| names.get(id)) else {
+            continue;
+        };
+        for dep in node["deps"].as_array().into_iter().flatten() {
+            if let Some(to) = dep["pkg"].as_str().and_then(|id| names.get(id)) {
+                deps.entry(from).or_default().insert(to);
+            }
+        }
+    }
+
+    let mut violations = Vec::new();
+
+    for (layer, krate) in LAYERS.iter().enumerate() {
+        for dep in deps.get(krate).into_iter().flatten() {
+            if dep.starts_with("ethm-") && !LAYERS[layer + 1..].contains(dep) {
+                violations.push(format!("{krate} depends on {dep}, which is not below it"));
+            }
+        }
+    }
+
+    for dep in deps.get("ethm-wasm").into_iter().flatten() {
+        if dep.starts_with("ethm-") && !WASM_BINDS.contains(dep) {
+            violations.push(format!(
+                "ethm-wasm depends on {dep}, it binds only {WASM_BINDS:?}"
+            ));
+        }
+    }
+
+    for name in names.values().filter(|name| REFERENCE_ONLY.contains(name)) {
+        violations.push(format!(
+            "{name} is in the dependency graph, it is a reference only"
+        ));
+    }
+
+    violations
+}
+
+/// Checks everything a pure crate links, given as the output of
+/// `cargo tree --prefix none`: one `name version` line per crate.
+fn purity_violations(krate: &str, tree: &str) -> Vec<String> {
+    let linked: BTreeSet<&str> = tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    linked
+        .into_iter()
+        .filter(|dep| breaks_purity(dep))
+        .map(|dep| format!("{krate} links {dep}, which a pure crate must not"))
+        .collect()
+}
+
+fn breaks_purity(krate: &str) -> bool {
+    const EXACT: [&str; 10] = [
+        "tokio",
+        "mio",
+        "socket2",
+        "hyper",
+        "h2",
+        "reqwest",
+        "ureq",
+        "curl",
+        "rustls",
+        "native-tls",
+    ];
+    const FAMILIES: [&str; 4] = [
+        "revm",
+        "alloy-provider",
+        "alloy-transport",
+        "alloy-rpc-client",
+    ];
+    EXACT.contains(&krate)
+        || FAMILIES.iter().any(|family| {
+            krate
+                .strip_prefix(family)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// `cargo metadata` output for a graph given as `(from, to)` edges.
+    fn metadata(edges: &[(&str, &str)]) -> Value {
+        let names: BTreeSet<&str> = edges.iter().flat_map(|(from, to)| [*from, *to]).collect();
+        let packages: Vec<Value> = names
+            .iter()
+            .map(|name| json!({ "id": format!("id:{name}"), "name": name }))
+            .collect();
+        let nodes: Vec<Value> = names
+            .iter()
+            .map(|name| {
+                let deps: Vec<Value> = edges
+                    .iter()
+                    .filter(|(from, _)| from == name)
+                    .map(|(_, to)| json!({ "pkg": format!("id:{to}") }))
+                    .collect();
+                json!({ "id": format!("id:{name}"), "deps": deps })
+            })
+            .collect();
+        json!({ "packages": packages, "resolve": { "nodes": nodes } })
+    }
+
+    /// Edges the layer rule allows, used as the base that every mutant changes.
+    const SOUND: [(&str, &str); 8] = [
+        ("ethm-cli", "ethm-daemon"),
+        ("ethm-daemon", "tokio"),
+        ("ethm-views", "revm"),
+        ("ethm-views", "ethm-state"),
+        ("ethm-state", "ethm-core"),
+        ("ethm-core", "ethm-eip8317"),
+        ("ethm-core", "alloy-primitives"),
+        ("ethm-wasm", "ethm-core"),
+    ];
+
+    fn layer_violations_with(extra: &[(&str, &str)]) -> Vec<String> {
+        layer_violations(&metadata(&[&SOUND[..], extra].concat()))
+    }
+
+    #[test]
+    fn sound_layers_pass() {
+        assert_eq!(layer_violations_with(&[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_dependency_on_a_higher_layer_is_caught() {
+        assert_eq!(
+            layer_violations_with(&[("ethm-state", "ethm-views")]),
+            ["ethm-state depends on ethm-views, which is not below it"]
+        );
+    }
+
+    #[test]
+    fn the_bottom_crate_depending_on_the_core_is_caught() {
+        assert_eq!(
+            layer_violations_with(&[("ethm-eip8317", "ethm-core")]),
+            ["ethm-eip8317 depends on ethm-core, which is not below it"]
+        );
+    }
+
+    #[test]
+    fn wasm_binding_a_stateful_crate_is_caught() {
+        assert_eq!(
+            layer_violations_with(&[("ethm-wasm", "ethm-state")]),
+            ["ethm-wasm depends on ethm-state, it binds only [\"ethm-core\", \"ethm-eip8317\"]"]
+        );
+    }
+
+    #[test]
+    fn a_reference_decoder_anywhere_in_the_graph_is_caught() {
+        assert_eq!(
+            layer_violations_with(&[("ethm-registry", "evm-storage")]),
+            ["evm-storage is in the dependency graph, it is a reference only"]
+        );
+    }
+
+    /// Lines as `cargo tree --prefix none` prints them.
+    const PURE_TREE: &str = "\
+ethm-core v0.0.0 (/work/ethm/crates/ethm-core)
+alloy-primitives v1.8.1
+alloy-rlp-derive v0.3.17 (proc-macro)
+serde v1.0.228 (*)
+";
+
+    #[test]
+    fn a_pure_tree_passes() {
+        assert_eq!(
+            purity_violations("ethm-core", PURE_TREE),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_runtime_in_the_core_is_caught() {
+        let tree = format!("{PURE_TREE}tokio v1.55.1\n");
+        assert_eq!(
+            purity_violations("ethm-core", &tree),
+            ["ethm-core links tokio, which a pure crate must not"]
+        );
+    }
+
+    #[test]
+    fn an_evm_crate_and_a_network_client_are_caught() {
+        let tree = format!("{PURE_TREE}revm-interpreter v37.0.0\nalloy-transport-http v2.10.0\n");
+        assert_eq!(
+            purity_violations("ethm-wasm", &tree),
+            [
+                "ethm-wasm links alloy-transport-http, which a pure crate must not",
+                "ethm-wasm links revm-interpreter, which a pure crate must not"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_crate_that_only_shares_a_prefix_with_revm_passes() {
+        let tree = format!("{PURE_TREE}revmc v0.1.0\n");
+        assert_eq!(purity_violations("ethm-core", &tree), Vec::<String>::new());
+    }
+
+    #[test]
+    fn agents_md_one_byte_over_the_limit_is_caught() {
+        assert_eq!(agents_md_violation(8192), None);
+        assert_eq!(
+            agents_md_violation(8193).as_deref(),
+            Some("AGENTS.md is 8193 bytes, the limit is 8192")
+        );
+    }
+}

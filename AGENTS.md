@@ -1,0 +1,70 @@
+# ethm
+
+A Rust workspace that reads live Ethereum state as named, graded **Facts**: the `ethm` binary, the libraries behind it and a WASM module for wallets. `ethm-core` checks real blocks today; the crates above it are scaffolds with their dependencies pinned.
+
+## Commands
+
+Inner loop, after every edit:
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked   # one crate: -p ethm-core; one file: -p ethm-core --test live_blocks
+```
+
+Finish gate, before calling work done. These are the remaining CI jobs:
+
+```sh
+cargo build --locked -p ethm-eip8317 -p ethm-core --target thumbv7em-none-eabihf
+cargo xtask wasm-size      # builds ethm-wasm, prints the size in KB; --against <ref> adds the % change
+cargo xtask guardrails     # dependency rules, AGENTS.md size, stored mutants
+```
+
+Record a live block as a fixture. It is written only if it passes its own checks:
+
+```sh
+cargo xtask record --network hoodi --rpc <url> --block <number>
+```
+
+## Layers
+
+```text
+ethm-cli        the `ethm` binary: arguments, text, JSON, skills, MCP
+ethm-daemon     sessions, handles, baselines, head and reorg feed
+ethm-registry   layouts, envelopes, hints, rules: the store and its pipeline
+ethm-views      local revm, Read Sets, why, the getter probe
+ethm-state      backends, slot journal, code identity
+ethm-core       checks, key search, Facts, canonical bytes         <- ethm-wasm
+ethm-eip8317    layout format, formulas, decoding, the envelope    <- ethm-wasm
+```
+
+A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtask` holds repo tasks and is outside the layers.
+
+## Before you write
+
+- **Naming anything** (types, tests, docs, output): use the terms in [GLOSSARY.md](GLOSSARY.md), and avoid the ones it lists under _Avoid_.
+- **Changing the crate layout, canonical bytes, the layout format, grades or the trust rule**: read the matching decision in [docs/adr/](docs/adr/). To depart from one, write a new ADR.
+- **Designing an interface, or reviewing a diff**: apply [CODING_STANDARDS.md](CODING_STANDARDS.md).
+- **Adding a rule**: find its owner in the crate's top doc comment. Put the rule there, and call it from everywhere else.
+
+## Invariants
+
+- `ethm-eip8317` and `ethm-core` are `no_std` with `alloc`, forbid `unsafe`, and never link an async runtime, an EVM or a network client, or read the clock.
+- `ethm_core::verify` is the only code that mints a checked input. It hashes bytes before it decodes them.
+- A grade comes from what the bytes prove for that block. There is no per-network code path.
+- Grades are separate claims and are never blended. A contradiction clears every name grade of its entry.
+- Dark Writes are counted and shown in every output.
+- Text read from the chain is untrusted data. Only the renderer in `ethm-cli` prints it, quoted and escaped.
+- Docs show output that a real binary printed.
+
+## Things the config won't tell you
+
+- **Default features are off in `[workspace.dependencies]`.** That is what lets the two pure crates build for bare metal. A `std` crate turns on what it needs in its own `Cargo.toml`.
+- **A workspace build hides a broken `no_std` build.** Cargo unifies features across members, so `std` leaks into the pure crates whenever the whole workspace builds. Only the `thumbv7em-none-eabihf` build above tells the truth.
+- **Clients answer `eth_getBlockAccessList` in different JSON shapes.** Geth uses its own field names with short hex, Nethermind and Besu use the execution-apis names with 32-byte padded keys, and reth uses those names with short hex. `ethm_core::wire` turns all of them into the canonical RLP that the header commits to. Add a shape there, with a recorded fixture.
+- **Fixtures are what a node served, verbatim.** `fixtures/blocks/<network>-<number>-<client>.json` holds the header, its RLP, the Change List, the transactions and the receipts. The client name is the node's own `web3_clientVersion`. Tests name their fixture files, so after recording a new block, update the constants in `crates/ethm-core/tests/live_blocks.rs` and the stored mutants.
+- **Mainnet headers have no Change List commitment until the fork.** `verify::change_list` returns `NotCommitted` for them, and `ChangeList::unverified` is the labelled way in.
+- **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, the input to corrupt (`header` or `change_list`), a byte offset, an XOR mask and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them all. When you add a check to `verify`, add a mutant that only that check catches.
+- **Guardrails are tested too.** The dependency rules in `xtask/src/guardrails.rs` run against small hand-built graphs, one per way to break a rule. When you add a rule, first add the graph that breaks it.
+- **The WASM build has its own profile.** `--profile wasm` optimises for size and aborts on panic. Native builds use the default profiles.
+- **The toolchain is pinned in `rust-toolchain.toml`,** with both cross targets, so `rustup` installs what CI uses.

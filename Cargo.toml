@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/technophile-04/ethm"
+publish = false
+
+[workspace.dependencies]
+ethm-core = { path = "crates/ethm-core" }
+ethm-eip8317 = { path = "crates/ethm-eip8317" }
+
+# Verified together on Rust 1.95. Default features are off here so the two
+# `no_std` crates inherit bare-metal builds; `std` crates opt in per crate.
+alloy = { version = "2.10.0", default-features = false }
+alloy-consensus = { version = "2.10.0", default-features = false }
+alloy-eip7928 = { version = "0.4.14", default-features = false, features = ["rlp", "serde"] }
+alloy-evm = { version = "0.39.0", default-features = false }
+alloy-primitives = { version = "1.8.1", default-features = false }
+alloy-rlp = { version = "0.3.17", default-features = false }
+alloy-trie = { version = "0.9.9", default-features = false }
+clap = { version = "4.6.10", features = ["derive"] }
+revm = { version = "43.0.3", default-features = false }
+revm-inspectors = { version = "0.44.3", default-features = false }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }
+thiserror = { version = "2.0.27", default-features = false }
+tokio = "1.55.1"
+ureq = "3.6.1"
+wasm-bindgen = "0.2.131"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Size-first build for `ethm-wasm`: `cargo xtask wasm-size`.
+[profile.wasm]
+inherits = "release"
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

@@ -1,0 +1,19 @@
+[package]
+name = "ethm-cli"
+description = "The ethm binary: arguments, text, JSON, skills and MCP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ethm"
+path = "src/main.rs"

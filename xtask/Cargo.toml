@@ -1,0 +1,21 @@
+[package]
+name = "xtask"
+description = "Repo tasks: guardrail checks, the WASM size report and the fixture recorder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-consensus = { workspace = true, features = ["std", "serde"] }
+alloy-primitives = { workspace = true, features = ["std"] }
+alloy-rlp = { workspace = true, features = ["std"] }
+clap.workspace = true
+ethm-core.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+ureq = { workspace = true, features = ["json"] }
+
+[lints]
+workspace = true

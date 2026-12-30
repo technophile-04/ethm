@@ -1,0 +1,56 @@
+//! Repo tasks, run as `cargo xtask <task>`.
+
+#![forbid(unsafe_code)]
+
+mod guardrails;
+mod record;
+mod wasm_size;
+
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "cargo xtask", about = "Repo tasks for ethm")]
+struct Cli {
+    #[command(subcommand)]
+    task: Task,
+}
+
+#[derive(Subcommand)]
+enum Task {
+    /// Check the dependency rules, the size of AGENTS.md and the stored mutants.
+    Guardrails,
+    /// Build ethm-wasm and report the module size in KB.
+    WasmSize(wasm_size::Args),
+    /// Record one live block as a fixture, after checking it against its header.
+    Record(record::Args),
+}
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn main() -> ExitCode {
+    let result = match Cli::parse().task {
+        Task::Guardrails => guardrails::run(),
+        Task::WasmSize(args) => wasm_size::run(&args),
+        Task::Record(args) => record::run(&args),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The workspace root, which is the parent of this crate.
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the workspace")
+        .into()
+}

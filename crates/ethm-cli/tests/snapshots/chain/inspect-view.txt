@@ -1,0 +1,3 @@
+$ ethm inspect @v1
+error: `ethm why` with --all lists everything a View reads
+hint: ethm <command> --help

@@ -14,7 +14,9 @@ use std::{
 };
 
 use alloy_primitives::{B256, Bytes, U256};
-use ethm_state::{Network, write_private};
+use ethm_core::ValueGrade;
+use ethm_state::{Network, StatePoint, write_private};
+use ethm_views::{Outcome, ReadSet, ViewEval};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{Cursor, Failed, FailedKind, Thing};
@@ -46,11 +48,13 @@ struct Table {
 }
 
 /// What a thing is, whatever is known about it. A write keeps its handle and
-/// its baseline when a layout gives it a name.
-pub(crate) fn key(thing: &Thing) -> B256 {
+/// its baseline when a layout gives it a name, and a View when the types it
+/// returns become known.
+pub(crate) fn key(network: Network, thing: &Thing) -> B256 {
     match thing {
         Thing::Account(account) => account.into_word(),
         Thing::Transaction(hash) => *hash,
+        Thing::View(view) => view.spec.id(network.chain_id()),
         Thing::Write(fact) => alloy_primitives::keccak256(
             [
                 fact.at.block_hash.as_slice(),
@@ -72,18 +76,26 @@ impl Table {
         self.numbers = self
             .held
             .iter()
-            .map(|(number, held)| ((held.network, key(&held.thing)), *number))
+            .map(|(number, held)| ((held.network, key(held.network, &held.thing)), *number))
             .collect();
     }
 
     fn give(&mut self, network: Network, thing: Thing, now: u64) -> u32 {
-        let key = (network, key(&thing));
-        let held = Held {
+        let key = (network, key(network, &thing));
+        let mut held = Held {
             network,
             thing,
             used: now,
         };
         if let Some(number) = self.numbers.get(&key) {
+            // A call written without its return types is the same View, and
+            // says nothing against those that are known.
+            if let Thing::View(view) = &mut held.thing
+                && view.function.outputs.is_empty()
+                && let Some(Thing::View(known)) = self.held.get(number).map(|held| &held.thing)
+            {
+                view.function.outputs = known.function.outputs.clone();
+            }
             self.held.insert(*number, held);
             return *number;
         }
@@ -98,7 +110,8 @@ impl Table {
                 .map(|(number, _)| *number)
             && let Some(gone) = self.held.remove(&oldest)
         {
-            self.numbers.remove(&(gone.network, self::key(&gone.thing)));
+            let key = self::key(gone.network, &gone.thing);
+            self.numbers.remove(&(gone.network, key));
         }
         self.last
     }
@@ -112,6 +125,42 @@ pub(crate) struct Mark {
     pub(crate) values: BTreeMap<String, Bytes>,
 }
 
+/// A View as a session last saw it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Watched {
+    pub(crate) at: Cursor,
+    outcome: Outcome,
+    reads: ReadSet,
+    checked: bool,
+}
+
+impl Watched {
+    /// `eval` is the View at the end of the block `at`.
+    pub(crate) fn new(at: Cursor, eval: &ViewEval) -> Self {
+        Self {
+            at,
+            outcome: eval.outcome.clone(),
+            reads: eval.reads.clone(),
+            checked: eval.inputs == ValueGrade::Chain,
+        }
+    }
+
+    /// The run it was seen in, without what that hashed.
+    pub(crate) fn eval(&self) -> ViewEval {
+        ViewEval {
+            at: StatePoint::end(self.at.hash),
+            outcome: self.outcome.clone(),
+            reads: self.reads.clone(),
+            inputs: if self.checked {
+                ValueGrade::Chain
+            } else {
+                ValueGrade::Unverified
+            },
+            preimages: BTreeMap::new(),
+        }
+    }
+}
+
 /// Where a session has been.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Places {
@@ -121,6 +170,10 @@ struct Places {
     marks: BTreeMap<String, Mark>,
     /// The code each account ran when it was last shown, with the block.
     ran: BTreeMap<String, (u64, B256)>,
+    /// Each View by network and id. A file from before there were Views has
+    /// none.
+    #[serde(default)]
+    views: BTreeMap<String, Watched>,
 }
 
 /// Something an answer shows, for the session to remember once the reader
@@ -133,6 +186,8 @@ pub(crate) enum Note {
     Mark(String, Mark),
     /// An account ran this code at the end of a block.
     Ran(String, u64, B256),
+    /// A View was shown at the end of a block.
+    Watched(String, Box<Watched>),
 }
 
 /// One session.
@@ -142,6 +197,9 @@ pub(crate) struct Session {
     accounts: Table,
     transactions: Table,
     writes: Table,
+    /// A file from before there were Views has none.
+    #[serde(default, rename = "view_handles")]
+    views: Table,
     #[serde(flatten)]
     places: Places,
     #[serde(skip)]
@@ -200,6 +258,7 @@ impl Session {
             &mut session.accounts,
             &mut session.transactions,
             &mut session.writes,
+            &mut session.views,
         ] {
             table.index();
         }
@@ -246,17 +305,29 @@ impl Session {
                         self.places.ran.insert(account, (block, code_hash));
                     }
                 }
+                Note::Watched(view, seen) => {
+                    self.places.views.insert(view, *seen);
+                }
             }
         }
         trim(&mut self.places.cursors, |cursor| cursor.number);
         trim(&mut self.places.marks, |mark| mark.at.number);
         trim(&mut self.places.ran, |(block, _)| *block);
+        trim(&mut self.places.views, |seen| seen.at.number);
         self.changed |= self.places != before;
         self.save(file).inspect_err(|_| self.places = before)
     }
 
     pub(crate) fn handles(&self) -> usize {
-        self.accounts.held.len() + self.transactions.held.len() + self.writes.held.len()
+        [
+            &self.accounts,
+            &self.transactions,
+            &self.writes,
+            &self.views,
+        ]
+        .iter()
+        .map(|table| table.held.len())
+        .sum()
     }
 
     /// Gives each thing its handle: the one it has, or the next number.
@@ -272,6 +343,7 @@ impl Session {
                     format!("@tx{}", self.transactions.give(network, thing, now))
                 }
                 Thing::Write(_) => format!("@w{}", self.writes.give(network, thing, now)),
+                Thing::View(_) => format!("@v{}", self.views.give(network, thing, now)),
             })
             .collect()
     }
@@ -281,7 +353,7 @@ impl Session {
     pub(crate) fn resolve(&mut self, handle: &str, network: Network) -> Result<Thing, Failed> {
         let unknown = || {
             usage(format!(
-                "no handle {handle} in this session: show, tail and diff print the ones there are"
+                "no handle {handle} in this session: show, tail, diff and why print the ones there are"
             ))
         };
         let name = handle.strip_prefix('@').ok_or_else(unknown)?;
@@ -292,11 +364,7 @@ impl Session {
             "c" => &mut self.accounts,
             "tx" => &mut self.transactions,
             "w" => &mut self.writes,
-            "v" => {
-                return Err(usage(
-                    "this build has no Views, so no handle starts with @v",
-                ));
-            }
+            "v" => &mut self.views,
             _ => return Err(unknown()),
         };
         if number == 0 || number > table.last {
@@ -328,6 +396,10 @@ impl Session {
 
     pub(crate) fn mark(&self, of: &str) -> Option<&Mark> {
         self.places.marks.get(of)
+    }
+
+    pub(crate) fn watched(&self, view: &str) -> Option<&Watched> {
+        self.places.views.get(view)
     }
 
     /// What the last look at an account saw it run, when that was other code
@@ -386,6 +458,30 @@ mod tests {
             [format!("@c{}", all + 2)]
         );
         assert_eq!(session.handles(), MAX_HANDLES);
+    }
+
+    /// `resolve` is what `why @v1` runs, so what a View returns is printed
+    /// by the types that are kept here.
+    #[test]
+    fn a_view_asked_again_without_its_types_keeps_them() {
+        let view = |signature: &str| {
+            let function = ethm_views::function(signature, 0, None).unwrap();
+            let call = ethm_views::ViewCall::new(Address::ZERO, function, &[]).unwrap();
+            Thing::View(Box::new(call))
+        };
+        let (typed, bare) = (view("supply()(uint256)"), view("supply()"));
+        let mut session = Session::default();
+        let mut mint = |thing: &Thing| {
+            let handle = session.mint(Network::Hoodi, vec![thing.clone()]);
+            assert_eq!(handle, ["@v1"]);
+            session.resolve("@v1", Network::Hoodi).unwrap()
+        };
+        assert_eq!(mint(&bare), bare);
+        assert_eq!(mint(&typed), typed);
+        assert_eq!(mint(&bare), typed);
+        // Other types do replace them.
+        let other = view("supply()(address)");
+        assert_eq!(mint(&other), other);
     }
 
     #[test]

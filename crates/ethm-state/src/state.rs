@@ -8,18 +8,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+use alloy_consensus::{TxEnvelope, transaction::SignerRecoverable};
+use alloy_eips::Decodable2718;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, address, hex, keccak256};
 use ethm_core::{
     BlockError, BlockInput, Header, NeedSet, Prestate, ValueGrade, VerifyError,
     verify::{self, AccountState},
     wire,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend},
     identity::{self, CodeIdentity, Delegate, ProxyPattern, Target},
     journal::{Field, Journal},
     network::Network,
+    reader::StateReader,
     source::{Source, SourceRepo},
     store::Store,
     trust::{HeadTrust, TrustError, TrustedHead},
@@ -62,7 +66,7 @@ const ENS: Address = address!("00000000000C2E074eC69A0dFb2997BA6C7d2e1e");
 
 /// A point in a chain: after everything up to block access index `after` of
 /// a block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatePoint {
     /// The block.
     pub block: B256,
@@ -674,6 +678,19 @@ impl State {
         Ok(blocks)
     }
 
+    /// A block for what its list says of the state inside it. Whether its
+    /// header is trusted is the reader's to know, so the head is not asked
+    /// for again with every value.
+    fn lists(&self, hash: B256) -> Result<Arc<Block>> {
+        let known = self
+            .memory()
+            .blocks
+            .iter()
+            .find(|((known, _), _)| *known == hash)
+            .map(|(_, block)| block.clone());
+        known.map_or_else(|| self.block(hash), Ok)
+    }
+
     fn record(&self, block: &Block) {
         // The journal is keyed by hash, so it needs a list that belongs to
         // the hash and not a trusted one.
@@ -749,16 +766,87 @@ impl State {
 
     // --- State at a point ---
 
+    /// A reader of the state at one point, which says what stands behind
+    /// everything it reads there.
+    pub fn at(&self, at: StatePoint) -> Result<StateReader<'_>> {
+        let header = self.header(at.block)?;
+        let trusted = self.is_trusted(&header)?;
+        let listed = header.change_list_hash().is_some();
+        Ok(StateReader::new(self, at, trusted, listed))
+    }
+
+    /// The account that signed a transaction of a block, recovered from the
+    /// signature. The transaction's bytes are checked by its hash.
+    pub fn sender(&self, block: &Block, index: u32) -> Result<Address> {
+        let (hash, at) = (block.header.hash(), index as usize);
+        let wanted = block.transactions.get(at).copied();
+        let read = |served: &ServedBlock| {
+            let encoded = wire::transactions_2718(&served.transactions).ok()?;
+            let bytes = encoded.get(at)?;
+            (Some(keccak256(bytes)) == wanted).then_some(())?;
+            let tx = TxEnvelope::decode_2718_exact(bytes).ok()?;
+            tx.recover_signer().ok()
+        };
+        let kept = self.store.as_ref().and_then(|store| store.block(hash));
+        if let Some(sender) = kept.as_ref().and_then(read) {
+            return Ok(sender);
+        }
+        read(&self.backend.block(hash)?).ok_or_else(|| StateError::Other {
+            asked: format!("transaction {index} of block {hash}"),
+            served: "bytes that are not that transaction or have no valid signature".into(),
+        })
+    }
+
+    /// The hash of the block with this number before `header`, on its own
+    /// chain.
+    pub fn ancestor(&self, header: &Header, number: u64) -> Result<B256> {
+        self.chain_hash(number, header)?.ok_or_else(|| {
+            BackendError::NotFound(format!(
+                "a proof of which block {number} comes before block {}",
+                header.number()
+            ))
+            .into()
+        })
+    }
+
+    /// The nonce at a point.
+    pub fn nonce(&self, account: Address, at: StatePoint) -> Result<u64> {
+        let nonce = self.field(account, Field::Nonce, at)?;
+        Ok(nonce.saturating_to())
+    }
+
     /// What the block itself wrote to a place, up to and with `after`.
     fn written(&self, block: &Block, account: Address, field: Field, after: u32) -> Option<U256> {
-        let mut journal = Journal::new();
-        journal.advance(
-            block.header.number(),
-            block.header.hash(),
-            block.header.parent_hash(),
-            block.input.change_list(),
-        );
-        journal.value(account, field, block.header.hash(), after)
+        let mut changed = block.input.change_list().accounts().iter();
+        let changed = changed.find(|it| it.address == account)?;
+        let last = |writes: &mut dyn Iterator<Item = (u64, U256)>| {
+            writes
+                .filter(|(idx, _)| *idx <= u64::from(after))
+                .max_by_key(|(idx, _)| *idx)
+                .map(|(_, value)| value)
+        };
+        match field {
+            Field::Slot(slot) => {
+                let slot = changed.storage_changes.iter().find(|it| it.slot == slot)?;
+                let writes = slot.changes.iter();
+                last(&mut writes.map(|it| (it.block_access_index.0, it.new_value)))
+            }
+            Field::Balance => {
+                let writes = changed.balance_changes.iter();
+                last(&mut writes.map(|it| (it.block_access_index.0, it.post_balance)))
+            }
+            Field::Nonce => {
+                let writes = changed.nonce_changes.iter();
+                last(&mut writes.map(|it| (it.block_access_index.0, U256::from(it.new_nonce))))
+            }
+            Field::CodeHash => {
+                let writes = changed.code_changes.iter();
+                last(&mut writes.map(|it| {
+                    let hash = keccak256(it.new_code());
+                    (it.block_access_index.0, U256::from_be_bytes(hash.0))
+                }))
+            }
+        }
     }
 
     /// What of an account at a point, for fields that are not slots.
@@ -771,7 +859,7 @@ impl State {
             return Ok(value);
         }
         if at.after != u32::MAX {
-            let block = self.block(at.block)?;
+            let block = self.lists(at.block)?;
             return match self.written(&block, account, field, at.after) {
                 Some(value) => Ok(value),
                 None => self.field(account, field, StatePoint::end(block.header.parent_hash())),
@@ -812,7 +900,7 @@ impl State {
         missing.sort_unstable();
         missing.dedup();
         if at.after != u32::MAX && !missing.is_empty() {
-            let block = self.block(at.block)?;
+            let block = self.lists(at.block)?;
             missing.retain(|slot| {
                 let value = self.written(&block, account, Field::Slot(*slot), at.after);
                 if let Some(value) = value {
@@ -949,7 +1037,7 @@ impl State {
                 // Code that was set in this very block is in its list, and
                 // the node may have other code at the end of the block.
                 let in_list = (at.after != u32::MAX)
-                    .then(|| self.block(at.block))
+                    .then(|| self.lists(at.block))
                     .transpose()?
                     .and_then(|block| {
                         block

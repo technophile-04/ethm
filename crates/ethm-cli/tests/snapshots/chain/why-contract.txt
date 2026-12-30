@@ -1,0 +1,3 @@
+$ ethm why @c1
+error: @c1 is a contract, and `why` also takes one of its functions, such as `ethm why @c1 'totalSupply()(uint256)'`
+hint: ethm <command> --help

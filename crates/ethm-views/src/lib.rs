@@ -1,7 +1,33 @@
-//! Local runs of a contract's own read functions.
+//! Views: a contract's own read functions, run locally on checked state.
 //!
-//! This crate owns the Read Set recorded during a run, the rule for when a
-//! View is stale, the attribution of a changed value to the writes that moved
-//! it, and the identity test that lets a getter name a slot.
-
+//! This crate owns:
+//!
+//! - how a View is run, and what it read ([`eval`], [`ReadSet`]);
+//! - whether a block can have moved it ([`staleness`], [`follow`]);
+//! - what did move it, step by step ([`advance`]);
+//! - whether a function is a getter that names a slot ([`probe_getter`]), and
+//!   the Layout File such names make ([`probe_layout`]).
+//!
+//! It runs one call at a time on values that were checked already, and never
+//! a transaction. So it can say between which two points of a block a View
+//! moved and which writes lie between them, and not what the code that made
+//! those writes was doing.
 #![forbid(unsafe_code)]
+
+mod call;
+mod env;
+mod getter;
+mod layout;
+mod reads;
+mod record;
+mod run;
+mod why;
+
+pub use alloy_json_abi::{Function, JsonAbi};
+pub use call::{CallError, Output, Value, ViewCall, called, function};
+pub use env::BlockEnv;
+pub use getter::{GetterProbe, GetterSlot, NotGetter, probe_getter};
+pub use layout::{LeftOut, ProbeError, ProbedLayout, probe_layout};
+pub use reads::{EnvReads, ReadSet, Staleness, staleness};
+pub use run::{Outcome, ViewError, ViewEval, ViewSpec, eval, eval_at};
+pub use why::{Cause, CauseStep, Followed, ViewDelta, advance, follow};

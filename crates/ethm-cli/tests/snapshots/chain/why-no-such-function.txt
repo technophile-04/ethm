@@ -1,0 +1,3 @@
+$ ethm why 0x79a6e25e15181f8593b6f0c77e63665429d39312 nothing
+error: the verified ABI has no function `nothing` that takes 0 arguments
+hint: ethm <command> --help

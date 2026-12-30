@@ -97,7 +97,7 @@ pub(crate) fn plural(count: u64, one: &str) -> String {
 
 /// A block access index in words: a transaction by its index, or what runs
 /// before and after them all.
-fn at_idx(idx: u32, transactions: usize) -> String {
+pub(crate) fn at_idx(idx: u32, transactions: usize) -> String {
     match idx {
         0 => "pre".into(),
         idx if idx as usize > transactions => "post".into(),
@@ -146,6 +146,20 @@ fn write_lines(scope: &Scope, position: usize, storage: &StorageFact) -> Vec<Lin
     };
     let start = start.then(when(scope, position));
     let trust = grades(fact);
+    written(fact, storage)
+        .into_iter()
+        .map(|body| {
+            start
+                .clone()
+                .text(format!("  {body}  "))
+                .styled(Style::Faint, trust.clone())
+        })
+        .collect()
+}
+
+/// What one storage write changed: a name with the old and the new value for
+/// each value a layout names in the slot, or one for the whole slot.
+pub(crate) fn written(fact: &Fact, storage: &StorageFact) -> Vec<String> {
     // A name with no grade is the claim of a layout nothing has proven yet,
     // and the mark says so. A name the block shows wrong is not here at all:
     // `ethm-core` takes a contradicted entry out of its Facts, so such a
@@ -155,13 +169,7 @@ fn write_lines(scope: &Scope, position: usize, storage: &StorageFact) -> Vec<Lin
     } else {
         "?"
     };
-    let line = |body: String| {
-        start
-            .clone()
-            .text(format!("  {body}  "))
-            .styled(Style::Faint, trust.clone())
-    };
-    let mut lines = Vec::new();
+    let mut bodies = Vec::new();
     let values = storage.naming.iter().flat_map(|naming| &naming.values);
     for (position, value) in values.enumerate() {
         if value.changed == Some(false) {
@@ -172,26 +180,26 @@ fn write_lines(scope: &Scope, position: usize, storage: &StorageFact) -> Vec<Lin
         } else {
             " (not a value of its type)"
         };
-        lines.push(line(format!(
+        bodies.push(format!(
             "{}{mark}  {}{invalid}",
             name(storage, position),
             moved(
                 value.old.as_ref().map(|old| shown(value, old)),
                 shown(value, &value.new)
             ),
-        )));
+        ));
     }
-    if lines.is_empty() {
+    if bodies.is_empty() {
         let place = match &storage.path {
             Some(found) => path(found),
             None => format!("slot {}", word(storage.slot)),
         };
-        lines.push(line(format!(
+        bodies.push(format!(
             "{place}  {}",
             moved(fact.old.map(word), word(fact.new))
-        )));
+        ));
     }
-    lines
+    bodies
 }
 
 /// Where a write showed a layout wrong: the transaction, the account, the
@@ -830,17 +838,39 @@ pub(crate) fn range(network: Network, range: &RangeDiff, limits: Limits) -> Vec<
 
 /// An amount of wei in ether, to the last digit.
 pub(crate) fn ether(wei: U256) -> String {
-    let digits = format!("{wei:0>19}");
-    let (whole, part) = digits.split_at(digits.len() - 18);
+    format!("{} ETH", scaled(wei, 18))
+}
+
+/// An integer that counts in units of 10^-`decimals`, to the last digit.
+pub(crate) fn scaled(amount: U256, decimals: u8) -> String {
+    let decimals = usize::from(decimals);
+    let digits = format!("{amount:0>width$}", width = decimals + 1);
+    let (whole, part) = digits.split_at(digits.len() - decimals);
     let part = part.trim_end_matches('0');
     if part.is_empty() {
-        format!("{} ETH", grouped(whole))
+        grouped(whole)
     } else {
-        format!("{}.{part} ETH", grouped(whole))
+        format!("{}.{part}", grouped(whole))
     }
 }
 
 /// A hash by its ends.
 pub(crate) fn short(hash: B256) -> String {
     word(hash.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scaled_amount_keeps_every_digit() {
+        let of = |amount: u128, decimals| scaled(U256::from(amount), decimals);
+        assert_eq!(of(6_001_001_215_597, 9), "6,001.001215597");
+        assert_eq!(of(1_500_000, 6), "1.5");
+        assert_eq!(of(1, 6), "0.000001");
+        assert_eq!(of(0, 18), "0");
+        assert_eq!(of(1_234, 0), "1,234");
+        assert_eq!(of(7, 255).len(), 257);
+    }
 }

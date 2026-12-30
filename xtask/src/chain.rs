@@ -2,7 +2,8 @@
 //!
 //! The daemon keeps every byte a node served, in the form a recording has.
 //! So a recording is made by asking a live node what the tests will ask, and
-//! copying what was kept. `recording.json` in the directory says what to ask,
+//! copying what was kept. `recording.json` in the directory says what to ask:
+//! `commands` of the binary, and `probes` of getters. It names the blocks too,
 //! and a recording can be made again from it alone.
 
 use std::{
@@ -17,7 +18,7 @@ use ethm_core::{verify, wire};
 use ethm_state::Network;
 use serde_json::{Value, json};
 
-use crate::{Result, record::call, root};
+use crate::{Result, probe, record::call, root};
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -73,6 +74,8 @@ pub(crate) fn run(args: &Args) -> Result {
         Ok(hash)
     };
     let (latest, finalized) = (head(number("latest")?)?, head(number("finalized")?)?);
+    let kept = home.0.join("live/cache").join(network.name());
+    probe::live(&plan, &kept, latest)?;
     let whole: BTreeSet<u64> = plan["blocks"]
         .as_array()
         .into_iter()
@@ -91,11 +94,11 @@ pub(crate) fn run(args: &Args) -> Result {
         stage.0.join("HEAD"),
         json!({ "latest": latest, "finalized": finalized }).to_string(),
     )?;
-    let kept = home.0.join("live/cache").join(network.name());
     let size = copy(&kept, &stage.0, &whole)?;
     let staged = format!("fixture:{}", stage.0.display());
     ask(&commands, network, &staged, &home.0.join("staged"))
         .map_err(|error| format!("the new recording was not used: {error}"))?;
+    probe::recorded(&plan, &stage.0)?;
     swap(&stage.0, &dir)?;
     println!("{}: {:.0} KB", dir.display(), size as f64 / 1024.0);
     Ok(())

@@ -11,10 +11,11 @@ use ethm_core::{Coverage, Fact, FactStream};
 use ethm_eip8317::{Contradiction, NameGrade, NameGrades, ValueKind};
 use ethm_registry::LayoutGrade;
 use ethm_state::{BlockId, CodeIdentity, HeadTrust, Network, SourceMatch};
+use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
 use serde::{Deserialize, Serialize};
 
 /// The version of the shapes below.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// One request of the CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -163,6 +164,26 @@ pub enum Verb {
         /// Which part of it.
         want: SourceWant,
     },
+    /// Why did this move?
+    Why(Why),
+}
+
+/// What a reader asks the reason of.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Why {
+    /// What a function of a contract returns.
+    Call {
+        /// The contract.
+        contract: Target,
+        /// The function: `name(types)(returns)`, or only its name when a
+        /// verified ABI has the rest.
+        signature: String,
+        /// Its arguments as text. A handle stands for its address.
+        args: Vec<String>,
+    },
+    /// A View of this session, such as `@v1`, or a write, such as `@w1`.
+    Handle(String),
 }
 
 /// A part of a verified source.
@@ -228,6 +249,10 @@ pub enum Answer {
     Inspected(Box<Inspected>),
     /// To `source`.
     Source(Box<SourceAnswer>),
+    /// To `why` for a View.
+    Viewed(Box<Viewed>),
+    /// To `why` for a write.
+    Written(Box<Written>),
 }
 
 /// Why there is no answer.
@@ -374,6 +399,17 @@ pub struct LiveValue {
     pub grades: NameGrades,
 }
 
+impl LiveValue {
+    /// Where it sits.
+    pub fn place(&self) -> ValuePlace {
+        ValuePlace {
+            slot: self.slot,
+            lo: self.lo,
+            bits: self.bits,
+        }
+    }
+}
+
 /// A change of the code an account runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upgrade {
@@ -468,6 +504,8 @@ pub struct Card {
     pub source_problem: Option<String>,
     /// The layout of what it runs.
     pub layout: Option<LayoutLine>,
+    /// What it says of itself as a token.
+    pub token: Option<Token>,
     /// The values at fixed slots. After a baseline, the changed ones.
     pub values: Vec<LiveValue>,
     /// How many values are not in `values` because they did not change.
@@ -485,6 +523,31 @@ pub struct Card {
     pub slot_checks: Vec<SlotCheck>,
     /// What it was compared with, for `--delta`.
     pub since: Option<Since>,
+}
+
+/// What a contract's own functions say of it as a token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Token {
+    /// The answer of `decimals()`.
+    pub decimals: u8,
+    /// The answer of `symbol()`. Anyone can give a token any symbol.
+    pub symbol: Option<String>,
+    /// Where the value is that `totalSupply()` is a getter of. It is an
+    /// amount of the token.
+    pub supply: Option<ValuePlace>,
+    /// Whether everything these ran on was checked.
+    pub checked: bool,
+}
+
+/// Where one value sits in a contract's storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValuePlace {
+    /// The slot.
+    pub slot: U256,
+    /// The lowest bit in the slot.
+    pub lo: u16,
+    /// The width in bits.
+    pub bits: u16,
 }
 
 /// Blocks that were undone.
@@ -663,6 +726,121 @@ pub enum SourcePart {
     Layout(serde_json::Value),
 }
 
+/// The answer to `why` for a View.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Viewed {
+    /// The block it was run at the end of.
+    pub block: BlockLine,
+    /// The View.
+    pub call: ViewCall,
+    /// What it returned.
+    pub outcome: Outcome,
+    /// Everything it read.
+    pub reads: ReadSet,
+    /// Whether all of that was checked.
+    pub checked: bool,
+    /// The block whose end it is compared with. `None` when the state there
+    /// is not served.
+    pub after: Option<Cursor>,
+    /// Whether that is where this session last looked at the View.
+    pub resumed: bool,
+    /// The reorg since that look.
+    pub reorg: Option<Reorg>,
+    /// Each block that moved it, oldest first.
+    pub moves: Vec<Moved>,
+    /// Blocks in between that wrote to nothing it reads.
+    pub untouched: usize,
+    /// Why the blocks in between were not followed, when they were not.
+    pub gap: Option<String>,
+    /// What contracts are called.
+    pub names: Names,
+    /// What the blocks show wrong about layouts that were used.
+    pub contradictions: Vec<(B256, Contradiction)>,
+    /// Why some source could not be looked up.
+    pub source_problem: Option<String>,
+}
+
+/// One change of a View.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Moved {
+    /// The block whose end has the old value.
+    pub after: Cursor,
+    /// The block whose end has the new one. Without steps it can be any
+    /// number of blocks later.
+    pub block: Cursor,
+    /// Whether the header commits to the list the steps come from.
+    pub committed: bool,
+    /// The change, step by step.
+    pub delta: ViewDelta,
+    /// The Facts that the steps cite.
+    #[serde(with = "facts")]
+    pub facts: Vec<Fact>,
+    /// The transactions of the steps, by block access index.
+    pub transactions: BTreeMap<u32, B256>,
+}
+
+/// The answer to `why` for a write.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Written {
+    /// Its block.
+    pub block: BlockLine,
+    /// The write.
+    #[serde(with = "fact")]
+    pub fact: Box<Fact>,
+    /// The transaction, when one did it.
+    pub by: Option<Sent>,
+    /// The standard events of the transaction that this write answers.
+    pub logs: Vec<LogCheck>,
+    /// What contracts are called.
+    pub names: Names,
+    /// What the block shows wrong about layouts that were used.
+    pub contradictions: Vec<(B256, Contradiction)>,
+    /// Why some source could not be looked up.
+    pub source_problem: Option<String>,
+}
+
+/// A transaction as its sender signed it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Sent {
+    /// Its hash.
+    pub hash: B256,
+    /// Its index in the block.
+    pub index: u32,
+    /// Who signed it, from the signature. `None` when the backend does not
+    /// serve its bytes.
+    pub from: Option<Address>,
+    /// The account called.
+    pub to: Option<Address>,
+    /// The calldata.
+    pub input: Bytes,
+    /// What the verified ABI of that account says the calldata asks for.
+    pub call: Option<Asked>,
+    /// The number of events it logged.
+    pub logs: usize,
+}
+
+/// A decoded call.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Asked {
+    /// The function's name.
+    pub function: String,
+    /// Its arguments.
+    pub args: Vec<Output>,
+}
+
+/// A standard event held against the writes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LogCheck {
+    /// The event's name.
+    pub event: String,
+    /// The position of the log in its transaction.
+    pub log: Option<u32>,
+    /// Whether the writes bear it out.
+    pub matched: bool,
+    /// What the check showed, in words.
+    pub verdict: String,
+}
+
 /// The answer to `daemon status`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
@@ -718,6 +896,8 @@ pub enum Thing {
     Transaction(B256),
     /// A write: `@wN`.
     Write(#[serde(with = "fact")] Box<Fact>),
+    /// A View: `@vN`.
+    View(Box<ViewCall>),
 }
 
 /// How a value of another crate crosses the line: as its canonical bytes

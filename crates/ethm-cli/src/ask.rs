@@ -11,7 +11,7 @@ use alloy_primitives::B256;
 use ethm_core::{Class, Fact};
 use ethm_daemon::{
     Answer, Baseline, Build, Client, Cursor, Endpoints, Failed, FailedKind, GivenLayout, Home,
-    Read, Reply, Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb,
+    Read, Reply, Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb, Why,
 };
 use ethm_state::{BlockId, Network};
 use serde_json::{Value, json};
@@ -24,6 +24,7 @@ use crate::{
     line::{self, Line},
     scope::{self, Scope},
     text::{self, Limits},
+    why,
 };
 
 /// How long one question of a followed `tail` waits for a new block.
@@ -194,7 +195,12 @@ impl<'a> Ask<'a> {
             .client
             .mint(&self.session, self.network, things.clone())?;
         let answer = json::with_problem(answer, self.problem.as_deref());
-        emit(&json::line(&json::with_refs(answer, &things, &handles)));
+        emit(&json::line(&json::with_refs(
+            self.network,
+            answer,
+            &things,
+            &handles,
+        )));
         Ok(())
     }
 
@@ -362,6 +368,61 @@ impl<'a> Ask<'a> {
             Vec::new,
             scope::source_refusal(found.block, self.globals.strict),
         )
+    }
+
+    pub(crate) fn why(
+        &mut self,
+        target: &str,
+        function: Option<&str>,
+        args: &[String],
+        files: &[PathBuf],
+    ) -> Result<(), Reported> {
+        let (contract, block) = args::target(target)?;
+        if block.is_some() {
+            return Err(Failure::usage(
+                "`why` takes a contract with one of its functions, and --block a block".into(),
+            )
+            .into());
+        }
+        let question = match (contract, function) {
+            (contract, Some(function)) => Why::Call {
+                contract,
+                signature: function.into(),
+                args: args.to_vec(),
+            },
+            (Target::Handle(handle), None) => Why::Handle(handle),
+            (_, None) => {
+                return Err(Failure::usage(format!(
+                    "why what? Give one of its functions, such as `ethm why {target} 'totalSupply()(uint256)'`, or a handle such as @v1 or @w1"
+                ))
+                .into());
+            }
+        };
+        let (network, strict) = (self.network, self.globals.strict);
+        match self.ask(self.read(Verb::Why(question), None, files)?)? {
+            Answer::Viewed(viewed) => {
+                let cap = self.limits().cap;
+                self.finish(
+                    || why::viewed(network, &viewed, cap),
+                    |refusal| json::viewed(network, &viewed, refusal),
+                    || why::things(&viewed),
+                    scope::viewed_refusal(&viewed, strict),
+                )
+            }
+            Answer::Written(written) => self.finish(
+                || why::written(network, &written),
+                |refusal| json::written(network, &written, refusal),
+                || {
+                    let by = written.by.as_ref();
+                    let mut things = vec![Thing::Account(written.fact.account)];
+                    things.extend(by.map(|by| Thing::Transaction(by.hash)));
+                    things.push(Thing::Write(written.fact.clone()));
+                    things
+                },
+                scope::written_refusal(&written, strict),
+            ),
+            _ => Err(unexpected().into()),
+        }
     }
 
     pub(crate) fn tail(

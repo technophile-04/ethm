@@ -1,5 +1,7 @@
 //! What each verb reads.
 
+mod why;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -17,7 +19,7 @@ use ethm_state::{
     Block, BlockId, CodeIdentity, HeadView, ProofBudget, Source, State, StateError, StatePoint,
     in_parallel,
 };
-
+use ethm_views::ViewCall;
 use serde_json::json;
 
 use crate::{
@@ -92,6 +94,7 @@ enum Subject {
     Account(Address, Option<String>),
     Transaction(B256),
     Write(Box<Fact>),
+    View(Box<ViewCall>),
     Block,
 }
 
@@ -150,9 +153,17 @@ impl<'a> Reader<'a> {
                 }
                 Subject::Write(fact) => {
                     let block = self.state.block(fact.at.block_hash)?;
-                    let of = format!("write {}", key(&Thing::Write(fact.clone())));
+                    let of = format!(
+                        "write {}",
+                        key(self.read.network, &Thing::Write(fact.clone()))
+                    );
                     let shown = self.changes(&block, None, Some(*fact))?;
                     Shown::Changes(Box::new(self.compared(shown, &of)?))
+                }
+                Subject::View(_) => {
+                    return Err(usage(
+                        "`show` has no View: `ethm why` shows one, by its handle",
+                    ));
                 }
                 Subject::Block => {
                     let header = self.state.find(self.read.block)?;
@@ -182,6 +193,7 @@ impl<'a> Reader<'a> {
             Verb::Source { contract, want } => {
                 Answer::Source(Box::new(self.source(contract, want)?))
             }
+            Verb::Why(why) => self.why(why)?,
         };
         let notes = self.notes.into_inner();
         Ok((answer, notes.unwrap_or_else(PoisonError::into_inner)))
@@ -235,6 +247,7 @@ impl<'a> Reader<'a> {
                         }
                         Subject::Write(fact)
                     }
+                    Thing::View(view) => Subject::View(view),
                 }
             }
         })
@@ -520,6 +533,7 @@ impl<'a> Reader<'a> {
             proxy_source: proxy_source.as_deref().map(source_line),
             source_problem: self.layouts.problem(),
             layout: described.as_ref().map(layout_line),
+            token: self.token(&identity, at)?,
             values,
             unchanged: compared.unchanged,
             upgrades,
@@ -1122,6 +1136,7 @@ impl<'a> Reader<'a> {
                     contradictions: shown.contradictions,
                 })
             }
+            Subject::View(_) => Err(usage("`ethm why` with --all lists everything a View reads")),
             Subject::Block => Err(usage("no handle names a block")),
         }
     }

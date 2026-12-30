@@ -1,0 +1,9 @@
+{
+  "about": "A View is taken from a block of one branch over the blocks of another.",
+  "file": "crates/ethm-daemon/src/answer/why.rs",
+  "find": "if chain[0].hash() != from.hash() {",
+  "replace": "if false {",
+  "package": "ethm-cli",
+  "test": "chain",
+  "caught_by": "a_view_is_not_followed_onto_another_branch"
+}

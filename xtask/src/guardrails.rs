@@ -69,9 +69,8 @@ pub(crate) fn run() -> Result {
     // Stored mutants: changed bytes for `ethm-core`, and changed fixtures,
     // layouts, stale examples and a raised text cap for the `ethm` binary,
     // whose tests also hold the text snapshots, the examples and the token
-    // budget. The raised cap is the
-    // mutant of the budget itself: its answers must fail the check that the
-    // stored snapshots pass.
+    // budget. The raised cap is the mutant of the budget itself: its answers
+    // must fail the check that the stored snapshots pass.
     let mutants = stored(&root().join("fixtures/mutants"))?;
     if mutants == 0 {
         violations.push("fixtures/mutants holds no stored mutant".into());
@@ -82,6 +81,8 @@ pub(crate) fn run() -> Result {
         ("ethm-cli", "chain"),
         ("ethm-cli", "skills"),
         ("ethm-daemon", "sessions"),
+        ("ethm-views", "follow"),
+        ("ethm-views", "getters"),
     ] {
         let passed = Command::new(env!("CARGO"))
             .args([
@@ -102,6 +103,8 @@ pub(crate) fn run() -> Result {
             ));
         }
     }
+    // Mutants of the source come last: each needs its test to pass first.
+    violations.extend(crate::mutants::uncaught()?);
     if violations.is_empty() {
         println!(
             "{mutants} stored mutants are caught, every example is what the binary prints, and the default text is inside its token budget"

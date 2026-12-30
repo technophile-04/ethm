@@ -1,0 +1,4 @@
+$ ethm why @v1
+hoodi 0x79a6…9312 @c1 ERC20Token at block 4,320,596 · checked · not final
+balanceOf(0x1b4b…1c8c) @v1  136,035,798,765,384  view chain · reads 1 slot in 1 account
+no new block since the last look, block 4,320,596

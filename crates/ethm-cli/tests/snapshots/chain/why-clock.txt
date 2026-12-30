@@ -1,0 +1,5 @@
+$ ethm why 0xca11bde05977b3631167028862be2a173976ca11 getCurrentBlockTimestamp()(uint256) --block 4320590
+hoodi 0xca11…ca11 @c4 at block 4,320,590 · checked
+getCurrentBlockTimestamp() @v2  1,798,667,268  view chain · reads 0 slots in 1 account, block time
+block 4,320,590
+  clock  1,798,667,256 → 1,798,667,268  block time

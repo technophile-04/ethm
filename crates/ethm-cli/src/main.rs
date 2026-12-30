@@ -16,6 +16,7 @@ mod line;
 mod scope;
 mod skills;
 mod text;
+mod why;
 mod words;
 
 use std::{
@@ -137,6 +138,12 @@ fn run(command: Command, globals: &Globals) -> Result<(), Reported> {
             Ask::new(globals)?.diff(&target, range.as_deref(), last, &given.layout)
         }
         Command::Inspect { handle, given } => Ask::new(globals)?.inspect(&handle, &given.layout),
+        Command::Why {
+            target,
+            function,
+            args,
+            given,
+        } => Ask::new(globals)?.why(&target, function.as_deref(), &args, &given.layout),
         Command::Source {
             contract,
             file,

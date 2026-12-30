@@ -1,0 +1,9 @@
+$ ethm why @v1
+hoodi 0x79a6…9312 @c1 ERC20Token at block 4,320,596 · checked · not final
+balanceOf(0x1b4b…1c8c) @v1  136,035,798,765,384  view chain · reads 1 slot in 1 account
+block 4,320,594
+  tx 1 @tx2  546,616,679,280,768 → 68,035,056,844,909
+    @w2 _balances[0x1b4b…1c8c]  546,616,679,280,768 → 68,035,056,844,909  chain hash build
+block 4,320,596
+  tx 8 @tx3  68,035,056,844,909 → 136,035,798,765,384
+    @w3 _balances[0x1b4b…1c8c]  68,035,056,844,909 → 136,035,798,765,384  chain hash build

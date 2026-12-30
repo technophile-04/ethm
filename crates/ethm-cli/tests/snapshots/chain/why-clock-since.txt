@@ -1,0 +1,5 @@
+$ ethm why @v2
+hoodi 0xca11…ca11 @c4 at block 4,320,596 · checked · not final
+getCurrentBlockTimestamp() @v2  1,798,667,340  view chain · reads 0 slots in 1 account, block time
+blocks 4,320,591..4,320,596  only the clock moved it
+  clock  1,798,667,268 → 1,798,667,340

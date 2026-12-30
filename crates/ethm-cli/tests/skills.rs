@@ -1,8 +1,8 @@
 //! Every example an agent or a reader is shown, run again.
 //!
 //! A `console` block holds commands after `$ ` and what they printed. The
-//! blocks of one document run in order in one session, on the recorded Hoodi
-//! chain. Set `ETHM_UPDATE_EXAMPLES=1` to write the output again after a
+//! blocks of one document run in order in one session, on the recording that
+//! the document tells its reader to use. Set `ETHM_UPDATE_EXAMPLES=1` to write the output again after a
 //! change to the text, then read the diff.
 
 mod common;
@@ -23,10 +23,22 @@ fn documents() -> Vec<PathBuf> {
     documents
 }
 
+/// The recording a document names, as `fixture:<path>`, or the first one there
+/// was.
+fn recording(text: &str) -> (&str, &str) {
+    let Some((_, path)) = text.split_once("=fixture:") else {
+        return HOODI;
+    };
+    let end = path.find(|c: char| c == '`' || c.is_whitespace());
+    let path = &path[..end.unwrap_or(path.len())];
+    let name = path.rsplit('/').next().unwrap();
+    (name.split('-').next().unwrap(), path)
+}
+
 /// The document with what its commands print now, and how many it runs.
 /// Commands of other programs keep their block as it is.
 fn run_again(text: &str) -> (String, usize) {
-    let user = User::on(HOODI);
+    let user = User::on(recording(text));
     let mut out = String::new();
     let mut commands = 0;
     let mut lines = text.lines().peekable();

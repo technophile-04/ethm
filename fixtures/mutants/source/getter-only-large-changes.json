@@ -1,0 +1,9 @@
+{
+  "about": "The other slots of a getter are changed only to random values, which are too large for a limit to bind or a subtraction to work.",
+  "file": "crates/ethm-views/src/getter.rs",
+  "find": ".filter(move |changed| *changed != real)",
+  "replace": ".skip(36)",
+  "package": "ethm-views",
+  "test": "getters",
+  "caught_by": "arithmetic_that_changes_nothing_right_now_is_no_getter"
+}

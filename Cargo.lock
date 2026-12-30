@@ -120,6 +120,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloy-dyn-abi"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "487930810161f9a8473fb7c6e03a8f79d53894fcf3864dc030e05607817ac251"
+dependencies = [
+ "alloy-json-abi",
+ "alloy-primitives",
+ "alloy-sol-type-parser",
+ "alloy-sol-types",
+ "itoa",
+ "serde",
+ "serde_json",
+ "winnow",
+]
+
+[[package]]
 name = "alloy-eip2124"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -448,20 +464,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "thiserror 2.0.27",
-]
-
-[[package]]
-name = "alloy-rpc-types-trace"
-version = "2.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9fe501636d36da8ce8f55296cf60579b5b4e0d22e53b687f7c4327600cd3759"
-dependencies = [
- "alloy-primitives",
- "alloy-rpc-types-eth",
- "alloy-serde",
- "serde",
- "serde_json",
  "thiserror 2.0.27",
 ]
 
@@ -1172,9 +1174,6 @@ name = "bitflags"
 version = "2.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
-dependencies = [
- "serde_core",
-]
 
 [[package]]
 name = "bitvec"
@@ -1184,7 +1183,6 @@ checksum = "ddcec3d12c579d40898fe0a9a358a803c23e9c52ca3c425707f81c9436211837"
 dependencies = [
  "funty",
  "radium",
- "serde",
  "tap",
  "wyz",
 ]
@@ -2046,6 +2044,7 @@ dependencies = [
  "ethm-eip8317",
  "ethm-registry",
  "ethm-state",
+ "ethm-views",
  "serde_json",
  "tiktoken-rs",
 ]
@@ -2077,6 +2076,7 @@ dependencies = [
  "ethm-eip8317",
  "ethm-registry",
  "ethm-state",
+ "ethm-views",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
@@ -2110,6 +2110,7 @@ name = "ethm-state"
 version = "0.0.0"
 dependencies = [
  "alloy-consensus",
+ "alloy-eips",
  "alloy-primitives",
  "alloy-rlp",
  "ethm-core",
@@ -2126,9 +2127,21 @@ dependencies = [
 name = "ethm-views"
 version = "0.0.0"
 dependencies = [
+ "alloy-consensus",
+ "alloy-dyn-abi",
+ "alloy-eips",
  "alloy-evm",
+ "alloy-hardforks",
+ "alloy-json-abi",
+ "alloy-primitives",
+ "alloy-rlp",
+ "ethm-core",
+ "ethm-eip8317",
+ "ethm-state",
  "revm",
- "revm-inspectors",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -3022,9 +3035,6 @@ name = "nonmax"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "nu-ansi-term"
@@ -3792,25 +3802,6 @@ dependencies = [
  "revm-state",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "revm-inspectors"
-version = "0.44.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d578c9a58c30ce3736b30b5e99368376605c1f7cc34360a91834fb83f673afca"
-dependencies = [
- "alloy-eip2930",
- "alloy-primitives",
- "alloy-rpc-types-eth",
- "alloy-rpc-types-trace",
- "alloy-sol-types",
- "anstyle",
- "colorchoice",
- "revm",
- "serde",
- "serde_json",
- "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -4787,9 +4778,6 @@ name = "triomphe"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "typenum"
@@ -5204,6 +5192,8 @@ dependencies = [
  "clap",
  "ethm-core",
  "ethm-state",
+ "ethm-views",
+ "serde",
  "serde_json",
  "ureq",
 ]

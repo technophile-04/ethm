@@ -1,0 +1,7 @@
+$ ethm why @w3
+hoodi block 4,317,229 tx 41 @tx1 · checked · not final
+write @w3 0xd5cb…fe1d @c1 EtnaSignalService
+  erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash
+from   0x3734…bf83 @c9, who signed it
+calls  0xd5cb…fe1d EtnaSignalService upgradeTo(newImplementation 0x33be…ac66)
+logs   log 0 Upgraded matched

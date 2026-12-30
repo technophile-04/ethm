@@ -1,0 +1,7 @@
+$ ethm why @w2
+hoodi block 4,320,594 tx 1 @tx2 · checked · not final
+write @w2 0x79a6…9312 @c1 ERC20Token
+  _balances[0x1b4b…1c8c]  546,616,679,280,768 → 68,035,056,844,909  chain hash build
+from   0xad09…79ae @c2, who signed it
+calls  0x1b4b…1c8c @c3 function 0x0982d5b0, which no verified ABI names, with 324 bytes
+logs   log 0 Transfer matched

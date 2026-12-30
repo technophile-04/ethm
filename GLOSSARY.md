@@ -73,3 +73,7 @@ _Avoid_: Slot name, cached call
 **Read Set**:
 Everything a **View** read while it ran: storage slots, account balances, account code and block environment fields. A change to any of them is the only thing that can change the **View**.
 _Avoid_: Access list, dependency cache
+
+**Step**:
+One point where a **View** moved: another block with its clock, or the writes at one block access index. A step holds the answer right before and right after, and the **Facts** that made it. The steps of a block join up from the old value to the new one.
+_Avoid_: Contribution, share, diff

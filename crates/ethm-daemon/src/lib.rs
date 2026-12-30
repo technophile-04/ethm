@@ -1,7 +1,7 @@
 //! The warm process behind the CLI.
 //!
-//! This crate owns sessions, the handles in them, `--delta` baselines and
-//! `tail` cursors, the protocol between the `ethm` binary and its daemon,
+//! This crate owns sessions, the handles in them, `--delta` baselines, `tail`
+//! cursors and the Views a session follows, the protocol between the `ethm` binary and its daemon,
 //! and how one daemon per user is started, replaced and stopped.
 //!
 //! [`Client::connect`] gives a line to a running daemon of this same build.
@@ -29,9 +29,10 @@ mod wire;
 pub use client::{Build, Client, ConnectError};
 pub use home::Home;
 pub use protocol::{
-    Answer, Baseline, BlockLine, Card, Changes, Cursor, Endpoints, Failed, FailedKind, GivenLayout,
-    Inspected, LayoutLine, LiveValue, Names, NetworkLine, PROTOCOL, RangeDiff, Read, Reorg, Reply,
-    Request, Seen, SessionLine, Shown, Since, SlotCheck, SlotVerdict, SourceAnswer, SourceLine,
-    SourcePart, SourceWant, Standing, Status, Tail, TailBlock, Target, Thing, Upgrade, Verb,
+    Answer, Asked, Baseline, BlockLine, Card, Changes, Cursor, Endpoints, Failed, FailedKind,
+    GivenLayout, Inspected, LayoutLine, LiveValue, LogCheck, Moved, Names, NetworkLine, PROTOCOL,
+    RangeDiff, Read, Reorg, Reply, Request, Seen, Sent, SessionLine, Shown, Since, SlotCheck,
+    SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, Status, Tail,
+    TailBlock, Target, Thing, Token, Upgrade, ValuePlace, Verb, Viewed, Why, Written,
 };
 pub use server::{ServeError, serve};

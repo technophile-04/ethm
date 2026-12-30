@@ -20,7 +20,7 @@ use std::{
 use alloy_primitives::{Address, B256, address};
 use ethm_daemon::{
     Answer, Baseline, Build, Client, Endpoints, Home, Read, Reply, Request, SourceWant, Target,
-    Thing, Verb, serve,
+    Thing, Verb, Why, serve,
 };
 use ethm_state::{BlockId, FixtureBackend, Network};
 use serde_json::json;
@@ -177,7 +177,7 @@ impl Reader {
     fn step(&mut self) {
         let contract =
             [Target::Account(PROXY), Target::Account(SECOND)][self.numbers.next(2)].clone();
-        let verb = match self.numbers.next(8) {
+        let verb = match self.numbers.next(10) {
             0 | 1 => Verb::Show {
                 target: contract,
                 check_slots: Vec::new(),
@@ -197,12 +197,21 @@ impl Reader {
                 contract,
                 want: SourceWant::Files,
             },
-            _ => {
+            // The blocks added here write what the first one reads, and the
+            // upgrade in the recording moves the second.
+            6 => Verb::Why(Why::Call {
+                contract: Target::Account(PROXY),
+                signature: ["pendingOwner", "impl"][self.numbers.next(2)].into(),
+                args: Vec::new(),
+            }),
+            asks => {
                 let Some(count) = self.handles.len().checked_sub(1) else {
                     return;
                 };
-                Verb::Inspect {
-                    handle: self.handles[self.numbers.next(count + 1)].clone(),
+                let handle = self.handles[self.numbers.next(count + 1)].clone();
+                match asks {
+                    7 => Verb::Why(Why::Handle(handle)),
+                    _ => Verb::Inspect { handle },
                 }
             }
         };
@@ -243,6 +252,10 @@ impl Reader {
                 answer: Answer::Shown(_),
                 ..
             } => vec![Thing::Account(PROXY)],
+            Reply::Answer {
+                answer: Answer::Viewed(viewed),
+                ..
+            } => vec![Thing::View(Box::new(viewed.call.clone()))],
             _ => Vec::new(),
         };
         let handles = self
@@ -299,6 +312,7 @@ fn what_a_session_is_told_does_not_depend_on_the_others() {
     let everyone: Vec<usize> = (0..SESSIONS).collect();
     let own = |number| format!("agent-{number}");
     let (mut answers, mut reorgs, mut told_apart) = (0, 0, 0);
+    let mut views = 0;
     for seed in 0..SEEDS {
         let scratch = Scratch::new();
         let chain = Chain::new(scratch.0.join("chain"));
@@ -314,6 +328,8 @@ fn what_a_session_is_told_does_not_depend_on_the_others() {
                 reorgs += usize::from(
                     at_once.contains("ref_reorged") || at_once.contains("\"reorged\":true"),
                 );
+                let view = at_once.contains("\"viewed\"");
+                views += usize::from(view && !at_once.contains("\"moves\":[]"));
             }
             assert_eq!(at_once.len(), alone.len());
         }
@@ -324,10 +340,12 @@ fn what_a_session_is_told_does_not_depend_on_the_others() {
                 usize::from(together(&chain, seed, &everyone, |_| "shared".into()) != alone);
         }
     }
-    println!("{answers} answers compared, {reorgs} of them about a reorg");
+    println!(
+        "{answers} answers compared, {reorgs} of them about a reorg and {views} about a View that moved"
+    );
     assert!(
-        answers > 500 && reorgs > 10,
-        "{answers} answers, {reorgs} reorgs"
+        answers > 500 && reorgs > 10 && views > 10,
+        "{answers} answers, {reorgs} reorgs, {views} Views"
     );
     assert_eq!(told_apart, 3, "a shared session was not noticed");
 }

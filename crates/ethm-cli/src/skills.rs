@@ -20,17 +20,17 @@ struct Topic {
 const TOPICS: [Topic; 6] = [
     Topic {
         name: "core",
-        about: "the loop: show, tail, diff, inspect, and what to check before trusting a slot",
+        about: "the loop: show, tail, diff, why, inspect, and what to check before trusting a slot",
         text: include_str!("../skills/core.md"),
     },
     Topic {
         name: "grades",
-        about: "what chain, hash, build and dark each prove",
+        about: "what chain, hash, build, view and dark each prove",
         text: include_str!("../skills/grades.md"),
     },
     Topic {
         name: "views",
-        about: "named questions over state; not in this version",
+        about: "a contract's own functions, run here, and which writes moved their answer",
         text: include_str!("../skills/views.md"),
     },
     Topic {

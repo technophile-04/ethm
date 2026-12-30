@@ -1,0 +1,8 @@
+sepolia block 12,443,005 · 686 writes · named 0 (0%) located 609 (89%) dark 77 (11%) · checked
+tx 11  0xfbe4…d41e  code changed  chain
+tx 12  0x7371…1349  code changed  chain
+dark  0xdafb…422e  27 writes  chain dark
+dark  0x7371…1349  5 writes  chain dark
+dark  0xfbe4…d41e  5 writes  chain dark
+logs  126 Transfer matched their writes
+… not shown: 609 located, 40 dark in 24 contracts · add --all to list them

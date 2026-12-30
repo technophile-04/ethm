@@ -1,0 +1,11 @@
+{
+  "envelope": 1,
+  "layout": "0x11b03a9781335292f92ff7bcddee42abd6d8cff6bb7abdc364d594f853c014c1",
+  "code_hash": "0xa8908cc04efea92c5f7f91ad90c73a9c429fb95c7e2e31fdd28d9dda8ad07d64",
+  "part": "account",
+  "status": "active",
+  "build": {
+    "source": "sourcify",
+    "match": "exact"
+  }
+}

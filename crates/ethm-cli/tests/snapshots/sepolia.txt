@@ -1,0 +1,15 @@
+sepolia block 12,443,005 · 686 writes · named 0 (0%) located 609 (89%) dark 77 (11%) · checked
+tx 11  0xfbe4…d41e  code changed  chain
+tx 12  0x7371…1349  code changed  chain
+dark  0xdafb…422e  27 writes  chain dark
+dark  0x7371…1349  5 writes  chain dark
+dark  0xfbe4…d41e  5 writes  chain dark
+dark  0xa73a…54ad  4 writes  chain dark
+0x1193…4c81  278 writes
+  tx 48  slot 3[0x2b14…eb8b]  → 10,368,944  chain hash
+  tx 48  slot 4[0x4eef…9d61]  → 1,627,456,821,957  chain hash
+  tx 48  slot 1[0x2b14…eb8b]+2  → 0x0000…466b  chain hash
+  tx 48  slot 1[0x2b14…eb8b]+5  → 945,970,006,637,901,276,826,293,401  chain hash
+  tx 48  slot 1[0x2b14…eb8b]+6  → 677,711,313  chain hash
+logs  126 Transfer matched their writes
+… not shown: 604 located, 36 dark in 23 contracts · add --all to list them

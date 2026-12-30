@@ -66,27 +66,39 @@ pub(crate) fn run() -> Result {
         println!("AGENTS.md is {agents_md} of {AGENTS_MD_LIMIT} bytes");
     }
 
-    let mutants = fs::read_dir(root().join("fixtures/mutants"))?.count();
+    // Stored mutants: changed bytes for `ethm-core`, and changed fixtures,
+    // layouts and a raised text cap for the `ethm` binary, whose tests also
+    // hold the text snapshots and the token budget. The raised cap is the
+    // mutant of the budget itself: its answers must fail the check that the
+    // stored snapshots pass.
+    let mutants = stored(&root().join("fixtures/mutants"))?;
     if mutants == 0 {
         violations.push("fixtures/mutants holds no stored mutant".into());
-    } else {
-        let caught = Command::new(env!("CARGO"))
+    }
+    for (package, test) in [("ethm-core", "mutants"), ("ethm-cli", "diff")] {
+        let passed = Command::new(env!("CARGO"))
             .args([
                 "test",
                 "--quiet",
                 "--locked",
                 "--package",
-                "ethm-core",
+                package,
                 "--test",
-                "mutants",
+                test,
             ])
             .current_dir(root())
-            .status()?;
-        if caught.success() {
-            println!("{mutants} stored mutants are caught");
-        } else {
-            violations.push("a stored mutant was not caught".into());
+            .status()?
+            .success();
+        if !passed {
+            violations.push(format!(
+                "{package}: a stored mutant was not caught, or the text left its budget"
+            ));
         }
+    }
+    if violations.is_empty() {
+        println!(
+            "{mutants} stored mutants are caught, and the default text is inside its token budget"
+        );
     }
 
     if violations.is_empty() {
@@ -96,6 +108,21 @@ pub(crate) fn run() -> Result {
         eprintln!("violation: {violation}");
     }
     Err("guardrails failed".into())
+}
+
+/// The stored mutants under `dir`: every file but an evidence envelope,
+/// which belongs to the layout beside it.
+fn stored(dir: &std::path::Path) -> Result<usize> {
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            count += stored(&path)?;
+        } else if !path.to_string_lossy().ends_with(".envelope.json") {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn cargo(args: &[&str]) -> Result<String> {

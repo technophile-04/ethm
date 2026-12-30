@@ -18,6 +18,7 @@ ethm-eip8317 = { path = "crates/ethm-eip8317" }
 # `no_std` crates inherit bare-metal builds; `std` crates opt in per crate.
 alloy = { version = "2.10.0", default-features = false }
 alloy-consensus = { version = "2.10.0", default-features = false }
+alloy-eips = { version = "2.10.0", default-features = false }
 alloy-eip7928 = { version = "0.4.14", default-features = false, features = ["rlp", "serde"] }
 alloy-evm = { version = "0.39.0", default-features = false }
 alloy-primitives = { version = "1.8.1", default-features = false }
@@ -26,8 +27,10 @@ alloy-trie = { version = "0.9.9", default-features = false }
 clap = { version = "4.6.10", features = ["derive"] }
 revm = { version = "43.0.3", default-features = false }
 revm-inspectors = { version = "0.44.3", default-features = false }
+serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }
 thiserror = { version = "2.0.27", default-features = false }
+tiktoken-rs = "0.12.1"
 tokio = "1.55.1"
 ureq = "3.6.1"
 wasm-bindgen = "0.2.131"
@@ -38,6 +41,17 @@ unreachable_pub = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# The key search hashes millions of candidates per block, so tests build the
+# hashing and the search optimised. Everything else keeps debug settings.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.ethm-core]
+opt-level = 3
+
+[profile.dev.package.ethm-eip8317]
+opt-level = 3
 
 # Size-first build for `ethm-wasm`: `cargo xtask wasm-size`.
 [profile.wasm]

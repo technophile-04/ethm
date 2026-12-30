@@ -1,0 +1,10 @@
+sepolia block 12,443,005 tx 52 · 10 writes · named 8 (80%) located 2 (20%) dark 0 (0%) · checked
+0x1193…4c81  5 writes
+  tx 52  _protocolFeeAccrued[0x4eef…9d61]  1,627,456,821,957 → 1,627,456,824,957  chain hash build
+  tx 52  _state[0xe3a8…378a].buybackEngine  → 0x309a…466b  chain hash build
+  tx 52  _state[0xe3a8…378a].preGraduationReferenceBlock  → 12,443,005  chain hash build
+  tx 52  _state[0xe3a8…378a].realReserveX  → 666,313,384,977,854,560,756,062,846  chain hash build
+  tx 52  _state[0xe3a8…378a].realReserveY  → 53,020,350  chain hash build
+  tx 52  _state[0xe3a8…378a].preGraduationReferencePrice  → 150,153,109,100,733  chain hash build
+logs  2 Transfer matched their writes
+… not shown: 3 named, 2 located · add --all to list them

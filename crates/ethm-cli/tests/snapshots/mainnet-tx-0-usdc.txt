@@ -1,0 +1,8 @@
+mainnet block 26,743,249 tx 0 · 3 writes · named 0 (0%) located 3 (100%) dark 0 (0%) · UNVERIFIED: this pre-fork header commits to no Change List, so no value has the chain grade
+0xa0b8…eb48  3 writes
+  tx 0  allowed[0x9aae…fc51][0x55fe…44b8]?  → 1.157e77  hash
+  tx 0  balanceAndBlacklistStates[0x55fe…44b8].balance?  → 45,965,654,751,453  hash
+  tx 0  balanceAndBlacklistStates[0x55fe…44b8].blacklisted?  → false  hash
+  tx 0  balanceAndBlacklistStates[0x9aae…fc51].balance?  → 0  hash
+  tx 0  balanceAndBlacklistStates[0x9aae…fc51].blacklisted?  → false  hash
+logs  1 Transfer matched their writes

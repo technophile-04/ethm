@@ -25,6 +25,13 @@ pub(crate) struct Args {
     /// The block number. Defaults to the latest finalized block.
     #[arg(long, value_name = "NUMBER")]
     block: Option<u64>,
+    /// Record a state proof for this account at the block, in place of the
+    /// block itself.
+    #[arg(long, value_name = "ADDRESS")]
+    prove: Option<String>,
+    /// A storage slot of that account to prove. Repeatable.
+    #[arg(long, value_name = "SLOT", requires = "prove")]
+    slot: Vec<String>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -77,6 +84,9 @@ pub(crate) fn run(args: &Args) -> Result {
     // fixture would then carry the wrong client's name.
     if rpc("web3_clientVersion", json!([]))? != client {
         return Err("the endpoint switched clients between calls, record again".into());
+    }
+    if let Some(account) = &args.prove {
+        return prove(args, &rpc, account, header, &block_id);
     }
     let transactions = header["transactions"].take();
     header
@@ -132,6 +142,53 @@ pub(crate) fn run(args: &Args) -> Result {
     );
     println!("header hashes to {block_hash}");
     println!("{check}");
+    Ok(())
+}
+
+/// Records `eth_getProof` for one account, after checking the proof against
+/// the state root of a header that hashes to the block hash.
+fn prove(
+    args: &Args,
+    rpc: &dyn Fn(&str, Value) -> Result<Value>,
+    account: &str,
+    mut header: Value,
+    block_id: &Value,
+) -> Result {
+    header["transactions"].take();
+    let block_hash: B256 = serde_json::from_value(header["hash"].clone())?;
+    let mut header_rlp = Vec::new();
+    serde_json::from_value::<alloy_consensus::Header>(header)?.encode(&mut header_rlp);
+    let checked_header = verify::header(&header_rlp, block_hash)?;
+
+    let proof = rpc("eth_getProof", json!([account, args.slot, block_id]))?;
+    let (claim, slots) = wire::proof(&serde_json::to_vec(&proof)?)?;
+    let state = verify::account(&claim, checked_header.state_root())?;
+    for slot in &slots {
+        verify::storage(slot, state.storage_root())?;
+    }
+
+    let number = checked_header.number();
+    let file = format!(
+        "fixtures/proofs/{}-{number}-{}.json",
+        args.network.name(),
+        account.to_lowercase()
+    );
+    let fixture = json!({
+        "network": args.network.name(),
+        "chain_id": args.network.chain_id(),
+        "rpc": args.rpc,
+        "block_number": number,
+        "block_hash": block_hash,
+        "header_rlp": hex::encode_prefixed(&header_rlp),
+        "proof": proof,
+    });
+    fs::create_dir_all(root().join("fixtures/proofs"))?;
+    fs::write(root().join(&file), serde_json::to_vec(&fixture)?)?;
+    println!(
+        "{file}: the account and {} slots are proven against state root {}",
+        slots.len(),
+        checked_header.state_root()
+    );
     Ok(())
 }
 

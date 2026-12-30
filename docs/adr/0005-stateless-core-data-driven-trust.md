@@ -11,6 +11,7 @@ There is no mainnet mode. For every block, the grade comes from what the bytes p
 
 ## Consequences
 
-- The grade is carried by types whose fields are private, so only `verify` can mint `chain`.
+- The `chain` grade is carried by the inputs, in types whose fields are private. A `ChangeList` is graded `chain` only by `verify::change_list`, and a `BlockInput` only by `BlockInput::checked`, which takes parts that each passed their own check against one header. No caller can build either by hand, so `decode` never grades a value `chain` that a header does not commit to.
+- That guarantee is about what goes into `decode`, and it ends at its output. A `Fact` is plain data with public fields, and `FactStream::decode` only reads canonical bytes back into Facts: it refuses a malformed, reordered or miscounted stream, and it proves nothing about the grades inside. Those are what the writer of the bytes claimed. A reader that needs a grade to hold runs `decode` on a block it checked itself and compares the stream hash, which is why the same inputs always give the same bytes.
 - Mainnet needs no deploy on fork day. The first block whose header carries the commitment is checked like any block on a test network.
 - CI builds both crates for a bare-metal target, and `cargo xtask guardrails` fails when either links an async runtime, an EVM or a network client.

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bench;
 mod guardrails;
 mod record;
 mod wasm_size;
@@ -28,6 +29,8 @@ enum Task {
     WasmSize(wasm_size::Args),
     /// Record one live block as a fixture, after checking it against its header.
     Record(record::Args),
+    /// Measure the key search on recorded blocks kept outside the repo.
+    Bench(bench::Args),
 }
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -37,6 +40,7 @@ fn main() -> ExitCode {
         Task::Guardrails => guardrails::run(),
         Task::WasmSize(args) => wasm_size::run(&args),
         Task::Record(args) => record::run(&args),
+        Task::Bench(args) => bench::run(&args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

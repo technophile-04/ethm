@@ -1,0 +1,125 @@
+{
+  "$comment": "The compiler's storage layout of KenomicTestDollar (solc 0.8.26+commit.8a97fa7a), as Sourcify serves it for chain 11155111 address 0x4EeF93356089c7997528b764cbd937416c259D61, where the source is an exact match. Converted to EIP-8317: the compiler's `astId` and `contract` members are dropped, a struct's encoding is `inplace_struct`, and each value type gets the `decodeAs` its Solidity type implies.",
+  "compiler": {
+    "language": "Solidity",
+    "version": "0.8.26"
+  },
+  "context": {
+    "deployments": [
+      {
+        "chainId": 11155111,
+        "address": "0x4EeF93356089c7997528b764cbd937416c259D61"
+      }
+    ]
+  },
+  "storage": [
+    {
+      "slot": "0",
+      "type": "t_mapping(t_address,t_uint256)",
+      "label": "_balances",
+      "offset": 0
+    },
+    {
+      "slot": "1",
+      "type": "t_mapping(t_address,t_mapping(t_address,t_uint256))",
+      "label": "_allowances",
+      "offset": 0
+    },
+    {
+      "slot": "2",
+      "type": "t_uint256",
+      "label": "_totalSupply",
+      "offset": 0
+    },
+    {
+      "slot": "3",
+      "type": "t_string_storage",
+      "label": "_name",
+      "offset": 0
+    },
+    {
+      "slot": "4",
+      "type": "t_string_storage",
+      "label": "_symbol",
+      "offset": 0
+    },
+    {
+      "slot": "5",
+      "type": "t_mapping(t_address,t_struct(Minted)806_storage)",
+      "label": "_minted",
+      "offset": 0
+    }
+  ],
+  "types": {
+    "t_uint64": {
+      "label": "uint64",
+      "encoding": "inplace",
+      "numberOfBytes": "8",
+      "decodeAs": "uint"
+    },
+    "t_address": {
+      "label": "address",
+      "encoding": "inplace",
+      "numberOfBytes": "20",
+      "decodeAs": "address"
+    },
+    "t_uint192": {
+      "label": "uint192",
+      "encoding": "inplace",
+      "numberOfBytes": "24",
+      "decodeAs": "uint"
+    },
+    "t_uint256": {
+      "label": "uint256",
+      "encoding": "inplace",
+      "numberOfBytes": "32",
+      "decodeAs": "uint"
+    },
+    "t_string_storage": {
+      "label": "string",
+      "encoding": "bytes",
+      "numberOfBytes": "32",
+      "decodeAs": "string"
+    },
+    "t_struct(Minted)806_storage": {
+      "label": "struct KenomicTestDollar.Minted",
+      "members": [
+        {
+          "slot": "0",
+          "type": "t_uint64",
+          "label": "day",
+          "offset": 0
+        },
+        {
+          "slot": "0",
+          "type": "t_uint192",
+          "label": "amount",
+          "offset": 8
+        }
+      ],
+      "encoding": "inplace_struct",
+      "numberOfBytes": "32"
+    },
+    "t_mapping(t_address,t_uint256)": {
+      "key": "t_address",
+      "label": "mapping(address => uint256)",
+      "value": "t_uint256",
+      "encoding": "mapping",
+      "numberOfBytes": "32"
+    },
+    "t_mapping(t_address,t_struct(Minted)806_storage)": {
+      "key": "t_address",
+      "label": "mapping(address => struct KenomicTestDollar.Minted)",
+      "value": "t_struct(Minted)806_storage",
+      "encoding": "mapping",
+      "numberOfBytes": "32"
+    },
+    "t_mapping(t_address,t_mapping(t_address,t_uint256))": {
+      "key": "t_address",
+      "label": "mapping(address => mapping(address => uint256))",
+      "value": "t_mapping(t_address,t_uint256)",
+      "encoding": "mapping",
+      "numberOfBytes": "32"
+    }
+  }
+}

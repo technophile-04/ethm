@@ -1,0 +1,14 @@
+sepolia block 12,443,005 · 686 writes · named 441 (64%) located 168 (24%) dark 77 (11%) · checked
+tx 11  0xfbe4…d41e  code changed  chain
+tx 12  0x7371…1349  code changed  chain
+dark  0xdafb…422e  27 writes  chain dark
+dark  0x7371…1349  5 writes  chain dark
+dark  0xfbe4…d41e  5 writes  chain dark
+dark  0xa73a…54ad  4 writes  chain dark
+0x1193…4c81  278 writes
+  tx 48  _creatorFeeAccrued[0x2b14…eb8b]  → 10,368,944  chain hash build
+  tx 48  _protocolFeeAccrued[0x4eef…9d61]  → 1,627,456,821,957  chain hash build
+  tx 48  _state[0x2b14…eb8b].buybackEngine  → 0x309a…466b  chain hash build
+  tx 48  _state[0x2b14…eb8b].preGraduationReferenceBlock  → 12,443,005  chain hash build
+logs  126 Transfer matched their writes
+… not shown: 438 named, 168 located, 36 dark in 23 contracts · add --all to list them

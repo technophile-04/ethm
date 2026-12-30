@@ -1,0 +1,10 @@
+sepolia block 12,443,005 · 686 writes · named 58 (8%) located 551 (80%) dark 77 (11%) · checked
+!! tx 48  0x1193…4c81  layout entry _state contradicted: unexplained_bits in slot 0x59f9…7fc2, bits 160-183
+!! tx 52  0x1193…4c81  layout entry _state contradicted: unexplained_bits in slot 0x8faf…458d, bits 160-183
+!! tx 53  0x1193…4c81  layout entry _state contradicted: unexplained_bits in slot 0x5d97…1158, bits 160-183
+!! tx 54  0x1193…4c81  layout entry _state contradicted: unexplained_bits in slot 0x39a9…a478, bits 160-183
+!! tx 55  0x1193…4c81  layout entry _state contradicted: unexplained_bits in slot 0x0e6d…d286, bits 160-183
+tx 11  0xfbe4…d41e  code changed  chain
+tx 12  0x7371…1349  code changed  chain
+logs  126 Transfer matched their writes
+… not shown: 50 contradictions, failed checks or code changes, 58 named, 551 located, 77 dark in 27 contracts · add --all to list them

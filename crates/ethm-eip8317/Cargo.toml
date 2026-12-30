@@ -10,6 +10,14 @@ publish.workspace = true
 
 [dependencies]
 alloy-primitives.workspace = true
+serde.workspace = true
+# `float_roundtrip` keeps a parsed number bit-exact, which the Layout File id
+# depends on: RFC 8785 prints the double that was parsed.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

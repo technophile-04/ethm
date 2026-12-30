@@ -17,13 +17,25 @@ Finish gate, before calling work done. These are the remaining CI jobs:
 ```sh
 cargo build --locked -p ethm-eip8317 -p ethm-core --target thumbv7em-none-eabihf
 cargo xtask wasm-size      # builds ethm-wasm, prints the size in KB; --against <ref> adds the % change
-cargo xtask guardrails     # dependency rules, AGENTS.md size, stored mutants
+cargo xtask guardrails     # dependency rules, AGENTS.md size, stored mutants, token budget
+```
+
+The text of `ethm diff` is held by snapshots in `crates/ethm-cli/tests/snapshots`. After a change to the text, write them again and read the diff:
+
+```sh
+ETHM_UPDATE_SNAPSHOTS=1 cargo test -p ethm-cli --test diff
 ```
 
 Record a live block as a fixture. It is written only if it passes its own checks:
 
 ```sh
 cargo xtask record --network hoodi --rpc <url> --block <number>
+```
+
+Measure the key search on recorded blocks kept outside the repo. A changed bound in `ethm-core/src/search.rs` changes the stream, so it bumps `FORMAT`:
+
+```sh
+cargo xtask bench --blocks <dir> [--codes <file>]
 ```
 
 ## Layers

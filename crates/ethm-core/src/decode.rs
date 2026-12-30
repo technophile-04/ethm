@@ -77,17 +77,23 @@ pub fn needs(input: &BlockInput, layouts: &LayoutSet) -> NeedSet {
 /// One storage write on its way to a Fact.
 struct Write {
     fact: Fact,
-    /// The labels of the values, for the name grades.
-    names: Vec<EntryPath>,
+    /// The name of each value and the Layout File it was read from, for the
+    /// name grades. Evidence is kept per file, so a value is graded by the
+    /// envelope of its own file and no other.
+    names: Vec<(LayoutId, EntryPath)>,
     /// The layout the names come from, as assigned.
     layout: Option<LayoutId>,
+    /// The same write as it reads with no layout at all, kept for a write a
+    /// layout names: it is what the Fact falls back to when the block shows
+    /// the layout wrong about one of those names.
+    bare: Option<Fact>,
 }
 
 fn changed_bits(new: U256, old: Option<U256>) -> U256 {
     old.map_or(new, |old| old ^ new)
 }
 
-fn naming(located: &Located, decoded: &Decoded) -> (Naming, Vec<EntryPath>) {
+fn naming(located: &Located, decoded: &Decoded) -> (Naming, Vec<(LayoutId, EntryPath)>) {
     let hits = &located.hits;
     let shared = hits.iter().all(|hit| hit.entry == hits[0].entry);
     let mut names = Vec::with_capacity(hits.len());
@@ -98,10 +104,13 @@ fn naming(located: &Located, decoded: &Decoded) -> (Naming, Vec<EntryPath>) {
             let mut label = Vec::with_capacity(1 + hit.labels.len());
             label.push(hit.entry.clone());
             label.extend(hit.labels.iter().cloned());
-            names.push(EntryPath {
-                labels: label.clone(),
-                ..EntryPath::default()
-            });
+            names.push((
+                hit.layout,
+                EntryPath {
+                    labels: label.clone(),
+                    ..EntryPath::default()
+                },
+            ));
             NamedValue {
                 label,
                 kind: value.kind,
@@ -131,8 +140,11 @@ fn naming(located: &Located, decoded: &Decoded) -> (Naming, Vec<EntryPath>) {
 /// Turns a block into its Facts: one per entry of the Change List.
 ///
 /// - `layouts` name what they describe. A name is graded only by the
-///   evidence in its layout's envelope, and one contradiction in this block
-///   takes every name grade of the entry away, in every Fact.
+///   evidence in the envelope of its own Layout File. One contradiction in
+///   this block takes the entry out of every Fact: each write it named reads
+///   as it would with no layout, located or dark, so a name the block shows
+///   wrong reaches no reader. The stream's contradictions say what was
+///   taken.
 /// - `hints` place slots the search did not. A slot the search placed keeps
 ///   its own path, so a hint never changes a Fact that did not need it.
 /// - `prestate` gives old values. A slot with none has `old: None`.
@@ -226,8 +238,8 @@ pub fn decode(
         }
     }
 
-    // A contradiction fails closed: the entry loses its name grades in every
-    // Fact of the stream, wherever the layout is used.
+    // A contradiction fails closed: the entry leaves every Fact of the
+    // stream, wherever the layout is used.
     let mut contradicted: BTreeSet<(LayoutId, String)> = BTreeSet::new();
     let mut contradictions: Vec<(LayoutId, Contradiction)> = Vec::new();
     for (layout, mut seen) in observed {
@@ -243,17 +255,17 @@ pub fn decode(
     }
     for mut write in writes {
         if let (Some(layout), Some(naming)) = (write.layout, &write.fact.naming) {
-            let envelope = layouts
-                .at(write.fact.account, write.fact.at.idx)
-                .and_then(|(_, envelope)| envelope);
             let clear = naming
                 .values
                 .iter()
                 .any(|value| contradicted.contains(&(layout, value.label[0].clone())));
-            write.fact.grades.name = match envelope {
-                Some(envelope) if !clear => shared_grades(envelope, &write.names),
-                _ => NameGrades::none(),
-            };
+            if clear {
+                facts.extend(write.bare);
+                continue;
+            }
+            write.fact.grades.name = shared_grades(&write.names, |part| {
+                layouts.envelope(write.fact.account, write.fact.at.idx, part)
+            });
         }
         facts.push(write.fact);
     }
@@ -280,16 +292,22 @@ pub fn decode(
 }
 
 /// The name grades every value in a slot has earned. A Fact states all its
-/// names at once, so it can claim only what holds for each of them.
-fn shared_grades(envelope: &LayoutEnvelope, names: &[EntryPath]) -> NameGrades {
+/// names at once, so it can claim only what holds for each of them. Each name
+/// is graded by the envelope of the Layout File it was read from, and a file
+/// with no envelope has earned nothing.
+fn shared_grades<'a>(
+    names: &[(LayoutId, EntryPath)],
+    envelope: impl Fn(LayoutId) -> Option<&'a LayoutEnvelope>,
+) -> NameGrades {
     let all = [NameGrade::Build, NameGrade::Getter, NameGrade::Tested];
     let shared: Vec<NameGrade> = all
         .into_iter()
         .filter(|grade| {
             !names.is_empty()
-                && names
-                    .iter()
-                    .all(|name| envelope.name_grades(name).contains(*grade))
+                && names.iter().all(|(part, name)| {
+                    envelope(*part)
+                        .is_some_and(|envelope| envelope.name_grades(name).contains(*grade))
+                })
         })
         .collect();
     NameGrades::of(&shared)
@@ -309,30 +327,32 @@ fn storage_write(
     observed: &mut Observed,
 ) -> Write {
     // The search's own path first, so a hint never changes a Fact that did
-    // not need one.
-    // A found path with no hash in it names a slot and proves nothing, so a
-    // hint, which always has a hash, goes before it.
+    // not need one. Both kinds of path hash to the slot: the search keeps no
+    // other and a Key Hint is checked when it is read.
     let (path, key_origin) = match (found.path(account, slot), hints.path(slot)) {
-        (Some(path), _) if path.has_hash_step() => (Some(path.clone()), KeyOrigin::Committed),
-        (_, Some(path)) => (Some(path.clone()), KeyOrigin::Supplied),
-        (Some(path), None) => (Some(path.clone()), KeyOrigin::None),
+        (Some(path), _) => (Some(path.clone()), KeyOrigin::Committed),
+        (None, Some(path)) => (Some(path.clone()), KeyOrigin::Supplied),
         (None, None) => (None, KeyOrigin::None),
     };
-    let mut fact = Fact {
-        at,
-        account,
-        subject: Subject::Storage(slot),
-        new,
-        old,
-        path,
-        naming: None,
-        unexplained: changed_bits(new, old),
-        grades: plain,
-    };
+    let mut fact = placed(
+        Fact {
+            at,
+            account,
+            subject: Subject::Storage(slot),
+            new,
+            old,
+            path,
+            naming: None,
+            unexplained: changed_bits(new, old),
+            grades: plain,
+        },
+        key_origin,
+    );
     let mut write_names = Vec::new();
     let mut write_layout = None;
+    let mut bare = None;
 
-    if let Some((layout, _)) = layouts.at(account, at.idx) {
+    if let Some(layout) = layouts.at(account, at.idx) {
         let located = locate(layout, slot, fact.path.as_ref());
         let decoded = layout.decode(&located, new, old);
         let seen = Seen {
@@ -347,6 +367,7 @@ fn storage_write(
             Observation::of_write(seen, &located, &decoded, old.is_some()),
         ));
         if !located.hits.is_empty() {
+            bare = Some(fact.clone());
             let (naming, names) = naming(&located, &decoded);
             fact.naming = Some(naming);
             fact.unexplained = decoded.unexplained | decoded.double_explained;
@@ -357,6 +378,18 @@ fn storage_write(
             write_layout = Some(layout.id());
         }
     }
+    Write {
+        fact: placed(fact, key_origin),
+        names: write_names,
+        layout: write_layout,
+        bare,
+    }
+}
+
+/// Grades the place of a write by its path: `hash` when a hashing step ties
+/// the path to the slot, and nothing otherwise. Only a hashed path has keys
+/// that came from somewhere.
+fn placed(mut fact: Fact, key_origin: KeyOrigin) -> Fact {
     let hashed = fact.path.as_ref().is_some_and(SlotPath::has_hash_step);
     fact.grades.place = if hashed {
         PlaceGrade::Hash
@@ -364,11 +397,7 @@ fn storage_write(
         PlaceGrade::None
     };
     fact.grades.key_origin = if hashed { key_origin } else { KeyOrigin::None };
-    Write {
-        fact,
-        names: write_names,
-        layout: write_layout,
-    }
+    fact
 }
 
 /// What a layout says about a slot: at the path found for it, and failing

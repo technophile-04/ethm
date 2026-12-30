@@ -10,7 +10,7 @@
 use alloc::vec::Vec;
 
 use alloy_consensus::{ReceiptEnvelope, Transaction, TxEnvelope};
-use alloy_eips::eip2718::Decodable2718;
+use alloy_eips::eip2718::{Decodable2718, Eip2718Error};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::Decodable;
 use alloy_trie::{EMPTY_ROOT_HASH, KECCAK_EMPTY, Nibbles, TrieAccount, proof::verify_proof};
@@ -236,6 +236,16 @@ pub enum VerifyError {
         /// The root of the bytes that were given.
         computed: B256,
     },
+    /// A transaction matches the root and still does not decode: its type is
+    /// one this build does not know, or its bytes are not a transaction of
+    /// that type.
+    #[error("transaction {index} does not decode: {source}")]
+    MalformedTransaction {
+        /// The transaction's position in the block.
+        index: usize,
+        /// Why.
+        source: alloy_rlp::Error,
+    },
     /// The receipts do not build the header's `receiptsRoot`.
     #[error("receipts build the root {computed}, the header commits to {expected}")]
     ReceiptsRoot {
@@ -269,6 +279,12 @@ pub fn header(rlp: &[u8], trusted_hash: B256) -> Result<Header, VerifyError> {
     let mut rest = rlp;
     let fields =
         alloy_consensus::Header::decode(&mut rest).map_err(VerifyError::MalformedHeader)?;
+    // A block hash is the hash of one header and nothing else.
+    if !rest.is_empty() {
+        return Err(VerifyError::MalformedHeader(
+            alloy_rlp::Error::UnexpectedLength,
+        ));
+    }
     Ok(Header {
         fields,
         hash: computed,
@@ -295,11 +311,21 @@ fn ordered_root(items: &[Bytes]) -> B256 {
     alloy_trie::root::ordered_trie_root_with_encoder(items, |item, out| out.extend_from_slice(item))
 }
 
+/// Why EIP-2718 bytes do not decode, as one kind of error. Bytes of a type
+/// this build does not know are refused like any other bytes it cannot read.
+fn undecodable(error: Eip2718Error) -> alloy_rlp::Error {
+    match error {
+        Eip2718Error::RlpError(source) => source,
+        _ => alloy_rlp::Error::Custom("a type this build does not know"),
+    }
+}
+
 /// Checks a block's transactions, as EIP-2718 bytes in block order, against
 /// the `transactionsRoot` of a checked header.
 ///
-/// A transaction of a type this build does not know still counts: the root
-/// covers its bytes, and it shows no recipient and no calldata.
+/// A transaction this build cannot read is refused, as a receipt is: the
+/// root covers its bytes, and a transaction read as one with no recipient
+/// and no calldata would hide the keys it shows.
 pub fn transactions(encoded: &[Bytes], header: &Header) -> Result<Transactions, VerifyError> {
     let computed = ordered_root(encoded);
     let expected = header.fields.transactions_root;
@@ -308,24 +334,22 @@ pub fn transactions(encoded: &[Bytes], header: &Header) -> Result<Transactions, 
     }
     let txs = encoded
         .iter()
-        .map(|bytes| {
-            let hash = keccak256(bytes);
-            match TxEnvelope::decode_2718(&mut bytes.as_ref()) {
-                Ok(tx) => Tx {
-                    hash,
-                    to: tx.to(),
-                    input: tx.input().clone(),
-                    chain_id: tx.chain_id(),
-                },
-                Err(_) => Tx {
-                    hash,
-                    to: None,
-                    input: Bytes::new(),
-                    chain_id: None,
-                },
-            }
+        .enumerate()
+        .map(|(index, bytes)| {
+            let tx = TxEnvelope::decode_2718_exact(bytes).map_err(|error| {
+                VerifyError::MalformedTransaction {
+                    index,
+                    source: undecodable(error),
+                }
+            })?;
+            Ok(Tx {
+                hash: keccak256(bytes),
+                to: tx.to(),
+                input: tx.input().clone(),
+                chain_id: tx.chain_id(),
+            })
         })
-        .collect();
+        .collect::<Result<_, VerifyError>>()?;
     Ok(Transactions {
         txs,
         block: header.hash,
@@ -344,13 +368,10 @@ pub fn receipts(encoded: &[Bytes], header: &Header) -> Result<Receipts, VerifyEr
         .iter()
         .enumerate()
         .map(|(index, bytes)| {
-            let receipt = ReceiptEnvelope::decode_2718(&mut bytes.as_ref()).map_err(|error| {
+            let receipt = ReceiptEnvelope::decode_2718_exact(bytes).map_err(|error| {
                 VerifyError::MalformedReceipt {
                     index,
-                    source: match error {
-                        alloy_eips::eip2718::Eip2718Error::RlpError(source) => source,
-                        _ => alloy_rlp::Error::Custom("unknown receipt type"),
-                    },
+                    source: undecodable(error),
                 }
             })?;
             Ok(Receipt {

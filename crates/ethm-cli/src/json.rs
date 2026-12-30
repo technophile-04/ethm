@@ -2,13 +2,19 @@
 //!
 //! The shape is versioned by `format`. Every string that did not come from
 //! this program is an object with `"untrusted": true`, cut at 64 characters.
+//!
+//! A decoded integer is a decimal string: the value of a `uint`, an `int` or
+//! a length, and an array index. Addresses, hashes, slots and raw bytes are
+//! lowercase `0x` hex.
 
 use alloy_primitives::U256;
-use ethm_core::{Class, Coverage, FORMAT, Fact, KeyOrigin, PlaceGrade, Subject, ValueGrade};
+use ethm_core::{
+    Class, Coverage, FORMAT, Fact, KeyOrigin, NamedValue, PlaceGrade, Subject, ValueGrade,
+};
 use ethm_eip8317::{HashOrder, KeyEnc, Root, SlotPath, Step, ValueKind};
 use serde_json::{Value, json};
 
-use crate::{Failure, Scope};
+use crate::{Failure, Scope, text};
 
 fn untrusted(text: &str) -> Value {
     let cut: String = text.chars().take(64).collect();
@@ -19,10 +25,25 @@ fn word(value: U256) -> Value {
     json!(format!("{value:#x}"))
 }
 
+fn decimal(value: U256) -> Value {
+    json!(value.to_string())
+}
+
+/// The bytes of one named value. An integer is its decimal digits, with a
+/// sign for a negative `int`. Everything else is the bytes as hex, and so
+/// are bytes that are not a value of the type.
+fn decoded(value: &NamedValue, bytes: &[u8]) -> Value {
+    match value.kind {
+        ValueKind::Uint | ValueKind::Length if value.valid => decimal(U256::from_be_slice(bytes)),
+        ValueKind::Int if value.valid => json!(text::signed(bytes, value.bits).to_string()),
+        _ => json!(alloy_primitives::hex::encode_prefixed(bytes)),
+    }
+}
+
 fn path(path: &SlotPath) -> Value {
     let root = match path.root() {
         Root::Slot(slot) => json!({ "slot": word(*slot) }),
-        Root::Erc1967(role) => json!({ "erc1967": role }),
+        Root::Erc1967(role) => json!({ "erc1967": role.name() }),
         Root::Erc7201(id) => json!({ "erc7201": untrusted(id) }),
         Root::Keccak(id) => json!({ "keccak": untrusted(id) }),
     };
@@ -72,16 +93,18 @@ fn fact(fact: &Fact) -> Value {
         let values: Vec<Value> = naming
             .values
             .iter()
-            .map(|value| {
+            .enumerate()
+            .map(|(position, value)| {
                 let text = (value.kind == ValueKind::String)
                     .then(|| untrusted(&String::from_utf8_lossy(&value.new)));
                 json!({
                     "label": value.label.iter().map(|label| untrusted(label)).collect::<Vec<_>>(),
+                    "indices": naming.indices_of(position).into_iter().map(decimal).collect::<Vec<_>>(),
                     "kind": kind(value.kind),
                     "lo": value.lo,
                     "bits": value.bits,
-                    "new": value.new,
-                    "old": value.old,
+                    "new": decoded(value, &value.new),
+                    "old": value.old.as_ref().map(|old| decoded(value, old)),
                     "changed": value.changed,
                     "valid": value.valid,
                     "text": text,
@@ -92,7 +115,7 @@ fn fact(fact: &Fact) -> Value {
             "layout": naming.layout.0,
             "entry": untrusted(&naming.entry),
             "keys": naming.keys.iter().map(|key| kind(*key)).collect::<Vec<_>>(),
-            "indices": naming.indices.iter().map(|index| word(*index)).collect::<Vec<_>>(),
+            "indices": naming.indices.iter().copied().map(decimal).collect::<Vec<_>>(),
             "values": values,
         })
     });
@@ -128,8 +151,10 @@ fn fact(fact: &Fact) -> Value {
     })
 }
 
-/// The answer of `ethm diff`.
-pub(crate) fn diff(scope: &Scope) -> Value {
+/// The answer of `ethm diff`. With a `refusal` the answer is whole and the
+/// reader's own policy turned it down: `ok` is false, and the object carries
+/// the error beside the data it is about.
+pub(crate) fn diff(scope: &Scope, refusal: Option<&Failure>) -> Value {
     let input = &scope.block.input;
     let facts: Vec<&Fact> = scope.facts().collect();
     let coverage = Coverage::of(facts.iter().copied());
@@ -167,11 +192,11 @@ pub(crate) fn diff(scope: &Scope) -> Value {
             })
         })
         .collect();
-    json!({
-        "ok": true,
+    let mut answer = json!({
+        "ok": refusal.is_none(),
         "ethm": env!("CARGO_PKG_VERSION"),
         "format": FORMAT,
-        "network": scope.block.network,
+        "network": scope.block.network.name(),
         "trust": {
             "header": "hashes to the block hash in the fixture",
             "transactions": "match the header's transactionsRoot",
@@ -198,17 +223,72 @@ pub(crate) fn diff(scope: &Scope) -> Value {
         },
         "refs": {},
         "truncated": false,
+    });
+    if let Some(refusal) = refusal {
+        answer["error"] = error_body(refusal);
+    }
+    answer
+}
+
+fn error_body(failure: &Failure) -> Value {
+    json!({
+        "code": failure.code,
+        "message": failure.message,
+        "hint": failure.hint,
     })
 }
 
 /// A failure, in place of the answer.
 pub(crate) fn error(failure: &Failure) -> Value {
-    json!({
-        "ok": false,
-        "error": {
-            "code": failure.code,
-            "message": failure.message,
-            "hint": failure.hint,
-        },
-    })
+    json!({ "ok": false, "error": error_body(failure) })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::Bytes;
+
+    use super::*;
+
+    fn value(kind: ValueKind, bits: u16, new: &[u8], valid: bool) -> NamedValue {
+        NamedValue {
+            label: vec!["x".into()],
+            kind,
+            lo: 0,
+            bits,
+            new: Bytes::copy_from_slice(new),
+            old: None,
+            changed: None,
+            valid,
+        }
+    }
+
+    /// A decoded integer is its decimal digits, and everything else is hex.
+    #[test]
+    fn decoded_integers_are_decimal_strings_and_the_rest_is_hex() {
+        let read = |kind, bits, bytes: &[u8], valid| {
+            let value = value(kind, bits, bytes, valid);
+            decoded(&value, &value.new)
+        };
+        assert_eq!(read(ValueKind::Uint, 16, &[0x01, 0x00], true), "256");
+        assert_eq!(read(ValueKind::Length, 256, &[0x2a], true), "42");
+        assert_eq!(read(ValueKind::Int, 24, &[0xff, 0xff, 0xfb], true), "-5");
+        assert_eq!(read(ValueKind::Int, 24, &[0x00, 0x00, 0x05], true), "5");
+        // More digits than a JSON number holds.
+        assert_eq!(
+            read(ValueKind::Uint, 256, &[0xff; 32], true),
+            U256::MAX.to_string()
+        );
+        assert_eq!(read(ValueKind::Bool, 8, &[1], true), "0x01");
+        assert_eq!(
+            read(ValueKind::Bytes, 32, &[0xAB, 0xCD, 0, 1], true),
+            "0xabcd0001"
+        );
+        assert_eq!(
+            read(ValueKind::Address, 160, &[0xAA; 20], true),
+            format!("0x{}", "aa".repeat(20))
+        );
+        // Bytes that are not a value of the type are never read as one.
+        assert_eq!(read(ValueKind::Uint, 16, &[0x01, 0x00], false), "0x0100");
+        assert_eq!(read(ValueKind::Int, 8, &[0xff], false), "0xff");
+    }
 }

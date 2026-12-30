@@ -7,7 +7,7 @@ use alloc::{collections::BTreeMap, vec::Vec};
 
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::{Encodable, Header};
-use ethm_eip8317::{Layout, LayoutEnvelope};
+use ethm_eip8317::{EnvelopeError, Layout, LayoutEnvelope, LayoutId};
 
 /// One layout in use for an account from a block access index on.
 #[derive(Clone, Debug)]
@@ -15,7 +15,21 @@ struct Assignment {
     account: Address,
     from_idx: u32,
     layout: Layout,
-    envelope: Option<LayoutEnvelope>,
+    /// At most one per file the layout was read from, sorted by that file.
+    envelopes: Vec<LayoutEnvelope>,
+}
+
+/// Why a layout was not assigned.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AssignError {
+    /// An envelope is for another Layout File, or claims what its own file
+    /// rules out.
+    #[error(transparent)]
+    Envelope(#[from] EnvelopeError),
+    /// Two envelopes are for the same Layout File, so its grades would depend
+    /// on which one is read.
+    #[error("two envelopes are for the layout {0}")]
+    EnvelopeTwice(B256),
 }
 
 /// Which layout describes which account. A proxy that is upgraded inside a
@@ -33,8 +47,13 @@ impl LayoutSet {
     }
 
     /// Uses `layout` for `account` from block access index `from_idx` on,
-    /// with the evidence in `envelope`. A layout with no envelope has earned
-    /// no name grade.
+    /// with the evidence in `envelopes`.
+    ///
+    /// Every envelope is checked here with [`LayoutEnvelope::check`], so no
+    /// name grade is ever read from evidence for another file. A layout
+    /// joined by [`Layout::compose`] takes one envelope per part, and an
+    /// entry is graded by the envelope of the part it was read from. A file
+    /// with no envelope has earned no name grade.
     ///
     /// Whether the layout applies to the account is the caller's check, see
     /// [`Layout::applies`]. An assignment for the same account and index
@@ -44,13 +63,21 @@ impl LayoutSet {
         account: Address,
         from_idx: u32,
         layout: Layout,
-        envelope: Option<LayoutEnvelope>,
-    ) -> Self {
+        envelopes: impl IntoIterator<Item = LayoutEnvelope>,
+    ) -> Result<Self, AssignError> {
+        let mut envelopes: Vec<LayoutEnvelope> = envelopes.into_iter().collect();
+        envelopes.sort_by_key(LayoutEnvelope::layout);
+        for (position, envelope) in envelopes.iter().enumerate() {
+            envelope.check(&layout)?;
+            if position > 0 && envelopes[position - 1].layout() == envelope.layout() {
+                return Err(AssignError::EnvelopeTwice(envelope.layout().0));
+            }
+        }
         let assignment = Assignment {
             account,
             from_idx,
             layout,
-            envelope,
+            envelopes,
         };
         match self
             .assignments
@@ -59,7 +86,7 @@ impl LayoutSet {
             Ok(position) => self.assignments[position] = assignment,
             Err(position) => self.assignments.insert(position, assignment),
         }
-        self
+        Ok(self)
     }
 
     /// Whether the set holds no layout.
@@ -68,12 +95,26 @@ impl LayoutSet {
     }
 
     /// The layout in use for `account` at block access index `idx`.
-    pub fn at(&self, account: Address, idx: u32) -> Option<(&Layout, Option<&LayoutEnvelope>)> {
+    pub fn at(&self, account: Address, idx: u32) -> Option<&Layout> {
+        self.assigned(account, idx).map(|a| &a.layout)
+    }
+
+    /// The evidence for the file `part` of the layout in use for `account`
+    /// at block access index `idx`. `part` is the file an entry was read
+    /// from, see [`Layout::parts`].
+    pub fn envelope(&self, account: Address, idx: u32, part: LayoutId) -> Option<&LayoutEnvelope> {
+        let envelopes = &self.assigned(account, idx)?.envelopes;
+        envelopes
+            .binary_search_by_key(&part, LayoutEnvelope::layout)
+            .ok()
+            .map(|position| &envelopes[position])
+    }
+
+    fn assigned(&self, account: Address, idx: u32) -> Option<&Assignment> {
         self.assignments
             .iter()
             .rev()
             .find(|a| a.account == account && a.from_idx <= idx)
-            .map(|a| (&a.layout, a.envelope.as_ref()))
     }
 
     /// Every layout assigned to `account`, earliest first.
@@ -85,17 +126,21 @@ impl LayoutSet {
     }
 
     /// `keccak256` of the sorted `(account, from idx, LayoutId, envelope
-    /// digest)` assignments. The envelope is in the root because name grades
-    /// are read from it.
+    /// digests)` assignments. The envelopes are in the root because name
+    /// grades are read from them: their digests, 32 bytes each, in the order
+    /// of the files they are for.
     pub fn root(&self) -> B256 {
         let mut payload = Vec::new();
         for a in &self.assignments {
-            let digest = a.envelope.as_ref().map(LayoutEnvelope::digest);
+            let mut digests = Vec::with_capacity(a.envelopes.len() * 32);
+            for envelope in &a.envelopes {
+                digests.extend_from_slice(envelope.digest().as_slice());
+            }
             let fields: [&dyn Encodable; 4] = [
                 &a.account,
                 &a.from_idx,
                 &a.layout.id().0,
-                &digest.as_ref().map_or(&[][..], B256::as_slice),
+                &digests.as_slice(),
             ];
             alloy_rlp::encode_list::<_, dyn Encodable>(&fields, &mut payload);
         }

@@ -5,7 +5,7 @@ mod common;
 
 use alloy_primitives::{Address, B256, address, b256};
 use common::{example, slot};
-use ethm_eip8317::{EntryPath, Layout, Root, SlotPath};
+use ethm_eip8317::{EntryPath, Erc1967Role, Layout, Root, SlotPath};
 use serde_json::Value;
 
 const EXAMPLES: [&str; 6] = [
@@ -65,7 +65,7 @@ fn erc1967_roles_give_the_slots_of_erc1967() {
 
     assert_eq!(
         at("implementation"),
-        SlotPath::at(Root::Erc1967(0)).unwrap()
+        SlotPath::at(Root::Erc1967(Erc1967Role::Implementation))
     );
     assert_eq!(
         at("implementation").eval(),
@@ -76,7 +76,7 @@ fn erc1967_roles_give_the_slots_of_erc1967() {
         slot("0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103")
     );
     assert_eq!(
-        Root::Erc1967(2).eval(),
+        Root::Erc1967(Erc1967Role::Beacon).eval(),
         slot("0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50")
     );
 }

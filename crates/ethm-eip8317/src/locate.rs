@@ -6,11 +6,11 @@
 
 use alloc::{string::String, vec::Vec};
 
-use alloy_primitives::{Bytes, U256, keccak256};
+use alloy_primitives::{Bytes, U256};
 
 use crate::{
     layout::{Family, Kind, Layout, LayoutId, Scalar},
-    path::{HashOrder, KeyEnc, SlotPath, Step, hash_key},
+    path::{HashOrder, KeyEnc, SlotPath, Step, hash_key, hash_slot},
 };
 
 /// How a value is shown. The tags are part of the Fact format.
@@ -234,6 +234,32 @@ pub struct MappingRoot {
     pub key_bytes: u8,
 }
 
+impl MappingRoot {
+    /// Whether `key` is a 32-byte word the mapping can be keyed by: a value
+    /// of its key type, padded as `abi.encode` pads it. A mapping keyed by a
+    /// byte string takes no word.
+    ///
+    /// This is the check [`Layout::locate`] applies to a path, so a search
+    /// that asks first never hashes a key the layout would then refuse.
+    pub fn takes(&self, key: U256) -> bool {
+        let decode = match self.key {
+            ValueKind::Uint => Scalar::Uint,
+            ValueKind::Int => Scalar::Int,
+            ValueKind::Address => Scalar::Address,
+            ValueKind::Bool => Scalar::Bool,
+            ValueKind::Bytes => Scalar::Bytes,
+            ValueKind::String | ValueKind::Length => return false,
+        };
+        self.enc == KeyEnc::Word && is_padded(decode, u64::from(self.key_bytes), key)
+    }
+}
+
+/// The most mappings and arrays [`Layout::roots`] returns.
+pub const ROOT_LIMIT: usize = 1024;
+/// The most types [`Layout::roots`] walks into. Nested fixed arrays multiply,
+/// so a file of a few lines can describe billions of places.
+const VISIT_LIMIT: usize = 8192;
+
 /// Where a layout's hashed storage starts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Roots {
@@ -249,10 +275,6 @@ fn ones(bits: u16) -> U256 {
     } else {
         (U256::from(1) << usize::from(bits)) - U256::from(1)
     }
-}
-
-fn hash_slot(slot: U256) -> U256 {
-    U256::from_be_bytes(keccak256(slot.to_be_bytes::<32>()).0)
 }
 
 fn kind_of(decode: Scalar) -> ValueKind {
@@ -408,9 +430,9 @@ impl Layout {
                         return Err(PathError::Key(position));
                     }
                     let (order, enc, _) = self.key_form(*key, family);
-                    path = match enc {
-                        KeyEnc::Word => path.word_key(U256::from_be_slice(bytes), order),
-                        enc => path.bytes_key(bytes, enc, order),
+                    path = match enc.bytes() {
+                        None => path.word_key(U256::from_be_slice(bytes), order),
+                        Some(enc) => path.bytes_key(bytes, enc, order),
                     };
                     ty = *value;
                 }
@@ -452,6 +474,11 @@ impl Layout {
     /// With no path, only values at fixed positions can be found. With a
     /// path, its keys and derefs are followed through the layout's types, and
     /// a path the layout does not agree with finds nothing.
+    ///
+    /// The path that comes back is the one given when a hash backs it. A path
+    /// with no hash in it is a bare slot number, so the entry's own path takes
+    /// its place: an entry the file roots at an ERC-7201 namespace is located
+    /// there, and never at the number that namespace hashes to.
     pub fn locate(&self, slot: U256, path: Option<&SlotPath>) -> Located {
         let mut walk = Walk {
             layout: self,
@@ -492,8 +519,9 @@ impl Layout {
             }
         }
         walk.hits.sort_by_key(|hit| hit.lo);
+        let hashed = path.filter(|path| path.has_hash_step());
         Located {
-            path: path.cloned().or(fixed),
+            path: hashed.cloned().or(fixed).or_else(|| path.cloned()),
             hits: walk.hits,
         }
     }
@@ -544,21 +572,44 @@ impl Layout {
 
     /// Where the layout's hashed storage starts: every mapping and every
     /// hashed dynamic array that sits at a position known from the file alone.
+    ///
+    /// The walk is in file order and stops at [`ROOT_LIMIT`] roots, so the
+    /// same file always gives the same roots and no file gives more.
     pub fn roots(&self) -> Roots {
         let mut roots = Roots::default();
+        let mut visits = VISIT_LIMIT;
         for entry in &self.entries {
-            self.collect_roots(entry.ty, entry.family, entry.path(), 0, &mut roots);
+            self.collect_roots(
+                entry.ty,
+                entry.family,
+                entry.path(),
+                0,
+                &mut visits,
+                &mut roots,
+            );
         }
         roots
     }
 
-    fn collect_roots(&self, ty: usize, family: Family, path: SlotPath, depth: u8, out: &mut Roots) {
+    fn collect_roots(
+        &self,
+        ty: usize,
+        family: Family,
+        path: SlotPath,
+        depth: u8,
+        visits: &mut usize,
+        out: &mut Roots,
+    ) {
         /// Fixed arrays are walked this far, so one huge array of mappings
         /// cannot flood a search.
         const ELEMENTS: u64 = 16;
-        if depth > 8 {
+        // One budget for the whole walk: a limit per array or per level
+        // multiplies through nested arrays.
+        let full = out.mappings.len() + out.arrays.len() >= ROOT_LIMIT;
+        if depth > 8 || full || *visits == 0 {
             return;
         }
+        *visits -= 1;
         let inner = |path: SlotPath| {
             if family == Family::VyperLegacy {
                 path.deref()
@@ -581,14 +632,14 @@ impl Layout {
             Kind::Struct { members } => {
                 for member in members {
                     let at = inner(path.clone()).plus(U256::from(member.slot));
-                    self.collect_roots(member.ty, family, at, depth + 1, out);
+                    self.collect_roots(member.ty, family, at, depth + 1, visits, out);
                 }
             }
             Kind::Array { elem, length } => {
                 for index in 0..(*length).min(ELEMENTS) {
                     if let Some((slot, _)) = self.element(*elem, family, U256::from(index)) {
                         let at = inner(path.clone()).plus(slot);
-                        self.collect_roots(*elem, family, at, depth + 1, out);
+                        self.collect_roots(*elem, family, at, depth + 1, visits, out);
                     }
                 }
             }

@@ -64,7 +64,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - `ethm-eip8317` and `ethm-core` are `no_std` with `alloc`, forbid `unsafe`, and never link an async runtime, an EVM or a network client, or read the clock.
 - `ethm_core::verify` is the only code that mints a checked input. It hashes bytes before it decodes them.
 - A grade comes from what the bytes prove for that block. There is no per-network code path.
-- Grades are separate claims and are never blended. A contradiction clears every name grade of its entry.
+- Grades are separate claims and are never blended. A contradiction takes its entry out of every Fact: the write falls back to located or dark, and no name of it is printed.
 - Dark Writes are counted and shown in every output.
 - Text read from the chain is untrusted data. Only the renderer in `ethm-cli` prints it, quoted and escaped.
 - Docs show output that a real binary printed.
@@ -76,7 +76,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - **Clients answer `eth_getBlockAccessList` in different JSON shapes.** Geth uses its own field names with short hex, Nethermind and Besu use the execution-apis names with 32-byte padded keys, and reth uses those names with short hex. `ethm_core::wire` turns all of them into the canonical RLP that the header commits to. Add a shape there, with a recorded fixture.
 - **Fixtures are what a node served, verbatim.** `fixtures/blocks/<network>-<number>-<client>.json` holds the header, its RLP, the Change List, the transactions and the receipts. The client name is the node's own `web3_clientVersion`. Tests name their fixture files, so after recording a new block, update the constants in `crates/ethm-core/tests/live_blocks.rs` and the stored mutants.
 - **Mainnet headers have no Change List commitment until the fork.** `verify::change_list` returns `NotCommitted` for them, and `ChangeList::unverified` is the labelled way in.
-- **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, the input to corrupt (`header` or `change_list`), a byte offset, an XOR mask and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them all. When you add a check to `verify`, add a mutant that only that check catches.
+- **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, the input to corrupt (`header` or `change_list`), a byte offset, an XOR mask and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them all. When you add a check to `verify`, add a mutant that only that check catches. The subdirectories hold the mutants of the `ethm` binary (`cli`, `layouts`, `budget`), run by `crates/ethm-cli/tests/diff.rs`.
 - **Guardrails are tested too.** The dependency rules in `xtask/src/guardrails.rs` run against small hand-built graphs, one per way to break a rule. When you add a rule, first add the graph that breaks it.
 - **The WASM build has its own profile.** `--profile wasm` optimises for size and aborts on panic. Native builds use the default profiles.
 - **The toolchain is pinned in `rust-toolchain.toml`,** with both cross targets, so `rustup` installs what CI uses.

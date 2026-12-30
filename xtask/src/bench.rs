@@ -150,9 +150,10 @@ pub(crate) fn run(args: &Args) -> Result {
             };
             tally.writes += 1;
             let hashed = fact.path.as_ref().is_some_and(|path| path.has_hash_step());
-            // A fixed slot is a low position, or a constant the account's code
-            // names.
-            let fixed = !hashed && (slot < U256::from(FIXED_BELOW) || fact.path.is_some());
+            // A fixed slot is a low position. With no layout a Fact has a
+            // path only when a hash leads to its slot, so nothing else is
+            // counted as placed.
+            let fixed = !hashed && slot < U256::from(FIXED_BELOW);
             tally.hashed += u64::from(hashed);
             tally.fixed += u64::from(fixed);
             placed.insert((header.number(), fact.account, slot), hashed || fixed);

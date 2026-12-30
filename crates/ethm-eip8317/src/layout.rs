@@ -14,7 +14,7 @@ use alloy_primitives::{Address, B256, U256, keccak256};
 use crate::{
     file::{RawBitRange, RawDisplay, RawEntry, RawFile, RawTemplate, RawType, check_logic},
     jcs,
-    path::{Root, SlotPath},
+    path::{Erc1967Role, Root, SlotPath},
 };
 
 /// The identity of a Layout File: `keccak256` of its RFC 8785 canonical JSON.
@@ -72,6 +72,21 @@ pub struct Clash {
     pub first: String,
     /// The entry of the later part.
     pub second: String,
+}
+
+/// Why Layout Parts do not join into the layout of one account.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ComposeError {
+    /// No part was given, so there is nothing to describe the account with.
+    #[error("no layout part was given")]
+    NoParts,
+    /// Two parts use one top-level label for different entries, so a name
+    /// would not say which of them it means.
+    #[error("two parts both have an entry `{0}`")]
+    Label(String),
+    /// Two parts describe the same storage differently.
+    #[error(transparent)]
+    Clash(#[from] Clash),
 }
 
 /// What a Layout Part describes for an account.
@@ -180,6 +195,8 @@ struct Binding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     id: LayoutId,
+    /// The files the entries were read from, in the order they were joined.
+    parts: Vec<LayoutId>,
     binding: Binding,
     pub(crate) entries: Vec<Entry>,
     pub(crate) types: Vec<Type>,
@@ -210,6 +227,7 @@ impl Layout {
         }
         let layout = Self {
             id,
+            parts: vec![id],
             binding,
             entries,
             types: types.types,
@@ -263,54 +281,71 @@ impl Layout {
         located && code
     }
 
-    /// The top-level labels whose slot the file derives through a
-    /// `baseSlotDerivation`. A compiler does not emit these entries.
-    pub fn derived_entries(&self) -> impl Iterator<Item = &str> {
+    /// The files this layout's entries were read from: the file itself for a
+    /// parsed layout, and every part in the order given for a layout joined
+    /// by [`Layout::compose`].
+    pub fn parts(&self) -> &[LayoutId] {
+        &self.parts
+    }
+
+    /// The top-level labels of the file `part` whose slot is derived through
+    /// a `baseSlotDerivation`. A compiler does not emit these entries.
+    pub fn derived_entries(&self, part: LayoutId) -> impl Iterator<Item = &str> {
         self.entries
             .iter()
-            .filter(|entry| entry.derived)
+            .filter(move |entry| entry.derived && entry.source == part)
             .map(|entry| entry.label.as_str())
     }
 
     /// Joins Layout Parts into the layout of one account, such as a proxy's
     /// own slots with the slots of its implementation.
     ///
-    /// Two parts may state the same scalar at the same place, and it is kept
-    /// once. Any other shared byte is a [`Clash`]. The result is bound to
-    /// accounts as its first part is.
-    pub fn compose(parts: &[LayoutPart<'_>]) -> Result<Self, Clash> {
+    /// Two parts may state the same scalar at the same place under the same
+    /// compiler family, and it is kept once. Any other shared byte is a
+    /// [`Clash`], and one label for two different entries is refused, because
+    /// names and evidence are kept by label. The result is bound to accounts
+    /// as its first part is.
+    pub fn compose(parts: &[LayoutPart<'_>]) -> Result<Self, ComposeError> {
+        let first = parts.first().ok_or(ComposeError::NoParts)?;
         let mut ids = Vec::with_capacity(parts.len() * 32);
+        let mut sources: Vec<LayoutId> = Vec::new();
         let mut entries: Vec<Entry> = Vec::new();
         let mut types: Vec<Type> = Vec::new();
         for part in parts {
             ids.extend_from_slice(part.layout.id.0.as_slice());
+            for source in &part.layout.parts {
+                if !sources.contains(source) {
+                    sources.push(*source);
+                }
+            }
             let shift = types.len();
             types.extend(part.layout.types.iter().map(|ty| ty.shifted(shift)));
             for entry in &part.layout.entries {
                 let mut entry = entry.clone();
                 entry.ty += shift;
+                // A Vyper value explains its whole slot and a Solidity one
+                // only its own bytes, so the same scalar under two families
+                // is two readings and never a restatement.
                 let restated = entries.iter().any(|kept| {
                     kept.slot == entry.slot
                         && kept.offset == entry.offset
+                        && kept.family == entry.family
                         && matches!(types[kept.ty].kind, Kind::Inplace { .. })
                         && types[kept.ty] == types[entry.ty]
                 });
-                if !restated {
-                    entries.push(entry);
+                if restated {
+                    continue;
                 }
+                if entries.iter().any(|kept| kept.label == entry.label) {
+                    return Err(ComposeError::Label(entry.label));
+                }
+                entries.push(entry);
             }
         }
-        let binding = parts.first().map_or(
-            Binding {
-                deployments: None,
-                factories: None,
-                code_hashes: Some(Vec::new()),
-            },
-            |part| part.layout.binding.clone(),
-        );
         let layout = Self {
             id: LayoutId(keccak256(&ids)),
-            binding,
+            parts: sources,
+            binding: first.layout.binding.clone(),
             entries,
             types,
         };
@@ -478,6 +513,16 @@ fn binding(file: &RawFile) -> Result<Binding, LayoutError> {
             })
             .collect::<Result<Vec<_>, _>>()
     };
+    if context
+        .factory
+        .as_ref()
+        .is_some_and(|factory| factory.deploy_event.is_empty())
+    {
+        return Err(LayoutError::Context(
+            "`factory.deployEvent` must name the event a deployment emits, found an empty string"
+                .into(),
+        ));
+    }
     let binding = Binding {
         deployments: context
             .deployments
@@ -670,6 +715,21 @@ impl Types {
             }
         };
 
+        // A mapping in every language, and a Solidity `string`, `bytes` or
+        // dynamic array, keeps one slot where it is declared and everything
+        // else behind a hash. A smaller size would let an array pack several
+        // of these one-slot heads into the same slot.
+        let one_slot = || {
+            if bytes == 32 {
+                Ok(())
+            } else {
+                Err(err(format!(
+                    "a {} keeps one slot where it is declared, so `numberOfBytes` is 32, found {bytes}",
+                    raw.encoding
+                )))
+            }
+        };
+
         let decode_as = raw.decode_as.as_deref().unwrap_or_default();
         let kind = match raw.encoding.as_str() {
             "inplace" => {
@@ -704,15 +764,20 @@ impl Types {
                 }
                 Kind::Inplace { decode, enums }
             }
-            "bytes" => match decode_as {
-                "string" => Kind::Bytes { string: true },
-                "bytes" => Kind::Bytes { string: false },
-                other => {
-                    return Err(err(format!(
-                        "`decodeAs` of a bytes type must be string or bytes, found `{other}`"
-                    )));
+            "bytes" => {
+                if family == Family::Solidity {
+                    one_slot()?;
                 }
-            },
+                match decode_as {
+                    "string" => Kind::Bytes { string: true },
+                    "bytes" => Kind::Bytes { string: false },
+                    other => {
+                        return Err(err(format!(
+                            "`decodeAs` of a bytes type must be string or bytes, found `{other}`"
+                        )));
+                    }
+                }
+            }
             "inplace_struct" => {
                 whole_slots()?;
                 Kind::Struct {
@@ -739,16 +804,21 @@ impl Types {
                 Kind::Bitfield { ranges: Vec::new() }
             }
             "mapping" => {
-                whole_slots()?;
+                one_slot()?;
                 Kind::Mapping {
                     key: index(raw.key.as_deref().unwrap_or_default(), name)?,
                     value: index(raw.value.as_deref().unwrap_or_default(), name)?,
                 }
             }
             _ => {
-                whole_slots()?;
                 if family == Family::VyperLegacy {
                     return Err(err("Vyper before 0.2.13 has no dynamic arrays".into()));
+                }
+                // Vyper stores the length and then the data, in place.
+                if family == Family::Solidity {
+                    one_slot()?;
+                } else {
+                    whole_slots()?;
                 }
                 Kind::DynArray {
                     elem: index(raw.value.as_deref().unwrap_or_default(), name)?,
@@ -942,8 +1012,11 @@ impl Types {
     fn packing(&self, ty: usize, offset: Option<u64>) -> Result<u8, String> {
         let offset = offset.unwrap_or(0);
         let ty = &self.types[ty];
+        // `offset` is whatever number the file gives, so the sum is checked.
         let fits = match ty.kind {
-            Kind::Inplace { .. } | Kind::Bitfield { .. } => offset + ty.bytes <= 32,
+            Kind::Inplace { .. } | Kind::Bitfield { .. } => {
+                offset.checked_add(ty.bytes).is_some_and(|end| end <= 32)
+            }
             _ => offset == 0,
         };
         if !fits {
@@ -994,7 +1067,7 @@ impl Types {
                 } else {
                     u128::from(*length) * u128::from(elem_bytes.div_ceil(32))
                 };
-                if u128::from(ty.bytes) != slots * 32 {
+                if slots.checked_mul(32) != Some(u128::from(ty.bytes)) {
                     return Err(type_error(
                         name,
                         format!(
@@ -1132,16 +1205,16 @@ impl Types {
                         if derivation.namespace_id.is_some() {
                             return Err(err("the `erc1967` scheme takes no `namespaceId`".into()));
                         }
-                        let role = match derivation.role.as_deref() {
-                            Some("implementation") => 0,
-                            Some("admin") => 1,
-                            Some("beacon") => 2,
-                            other => {
-                                return Err(err(format!(
-                                    "`role` must be implementation, admin or beacon, found {other:?}"
-                                )));
-                            }
-                        };
+                        let named = derivation.role.as_deref();
+                        let role = Erc1967Role::ALL
+                            .into_iter()
+                            .find(|role| named == Some(role.name()))
+                            .ok_or_else(|| {
+                                err(format!(
+                                    "`role` must be implementation, admin or beacon, found `{}`",
+                                    named.unwrap_or_default()
+                                ))
+                            })?;
                         let address_sized = self.types[ty].bytes == 20
                             && matches!(self.types[ty].kind, Kind::Inplace { .. });
                         if !address_sized {
@@ -1192,10 +1265,6 @@ enum RangeError {
 impl Entry {
     /// The Slot Path of the entry's first slot.
     pub(crate) fn path(&self) -> SlotPath {
-        match &self.root {
-            Root::Slot(slot) => SlotPath::slot(*slot),
-            // The root was checked when the entry was built.
-            root => SlotPath::at(root.clone()).unwrap_or_else(|_| SlotPath::slot(self.slot)),
-        }
+        SlotPath::at(self.root.clone())
     }
 }

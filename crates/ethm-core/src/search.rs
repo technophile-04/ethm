@@ -5,7 +5,15 @@
 //! (addresses, log topics, calldata words) and positions a compiler would
 //! choose, hashes them, and keeps every path whose hash is a written slot.
 //! A path is only ever kept because its hash was recomputed, so a wrong
-//! candidate costs time and never produces a wrong place.
+//! candidate costs time and never produces a wrong place. A slot with no
+//! hash on the way to it, such as a constant an account's code names, gets
+//! no path here: the constant says where to look and is no place by itself.
+//!
+//! One hash has two readings: `keccak256(a ‖ b)` is key `a` at position `b`
+//! in Solidity and key `b` at position `a` in Vyper. With no layout the
+//! search reads every hash as Solidity does, and tries Vyper's order only
+//! for what that left open. A layout knows its own order, so its account is
+//! searched in that order.
 //!
 //! The bounds below are **profile 1**. They are counts, never time, so two
 //! machines stop at the same place and give the same bytes. They are part of
@@ -18,10 +26,11 @@
 //! | | behind a checked hash | at a fixed slot | no place |
 //! |---|---|---|---|
 //! | block data only | 70.56% | 21.37% | 8.07% |
-//! | with contract code | 71.01% | 21.58% | 7.42% |
+//! | with contract code | 71.01% | 21.37% | 7.63% |
 //!
-//! A fixed slot has no hash to check, so without a layout it is still a Dark
-//! Write: the first column is the `located` share. What stays without a
+//! A fixed slot is a slot number below 2^32. It has no hash to check, so
+//! without a layout it is still a Dark Write: the first column is the
+//! `located` share. What stays without a
 //! place is mostly keys a block does not show: hashes of packed fields that
 //! only the protocol's own code can rebuild, and namespace positions absent
 //! from the code given.
@@ -33,7 +42,10 @@ use alloc::{
 };
 
 use alloy_primitives::{Address, Bytes, U256, keccak256};
-use ethm_eip8317::{HashOrder, KeyEnc, Layout, Root, SlotPath, ValueKind, hash_key};
+use ethm_eip8317::{
+    BytesKeyEnc, Erc1967Role, HashOrder, Layout, Root, SlotPath, ValueKind, hash_key, hash_slot,
+    hash_word_key,
+};
 
 use crate::{
     input::BlockInput,
@@ -137,14 +149,15 @@ const KECCAK_ROOTS: [&str; 4] = [
     "diamond.standard.diamond.storage",
 ];
 
-/// What the search found.
+/// What the search found. Every path in it has a hashing step and evaluates
+/// to its slot, so a Fact that takes one has a place a reader can check.
 #[derive(Default)]
 pub(crate) struct Found {
     /// By slot alone: the same key at the same position gives the same slot
     /// in every account.
     paths: BTreeMap<U256, SlotPath>,
-    /// Paths that hold for one account: found through its own layout, or at
-    /// a constant in its own code. They win.
+    /// Paths that hold for one account, found through its own layout. They
+    /// win.
     guided: BTreeMap<(Address, U256), SlotPath>,
 }
 
@@ -154,25 +167,25 @@ impl Found {
             .get(&(account, slot))
             .or_else(|| self.paths.get(&slot))
     }
+
+    /// Keeps `path` as the place of `slot`, for one account or for all, and
+    /// says whether it did. This is the one rule of the search: a path is
+    /// kept because it hashes to the slot, and for no other reason. A bare
+    /// slot number has no hash, so it proves nothing and is never kept.
+    fn place(&mut self, account: Option<Address>, slot: U256, path: SlotPath) -> bool {
+        if !path.has_hash_step() || path.eval() != slot {
+            return false;
+        }
+        match account {
+            Some(account) => self.guided.insert((account, slot), path),
+            None => self.paths.insert(slot, path),
+        };
+        true
+    }
 }
 
 fn word(address: Address) -> U256 {
     U256::from_be_slice(address.as_slice())
-}
-
-fn hash_word(key: U256, base: U256, order: HashOrder) -> U256 {
-    let (first, second) = match order {
-        HashOrder::KeySlot => (key, base),
-        HashOrder::SlotKey => (base, key),
-    };
-    let mut buffer = [0u8; 64];
-    buffer[..32].copy_from_slice(&first.to_be_bytes::<32>());
-    buffer[32..].copy_from_slice(&second.to_be_bytes::<32>());
-    U256::from_be_bytes(keccak256(buffer).0)
-}
-
-fn hash_slot(slot: U256) -> U256 {
-    U256::from_be_bytes(keccak256(slot.to_be_bytes::<32>()).0)
 }
 
 fn words(bytes: &[u8], limit: usize) -> impl Iterator<Item = U256> + '_ {
@@ -293,14 +306,10 @@ impl Search<'_> {
             if !self.touched.written[position] || self.found.paths.contains_key(&slot) {
                 continue;
             }
-            let path = path(slot - hash);
-            // The one rule of the search: a path is kept because it hashes
-            // to the slot, and for no other reason.
-            if path.eval() == slot {
+            if self.found.place(None, slot, path(slot - hash)) {
                 for account in &self.touched.accounts[position] {
                     self.open[*account as usize].remove(&slot);
                 }
-                self.found.paths.insert(slot, path);
             }
         }
         Some(accounts)
@@ -317,7 +326,7 @@ impl Search<'_> {
         level: u8,
         txs: &[u32],
     ) {
-        let hash = hash_word(key, base, order);
+        let hash = hash_word_key(base, key, order);
         let Some(accounts) = self.probe(hash, STRUCT_SPAN, |offset| {
             path.clone().word_key(key, order).plus(offset)
         }) else {
@@ -626,16 +635,20 @@ fn bases() -> Vec<(U256, SlotPath)> {
         .map(|base| (U256::from(base), SlotPath::slot(U256::from(base))))
         .collect();
     for (id, offsets) in NAMESPACES {
-        if let Ok(root) = SlotPath::at(Root::Erc7201(String::from(id))) {
-            for offset in offsets {
-                let path = root.clone().plus(U256::from(*offset));
-                bases.push((path.eval(), path));
-            }
+        let root = SlotPath::at(Root::Erc7201(String::from(id)));
+        for offset in offsets {
+            let path = root.clone().plus(U256::from(*offset));
+            bases.push((path.eval(), path));
         }
     }
     bases
 }
 
+/// The hash orders, in the order they are searched. `keccak256(a ‖ b)` is
+/// key `a` at position `b` in Solidity and key `b` at position `a` in Vyper,
+/// and the hash cannot tell the two apart. With no layout a mapping is read
+/// as Solidity's, so everything is tried in Solidity's order before anything
+/// is tried in Vyper's.
 const ORDERS: [HashOrder; 2] = [HashOrder::KeySlot, HashOrder::SlotKey];
 
 /// Runs profile 1 over one block.
@@ -665,16 +678,18 @@ pub(crate) fn search(input: &BlockInput, layouts: &LayoutSet, prestate: &Prestat
     let bases = bases();
 
     // 1. Slots at a hash of a fixed string, and values right after them.
-    let mut fixed: Vec<SlotPath> = Vec::new();
-    fixed.extend((0..3).filter_map(|role| SlotPath::at(Root::Erc1967(role)).ok()));
+    let mut fixed: Vec<SlotPath> = Erc1967Role::ALL
+        .into_iter()
+        .map(|role| SlotPath::at(Root::Erc1967(role)))
+        .collect();
     for id in NAMESPACE_ROOTS
         .iter()
         .chain(NAMESPACES.iter().map(|(id, _)| id))
     {
-        fixed.extend(SlotPath::at(Root::Erc7201(String::from(*id))));
+        fixed.push(SlotPath::at(Root::Erc7201(String::from(*id))));
     }
     for id in KECCAK_ROOTS {
-        fixed.extend(SlotPath::at(Root::Keccak(String::from(id))));
+        fixed.push(SlotPath::at(Root::Keccak(String::from(id))));
     }
     for path in fixed {
         search.probe(path.eval(), STRUCT_SPAN, |offset| path.clone().plus(offset));
@@ -688,46 +703,7 @@ pub(crate) fn search(input: &BlockInput, layouts: &LayoutSet, prestate: &Prestat
         });
     }
 
-    // 3. One mapping level: every key the block shows at every position.
-    for (at, key) in keys.all.iter().enumerate() {
-        for (base, path) in &bases {
-            for order in ORDERS {
-                search.level(*key, *base, path, order, 1, &keys.txs_of[at]);
-            }
-        }
-    }
-
-    // 4. Byte-string keys, hashed as each language does.
-    for (tx, blobs) in keys.blobs.iter().enumerate() {
-        for blob in blobs {
-            for base in 0..BASES {
-                let base = U256::from(base);
-                for (enc, order) in [
-                    (KeyEnc::Raw, HashOrder::KeySlot),
-                    (KeyEnc::Hashed, HashOrder::SlotKey),
-                ] {
-                    let hash = hash_key(base, blob, enc, order);
-                    let path = SlotPath::slot(base).bytes_key(blob, enc, order);
-                    if let Some(accounts) =
-                        search.probe(hash, STRUCT_SPAN, |offset| path.clone().plus(offset))
-                        && search.parents.len() < DEEP_PARENTS
-                        && search.seen_parents.insert(hash)
-                    {
-                        search.parents.push(Parent {
-                            slot: hash,
-                            path,
-                            order,
-                            level: 1,
-                            txs: alloc::vec![tx as u32],
-                            accounts,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // What each transaction wrote and has no path for yet.
+    // What each transaction wrote.
     let mut writers: Vec<Vec<u32>> = alloc::vec![Vec::new(); input.txs().len()];
     for (position, account) in accounts.iter().enumerate() {
         for slot in &account.storage_changes {
@@ -756,186 +732,219 @@ pub(crate) fn search(input: &BlockInput, layouts: &LayoutSet, prestate: &Prestat
         .map(|account| word(account.address))
         .collect();
 
-    // 5. Per transaction, only where one of its writes is still open: two
-    //    and three nested levels with no struct in between.
-    for tx in 0..input.txs().len() as u32 {
-        let wrote = writers[tx as usize].clone();
-        if !search.any_open(&wrote) {
-            continue;
+    // 3 to 7 run once per hash order, and the whole of Solidity's order
+    // comes before any of Vyper's. See `ORDERS`.
+    let mut explored = 0;
+    for order in ORDERS {
+        let solidity = order == HashOrder::KeySlot;
+
+        // 3. One mapping level: every key the block shows at every position.
+        for (at, key) in keys.all.iter().enumerate() {
+            for (base, path) in &bases {
+                search.level(*key, *base, path, order, 1, &keys.txs_of[at]);
+            }
         }
-        let pair: Vec<U256> = keys.of_tx(tx, PAIR_KEYS).collect();
-        for (base, path) in bases
-            .iter()
-            .filter(|(base, _)| *base < U256::from(PAIR_BASES) || *base >= U256::from(FIXED_BELOW))
-        {
-            for order in ORDERS {
+
+        // 4. Byte-string keys, hashed as the language of this order does.
+        let enc = if solidity {
+            BytesKeyEnc::Raw
+        } else {
+            BytesKeyEnc::Hashed
+        };
+        for (tx, blobs) in keys.blobs.iter().enumerate() {
+            for blob in blobs {
+                for base in 0..BASES {
+                    let base = U256::from(base);
+                    let hash = hash_key(base, blob, enc.into(), order);
+                    let path = SlotPath::slot(base).bytes_key(blob, enc, order);
+                    if let Some(accounts) =
+                        search.probe(hash, STRUCT_SPAN, |offset| path.clone().plus(offset))
+                        && search.parents.len() < DEEP_PARENTS
+                        && search.seen_parents.insert(hash)
+                    {
+                        search.parents.push(Parent {
+                            slot: hash,
+                            path,
+                            order,
+                            level: 1,
+                            txs: alloc::vec![tx as u32],
+                            accounts,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. Per transaction, only where one of its writes is still open:
+        //    two and three nested levels with no struct in between.
+        for tx in 0..input.txs().len() as u32 {
+            let wrote = &writers[tx as usize];
+            if !search.any_open(wrote) {
+                continue;
+            }
+            let pair: Vec<U256> = keys.of_tx(tx, PAIR_KEYS).collect();
+            for (base, path) in bases.iter().filter(|(base, _)| {
+                *base < U256::from(PAIR_BASES) || *base >= U256::from(FIXED_BELOW)
+            }) {
                 for first in &pair {
-                    let inner = hash_word(*first, *base, order);
+                    let inner = hash_word_key(*base, *first, order);
                     let inner_path = path.clone().word_key(*first, order);
                     for second in &pair {
                         search.level(*second, inner, &inner_path, order, 2, &[tx]);
                     }
                 }
             }
-        }
-        if !search.any_open(&wrote) {
-            continue;
-        }
-        // One key from the transaction and one account from the Change List,
-        // in either position.
-        let few: Vec<U256> = keys.of_tx(tx, ACCOUNT_PAIR_KEYS).collect();
-        let account_words: Vec<U256> = untied
-            .iter()
-            .copied()
-            .chain(keys.changed[tx as usize].iter().copied())
-            .collect();
-        for base in 0..ACCOUNT_PAIR_BASES {
-            let base = U256::from(base);
-            let path = SlotPath::slot(base);
-            let order = HashOrder::KeySlot;
-            for key in &few {
-                let inner = hash_word(*key, base, order);
-                let inner_path = path.clone().word_key(*key, order);
-                for account in &account_words {
-                    search.level(*account, inner, &inner_path, order, 2, &[tx]);
-                }
+            // The rest of this step knows Solidity's order only.
+            if !solidity || !search.any_open(wrote) {
+                continue;
             }
-            for account in &account_words {
-                let inner = hash_word(*account, base, order);
-                let inner_path = path.clone().word_key(*account, order);
-                for key in &few {
-                    search.level(*key, inner, &inner_path, order, 2, &[tx]);
-                }
-            }
-        }
-        if !search.any_open(&wrote) {
-            continue;
-        }
-        let triple: Vec<U256> = keys.of_tx(tx, TRIPLE_KEYS).collect();
-        for base in 0..TRIPLE_BASES {
-            let base = U256::from(base);
-            let order = HashOrder::KeySlot;
-            for first in &triple {
-                let one = hash_word(*first, base, order);
-                let one_path = SlotPath::slot(base).word_key(*first, order);
-                for second in &triple {
-                    let two = hash_word(*second, one, order);
-                    let two_path = one_path.clone().word_key(*second, order);
-                    for third in &triple {
-                        search.level(*third, two, &two_path, order, 3, &[tx]);
-                    }
-                }
-            }
-        }
-        if !search.any_open(&wrote) {
-            continue;
-        }
-        // Small signed integers near the ones the transaction shows.
-        for seed in &keys.seeds[tx as usize] {
-            for base in 0..SWEEP_BASES {
-                let base = U256::from(base);
-                let path = SlotPath::slot(base);
-                for key in sweep(*seed) {
-                    search.level(key, base, &path, HashOrder::KeySlot, 1, &[tx]);
-                }
-            }
-        }
-    }
-
-    // 6. Constants in an account's own code, as positions.
-    for (position, account) in accounts.iter().enumerate() {
-        if search.open[position].is_empty() {
-            continue;
-        }
-        let Some(code) = prestate.code(account.address) else {
-            continue;
-        };
-        let txs: Vec<u32> = (0..writers.len() as u32)
-            .filter(|tx| writers[*tx as usize].contains(&(position as u32)))
-            .collect();
-        for constant in constants(code) {
-            // The constant itself is a slot the code names. Nothing is hashed
-            // here, so the path says where the write sits and proves nothing.
-            let named: Vec<U256> = search.open[position]
+            // One key from the transaction and one account from the Change
+            // List, in either position.
+            let few: Vec<U256> = keys.of_tx(tx, ACCOUNT_PAIR_KEYS).collect();
+            let account_words: Vec<U256> = untied
                 .iter()
                 .copied()
-                .filter(|slot| *slot >= constant && *slot - constant < U256::from(STRUCT_SPAN))
+                .chain(keys.changed[tx as usize].iter().copied())
                 .collect();
-            for slot in named {
-                search.open[position].remove(&slot);
-                search.found.guided.insert(
-                    (account.address, slot),
-                    SlotPath::slot(constant).plus(slot - constant),
-                );
-            }
-            for offset in 0..CODE_OFFSETS {
-                let base = constant.wrapping_add(U256::from(offset));
+            for base in 0..ACCOUNT_PAIR_BASES {
+                let base = U256::from(base);
                 let path = SlotPath::slot(base);
-                let order = HashOrder::KeySlot;
-                for small in 0..DEEP_SMALL {
-                    search.level(U256::from(small), base, &path, order, 1, &[]);
+                for key in &few {
+                    let inner = hash_word_key(base, *key, order);
+                    let inner_path = path.clone().word_key(*key, order);
+                    for account in &account_words {
+                        search.level(*account, inner, &inner_path, order, 2, &[tx]);
+                    }
                 }
-                for tx in &txs {
-                    if search.open[position].is_empty() {
-                        break;
+                for account in &account_words {
+                    let inner = hash_word_key(base, *account, order);
+                    let inner_path = path.clone().word_key(*account, order);
+                    for key in &few {
+                        search.level(*key, inner, &inner_path, order, 2, &[tx]);
                     }
-                    let wide: Vec<U256> = keys.of_tx(*tx, CODE_KEYS).collect();
-                    for key in &wide {
-                        search.level(*key, base, &path, order, 1, &[*tx]);
+                }
+            }
+            if !search.any_open(wrote) {
+                continue;
+            }
+            let triple: Vec<U256> = keys.of_tx(tx, TRIPLE_KEYS).collect();
+            for base in 0..TRIPLE_BASES {
+                let base = U256::from(base);
+                for first in &triple {
+                    let one = hash_word_key(base, *first, order);
+                    let one_path = SlotPath::slot(base).word_key(*first, order);
+                    for second in &triple {
+                        let two = hash_word_key(one, *second, order);
+                        let two_path = one_path.clone().word_key(*second, order);
+                        for third in &triple {
+                            search.level(*third, two, &two_path, order, 3, &[tx]);
+                        }
                     }
-                    for first in wide.iter().take(CODE_PAIR_KEYS) {
-                        let inner = hash_word(*first, base, order);
-                        let inner_path = path.clone().word_key(*first, order);
-                        for second in wide.iter().take(CODE_PAIR_KEYS) {
-                            search.level(*second, inner, &inner_path, order, 2, &[*tx]);
+                }
+            }
+            if !search.any_open(wrote) {
+                continue;
+            }
+            // Small signed integers near the ones the transaction shows.
+            for seed in &keys.seeds[tx as usize] {
+                for base in 0..SWEEP_BASES {
+                    let base = U256::from(base);
+                    let path = SlotPath::slot(base);
+                    for key in sweep(*seed) {
+                        search.level(key, base, &path, order, 1, &[tx]);
+                    }
+                }
+            }
+        }
+
+        // 6. Constants in an account's own code, as positions.
+        if solidity {
+            for (position, account) in accounts.iter().enumerate() {
+                if search.open[position].is_empty() {
+                    continue;
+                }
+                let Some(code) = prestate.code(account.address) else {
+                    continue;
+                };
+                let txs: Vec<u32> = (0..writers.len() as u32)
+                    .filter(|tx| writers[*tx as usize].contains(&(position as u32)))
+                    .collect();
+                for constant in constants(code) {
+                    // A write at the constant itself, or right after it, sits
+                    // at a slot the code names. That is a fixed position: no
+                    // hash leads to it, so it gets no path and is no longer a
+                    // target.
+                    search.open[position].retain(|slot| {
+                        *slot < constant || *slot - constant >= U256::from(STRUCT_SPAN)
+                    });
+                    for offset in 0..CODE_OFFSETS {
+                        let base = constant.wrapping_add(U256::from(offset));
+                        let path = SlotPath::slot(base);
+                        for small in 0..DEEP_SMALL {
+                            search.level(U256::from(small), base, &path, order, 1, &[]);
+                        }
+                        for tx in &txs {
+                            if search.open[position].is_empty() {
+                                break;
+                            }
+                            let wide: Vec<U256> = keys.of_tx(*tx, CODE_KEYS).collect();
+                            for key in &wide {
+                                search.level(*key, base, &path, order, 1, &[*tx]);
+                            }
+                            for first in wide.iter().take(CODE_PAIR_KEYS) {
+                                let inner = hash_word_key(base, *first, order);
+                                let inner_path = path.clone().word_key(*first, order);
+                                for second in wide.iter().take(CODE_PAIR_KEYS) {
+                                    search.level(*second, inner, &inner_path, order, 2, &[*tx]);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    // 7. Inside every confirmed struct whose account still has an open
-    //    write: mappings and arrays at its slots.
-    let mut next = 0;
-    while next < search.parents.len() {
-        let parent = &search.parents[next];
-        next += 1;
-        if !search.any_open(&parent.accounts) {
-            continue;
-        }
-        let (slot, path, order, level) =
-            (parent.slot, parent.path.clone(), parent.order, parent.level);
-        let txs = parent.txs.clone();
-        let accounts = parent.accounts.clone();
-        let mut tried: Vec<U256> = (0..DEEP_SMALL).map(U256::from).collect();
-        for tx in &txs {
-            for key in keys.of_tx(*tx, DEEP_KEYS) {
-                if !tried.contains(&key) {
-                    tried.push(key);
+        // 7. Inside every confirmed struct whose account still has an open
+        //    write: mappings and arrays at its slots.
+        while explored < search.parents.len() {
+            let parent = &search.parents[explored];
+            explored += 1;
+            if !search.any_open(&parent.accounts) {
+                continue;
+            }
+            let (slot, path, order, level) =
+                (parent.slot, parent.path.clone(), parent.order, parent.level);
+            let txs = parent.txs.clone();
+            let accounts = parent.accounts.clone();
+            let mut tried: Vec<U256> = (0..DEEP_SMALL).map(U256::from).collect();
+            for tx in &txs {
+                for key in keys.of_tx(*tx, DEEP_KEYS) {
+                    if !tried.contains(&key) {
+                        tried.push(key);
+                    }
                 }
             }
-        }
-        for offset in 0..STRUCT_SPAN {
-            let base = slot.wrapping_add(U256::from(offset));
-            let at = path.clone().plus(U256::from(offset));
-            for key in &tried {
-                search.level(*key, base, &at, order, level + 1, &txs);
+            for offset in 0..STRUCT_SPAN {
+                let base = slot.wrapping_add(U256::from(offset));
+                let at = path.clone().plus(U256::from(offset));
+                for key in &tried {
+                    search.level(*key, base, &at, order, level + 1, &txs);
+                }
+                search.probe(hash_slot(base), ARRAY_SPAN, |index| {
+                    at.clone().deref().plus(index)
+                });
             }
-            search.probe(hash_slot(base), ARRAY_SPAN, |index| {
-                at.clone().deref().plus(index)
-            });
-        }
-        if !search.any_open(&accounts) {
-            continue;
-        }
-        for tx in &txs {
-            for seed in &keys.seeds[*tx as usize] {
-                for offset in 0..SWEEP_OFFSETS {
-                    let base = slot.wrapping_add(U256::from(offset));
-                    let at = path.clone().plus(U256::from(offset));
-                    for key in sweep(*seed) {
-                        search.level(key, base, &at, order, level + 1, &txs);
+            if !search.any_open(&accounts) {
+                continue;
+            }
+            for tx in &txs {
+                for seed in &keys.seeds[*tx as usize] {
+                    for offset in 0..SWEEP_OFFSETS {
+                        let base = slot.wrapping_add(U256::from(offset));
+                        let at = path.clone().plus(U256::from(offset));
+                        for key in sweep(*seed) {
+                            search.level(key, base, &at, order, level + 1, &txs);
+                        }
                     }
                 }
             }
@@ -969,22 +978,6 @@ fn sweep(seed: U256) -> impl Iterator<Item = U256> {
     (0..=2 * SWEEP_RADIUS).map(move |step| start.wrapping_add(U256::from(step)))
 }
 
-/// Whether `key` is how a value of this kind and width is padded to a word.
-fn fits(key: U256, kind: ValueKind, bytes: u8) -> bool {
-    let width = usize::from(bytes) * 8;
-    if width >= 256 {
-        return true;
-    }
-    match kind {
-        ValueKind::Int => {
-            let high = key >> (width - 1);
-            high == U256::ZERO || high == U256::MAX >> (width - 1)
-        }
-        ValueKind::Bytes => key << width == U256::ZERO,
-        _ => key >> width == U256::ZERO,
-    }
-}
-
 /// Searches one account's writes with the mappings and arrays its layout
 /// declares. A path is kept only if the layout then finds a value at it.
 fn guided(search: &mut Search<'_>, keys: &Keys, layout: &Layout, account: usize, txs: &[u32]) {
@@ -1007,11 +1000,10 @@ fn guided(search: &mut Search<'_>, keys: &Keys, layout: &Layout, account: usize,
             .take_while(|slot| **slot - hash < U256::from(span))
         {
             let candidate = path.clone().plus(*slot - hash);
-            if candidate.eval() == *slot
-                && !found.guided.contains_key(&(address, *slot))
+            if !found.guided.contains_key(&(address, *slot))
                 && !layout.locate(*slot, Some(&candidate)).hits.is_empty()
             {
-                found.guided.insert((address, *slot), candidate);
+                found.place(Some(address), *slot, candidate);
             }
         }
     };
@@ -1039,17 +1031,19 @@ fn guided(search: &mut Search<'_>, keys: &Keys, layout: &Layout, account: usize,
 
     for root in roots.mappings.iter().take(LAYOUT_ROOTS) {
         let base = root.path.eval();
-        if root.enc != KeyEnc::Word {
+        if let Some(enc) = root.enc.bytes() {
             for blob in &blobs {
-                let path = root.path.clone().bytes_key(blob, root.enc, root.order);
+                let path = root.path.clone().bytes_key(blob, enc, root.order);
                 keep(&mut search.found, path.eval(), STRUCT_SPAN, &path);
             }
             continue;
         }
+        // Which words are keys of the mapping is the layout's rule, so the
+        // layout is asked.
         let mut candidates: Vec<U256> = shown
             .iter()
             .copied()
-            .filter(|key| fits(*key, root.key, root.key_bytes))
+            .filter(|key| root.takes(*key))
             .collect();
         // A key type this narrow is tried whole.
         if root.key_bytes <= LAYOUT_RANGE_BYTES && root.key != ValueKind::Bytes {
@@ -1064,28 +1058,29 @@ fn guided(search: &mut Search<'_>, keys: &Keys, layout: &Layout, account: usize,
                         value
                     }
                 })
+                .filter(|key| root.takes(*key))
                 .collect();
         }
         let nested: Vec<U256> = shown.iter().copied().take(LAYOUT_KEYS).collect();
         for key in &candidates {
-            let one = hash_word(*key, base, root.order);
+            let one = hash_word_key(base, *key, root.order);
             let one_path = root.path.clone().word_key(*key, root.order);
             keep(&mut search.found, one, STRUCT_SPAN, &one_path);
         }
         // Nested levels, where the layout's own types decide what fits.
         for first in candidates.iter().take(LAYOUT_KEYS) {
-            let one = hash_word(*first, base, root.order);
+            let one = hash_word_key(base, *first, root.order);
             let one_path = root.path.clone().word_key(*first, root.order);
             for offset in 0..SWEEP_OFFSETS {
                 let inner = one.wrapping_add(U256::from(offset));
                 let inner_path = one_path.clone().plus(U256::from(offset));
                 for second in &nested {
-                    let two = hash_word(*second, inner, root.order);
+                    let two = hash_word_key(inner, *second, root.order);
                     let two_path = inner_path.clone().word_key(*second, root.order);
                     keep(&mut search.found, two, STRUCT_SPAN, &two_path);
                     if offset == 0 {
                         for third in nested.iter().take(TRIPLE_KEYS) {
-                            let three = hash_word(*third, two, root.order);
+                            let three = hash_word_key(two, *third, root.order);
                             let three_path = two_path.clone().word_key(*third, root.order);
                             keep(&mut search.found, three, STRUCT_SPAN, &three_path);
                         }

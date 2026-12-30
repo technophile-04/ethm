@@ -11,14 +11,15 @@ use alloc::{string::String, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::{Encodable, Header};
 use ethm_eip8317::{
-    HashOrder, KeyEnc, LayoutId, NameGrade, NameGrades, Root, SlotPath, Step, ValueKind,
+    Erc1967Role, HashOrder, KeyEnc, LayoutId, NameGrade, NameGrades, Root, SlotPath, Step,
+    ValueKind,
 };
 
 use crate::{
     change_list::ValueGrade,
     fact::{
-        Coord, Coverage, CrossCheck, Event, Fact, FactStream, Grades, KeyOrigin, NamedValue,
-        Naming, PlaceGrade, StreamHeader, Subject, TrustGrade, Verdict,
+        Coord, Coverage, CrossCheck, Event, FORMAT, Fact, FactStream, Grades, KeyOrigin,
+        NamedValue, Naming, PlaceGrade, StreamHeader, Subject, Verdict,
     },
     hints::{HintSet, KeyHint},
 };
@@ -111,6 +112,30 @@ fn event_tag(event: Event) -> u8 {
         .unwrap_or_default() as u8
 }
 
+/// The tag of an ERC-1967 role. The tags are part of the format: a new role
+/// takes a new number and no role is ever renumbered.
+fn role_tag(role: Erc1967Role) -> u8 {
+    match role {
+        Erc1967Role::Implementation => 0,
+        Erc1967Role::Admin => 1,
+        Erc1967Role::Beacon => 2,
+    }
+}
+
+const NAME_GRADES: [NameGrade; 3] = [NameGrade::Build, NameGrade::Getter, NameGrade::Tested];
+
+/// The tag of a name grade. The tags are part of the format and stand on
+/// their own: the order grades are printed in may change, and these may not.
+/// They start at 2 because 0 and 1 are kept for `chain` and `hash`, which
+/// are no name grades and are refused where a name grade is read.
+fn name_grade_tag(grade: NameGrade) -> u8 {
+    match grade {
+        NameGrade::Build => 2,
+        NameGrade::Getter => 3,
+        NameGrade::Tested => 4,
+    }
+}
+
 fn coord(out: &mut Out, at: &Coord) {
     list(out, |out| {
         uint(out, U256::from(at.chain_id));
@@ -129,7 +154,7 @@ fn path(out: &mut Out, path: &SlotPath) {
             }
             Root::Erc1967(role) => {
                 uint(out, 1u8);
-                uint(out, *role);
+                uint(out, role_tag(*role));
             }
             Root::Erc7201(id) => {
                 uint(out, 2u8);
@@ -229,10 +254,12 @@ fn grades(out: &mut Out, grades: &Grades) {
                 PlaceGrade::None => 1,
             },
         );
-        // A set: the name grades by their token tag, lowest first.
+        // A set: the name grades by their tag, lowest first.
         list(out, |out| {
-            for grade in grades.name.iter() {
-                tag(out, TrustGrade::of_name(grade) as u8);
+            let mut tags: Vec<u8> = grades.name.iter().map(name_grade_tag).collect();
+            tags.sort_unstable();
+            for name in tags {
+                tag(out, name);
             }
         });
         tag(
@@ -417,7 +444,13 @@ impl<'a> Reader<'a> {
         let mut root = inner.list()?;
         let parsed = match root.int::<u8>()? {
             0 => Root::Slot(root.u256()?),
-            1 => Root::Erc1967(root.int()?),
+            1 => {
+                let tag = root.int::<u8>()?;
+                let role = Erc1967Role::ALL
+                    .into_iter()
+                    .find(|role| role_tag(*role) == tag);
+                Root::Erc1967(role.ok_or(CanonError::Form("an unknown ERC-1967 role"))?)
+            }
             2 => Root::Erc7201(root.text()?),
             3 => Root::Keccak(root.text()?),
             _ => return Err(CanonError::Form("an unknown path root")),
@@ -511,11 +544,11 @@ impl<'a> Reader<'a> {
         }
         let names = tags
             .iter()
-            .map(|tag| match tag {
-                2 => Ok(NameGrade::Build),
-                3 => Ok(NameGrade::Getter),
-                4 => Ok(NameGrade::Tested),
-                _ => Err(CanonError::Form("a grade that is not a name grade")),
+            .map(|tag| {
+                NAME_GRADES
+                    .into_iter()
+                    .find(|grade| name_grade_tag(*grade) == *tag)
+                    .ok_or(CanonError::Form("a grade that is not a name grade"))
             })
             .collect::<Read<Vec<_>>>()?;
         let key_origin = match inner.tag()? {
@@ -564,6 +597,11 @@ impl<'a> Reader<'a> {
     fn stream_header(&mut self) -> Read<StreamHeader> {
         let mut inner = self.list()?;
         let format = inner.int()?;
+        // Bytes of another format mean something else, so they are refused
+        // before anything in them is read as this one.
+        if format != FORMAT {
+            return Err(CanonError::Form("a format this reader does not know"));
+        }
         let chain_id = inner.int()?;
         let block_number = inner.int()?;
         let block_hash = B256::from(inner.fixed::<32>()?);
@@ -599,9 +637,16 @@ impl<'a> Reader<'a> {
                 slots: check.each(Reader::u256)?,
             };
             check.end()?;
+            // A set: the slots lowest first, each once.
+            if !parsed.slots.is_sorted_by(|a, b| a < b) {
+                return Err(CanonError::Form("check slots out of order or repeated"));
+            }
             Ok(parsed)
         })?;
         inner.end()?;
+        if !checks.is_sorted_by(|a, b| check_order(a) < check_order(b)) {
+            return Err(CanonError::Form("checks out of order or repeated"));
+        }
         Ok(StreamHeader {
             format,
             chain_id,
@@ -639,6 +684,18 @@ pub(crate) fn fact_order(fact: &Fact) -> (u32, Address, u8, U256) {
         _ => U256::ZERO,
     };
     (fact.at.idx, fact.account, fact.subject.tag(), slot)
+}
+
+/// The order of the cross-checks in a header: by transaction, then by log
+/// with the checks that have no log last, then by account and event. No two
+/// checks of one block share all four.
+pub(crate) fn check_order(check: &CrossCheck) -> (u32, u32, Address, u8) {
+    (
+        check.idx,
+        check.log.unwrap_or(u32::MAX),
+        check.account,
+        event_tag(check.event),
+    )
 }
 
 /// The canonical bytes of a coordinate.
@@ -720,7 +777,9 @@ impl StreamHeader {
         encoded(self, stream_header)
     }
 
-    /// Reads a header from its canonical bytes.
+    /// Reads a header from its canonical bytes. A header of another
+    /// [`FORMAT`] is refused, and so are checks, or the slots of a check, out
+    /// of order or repeated.
     pub fn decode(bytes: &[u8]) -> Result<Self, CanonError> {
         whole(bytes, Reader::stream_header)
     }
@@ -739,6 +798,12 @@ impl FactStream {
 
     /// Reads a stream from its canonical bytes. Facts out of order are
     /// refused, and so is a header whose counts are not those of the Facts.
+    ///
+    /// Reading shows that the bytes are well formed, and nothing more: the
+    /// grades in them are what their writer claimed. Only [`decode`] on a
+    /// block it checked itself earns a grade. See ADR-0005.
+    ///
+    /// [`decode`]: crate::decode
     pub fn decode(bytes: &[u8]) -> Result<Self, CanonError> {
         let stream = whole(bytes, |reader| {
             let mut inner = reader.list()?;

@@ -6,11 +6,12 @@ mod common;
 use alloy_primitives::{B256, U256, address};
 use common::{BLOCKS, BONDING_CURVE, HOODI_GETH, SEPOLIA_GETH, TEST_DOLLAR, block, layouts};
 use ethm_core::{
-    CanonError, Coord, Fact, FactStream, HintSet, KeyHint, LayoutSet, Prestate, Subject,
+    CanonError, Coord, Fact, FactStream, HintSet, KeyHint, LayoutSet, Prestate, StreamHeader,
+    Subject, Verdict,
     canon::{decode_coord, decode_path, encode_coord, encode_path},
     decode,
 };
-use ethm_eip8317::{HashOrder, KeyEnc, Root, SlotPath};
+use ethm_eip8317::{BytesKeyEnc, Erc1967Role, HashOrder, NameGrade, NameGrades, Root, SlotPath};
 
 fn stream(name: &str, layout_files: &[&str]) -> FactStream {
     let input = block(name).input();
@@ -34,13 +35,12 @@ fn paths() -> Vec<SlotPath> {
         SlotPath::slot(U256::from(8))
             .deref()
             .plus(U256::from(355_047)),
-        SlotPath::slot(U256::from(1)).bytes_key(b"a name", KeyEnc::Raw, HashOrder::KeySlot),
-        SlotPath::slot(U256::from(1)).bytes_key(b"a name", KeyEnc::Hashed, HashOrder::SlotKey),
-        SlotPath::at(Root::Erc1967(0)).unwrap(),
-        SlotPath::at(Root::Erc7201("example.main".into()))
-            .unwrap()
-            .plus(U256::from(1)),
-        SlotPath::at(Root::Keccak("org.zeppelinos.proxy.admin".into())).unwrap(),
+        SlotPath::slot(U256::from(1)).bytes_key(b"a name", BytesKeyEnc::Raw, HashOrder::KeySlot),
+        SlotPath::slot(U256::from(1)).bytes_key(b"a name", BytesKeyEnc::Hashed, HashOrder::SlotKey),
+        SlotPath::at(Root::Erc1967(Erc1967Role::Implementation)),
+        SlotPath::at(Root::Erc1967(Erc1967Role::Beacon)),
+        SlotPath::at(Root::Erc7201("example.main".into())).plus(U256::from(1)),
+        SlotPath::at(Root::Keccak("org.zeppelinos.proxy.admin".into())),
     ]
 }
 
@@ -245,4 +245,100 @@ fn a_stream_out_of_order_or_with_wrong_counts_is_refused() {
         &Prestate::empty(),
     );
     assert_ne!(empty.hash(), stream.hash());
+}
+
+/// The header says which format its bytes are in, and a reader that knows
+/// one format reads no other as if it were that one.
+#[test]
+fn a_header_of_another_format_is_refused() {
+    let stream = stream(SEPOLIA_GETH, &[]);
+    let mut header = stream.header.clone();
+    assert!(StreamHeader::decode(&header.encode()).is_ok());
+
+    header.format = 999;
+    assert_eq!(
+        StreamHeader::decode(&header.encode()),
+        Err(CanonError::Form("a format this reader does not know"))
+    );
+    let mut other = stream.clone();
+    other.header.format = 999;
+    assert!(matches!(
+        FactStream::decode(&other.encode()),
+        Err(CanonError::Form(_))
+    ));
+}
+
+/// The checks of a header and the slots of a check are sets, so each has one
+/// order and no member twice.
+#[test]
+fn checks_and_their_slots_out_of_order_or_repeated_are_refused() {
+    let header = stream(SEPOLIA_GETH, &[]).header;
+    assert!(header.checks.len() > 2);
+    let refused = |header: &StreamHeader| {
+        matches!(
+            StreamHeader::decode(&header.encode()),
+            Err(CanonError::Form(_))
+        )
+    };
+
+    let mut swapped = header.clone();
+    swapped.checks.swap(0, 1);
+    assert!(refused(&swapped));
+
+    let mut repeated = header.clone();
+    repeated.checks.insert(0, header.checks[0].clone());
+    assert!(refused(&repeated));
+
+    let at = header
+        .checks
+        .iter()
+        .position(|check| check.verdict == Verdict::Matched && !check.slots.is_empty())
+        .unwrap();
+    let mut twice = header.clone();
+    let slot = twice.checks[at].slots[0];
+    twice.checks[at].slots.insert(0, slot);
+    assert!(refused(&twice));
+
+    let mut backwards = header.clone();
+    backwards.checks[at].slots = vec![U256::from(2), U256::from(1)];
+    assert!(refused(&backwards));
+}
+
+/// The tags in the bytes are the format's own numbers. They do not follow
+/// the order grades are printed in or the order roles are declared in.
+#[test]
+fn name_grades_and_roles_keep_the_tags_the_format_gives_them() {
+    let stream = stream(SEPOLIA_GETH, &[]);
+    let mut fact = stream.facts[0].clone();
+    for (grades, tags) in [
+        (&[NameGrade::Build][..], &[0xc1, 0x02][..]),
+        (&[NameGrade::Getter][..], &[0xc1, 0x03][..]),
+        (&[NameGrade::Tested][..], &[0xc1, 0x04][..]),
+        (
+            &[NameGrade::Tested, NameGrade::Build][..],
+            &[0xc1, 0x02, 0xc1, 0x04][..],
+        ),
+    ] {
+        fact.grades.name = NameGrades::of(grades);
+        let bytes = fact.encode();
+        // The grades are the last field of a Fact: value, place, the name
+        // set, then the key origin as one more two-byte tag.
+        let names = &bytes[bytes.len() - 2 - tags.len()..bytes.len() - 2];
+        assert_eq!(names, tags);
+        assert_eq!(Fact::decode(&bytes).unwrap().grades.name, fact.grades.name);
+    }
+
+    for (role, tag) in [
+        (Erc1967Role::Implementation, 0x80),
+        (Erc1967Role::Admin, 0x01),
+        (Erc1967Role::Beacon, 0x02),
+    ] {
+        let bytes = encode_path(&SlotPath::at(Root::Erc1967(role)));
+        // [[1, role], []]
+        assert_eq!(bytes, [0xc4, 0xc2, 0x01, tag, 0xc0]);
+    }
+    assert_eq!(
+        decode_path(&[0xc4, 0xc2, 0x01, 0x03, 0xc0]),
+        Err(CanonError::Form("an unknown ERC-1967 role"))
+    );
 }

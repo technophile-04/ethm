@@ -1,4 +1,8 @@
 //! The Slot Path: the place of a storage slot as steps anyone can recompute.
+//!
+//! This module owns how one slot is hashed from another: a mapping level, a
+//! deref and the fixed-string roots. Every other module and crate hashes
+//! through it, so two callers can never disagree about a slot.
 
 use alloc::{string::String, vec::Vec};
 
@@ -9,9 +13,8 @@ use alloy_primitives::{B256, Bytes, U256, keccak256};
 pub enum Root {
     /// A fixed position.
     Slot(U256),
-    /// An ERC-1967 slot, `keccak256(id) - 1`: 0 implementation, 1 admin,
-    /// 2 beacon.
-    Erc1967(u8),
+    /// An ERC-1967 slot, `keccak256(id) - 1`.
+    Erc1967(Erc1967Role),
     /// An ERC-7201 namespace,
     /// `keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~0xff`.
     Erc7201(String),
@@ -19,12 +22,39 @@ pub enum Root {
     Keccak(String),
 }
 
-/// The identifiers ERC-1967 hashes, indexed by role.
-const ERC1967_IDS: [&str; 3] = [
-    "eip1967.proxy.implementation",
-    "eip1967.proxy.admin",
-    "eip1967.proxy.beacon",
-];
+/// The three slots ERC-1967 defines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Erc1967Role {
+    /// The address a proxy delegates to.
+    Implementation,
+    /// The address that may upgrade the proxy.
+    Admin,
+    /// The beacon a proxy asks for its implementation.
+    Beacon,
+}
+
+impl Erc1967Role {
+    /// Every role, in the order the ERC lists them.
+    pub const ALL: [Self; 3] = [Self::Implementation, Self::Admin, Self::Beacon];
+
+    /// The role as EIP-8317 writes it in `baseSlotDerivation.role`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Implementation => "implementation",
+            Self::Admin => "admin",
+            Self::Beacon => "beacon",
+        }
+    }
+
+    /// The identifier ERC-1967 hashes for the role.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Implementation => "eip1967.proxy.implementation",
+            Self::Admin => "eip1967.proxy.admin",
+            Self::Beacon => "eip1967.proxy.beacon",
+        }
+    }
+}
 
 impl Root {
     /// The slot this root names.
@@ -32,8 +62,7 @@ impl Root {
         match self {
             Self::Slot(slot) => *slot,
             Self::Erc1967(role) => {
-                let id = ERC1967_IDS[usize::from(*role).min(2)];
-                word(keccak256(id.as_bytes())).wrapping_sub(U256::from(1))
+                word(keccak256(role.id().as_bytes())).wrapping_sub(U256::from(1))
             }
             Self::Erc7201(id) => {
                 let inner = word(keccak256(id.as_bytes())).wrapping_sub(U256::from(1));
@@ -53,6 +82,36 @@ pub enum KeyEnc {
     Raw,
     /// `keccak256(key)`: Vyper `String` and `Bytes` keys.
     Hashed,
+}
+
+impl KeyEnc {
+    /// The encoding of a byte-string key, and `None` for a 32-byte word.
+    pub fn bytes(self) -> Option<BytesKeyEnc> {
+        match self {
+            Self::Word => None,
+            Self::Raw => Some(BytesKeyEnc::Raw),
+            Self::Hashed => Some(BytesKeyEnc::Hashed),
+        }
+    }
+}
+
+/// How a byte-string mapping key enters the hash: every [`KeyEnc`] but
+/// `Word`, whose key is a fixed 32 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BytesKeyEnc {
+    /// Unpadded bytes: Solidity `string` and `bytes` keys.
+    Raw,
+    /// `keccak256(key)`: Vyper `String` and `Bytes` keys.
+    Hashed,
+}
+
+impl From<BytesKeyEnc> for KeyEnc {
+    fn from(enc: BytesKeyEnc) -> Self {
+        match enc {
+            BytesKeyEnc::Raw => Self::Raw,
+            BytesKeyEnc::Hashed => Self::Hashed,
+        }
+    }
 }
 
 /// The order of key and slot inside the hash of one mapping level.
@@ -97,9 +156,6 @@ pub enum PathFormError {
     /// A `Word` key that is not 32 bytes long.
     #[error("a Word key must be 32 bytes, found {0}")]
     KeyWidth(usize),
-    /// An ERC-1967 role past 2.
-    #[error("ERC-1967 role {0} is not implementation (0), admin (1) or beacon (2)")]
-    Role(u8),
 }
 
 /// The place of a storage slot: a root followed by mapping keys, array
@@ -114,27 +170,22 @@ pub struct SlotPath {
 }
 
 impl SlotPath {
-    /// A path of no steps.
-    pub fn at(root: Root) -> Result<Self, PathFormError> {
-        Self::new(root, Vec::new())
+    /// A path of no steps. Every root is in normal form by itself.
+    pub fn at(root: Root) -> Self {
+        Self {
+            root,
+            steps: Vec::new(),
+        }
     }
 
     /// A path at a fixed position.
     pub fn slot(slot: U256) -> Self {
-        Self {
-            root: Root::Slot(slot),
-            steps: Vec::new(),
-        }
+        Self::at(Root::Slot(slot))
     }
 
     /// Builds a path from parts that are already in normal form, and refuses
     /// any that are not.
     pub fn new(root: Root, steps: Vec<Step>) -> Result<Self, PathFormError> {
-        if let Root::Erc1967(role) = root
-            && role > 2
-        {
-            return Err(PathFormError::Role(role));
-        }
         let mut after_add = false;
         for (position, step) in steps.iter().enumerate() {
             match step {
@@ -183,12 +234,10 @@ impl SlotPath {
     }
 
     /// Extends the path by one mapping level keyed by a byte string.
-    /// `enc` must be [`KeyEnc::Raw`] or [`KeyEnc::Hashed`].
-    pub fn bytes_key(mut self, key: &[u8], enc: KeyEnc, order: HashOrder) -> Self {
-        debug_assert!(enc != KeyEnc::Word);
+    pub fn bytes_key(mut self, key: &[u8], enc: BytesKeyEnc, order: HashOrder) -> Self {
         self.steps.push(Step::Key {
             key: Bytes::copy_from_slice(key),
-            enc,
+            enc: enc.into(),
             order,
         });
         self
@@ -242,7 +291,7 @@ impl Step {
     pub fn apply(&self, slot: U256) -> U256 {
         match self {
             Self::Key { key, enc, order } => hash_key(slot, key, *enc, *order),
-            Self::Deref => word(keccak256(slot.to_be_bytes::<32>())),
+            Self::Deref => hash_slot(slot),
             Self::Add(n) => slot.wrapping_add(*n),
         }
     }
@@ -270,6 +319,26 @@ pub fn hash_key(base: U256, key: &[u8], enc: KeyEnc, order: HashOrder) -> U256 {
         }
     }
     word(keccak256(&input))
+}
+
+/// The slot of one mapping level under `base` for a key that is one 32-byte
+/// word. The same hash as [`hash_key`] with [`KeyEnc::Word`], without the
+/// allocation, for a search that hashes millions of candidates.
+pub fn hash_word_key(base: U256, key: U256, order: HashOrder) -> U256 {
+    let (first, second) = match order {
+        HashOrder::KeySlot => (key, base),
+        HashOrder::SlotKey => (base, key),
+    };
+    let mut input = [0u8; 64];
+    input[..32].copy_from_slice(&first.to_be_bytes::<32>());
+    input[32..].copy_from_slice(&second.to_be_bytes::<32>());
+    word(keccak256(input))
+}
+
+/// `keccak256(slot)`: where the data of a dynamic array or a long string
+/// starts.
+pub fn hash_slot(slot: U256) -> U256 {
+    word(keccak256(slot.to_be_bytes::<32>()))
 }
 
 fn word(hash: B256) -> U256 {

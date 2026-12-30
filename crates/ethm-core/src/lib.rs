@@ -36,5 +36,5 @@ pub use fact::{
 };
 pub use hints::{HintError, HintSet, KeyHint};
 pub use input::{BlockInput, InputError, TxView};
-pub use sets::{LayoutSet, Prestate};
+pub use sets::{AssignError, LayoutSet, Prestate};
 pub use verify::{Header, VerifyError};

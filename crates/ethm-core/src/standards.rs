@@ -12,19 +12,20 @@ use alloc::{
 };
 
 use alloy_primitives::{Address, B256, U256, keccak256};
-use ethm_eip8317::{HashOrder, KeyEnc, Root, SlotPath, Step};
+use ethm_eip8317::{Erc1967Role, HashOrder, KeyEnc, Root, SlotPath, Step};
 
 use crate::{
+    canon::check_order,
     fact::{CrossCheck, Event, Fact, Subject, Verdict},
     input::BlockInput,
     verify::Log,
 };
 
 /// The slots ERC-1967 owns, and the events that announce a write to each.
-const ERC1967: [(u8, Event); 3] = [
-    (0, Event::Upgraded),
-    (1, Event::AdminChanged),
-    (2, Event::BeaconUpgraded),
+const ERC1967: [(Erc1967Role, Event); 3] = [
+    (Erc1967Role::Implementation, Event::Upgraded),
+    (Erc1967Role::Admin, Event::AdminChanged),
+    (Erc1967Role::Beacon, Event::BeaconUpgraded),
 ];
 
 /// The slots the ZeppelinOS proxies used for the same two roles before
@@ -40,8 +41,17 @@ const SYSTEM: Address = Address::new([
     0xff, 0xff, 0xff, 0xfe,
 ]);
 
-fn slot_of(root: Root) -> U256 {
-    root.eval()
+/// Every slot a standard owns, with the event that announces a write to it:
+/// the ERC-1967 slots and the ZeppelinOS slots before them. Both sides of
+/// the check read this one table.
+fn owned_slots() -> Vec<(U256, Event)> {
+    let standard = ERC1967
+        .iter()
+        .map(|(role, event)| (Root::Erc1967(*role).eval(), *event));
+    let legacy = LEGACY
+        .iter()
+        .map(|(id, event)| (Root::Keccak(String::from(*id)).eval(), *event));
+    standard.chain(legacy).collect()
 }
 
 /// Which table event a log is, by its signature hash and its shape.
@@ -180,16 +190,13 @@ pub(crate) fn cross_check(input: &BlockInput, facts: &[Fact]) -> Vec<CrossCheck>
         Subject::Storage(slot) => slot,
         _ => U256::ZERO,
     };
+    let owned_slots = owned_slots();
     let owned = |event: Event| -> Vec<U256> {
-        let standard = ERC1967
+        owned_slots
             .iter()
             .filter(|(_, announces)| *announces == event)
-            .map(|(role, _)| slot_of(Root::Erc1967(*role)));
-        let legacy = LEGACY
-            .iter()
-            .filter(|(_, announces)| *announces == event)
-            .map(|(id, _)| slot_of(Root::Keccak(String::from(*id))));
-        standard.chain(legacy).collect()
+            .map(|(slot, _)| *slot)
+            .collect()
     };
 
     // Every slot an account read or wrote anywhere in the block, and every
@@ -256,15 +263,17 @@ pub(crate) fn cross_check(input: &BlockInput, facts: &[Fact]) -> Vec<CrossCheck>
             // The key lists a write must have to answer the event. An empty
             // list means the event names no place that has to change.
             let wanted: Vec<Vec<Vec<U256>>> = match event {
-                Event::Erc20Transfer => {
-                    let (from, to) = (topic(1), topic(2));
-                    let moved = !U256::from_be_slice(&log.data).is_zero() && from != to;
-                    [from, to]
-                        .into_iter()
-                        .filter(|holder| moved && !holder.is_zero())
-                        .map(|holder| alloc::vec![alloc::vec![holder]])
-                        .collect()
-                }
+                // A transfer names the balance of both holders whatever the
+                // amount. A token that moves nothing still stores each
+                // balance back, and the Change List lists that slot as
+                // touched, so a real transfer of zero is answered. A log
+                // from code that never goes near a balance is not: that is
+                // how a transfer is forged to put an address in a history.
+                Event::Erc20Transfer => [topic(1), topic(2)]
+                    .into_iter()
+                    .filter(|holder| !holder.is_zero())
+                    .map(|holder| alloc::vec![alloc::vec![holder]])
+                    .collect(),
                 Event::Erc721Transfer => alloc::vec![alloc::vec![alloc::vec![topic(3)]]],
                 Event::Erc20Approval => {
                     let (owner, spender) = (topic(1), topic(2));
@@ -322,7 +331,10 @@ pub(crate) fn cross_check(input: &BlockInput, facts: &[Fact]) -> Vec<CrossCheck>
                         slots.extend(answers);
                     }
                 }
-                if answered {
+                // A transfer from nobody to nobody names no balance, so
+                // nothing can answer it.
+                let placeless = event == Event::Erc20Transfer && wanted.is_empty();
+                if answered && !placeless {
                     Verdict::Matched
                 } else if written.iter().any(|fact| fact.path.is_none()) {
                     // The emitter wrote a slot nobody can place. It may be the
@@ -345,24 +357,32 @@ pub(crate) fn cross_check(input: &BlockInput, facts: &[Fact]) -> Vec<CrossCheck>
         }
     }
 
-    // A slot ERC-1967 owns changed and its event is missing.
+    // A slot a standard owns changed and its event is missing. One check
+    // per event lists every such slot the account wrote.
     for ((idx, account), written) in &writes {
-        for (role, event) in ERC1967 {
-            let owned = slot_of(Root::Erc1967(role));
-            let silent = written.iter().any(|fact| slot(fact) == owned)
-                && !announced.contains(&(*idx, *account, event));
-            if silent {
-                checks.push(CrossCheck {
-                    idx: *idx,
-                    account: *account,
-                    event,
-                    log: None,
-                    verdict: Verdict::WriteWithoutLog,
-                    slots: alloc::vec![owned],
-                });
+        for event in [Event::Upgraded, Event::AdminChanged, Event::BeaconUpgraded] {
+            if announced.contains(&(*idx, *account, event)) {
+                continue;
             }
+            let mut slots: Vec<U256> = owned(event)
+                .into_iter()
+                .filter(|owned| written.iter().any(|fact| slot(fact) == *owned))
+                .collect();
+            if slots.is_empty() {
+                continue;
+            }
+            slots.sort();
+            slots.dedup();
+            checks.push(CrossCheck {
+                idx: *idx,
+                account: *account,
+                event,
+                log: None,
+                verdict: Verdict::WriteWithoutLog,
+                slots,
+            });
         }
     }
-    checks.sort_by_key(|check| (check.idx, check.log.unwrap_or(u32::MAX), check.account));
+    checks.sort_by_key(check_order);
     checks
 }

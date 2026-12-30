@@ -13,7 +13,7 @@ use std::{fmt::Display, io::Write, path::PathBuf, process::ExitCode};
 
 use alloy_primitives::B256;
 use clap::{Parser, Subcommand, ValueEnum};
-use ethm_core::{Class, Fact, FactStream, HintSet, Prestate, decode};
+use ethm_core::{Class, Fact, FactStream, HintSet, Prestate, ValueGrade, decode};
 
 /// Reads live Ethereum state as named, graded facts.
 #[derive(Parser)]
@@ -52,8 +52,8 @@ struct Diff {
     #[arg(long, value_name = "N", default_value_t = text::MAX_CHARS)]
     max_chars: usize,
     /// Exit 3 when the scope has a Dark Write (`dark`), a write with no
-    /// proven name (`unnamed`), or a value the header does not commit to
-    /// (`unverified`).
+    /// proven name, dark or located (`unnamed`), or a value the header does
+    /// not commit to (`unverified`). Each policy checks that one thing.
     #[arg(
         long,
         value_name = "POLICY",
@@ -80,49 +80,51 @@ struct Failure {
 }
 
 impl Failure {
-    fn usage(message: String) -> Self {
+    /// Every failure is made here, so every message is escaped once: no
+    /// byte from a file or an argument reaches stderr or a JSON string as a
+    /// control character or a new line.
+    fn new(exit: u8, code: &'static str, message: &str, hint: &'static str) -> Self {
         Self {
-            exit: 2,
-            code: "usage",
-            message,
-            hint: "ethm diff --help",
+            exit,
+            code,
+            message: text::escaped(message),
+            hint,
         }
+    }
+
+    fn usage(message: String) -> Self {
+        Self::new(2, "usage", &message, "ethm diff --help")
     }
 
     fn strict(message: String) -> Self {
-        Self {
-            exit: 3,
-            code: "strict",
-            message,
-            hint: "the output above is complete; drop --strict to accept it",
-        }
+        Self::new(
+            3,
+            "strict",
+            &message,
+            "the answer is complete; drop --strict to accept it",
+        )
     }
 
     fn check(error: impl Display) -> Self {
-        Self {
-            exit: 4,
-            code: "check_failed",
-            message: error.to_string(),
-            hint: "the data does not match what the block committed to; nothing from it was printed",
-        }
+        Self::new(
+            4,
+            "check_failed",
+            &error.to_string(),
+            "the data does not match what the block committed to; nothing from it was printed",
+        )
     }
 
     fn contradiction(message: String) -> Self {
-        Self {
-            exit: 4,
-            code: "layout_contradiction",
-            message,
-            hint: "a write of this block shows the layout wrong; its names lost their grades",
-        }
+        Self::new(
+            4,
+            "layout_contradiction",
+            &message,
+            "a write of this block shows the layout wrong; its names are not printed",
+        )
     }
 
     fn missing(message: String) -> Self {
-        Self {
-            exit: 5,
-            code: "not_available",
-            message,
-            hint: "check the path",
-        }
+        Self::new(5, "not_available", &message, "check the path")
     }
 }
 
@@ -161,12 +163,61 @@ fn transaction(wanted: &str, block: &block::Block) -> Result<u32, Failure> {
     };
     found.map(|index| index as u32).ok_or_else(|| {
         Failure::missing(format!(
-            "no transaction `{wanted}` in this block of {count} transactions"
+            "no transaction {} in this block of {count} transactions",
+            text::quoted(wanted)
         ))
     })
 }
 
-fn diff(args: &Diff) -> Result<(), Failure> {
+/// What the answer itself gives to fail on, if anything: a layout the block
+/// shows wrong, then the reader's `--strict` policy.
+///
+/// Each policy is one predicate over the scope. `dark` asks for no Dark
+/// Write, `unnamed` for no write without a proven name, which is the dark
+/// and the located ones, and `unverified` for no value the header does not
+/// commit to. `unverified` says nothing about names, so a checked block
+/// passes it with any number of dark writes.
+fn refusal(scope: &Scope, policy: Option<Strict>) -> Option<Failure> {
+    let shown: Vec<_> = scope
+        .stream
+        .contradictions
+        .iter()
+        .filter(|(_, contradiction)| scope.holds(contradiction.idx))
+        .collect();
+    if let Some((_, first)) = shown.first() {
+        return Some(Failure::contradiction(format!(
+            "{} layout contradiction{}, the first: {}",
+            shown.len(),
+            if shown.len() == 1 { "" } else { "s" },
+            text::contradiction(scope, first),
+        )));
+    }
+    let count = |class: Class| {
+        scope
+            .facts()
+            .filter(|fact| fact.class() == Some(class))
+            .count()
+    };
+    let (dark, located) = (count(Class::Dark), count(Class::Located));
+    let unverified = scope
+        .facts()
+        .filter(|fact| fact.grades.value != ValueGrade::Chain)
+        .count();
+    let message = match policy? {
+        Strict::Dark if dark > 0 => format!("{dark} dark writes in scope"),
+        Strict::Unnamed if dark + located > 0 => format!(
+            "{} writes in scope have no proven name: {dark} dark, {located} located",
+            dark + located
+        ),
+        Strict::Unverified if unverified > 0 => format!(
+            "{unverified} values in scope are not committed to: the header commits to no Change List"
+        ),
+        _ => return None,
+    };
+    Some(Failure::strict(message))
+}
+
+fn diff(args: &Diff) -> Result<(), Reported> {
     let block = block::load(&args.fixture)?;
     let layouts = block::layouts(&args.layout, &block)?;
     let tx = args
@@ -186,51 +237,38 @@ fn diff(args: &Diff) -> Result<(), Failure> {
         tx,
     };
 
+    let refusal = refusal(&scope, args.strict);
     if args.json {
-        emit(&format!("{}\n", json::diff(&scope)));
+        // One object, whatever happened. A policy turns down an answer that
+        // is whole, so its error sits beside the data. A contradicted layout
+        // is a failed check, and a failed check prints no data.
+        let answer = match &refusal {
+            Some(failure) if failure.exit != 3 => json::error(failure),
+            refusal => json::diff(&scope, refusal.as_ref()),
+        };
+        emit(&format!("{answer}\n"));
     } else {
         let cap = (!args.all).then_some(args.max_chars);
         emit(&text::diff(&scope, cap));
     }
+    match refusal {
+        Some(failure) => Err(Reported::After(failure)),
+        None => Ok(()),
+    }
+}
 
-    // A layout the block shows wrong is a failed check, and the output above
-    // already has its names without their grades.
-    let shown: Vec<_> = stream
-        .contradictions
-        .iter()
-        .filter(|(_, contradiction)| scope.holds(contradiction.idx))
-        .collect();
-    if let Some((_, first)) = shown.first() {
-        return Err(Failure::contradiction(format!(
-            "{} layout contradiction{}, the first at entry `{}`",
-            shown.len(),
-            if shown.len() == 1 { "" } else { "s" },
-            text::quoted(&first.entry),
-        )));
+/// A failure, and whether the answer was already written when it happened.
+enum Reported {
+    /// Nothing was written: the error is the whole answer.
+    Before(Failure),
+    /// The answer is on stdout. With `--json` the error is in that object.
+    After(Failure),
+}
+
+impl From<Failure> for Reported {
+    fn from(failure: Failure) -> Self {
+        Self::Before(failure)
     }
-    if let Some(policy) = args.strict {
-        let count = |class: Class| {
-            scope
-                .facts()
-                .filter(|fact| fact.class() == Some(class))
-                .count()
-        };
-        let (dark, located) = (count(Class::Dark), count(Class::Located));
-        if dark > 0 {
-            return Err(Failure::strict(format!("{dark} dark writes in scope")));
-        }
-        if policy == Strict::Unnamed && located > 0 {
-            return Err(Failure::strict(format!(
-                "{located} writes in scope have no proven name"
-            )));
-        }
-        if policy == Strict::Unverified && !block.committed() {
-            return Err(Failure::strict(
-                "the header does not commit to this block's Change List".into(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Writes the answer. A reader that stops early, such as `head`, closes the
@@ -242,18 +280,18 @@ fn emit(text: &str) {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let Command::Diff(args) = &cli.command;
-    match diff(args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(failure) => {
-            // A failed check prints nothing else, so the error is the answer
-            // and goes where the answer goes. Otherwise the answer is already
-            // on stdout and the error must not corrupt it.
-            if args.json && failure.exit != 3 && failure.code != "layout_contradiction" {
-                emit(&format!("{}\n", json::error(&failure)));
-            } else {
-                eprintln!("error: {}\nhint: {}", failure.message, failure.hint);
-            }
-            ExitCode::from(failure.exit)
-        }
+    let (failure, written) = match diff(args) {
+        Ok(()) => return ExitCode::SUCCESS,
+        Err(Reported::Before(failure)) => (failure, false),
+        Err(Reported::After(failure)) => (failure, true),
+    };
+    // With `--json` stdout is one object and the error is in it: the object
+    // `diff` wrote, or this one when it wrote nothing. Text goes to stderr,
+    // so it cannot pass for a line of the answer.
+    if !args.json {
+        eprintln!("error: {}\nhint: {}", failure.message, failure.hint);
+    } else if !written {
+        emit(&format!("{}\n", json::error(&failure)));
     }
+    ExitCode::from(failure.exit)
 }

@@ -108,7 +108,9 @@ pub(crate) fn layouts(names: &[&str], input: &BlockInput) -> ethm_core::LayoutSe
         let (layout, envelope) = layout(name);
         for account in input.change_list().accounts() {
             if layout.applies(input.chain_id(), account.address, None, None) {
-                set = set.assign(account.address, 0, layout.clone(), envelope.clone());
+                set = set
+                    .assign(account.address, 0, layout.clone(), envelope.clone())
+                    .unwrap();
             }
         }
     }

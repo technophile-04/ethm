@@ -58,7 +58,7 @@ pub(crate) struct RawDeployment {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawFactory {
     #[serde(rename = "deployEvent")]
-    pub(crate) _deploy_event: String,
+    pub(crate) deploy_event: String,
     pub(crate) deployments: Vec<RawDeployment>,
 }
 

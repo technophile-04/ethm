@@ -306,6 +306,11 @@ fn a_context_must_say_where_the_file_applies() {
             |f| f["context"] = json!({ "factory": { "deployEvent": "PairCreated(address,address,address,uint256)", "deployments": [] } }),
             "must not be empty",
         ),
+        (
+            "a factory names the event a deployment emits",
+            |f| f["context"] = json!({ "factory": { "deployEvent": "", "deployments": [{ "chainId": 1, "address": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" }] } }),
+            "`factory.deployEvent` must name the event",
+        ),
     ]);
 }
 
@@ -500,6 +505,34 @@ fn types_must_be_defined_sized_and_finite() {
             "`numberOfBytes` must be 32 times the 2 slots",
         ),
         (
+            "a mapping keeps one slot where it is declared",
+            |f| f["types"]["t_mapping(t_address,t_uint256)"]["numberOfBytes"] = json!("64"),
+            "a mapping keeps one slot where it is declared",
+        ),
+        (
+            "a Solidity string keeps one slot where it is declared",
+            |f| f["types"]["t_string"]["numberOfBytes"] = json!("1"),
+            "a bytes keeps one slot where it is declared",
+        ),
+        (
+            "a Solidity dynamic array keeps one slot where it is declared",
+            |f| f["types"]["t_array(t_uint256)dyn"]["numberOfBytes"] = json!("16"),
+            "a dynamic_array keeps one slot where it is declared",
+        ),
+        (
+            "an offset as large as a number gets does not wrap around",
+            |f| f["storage"][0]["offset"] = json!(u64::MAX),
+            "`offset` 18446744073709551615 does not fit",
+        ),
+        (
+            "an array too large to have a size is refused",
+            |f| {
+                f["types"]["t_array(t_uint8)33"]["value"] = json!("t_struct(Pair)");
+                f["types"]["t_array(t_uint8)33"]["length"] = json!(u64::MAX);
+            },
+            "`numberOfBytes` must be 32 times",
+        ),
+        (
             "a struct is whole slots",
             |f| f["types"]["t_struct(Pair)"]["numberOfBytes"] = json!("53"),
             "must be a multiple of 32",
@@ -649,6 +682,37 @@ fn fixed_positions_do_not_overlap() {
             "Pair",
         ),
     ]);
+}
+
+/// A head smaller than a slot would let an array pack several of them into
+/// one slot, where each of them needs the whole slot.
+#[test]
+fn an_array_cannot_pack_the_heads_of_strings() {
+    let mut file = base();
+    file["types"]["t_string"]["numberOfBytes"] = json!("1");
+    file["types"]["t_array(t_uint8)33"]["value"] = json!("t_string");
+    assert!(parse(&file).is_err());
+}
+
+/// Vyper keeps its own sizes: a string or a dynamic array sits in place,
+/// length first, and takes as many whole slots as it can grow to.
+#[test]
+fn vyper_strings_and_dynamic_arrays_keep_their_in_place_sizes() {
+    let layout = parse(&file(
+        "Vyper",
+        "0.3.10",
+        json!([
+            { "label": "name", "slot": "0", "type": "t_string" },
+            { "label": "list", "slot": "3", "type": "t_dyn" },
+            { "label": "balances", "slot": "8", "type": "t_map" },
+        ]),
+        json!({
+            "t_string": { "encoding": "bytes", "decodeAs": "string", "label": "String[64]", "numberOfBytes": "96" },
+            "t_dyn": { "encoding": "dynamic_array", "value": "t_uint256", "label": "DynArray[uint256, 4]", "numberOfBytes": "160" },
+            "t_map": { "encoding": "mapping", "key": "t_address", "value": "t_uint256", "label": "HashMap[address, uint256]", "numberOfBytes": "32" },
+        }),
+    ));
+    assert!(layout.is_ok(), "{layout:?}");
 }
 
 #[test]

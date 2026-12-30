@@ -29,8 +29,12 @@ pub use envelope::{
     Contradiction, ContradictionKind, EnvelopeError, Finding, LayoutEnvelope, NameGrade,
     NameGrades, Observation, Seen, Status, TESTED_BLOCKS, TESTED_WRITES,
 };
-pub use layout::{Clash, Layout, LayoutError, LayoutId, LayoutPart, PartRole};
+pub use layout::{Clash, ComposeError, Layout, LayoutError, LayoutId, LayoutPart, PartRole};
 pub use locate::{
-    Decoded, DecodedValue, EntryPath, Hit, Located, MappingRoot, PathError, Roots, ValueKind,
+    Decoded, DecodedValue, EntryPath, Hit, Located, MappingRoot, PathError, ROOT_LIMIT, Roots,
+    ValueKind,
 };
-pub use path::{HashOrder, KeyEnc, PathFormError, Root, SlotPath, Step, hash_key};
+pub use path::{
+    BytesKeyEnc, Erc1967Role, HashOrder, KeyEnc, PathFormError, Root, SlotPath, Step, hash_key,
+    hash_slot, hash_word_key,
+};

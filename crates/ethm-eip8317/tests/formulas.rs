@@ -5,7 +5,9 @@ mod common;
 
 use alloy_primitives::{U256, address, hex};
 use common::{file, parse, slot, solidity};
-use ethm_eip8317::{EntryPath, HashOrder, KeyEnc, Layout, PathError, Step, ValueKind};
+use ethm_eip8317::{
+    BytesKeyEnc, EntryPath, HashOrder, KeyEnc, Layout, PathError, ROOT_LIMIT, Step, ValueKind,
+};
 use serde_json::json;
 
 const OWNER: alloy_primitives::Address = address!("9aae10b8d4a80185052827062d20d82e400dfc51");
@@ -310,7 +312,7 @@ fn a_vyper_mapping_hashes_the_slot_before_the_key_and_hashes_string_keys() {
     // The vector above is for slot 3, and `byName` sits at 4: rebuild at 3.
     moved = ethm_eip8317::SlotPath::slot(U256::from(3)).bytes_key(
         b"hello",
-        KeyEnc::Hashed,
+        BytesKeyEnc::Hashed,
         HashOrder::SlotKey,
     );
     assert_eq!(
@@ -409,4 +411,41 @@ fn roots_list_every_mapping_and_hashed_array_that_needs_no_key_to_reach() {
         .collect();
     arrays.sort();
     assert_eq!(arrays, [5, 7]);
+}
+
+/// Eight arrays of sixteen, one inside the other, around one mapping: four
+/// billion mappings if every element were walked. The walk has one budget
+/// for the whole file, so it ends, and it ends with no more roots than the
+/// limit.
+#[test]
+fn nested_arrays_around_a_mapping_stay_inside_the_root_budget() {
+    let mut types = json!({
+        "t_mapping": { "encoding": "mapping", "key": "t_address", "value": "t_uint256", "label": "mapping", "numberOfBytes": "32" },
+    });
+    let mut inner = String::from("t_mapping");
+    let mut bytes: u64 = 32;
+    for depth in 1..=8 {
+        bytes *= 16;
+        let name = format!("t_nest{depth}");
+        types[&name] = json!({
+            "encoding": "inplace_array", "value": inner, "length": 16,
+            "label": name, "numberOfBytes": bytes.to_string(),
+        });
+        inner = name;
+    }
+    let layout = parse(&solidity(
+        json!([
+            { "label": "nested", "slot": "0", "type": inner },
+            { "label": "again", "slot": "4294967296", "type": inner },
+        ]),
+        types,
+    ));
+
+    let roots = layout.roots();
+    assert_eq!(roots.mappings.len(), ROOT_LIMIT);
+    assert!(roots.arrays.is_empty());
+    // File order: the walk spends its budget on the first entry, and the
+    // first root is its first element.
+    assert_eq!(roots.mappings[0].path.eval(), U256::ZERO);
+    assert_eq!(layout.roots(), roots);
 }

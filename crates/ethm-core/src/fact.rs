@@ -171,6 +171,28 @@ pub struct Naming {
     pub values: Vec<NamedValue>,
 }
 
+impl Naming {
+    /// The array indices of the value at `position` in `values`, outermost
+    /// first.
+    ///
+    /// `indices` are those of the lowest value. Values that share one label
+    /// in one slot are the elements of a packed array in order, so each one
+    /// after the first sits one element further along the innermost array.
+    /// This is the one place that rule is applied.
+    pub fn indices_of(&self, position: usize) -> Vec<U256> {
+        let mut indices = self.indices.clone();
+        let (Some(last), Some(value)) = (indices.last_mut(), self.values.get(position)) else {
+            return indices;
+        };
+        let earlier = self.values[..position]
+            .iter()
+            .filter(|other| other.label == value.label)
+            .count();
+        *last = last.wrapping_add(U256::from(earlier));
+        indices
+    }
+}
+
 /// One entry of a Change List.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fact {

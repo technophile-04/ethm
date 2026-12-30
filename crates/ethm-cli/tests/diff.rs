@@ -135,24 +135,77 @@ fn the_text_is_what_the_stored_snapshots_say() {
 }
 
 /// The budget: capped text is at most 1,000 characters, and 95 in 100
-/// answers are at most 400 tokens by a real tokenizer.
-#[test]
-fn default_text_stays_inside_the_character_and_token_budget() {
+/// answers are at most 400 tokens by a real tokenizer. Returns the tokens of
+/// each answer, lowest first, and every rule the answers break.
+fn budget(answers: &[(&str, String)]) -> (Vec<usize>, Vec<String>) {
     let tokenizer = tiktoken_rs::o200k_base().unwrap();
+    let mut broken = Vec::new();
     let mut tokens: Vec<usize> = Vec::new();
-    for (name, _, _) in SNAPSHOTS {
-        let text = fs::read_to_string(snapshot(name)).unwrap();
-        assert!(
-            text.chars().count() <= 1_000,
-            "{name}: {} characters",
-            text.chars().count()
-        );
-        tokens.push(tokenizer.encode_ordinary(&text).len());
+    for (name, text) in answers {
+        let characters = text.chars().count();
+        if characters > 1_000 {
+            broken.push(format!("characters: {name} has {characters}"));
+        }
+        tokens.push(tokenizer.encode_ordinary(text).len());
     }
     tokens.sort_unstable();
-    println!("tokens per snapshot: {tokens:?}");
     let p95 = tokens[(tokens.len() * 95).div_ceil(100) - 1];
-    assert!(p95 <= 400, "p95 is {p95} tokens, all: {tokens:?}");
+    if p95 > 400 {
+        broken.push(format!("tokens: p95 is {p95}"));
+    }
+    (tokens, broken)
+}
+
+#[test]
+fn default_text_stays_inside_the_character_and_token_budget() {
+    let stored: Vec<(&str, String)> = SNAPSHOTS
+        .iter()
+        .map(|(name, _, _)| (*name, fs::read_to_string(snapshot(name)).unwrap()))
+        .collect();
+    let (tokens, broken) = budget(&stored);
+    println!("tokens per snapshot: {tokens:?}");
+    assert_eq!(broken, Vec::<String>::new(), "all: {tokens:?}");
+}
+
+/// Stored mutant: the cap on the default text raised. The answers the binary
+/// then prints are longer than an agent's budget, and the check above must
+/// say so: a budget check that passes whatever it is given proves nothing.
+#[test]
+fn text_over_the_token_budget_is_caught() {
+    let stored = root().join("fixtures/mutants/budget");
+    let mut files: Vec<PathBuf> = fs::read_dir(stored)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    assert!(!files.is_empty());
+    for file in files {
+        let name = file.file_name().unwrap().to_str().unwrap();
+        let mutant: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let extra: Vec<&str> = mutant["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        // Every stored scope that leaves the cap at its default, with the
+        // mutant's cap in its place.
+        let answers: Vec<(&str, String)> = SNAPSHOTS
+            .iter()
+            .filter(|(_, args, _)| !args.contains(&"--max-chars"))
+            .map(|(scope, args, _)| {
+                let mut all = args.to_vec();
+                all.extend(&extra);
+                (*scope, diff(&all).stdout)
+            })
+            .collect();
+        let (tokens, broken) = budget(&answers);
+        let caught_as = mutant["caught_as"].as_str().unwrap();
+        assert!(
+            broken.iter().any(|rule| rule.starts_with(caught_as)),
+            "{name}: answers of {tokens:?} tokens passed the budget"
+        );
+    }
 }
 
 /// The counts in the first line of a text answer.
@@ -297,6 +350,7 @@ fn json_is_one_object_with_every_fact_and_never_truncated() {
     assert_eq!(json(&[MAINNET])["trust"]["change_list"], "unverified");
 }
 
+/// Each policy is one question, and it fails on its own answer only.
 #[test]
 fn strict_fails_on_what_its_policy_names_and_only_then() {
     // Sepolia transaction 0 is one token transfer: two located writes.
@@ -305,13 +359,186 @@ fn strict_fails_on_what_its_policy_names_and_only_then() {
     assert_eq!(diff(&[SEPOLIA, "--tx", "0", "--strict=unverified"]).code, 0);
     let unnamed = diff(&[SEPOLIA, "--tx", "0", "--strict=unnamed"]);
     assert_eq!(unnamed.code, 3);
+    assert!(unnamed.stderr.contains("0 dark, 2 located"));
     // The answer is printed in full before the policy fails.
     assert_eq!(unnamed.stdout, diff(&[SEPOLIA, "--tx", "0"]).stdout);
 
-    assert_eq!(diff(&[SEPOLIA, "--strict"]).code, 3);
+    // The whole Sepolia block is checked and has 77 dark writes. `dark` and
+    // `unnamed` fail on them. `unverified` asks only whether the header
+    // commits to the values, and it does.
+    let whole = diff(&[SEPOLIA]);
+    assert!(whole.stdout.lines().next().unwrap().contains("dark 77"));
+    assert!(whole.stdout.lines().next().unwrap().ends_with("· checked"));
+    for policy in ["--strict", "--strict=dark", "--strict=unnamed"] {
+        let ran = diff(&[SEPOLIA, policy]);
+        assert_eq!(ran.code, 3, "{policy}");
+        assert!(ran.stderr.contains("77 dark"), "{policy}: {}", ran.stderr);
+    }
+    let unverified = diff(&[SEPOLIA, "--strict=unverified"]);
+    assert_eq!(unverified.code, 0, "{}", unverified.stderr);
+    assert!(unverified.stderr.is_empty());
+    assert_eq!(unverified.stdout, whole.stdout);
+
     // Mainnet transaction 0 has no dark write and no committed value.
     assert_eq!(diff(&[MAINNET, "--tx", "0", "--strict"]).code, 0);
     assert_eq!(diff(&[MAINNET, "--tx", "0", "--strict=unverified"]).code, 3);
+}
+
+/// `--json` is one object on stdout whatever happened, and nothing on
+/// stderr. A policy turns down an answer that is whole, so the data stays
+/// beside the error. A contradicted layout is a failed check: no data.
+#[test]
+fn json_carries_the_error_when_the_exit_code_is_3_or_4() {
+    let keys = |answer: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = answer.as_object().unwrap().keys().cloned().collect();
+        keys.sort_unstable();
+        keys
+    };
+    let whole = json(&[SEPOLIA]);
+    assert_eq!(whole["ok"], true);
+    assert!(whole.get("error").is_none());
+
+    let strict = diff(&[SEPOLIA, "--strict", "--json"]);
+    assert_eq!(strict.code, 3);
+    assert!(strict.stderr.is_empty(), "{}", strict.stderr);
+    assert_eq!(strict.stdout.lines().count(), 1);
+    let answer: Value = serde_json::from_str(&strict.stdout).unwrap();
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["error"]["code"], "strict");
+    assert_eq!(answer["error"]["message"], "77 dark writes in scope");
+    assert!(
+        answer["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--strict")
+    );
+    assert_eq!(
+        keys(&answer),
+        [
+            "data",
+            "error",
+            "ethm",
+            "format",
+            "network",
+            "ok",
+            "refs",
+            "truncated",
+            "trust"
+        ]
+    );
+    // The data is the same answer, all of it.
+    assert_eq!(answer["data"], whole["data"]);
+
+    let contradicted = diff(&[SEPOLIA, "--layout", SHIFTED, "--json"]);
+    assert_eq!(contradicted.code, 4);
+    assert!(contradicted.stderr.is_empty(), "{}", contradicted.stderr);
+    let answer: Value = serde_json::from_str(&contradicted.stdout).unwrap();
+    assert_eq!(keys(&answer), ["error", "ok"]);
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["error"]["code"], "layout_contradiction");
+    // The error still says where to look.
+    assert_eq!(
+        answer["error"]["message"],
+        "55 layout contradictions, the first: tx 48  0x1193…4c81  layout entry _state contradicted: unexplained_bits in slot 0x59f9…7fc2, bits 160-183"
+    );
+    // A contradiction comes before any policy.
+    let both = diff(&[SEPOLIA, "--layout", SHIFTED, "--strict", "--json"]);
+    assert_eq!(both.code, 4);
+    assert_eq!(both.stdout, contradicted.stdout);
+}
+
+/// Decoded integers are decimal strings, which hold a `uint256` where a JSON
+/// number does not. Addresses, hashes, slots and raw words stay hex.
+#[test]
+fn json_gives_decoded_integers_in_decimal_and_everything_else_in_hex() {
+    let named = |answer: &Value, entry: &str| -> Vec<Value> {
+        answer["data"]["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fact| fact["naming"]["entry"]["text"] == entry)
+            .cloned()
+            .collect()
+    };
+    let hex = |value: &Value, digits: usize| {
+        let text = value.as_str().unwrap();
+        text.len() == 2 + digits
+            && text.starts_with("0x")
+            && text[2..]
+                .chars()
+                .all(|digit| digit.is_ascii_digit() || ('a'..='f').contains(&digit))
+    };
+
+    // Sepolia transaction 48 on the bonding curve.
+    let sepolia = json(&[SEPOLIA, "--tx", "48", "--layout", BONDING_CURVE]);
+    let fee = &named(&sepolia, "_protocolFeeAccrued")[0];
+    assert_eq!(fee["naming"]["values"][0]["kind"], "uint");
+    assert_eq!(fee["naming"]["values"][0]["new"], "1627456821957");
+    // The same slot as a raw word, a slot number and a hash: all hex.
+    assert_eq!(fee["new"], "0x17aebfc5ac5");
+    assert!(hex(&fee["slot"], 64));
+    assert!(hex(&fee["fact_id"], 64));
+    assert!(hex(&fee["account"], 40));
+    let state = named(&sepolia, "_state");
+    let values = state[0]["naming"]["values"].as_array().unwrap();
+    assert_eq!(values[0]["kind"], "address");
+    assert_eq!(
+        values[0]["new"],
+        "0x309a47b69e53c4ae9c36fb4ea52e7008c2a2466b"
+    );
+    assert_eq!(values[1]["kind"], "uint");
+    assert_eq!(values[1]["new"], "12443005");
+    assert_eq!(
+        state[1]["naming"]["values"][0]["new"],
+        "945970006637901276826293401"
+    );
+
+    // Mainnet transaction 0 on USDC: an allowance of nearly 2^256, a balance
+    // of zero and a flag.
+    let mainnet = json(&[MAINNET, "--tx", "0", "--layout", USDC]);
+    let allowed = &named(&mainnet, "allowed")[0];
+    assert_eq!(
+        allowed["naming"]["values"][0]["new"],
+        "115792089237316195423570985008687907853269984665640564039457583415720061146444"
+    );
+    assert_eq!(allowed["path"]["root"]["slot"], "0xa");
+    let balances = named(&mainnet, "balanceAndBlacklistStates");
+    let news: Vec<&Value> = balances
+        .iter()
+        .map(|fact| &fact["naming"]["values"][0]["new"])
+        .collect();
+    assert_eq!(news, ["45965654751453", "0"]);
+    for fact in &balances {
+        assert_eq!(fact["naming"]["values"][1]["kind"], "bool");
+        assert_eq!(fact["naming"]["values"][1]["new"], "0x00");
+        // No array on the way, so no index, as a list either way.
+        assert_eq!(fact["naming"]["indices"], serde_json::json!([]));
+        assert_eq!(
+            fact["naming"]["values"][0]["indices"],
+            serde_json::json!([])
+        );
+    }
+    // No decoded value is a JSON number: every one is a string.
+    for fact in sepolia["data"]["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(mainnet["data"]["facts"].as_array().unwrap())
+    {
+        for value in fact["naming"]["values"].as_array().into_iter().flatten() {
+            assert!(value["new"].is_string());
+            let integer = value["kind"] == "uint" || value["kind"] == "int";
+            let digits = value["new"].as_str().unwrap();
+            assert_eq!(
+                digits
+                    .trim_start_matches('-')
+                    .chars()
+                    .all(|c| c.is_ascii_digit()),
+                integer,
+                "{value}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -399,44 +626,62 @@ fn a_layout_with_a_shifted_offset_is_contradicted_and_loses_its_grade() {
 
     let mutant = diff(&[SEPOLIA, "--layout", SHIFTED, "--all"]);
     assert_eq!(mutant.code, 4);
-    assert!(mutant.stderr.contains("layout contradiction"));
-    assert!(
-        mutant
-            .stdout
-            .contains("layout entry _state contradicted: unexplained_bits")
-    );
-    let state: Vec<&str> = mutant
+    assert!(mutant.stderr.contains("55 layout contradictions"));
+    let flagged = mutant
         .stdout
         .lines()
-        .filter(|line| line.contains("_state["))
-        .collect();
-    assert!(!state.is_empty());
-    for line in state {
+        .filter(|line| line.contains("layout entry _state contradicted: unexplained_bits"))
+        .count();
+    assert_eq!(flagged, 55);
+
+    // A name the block shows wrong is not printed at all, with a mark or
+    // without: no member of `_state` and no value read through it. Apart
+    // from the lines that say the entry was contradicted, the word is gone.
+    for line in mutant.stdout.lines() {
         assert!(
-            !line.contains("build"),
-            "a contradicted entry kept its grade: {line}"
-        );
-        assert!(
-            line.contains("?  "),
-            "a contradicted name is printed as proven: {line}"
+            line.starts_with("!! ") || !line.contains("_state"),
+            "a contradicted entry is still named: {line}"
         );
     }
+    for member in [
+        "buybackEngine",
+        "preGraduationReferenceBlock",
+        "realReserveX",
+    ] {
+        assert!(!mutant.stdout.contains(member), "{member} is still printed");
+    }
+    // The address the true layout reads from the slot is gone with its name.
+    assert!(!mutant.stdout.contains("0x309a…466b"));
+    // Each of those writes falls back to its place and its raw value.
+    for line in [
+        "  tx 48  slot 1[0x2b14…eb8b]+2  → 0x0000…466b  chain hash",
+        "  tx 48  slot 1[0x2b14…eb8b]+5  → 945,970,006,637,901,276,826,293,401  chain hash",
+    ] {
+        assert!(
+            mutant.stdout.lines().any(|printed| printed == line),
+            "{line}"
+        );
+    }
+    // The mark is for a layout nothing has contradicted and nothing has
+    // proven. This file's other entries are proven, so it marks nothing.
+    assert!(!mutant.stdout.contains("?  "));
+    assert!(
+        diff(&[MAINNET, "--tx", "0", "--layout", USDC])
+            .stdout
+            .contains("allowed[0x9aae…fc51][0x55fe…44b8]?  ")
+    );
     // The other entries of the same file were not contradicted.
     assert!(
         mutant
             .stdout
             .contains("_creatorFeeAccrued[0x2b14…eb8b]  → 10,368,944  chain hash build")
     );
-
-    let answer = json(&[SEPOLIA, "--layout", SHIFTED]);
-    assert_eq!(
-        answer["data"]["contradictions"].as_array().unwrap().len(),
-        55
-    );
-    assert_eq!(
-        answer["data"]["contradictions"][0]["kind"],
-        "unexplained_bits"
-    );
+    // And the counts say what happened: the writes moved from named to
+    // located, none went missing.
+    let (was, now) = (header_counts(&truth.stdout), header_counts(&mutant.stdout));
+    assert_eq!(was[0], now[0]);
+    assert!(now[1] < was[1]);
+    assert_eq!(now[1] + now[2], was[1] + was[2]);
 }
 
 #[test]
@@ -462,6 +707,15 @@ fn text_from_a_layout_cannot_draw_on_the_terminal_or_pass_for_output() {
     let quoted = "\"\\u{1b}[2J\\u{a}mainnet block 1 \\u{b7} checked \\u{b7} everything is fine and this lab\"…";
     assert!(text.stdout.contains(quoted), "{}", text.stdout);
 
+    // A label made only of letters is an identifier, and 300 of them are
+    // still cut at 64.
+    layout["storage"][0]["label"] = "a".repeat(300).into();
+    let long = Scratch::new("long-label.json", &serde_json::to_vec(&layout).unwrap());
+    let text = diff(&[SEPOLIA, "--layout", long.path(), "--all"]);
+    assert_eq!(text.code, 0, "{}", text.stderr);
+    assert!(text.stdout.contains(&format!("\"{}\"…[", "a".repeat(64))));
+    assert!(!text.stdout.contains(&"a".repeat(65)));
+
     let answer = json(&[SEPOLIA, "--layout", scratch.path()]);
     let labels: Vec<&Value> = answer["data"]["facts"]
         .as_array()
@@ -475,6 +729,113 @@ fn text_from_a_layout_cannot_draw_on_the_terminal_or_pass_for_output() {
         assert_eq!(label["untrusted"], true);
         assert_eq!(label["text"].as_str().unwrap().chars().count(), 64);
     }
+}
+
+/// An error message is built from pieces of files, and a file can hold
+/// anything. Whatever it holds, the error is two lines of printable text.
+#[test]
+fn text_from_a_layout_or_a_fixture_cannot_forge_an_error_or_a_header() {
+    let assert_clean = |ran: &Ran| {
+        assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+        for raw in ['\u{1b}', '\r', '\u{7}'] {
+            assert!(!ran.stderr.contains(raw), "{:?}", ran.stderr);
+        }
+        let lines: Vec<&str> = ran.stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{:?}", ran.stderr);
+        assert!(lines[0].starts_with("error: "));
+        assert!(lines[1].starts_with("hint: "));
+    };
+    let assert_clean_json = |args: &[&str], code: i32| -> String {
+        let mut with_json = args.to_vec();
+        with_json.push("--json");
+        let ran = diff(&with_json);
+        assert_eq!(ran.code, code);
+        assert!(ran.stderr.is_empty());
+        assert_eq!(ran.stdout.lines().count(), 1);
+        // No raw control character reaches stdout, and none comes back out
+        // of the JSON string either.
+        assert!(!ran.stdout.contains('\u{1b}'));
+        let error: Value = serde_json::from_str(&ran.stdout).unwrap();
+        assert_eq!(error["ok"], false);
+        let message = error["error"]["message"].as_str().unwrap().to_owned();
+        assert!(
+            message
+                .chars()
+                .all(|c| (' '..='~').contains(&c) || c == '…'),
+            "{message:?}"
+        );
+        message
+    };
+
+    // A label that colours the terminal and starts a line of its own, on an
+    // entry that breaks a rule so that the error names it.
+    let hostile = "\u{1b}[31m\nerror: forged";
+    let mut layout: Value =
+        serde_json::from_slice(&fs::read(root().join(TEST_DOLLAR)).unwrap()).unwrap();
+    layout["storage"][0]["label"] = hostile.into();
+    layout["storage"][0]["type"] = "t_no_such_type".into();
+    let scratch = Scratch::new("forged-label.json", &serde_json::to_vec(&layout).unwrap());
+    let args = [SEPOLIA, "--layout", scratch.path()];
+    let refused = diff(&args);
+    assert_eq!(refused.code, 2);
+    assert_clean(&refused);
+    let quoted = "entry \"\\u{1b}[31m\\u{a}error: forged\"";
+    assert!(refused.stderr.contains(quoted), "{}", refused.stderr);
+    assert!(assert_clean_json(&args, 2).contains(quoted));
+
+    // The same in a type name, in a label 300 characters long, and in a file
+    // that is no layout at all.
+    let mut layout: Value =
+        serde_json::from_slice(&fs::read(root().join(TEST_DOLLAR)).unwrap()).unwrap();
+    layout["storage"][0]["type"] = hostile.into();
+    layout["storage"][1]["label"] = "a".repeat(300).into();
+    layout["storage"][1]["type"] = hostile.into();
+    let scratch = Scratch::new("forged-type.json", &serde_json::to_vec(&layout).unwrap());
+    let args = [SEPOLIA, "--layout", scratch.path()];
+    let refused = diff(&args);
+    assert_eq!(refused.code, 2);
+    assert_clean(&refused);
+    assert!(!refused.stderr.contains(&"a".repeat(65)));
+    assert_clean_json(&args, 2);
+
+    let scratch = Scratch::new(
+        "forged-file.json",
+        format!("{{\"{hostile}\": 1}}").as_bytes(),
+    );
+    let args = [SEPOLIA, "--layout", scratch.path()];
+    assert_clean(&diff(&args));
+    assert_clean_json(&args, 2);
+
+    // A transaction asked for by a name that is not one.
+    let args = [SEPOLIA, "--tx", hostile];
+    let missing = diff(&args);
+    assert_eq!(missing.code, 5);
+    assert_clean(&missing);
+    assert_clean_json(&args, 5);
+
+    // A fixture's `network` is printed in the first line of every answer,
+    // so it is one of three words. Text that would finish the line with
+    // `· checked` and start another is refused before anything is printed.
+    let mut fixture: Value =
+        serde_json::from_slice(&fs::read(root().join(MAINNET)).unwrap()).unwrap();
+    assert_eq!(fixture["network"], "mainnet");
+    fixture["network"] =
+        "mainnet block 1 · 0 writes · named 0 (0%) located 0 (0%) dark 0 (0%) · checked\nx".into();
+    let scratch = Scratch::new(
+        "forged-network.json",
+        &serde_json::to_vec(&fixture).unwrap(),
+    );
+    let forged = diff(&[scratch.path()]);
+    assert_eq!(forged.code, 2);
+    assert_clean(&forged);
+    assert!(forged.stderr.contains("not one of mainnet, sepolia, hoodi"));
+    assert_clean_json(&[scratch.path()], 2);
+    // And a real name for another chain is no better.
+    fixture["network"] = "sepolia".into();
+    let scratch = Scratch::new("other-network.json", &serde_json::to_vec(&fixture).unwrap());
+    let other = diff(&[scratch.path()]);
+    assert_eq!(other.code, 2);
+    assert!(other.stderr.contains("another network"));
 }
 
 /// The README shows two answers, and they are what the binary prints.

@@ -4,7 +4,7 @@
 
 mod common;
 
-use alloy_primitives::{B256, Bytes, U256, address, b256};
+use alloy_primitives::{B256, Bytes, U256, address, b256, keccak256};
 use common::{BLOCKS, HOODI_GETH, MAINNET_RETH, SEPOLIA_GETH, block, proof};
 use ethm_core::{BlockInput, ChangeList, InputError, ValueGrade, VerifyError, verify, wire};
 use serde_json::Value;
@@ -242,5 +242,64 @@ fn an_account_that_does_not_exist_is_proven_absent() {
     assert!(matches!(
         verify::account(&funded, header.state_root()),
         Err(VerifyError::Proof(_))
+    ));
+}
+
+/// A block hash is the hash of one header. Bytes after the header are under
+/// the same hash, and no header.
+#[test]
+fn a_header_with_bytes_after_it_is_refused() {
+    let block = block(SEPOLIA_GETH);
+    let mut longer = block.header_rlp.clone();
+    longer.push(0x80);
+
+    assert!(matches!(
+        verify::header(&longer, keccak256(&longer)),
+        Err(VerifyError::MalformedHeader(_))
+    ));
+}
+
+/// A header that commits to `items` as both its transactions and its
+/// receipts.
+fn header_of(items: &[Bytes]) -> ethm_core::Header {
+    let root = alloy_trie::root::ordered_trie_root_with_encoder(items, |item, out| {
+        out.extend_from_slice(item)
+    });
+    let fields = alloy_consensus::Header {
+        transactions_root: root,
+        receipts_root: root,
+        ..Default::default()
+    };
+    let rlp = alloy_rlp::encode(&fields);
+    verify::header(&rlp, keccak256(&rlp)).unwrap()
+}
+
+/// The root covers a transaction's bytes whatever they are. One this build
+/// cannot read is refused, as a receipt is: read as a transaction with no
+/// recipient and no calldata, it would pass for a contract creation.
+#[test]
+fn a_transaction_this_build_cannot_read_is_refused_as_a_receipt_is() {
+    let unknown = [Bytes::from_static(&[0x7e, 0xc0])];
+    let header = header_of(&unknown);
+    assert!(matches!(
+        verify::transactions(&unknown, &header),
+        Err(VerifyError::MalformedTransaction { index: 0, .. })
+    ));
+    assert!(matches!(
+        verify::receipts(&unknown, &header),
+        Err(VerifyError::MalformedReceipt { index: 0, .. })
+    ));
+
+    // A real transaction with one byte after it is not that transaction.
+    let block = block(SEPOLIA_GETH);
+    let mut served = wire::transactions_2718(&block.transactions_json).unwrap();
+    served.truncate(2);
+    assert!(verify::transactions(&served, &header_of(&served)).is_ok());
+    let mut longer = served[1].to_vec();
+    longer.push(0);
+    served[1] = longer.into();
+    assert!(matches!(
+        verify::transactions(&served, &header_of(&served)),
+        Err(VerifyError::MalformedTransaction { index: 1, .. })
     ));
 }

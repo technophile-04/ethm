@@ -349,10 +349,10 @@ impl LayoutEnvelope {
         self.layout
     }
 
-    /// Checks that the envelope belongs to `layout` and claims nothing the
-    /// file rules out.
+    /// Checks that the envelope belongs to `layout`, or to one of the files
+    /// it was joined from, and claims nothing that file rules out.
     pub fn check(&self, layout: &Layout) -> Result<(), EnvelopeError> {
-        if self.layout != layout.id() {
+        if !layout.parts().contains(&self.layout) {
             return Err(EnvelopeError::OtherLayout {
                 expected: self.layout.0,
                 found: layout.id().0,
@@ -362,7 +362,7 @@ impl LayoutEnvelope {
             // The EIP forbids `baseSlotDerivation` on compiler-assigned
             // slots, so an entry that has one was written by hand.
             if let Some(entry) = layout
-                .derived_entries()
+                .derived_entries(self.layout)
                 .find(|entry| !build.hand_written.iter().any(|listed| listed == entry))
             {
                 return Err(EnvelopeError::DerivedEntry(entry.into()));

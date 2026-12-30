@@ -81,11 +81,13 @@ There is no network switch behind this. Trust is decided per block by what the b
 | --- | --- |
 | `--tx <index or hash>` | Only one transaction |
 | `--layout <file>` | Add an [EIP-8317](https://eips.ethereum.org/EIPS/eip-8317) Layout File. Its evidence is read from `<name>.envelope.json` beside it. Repeatable. |
-| `--json` | One typed object with every Fact, never cut |
+| `--json` | One typed object with every Fact, never cut. Decoded integers are decimal strings; addresses, hashes, slots and raw words are `0x` hex. |
 | `--max-chars <n>`, `--all` | The text cap (default 1,000 characters, under 400 tokens), or no cap |
-| `--strict[=dark\|unnamed\|unverified]` | Exit 3 when the scope has a Dark Write, an unproven name, or an uncommitted value |
+| `--strict[=dark\|unnamed\|unverified]` | Exit 3 when the scope has a Dark Write (`dark`, the default), any write without a proven name, dark or located (`unnamed`), or a value the header does not commit to (`unverified`). Each policy checks only its own question. |
 
 Exit codes: 0 success, 2 usage, 3 `--strict` failed, 4 a check failed (header, Change List, transactions, receipts, or a layout the block contradicts), 5 not found.
+
+A layout entry that a write of the block shows wrong is taken out of the answer: its writes print as a place and a raw value, and no name or value read through it is shown. With `--json`, a failure is `"ok": false` with an `"error"` object on stdout. A failed `--strict` keeps `"data"` beside the error, and a failed check has none.
 
 ### Finding places without a layout
 
@@ -133,7 +135,7 @@ cargo xtask wasm-size
 cargo xtask guardrails
 ```
 
-`cargo xtask guardrails` checks what a compiler cannot: the layer rule, that the pure crates link no async runtime, EVM or network client, that every stored mutant in `fixtures/mutants` is still caught, and that the default text of `ethm diff` stays under 400 tokens by a real tokenizer. A stored mutant is a recorded input with one thing wrong that a check must refuse: a flipped byte in a header, a Change List, a transaction, a receipt or a proof node, a stream that lost a Dark Write, or a Layout File with a member moved inside its slot.
+`cargo xtask guardrails` checks what a compiler cannot: the layer rule, that the pure crates link no async runtime, EVM or network client, that every stored mutant in `fixtures/mutants` is still caught, and that the default text of `ethm diff` stays under 400 tokens by a real tokenizer. A stored mutant is a recorded input with one thing wrong that a check must refuse: a flipped byte in a header, a Change List, a transaction, a receipt or a proof node, a stream that lost a Dark Write, a Layout File with a member moved inside its slot, or a text cap raised until the answers leave the token budget.
 
 ## Fixtures
 

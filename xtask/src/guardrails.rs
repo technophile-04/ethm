@@ -66,9 +66,11 @@ pub(crate) fn run() -> Result {
         println!("AGENTS.md is {agents_md} of {AGENTS_MD_LIMIT} bytes");
     }
 
-    // Stored mutants: changed bytes for `ethm-core`, and changed fixtures
-    // and layouts for the `ethm` binary, whose tests also hold the text
-    // snapshots and the token budget.
+    // Stored mutants: changed bytes for `ethm-core`, and changed fixtures,
+    // layouts and a raised text cap for the `ethm` binary, whose tests also
+    // hold the text snapshots and the token budget. The raised cap is the
+    // mutant of the budget itself: its answers must fail the check that the
+    // stored snapshots pass.
     let mutants = stored(&root().join("fixtures/mutants"))?;
     if mutants == 0 {
         violations.push("fixtures/mutants holds no stored mutant".into());

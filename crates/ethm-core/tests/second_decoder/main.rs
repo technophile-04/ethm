@@ -12,11 +12,14 @@ mod crafted;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use alloy_eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange};
 use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
 use common::{BLOCKS, block};
 use ethm_core::{
-    BlockInput, FactStream, HintSet, LayoutSet, Prestate, ValueGrade, canon::encode_path, decode,
+    BlockInput, ChangeList, FactStream, HintSet, LayoutSet, Prestate, TxView, ValueGrade,
+    canon::encode_path, decode,
 };
+use ethm_eip8317::{Erc1967Role, HashOrder, Root, SlotPath};
 
 const FIXED_BELOW: u64 = 1 << 32;
 const SPAN: u64 = 1 << 24;
@@ -685,10 +688,20 @@ impl<'a> Second<'a> {
                 }
             }
         }
+        // With no transaction the `all` stages still run, with the keys that
+        // need none. One that shows nothing and wrote nothing does that.
+        let nobody = Shows {
+            clock: vec![U256::from(input.number()), U256::from(input.timestamp())],
+            ..Shows::default()
+        };
+        let mut shows: Vec<Shows> = (0..count).map(|n| Shows::read(input, n)).collect();
+        if shows.is_empty() {
+            shows.push(nobody);
+        }
         Self {
             input,
             codes,
-            shows: (0..count).map(|n| Shows::read(input, n)).collect(),
+            shows,
             touched,
             targets,
             placed: BTreeMap::new(),
@@ -1278,4 +1291,53 @@ fn every_stage_places_the_write_made_for_it() {
     }
     compare("crafted", &crafted.input, &crafted.codes);
     compare("crafted without code", &crafted.input, &Codes::new());
+}
+
+/// What runs before the transactions writes at index 0. The `all` stages
+/// place such a write in a block with no transaction too, and no `open`
+/// stage does, with or without the account's code.
+#[test]
+fn a_block_with_no_transaction_places_what_needs_none() {
+    let account = address!("00000000000000000000000000000000000000aa");
+    let slot = |slot: u64| SlotPath::slot(U256::from(slot));
+    let base = U256::from_be_bytes(keccak256("a constant").0);
+    let placed = [
+        SlotPath::at(Root::Erc1967(Erc1967Role::Implementation)),
+        slot(5).deref().plus(U256::from(2)),
+        slot(3).word_key(U256::from(255), HashOrder::KeySlot),
+    ];
+    let dark = [
+        slot(200).word_key(U256::from(1), HashOrder::KeySlot),
+        SlotPath::slot(base).deref(),
+    ];
+    let mut changes = AccountChanges::new(account);
+    changes.storage_changes = placed
+        .iter()
+        .chain(&dark)
+        .map(|path| {
+            let change = StorageChange::new(BlockAccessIndex(0), U256::from(1));
+            SlotChanges::new(path.eval(), vec![change])
+        })
+        .collect();
+    changes.storage_changes.sort_by_key(|change| change.slot);
+    let rlp = alloy_rlp::encode(vec![changes]);
+    let code: Bytes = [&[0x7f][..], &be(base)].concat().into();
+    let codes = [Codes::new(), Codes::from([(account, code)])];
+    for txs in [vec![], vec![TxView::default()]] {
+        let list = ChangeList::unverified(&rlp).unwrap();
+        let input = BlockInput::simulated(1, list, txs);
+        for codes in &codes {
+            let stream = with_codes(&input, codes);
+            for (path, expected) in placed
+                .iter()
+                .map(|path| (path, Some(path)))
+                .chain(dark.iter().map(|path| (path, None)))
+            {
+                let mut writes = stream.facts.iter().filter_map(|fact| fact.storage());
+                let write = writes.find(|write| write.slot == path.eval()).unwrap();
+                assert_eq!(write.path.as_ref(), expected);
+            }
+            compare("index 0", &input, codes);
+        }
+    }
 }

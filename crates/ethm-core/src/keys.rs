@@ -261,7 +261,7 @@ impl Keys {
                 Class::Hashes(most) => take(&keys.hashes, most),
                 Class::Own(most) => take(&keys.own, most),
                 Class::OwnTopics(most) => take(&keys.own[..keys.own_topics], most),
-                Class::Near(radius) => near = radius,
+                Class::Near(radius) => near = near.max(radius),
                 Class::Clock | Class::Small(_) | Class::Accounts | Class::Untied(_) => {}
             }
         }

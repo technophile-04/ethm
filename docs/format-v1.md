@@ -27,12 +27,15 @@ A hash `h` **reaches** a slot `s` when `h <= s < h + SPAN`. A path that evaluate
 
 ### Order of work
 
-1. Each account's own layouts are followed (Step 0).
-2. A target that is still unplaced takes the path of the hint for its slot, if there is one.
-3. The stages of the profile run in order.
-4. When the caller supplied code, the code stages run after those.
+Three sources can place a target. The first one that has a place for it wins:
 
-A placed target is never placed again.
+1. The account's own layouts (Step 0).
+2. The hint for its slot.
+3. The stages of the profile, in order. When the caller supplied code, the code stages run after them.
+
+The stages run on the block alone. They never see what a layout or a hint placed, so nothing a caller adds can take the place of another write away. In the rules of the stages, a target is **unplaced** when no earlier stage placed it, whatever the other two sources say. A target one stage placed is never placed again by a later one.
+
+Once every target has a place from one of the three, the stages that are left change nothing, and a decoder may stop there.
 
 ### How a stage runs
 
@@ -45,6 +48,8 @@ A stage reads only what earlier stages found. It hashes every combination it des
 So the order of hashing never shows in the answer.
 
 An `open` stage runs only for transactions that wrote a target with no place when the stage starts, and a hit places only writes of transactions that show every key of its path. An `all` stage runs for every transaction, and its hits place any target. In both, every key of one path comes from one transaction. `Clock`, `Small`, `Accounts` and `Untied` keys are shown by every transaction the stage runs for.
+
+A target written only at index 0 or after the last transaction belongs to no transaction. The `all` stages place it like any other, and no `open` stage does. In a block with no transactions the `all` stages still run, with what needs none: the roots, the arrays, and the keys of `Small`. No `open` stage runs there.
 
 A hit found from `Inside` or `Code` places only writes of the accounts its starting place belongs to.
 
@@ -110,7 +115,7 @@ The code stages:
 
 ### Inside a found place
 
-Every hit of a stage is remembered under its hash, with the path that sorted first in the earliest stage that found it, every transaction any hit on that hash showed its keys in, and the accounts that touched a slot it reaches. Places found by layouts or hints are not remembered. A later `Inside` stage starts from them, lowest hash first:
+Every hit of a stage is remembered under its hash, with the path that sorted first in the earliest stage that found it, every transaction any hit on that hash showed its keys in, and the accounts that touched a slot it reaches. What a layout or a hint placed is remembered only when a stage finds it too. A later `Inside` stage starts from them, lowest hash first:
 
 - **For `Array`**, a place takes part when one of its accounts has an unplaced target, with all of its transactions, whether or not each of them still has one.
 - **For a mapping**, a place takes part only in the hash order of the first key step of its own path, or in both when that path has none. It takes part for each of its transactions that is running in this stage and has an unplaced target in one of the place's accounts. A transaction starts from at most `INSIDE_PLACES` places.
@@ -123,8 +128,8 @@ A key is a 32-byte word. An address is padded with zeros on the left. Each class
 | Class | Words, in order |
 | --- | --- |
 | Named | The accounts with a nonce change in the transaction. The account it calls. For each log: its emitter, then its topics after the first |
-| Shown | For each log, the first `LOG_WORDS` words of its data. The first `CALLDATA_WORDS` words of the calldata after the 4-byte selector. Every account of the Change List whose 20 bytes appear anywhere in the first `PACKED_SCAN` bytes of the calldata, by position. The accounts with a storage, balance or code change in the transaction. The first `WRITTEN_WORDS` values it wrote. The block number, the block time, the position of the transaction. A word that is in Named is left out |
-| Parts | For each distinct log or calldata word `w` of Shown: when `w >> 160` is not zero, `w >> 96`, the low 160 bits, `w >> 128`, the low 128 bits. Then `w >> 8` and `w >> 64`, each when not zero |
+| Shown | For each log, the first `LOG_WORDS` words of its data. The first `CALLDATA_WORDS` words of the calldata after the 4-byte selector. Every account of the Change List whose 20 bytes appear anywhere in the first `PACKED_SCAN` bytes of the calldata, by position. The accounts with a storage, balance or code change in the transaction. The first `WRITTEN_WORDS` values it wrote, counted before repeats are dropped. The block number, the block time, the position of the transaction. A word that is in Named is left out |
+| Parts | For each distinct word `w` of the log data and calldata that Shown begins with, words that are also in Named included: when `w >> 160` is not zero, `w >> 96`, the low 160 bits, `w >> 128`, the low 128 bits. Then `w >> 8` and `w >> 64`, each when not zero |
 | Hashes | For each log: `keccak256` of its data when longer than 32 bytes, then of each of its first `LOG_WORDS / 2` aligned 64-byte pieces. `keccak256` of the calldata after the selector when longer than 32 bytes. `keccak256` of the first `LOG_WORDS` 64-byte windows of it, 32 bytes apart. `keccak256` of each text |
 | OwnTopics | The first two words of Named. The topics after the first of each log whose emitter wrote a target in the transaction |
 | Own | OwnTopics. The first `LOG_WORDS` words of the data of each such log. The accounts that wrote a target in the transaction |
@@ -159,6 +164,10 @@ A **constant** of code is the operand of a `PUSH32` that is at least 2^128 and h
 | `NEAR_HIGHEST` | 8388607 |
 | `INSIDE_PLACES` | 64 |
 | `CODE_CONSTANTS` | 16 |
+| `ROOT_LIMIT` | 1024 |
+| `VISIT_LIMIT` | 8192 |
+| `PLAN_ELEMENTS` | 16 |
+| `PLAN_DEPTH` | 8 |
 | `GUIDE_DEPTH` | 4 |
 | `GUIDE_HASHES` | 4194304 |
 | `GUIDE_WHOLE_FIRST` | 2 |
@@ -199,38 +208,86 @@ Strings whose plain `keccak256` is the slot:
 
 ### Step 0: following a layout
 
-A layout says where its hashed storage starts, how the levels follow each other, and the hash order and key type of each. For each account with an unplaced target, in Change List order, its layouts are followed one after the other, the earliest assigned first.
+A layout says where its hashed storage starts, how the levels follow each other, and the hash order and key type of each.
 
-The **roots** of a layout are the mappings, dynamic arrays and long strings it holds at a position the file alone gives, in file order and at most 1024 of them. A **level** is one of those types and every hashed type inside its contents. When a fixed array is walked for either, only its first 16 elements are. Structs and arrays are walked 8 deep, and one walk enters at most 8192 types: one walk for all roots, and one for all levels.
+For each account with a target, the layouts assigned to it are followed one after the other, the earliest assigned first and each layout once. Each is followed as if it were the only one: for every target of the account, with the keys of every transaction that wrote one. A target takes the place of the first layout that leads to it. So a second layout takes no place away, and a key that one transaction shows may place another's write to the same account.
 
-From each root the search takes the hashing step of its type, then goes on to the levels inside, up to `GUIDE_DEPTH` steps. The keys are those of the transactions that wrote a target of the account that is unplaced when the layout starts.
+#### What a layout declares
+
+A type is **hashed** when its contents sit behind a hash of its slot:
+
+| Compiler | Hashed types | Mapping hash | Text key |
+| --- | --- | --- | --- |
+| Solidity, and `manual` files | mapping, dynamic array, `string`, `bytes` | key first | raw |
+| Vyper from 0.2.13 | mapping | slot first | hashed |
+| Vyper before 0.2.13 | mapping, struct, fixed array, `string`, `bytes` | slot first | hashed |
+
+From 0.2.13 on, Vyper keeps a dynamic array in place: its length, and its elements from the next slot on. Before 0.2.13 a variable, a struct member and an array element each take one slot.
+
+A **walk** starts at a place and collects the hashed types it can get to with no hash. It enters a type, notes it when it is hashed, and then enters each struct member in file order, or each of the first `PLAN_ELEMENTS` elements of an array, fixed or dynamic. It never goes through a hash.
+
+- The **roots** of a layout are what the walks from its entries find, in file order. A root is the entry's own position and the distance walked.
+- The **levels** of a hashed type are what the walk from its contents finds, in walk order, each with its distance from the hash. The contents of a mapping are its value, and those of any other hashed type are its members or elements.
+
+Every hashed type of the file has levels, used by an entry or not. The types are taken by identifier, lowest bytes first. A layout joined from several files has their entries and types one file after the other, in the order they were joined, and leaves out an entry that restates an earlier one.
+
+- An entry and the value of a mapping are at depth 0, and what is directly behind any other hash is at depth 1. A member or an element is one deeper than what holds it. Nothing deeper than `PLAN_DEPTH` is entered.
+- The walks for the roots enter at most `VISIT_LIMIT` types together. The walks for the levels share a second count of `VISIT_LIMIT`, over all types in the order above.
+- A layout has at most `ROOT_LIMIT` roots, and one type at most `ROOT_LIMIT` levels: the first ones found.
+
+#### Following it
+
+From each root the search takes the hashing step of its type, then goes on to the levels inside, up to `GUIDE_DEPTH` steps. An array and every other hashed type that is no mapping takes the step of Array.
 
 | Level | Keys |
 | --- | --- |
 | first | [Named(512), Shown(512), Parts(512), Hashes(256), Near(512), Clock, Small(256), Accounts] |
 | inner | [Own(24), Named(24), Near(64), Clock, Small(16)] |
 
+- The first step tries the keys of both rows. Every later step tries those of the second.
 - A key is tried only when it is a value of the mapping's key type, padded as `abi.encode` pads it.
-- When the key type takes at most `GUIDE_WHOLE_FIRST` bytes at the first step, or `GUIDE_WHOLE_INNER` bytes at a later one, and is no address, every value of the type is tried in place of the keys above.
+- When the key type takes at most `GUIDE_WHOLE_FIRST` bytes at the first step, or `GUIDE_WHOLE_INNER` bytes at a later one, and is no address, every value of the type is tried in place of the keys above. Every transaction shows them.
 - A mapping keyed by a string or bytes takes each text of the transaction.
-- The search goes inside a key when its hash reaches an unplaced target of the account. It also goes inside every key the inner level would try, whether or not its hash reaches anything.
-- A dynamic array or a text key is always gone inside.
-- One layout of one account may take `GUIDE_HASHES` hashes. A step hashes all of its keys at each starting slot, and takes only as many starting slots as fit in what is left.
+- The search goes inside a key when its hash reaches a target of the account, for the transactions that show the key. It also goes inside every other key a later step would try, for the transactions that would try it there. A key is hashed once at each starting slot and gone inside at most once.
+- An array or a text key is always gone inside.
+- Every key further in comes from the transactions the step was for.
 
-Only that last bound makes the order of the walk matter. Roots of one type are hashed together, and types are taken by their identifier in the file, lowest first. After a mapping step the search goes inside the keys that reached a target, and then inside the keys the inner level would try. Both are grouped by the transactions that show them, the lowest list of transactions first, and each group goes through the levels inside in file order, to their full depth.
+One layout of one account may take `GUIDE_HASHES` hashes. A step costs one hash for each of its keys at each starting slot, and an array or a text costs one at each. When what is left does not pay for every starting slot, the step takes the first ones it does pay for, and the walk ends there: nothing is hashed after it, and what it found counts.
 
-A hit counts when it reaches an unplaced target of the account and the layout holds a value there at that path. Hits are sorted as in a stage.
+Only that bound makes the order of the walk matter:
+
+1. Roots of one type are hashed together, in the order of the roots. The types are taken in the order above.
+2. A mapping step hashes all of its keys at the first starting slot, then at the next. The keys that belong to some transactions come first, then those every transaction shows (`Clock`, `Small`, `Accounts`, whole key types), each lowest first.
+3. It then goes inside the keys whose hash reached a target, and after them inside the others. Both are grouped by the transactions they are for, the lowest list of transactions first.
+4. Each group goes through the levels inside in walk order, to their full depth. Its hashes are the next starting slots, in the order they were made.
+5. A text key is one step for each text of each transaction, and goes to its full depth before the next text.
+
+A hit counts when it reaches a target of the account and the layout holds a value there at that path. Hits are sorted as in a stage.
 
 ## From places to Facts
 
 There is one Fact per entry of the Change List: per slot and index for storage, and per index for a balance, a nonce or code. `new` is the value the list gives, or `keccak256` of the code.
 
 - **`old`** is the supplied prior value for the first write of a slot, and the write before it for each later one. A balance or a nonce has the change before it in the block, and nothing for the first. Code never has one. Nothing is guessed.
-- **Naming.** The layout in use for the account at that index is asked for the values at the found path. When it holds none there, it is asked for the values at the slot as a fixed position, and its answer then gives the path. A slot it says nothing about has no naming.
-- **Name grades** are the ones every value named in the slot has earned from the evidence of its own Layout File.
+- **Naming.** The layout in use for the account at that index is asked for the values at the found path. When it holds none there, it is asked for the values at the slot as a fixed position, and its answer then gives the path. A slot it says nothing about has no naming. A naming has the layout id of the file its first value was read from, which for a joined layout is one of the files and not the joined id.
+- **Name grades** are the ones every value named in the slot has earned from the evidence of its own Layout File, under the assignment in use at that index. A file with no evidence has earned none. See below.
 - **`unexplained`** is the changed bits (`old ^ new`, or `new` when `old` is unknown) that no named value covers or that more than one covers. With no naming it is all changed bits.
-- **Key origin** is `supplied` when a hint gave the path, `committed` when the path has a key and no hint gave it, and `none` otherwise.
-- **A contradiction takes the names away.** A write contradicts a layout when a changed bit is unexplained or covered twice, or when the bytes are not a value of the type. That is held against every top-level entry with a value in the slot. Every Fact that has a value of one of those entries of that layout then loses its naming, in the whole block. It keeps its path when the path has a hashing step, and has no path otherwise.
+- **Key origin** is `supplied` when the path is the one a hint gave, `committed` when any other path has a key, and `none` otherwise. A path the layout answered with, because it held nothing at the hint's, is not supplied.
+- **A contradiction takes the names away.** A write contradicts a layout when a changed bit is unexplained or covered twice, or when the bytes are not a value of the type. That is held against every top-level entry with a value in the slot, each in the file it was read from. An entry that any supplied evidence already holds a contradiction for counts the same.
+
+  Every Fact with a value of such an entry of such a file loses its naming: in the whole block, for every account and every joined layout that uses the file. Its `unexplained` is all changed bits. Its path and key origin are again those of the place found for the slot. When none was found, it keeps the path the layout answered with if that has a hashing step, and has no path otherwise.
+
+### What evidence earns
+
+The evidence of a Layout File is an envelope beside it. A value is looked up by its labels joined with `.`, and its entry is the first label.
+
+| Name grade | Earned when |
+| --- | --- |
+| build | the `match` of the build is `exact`, and `hand_written` does not list the entry |
+| getter | the evidence of the value has a getter of kind `identity` |
+| tested | it counts at least 20 writes with a known old value, in at least 5 blocks, and no contradiction |
+
+One contradiction listed for an entry takes all three from every value of it.
 
 Facts are sorted by block access index, account, kind tag and slot.
 
@@ -300,6 +357,10 @@ The value grade, the key origin, a name grade, a key kind, a value kind, an enco
 
 - **A path is in normal form.** A word key is 32 bytes. An offset is not zero, two offsets never follow each other, and none follows a `[0, slot]` root: it is added to the slot.
 - **A path has a hashing step** when it has a key, a deref, or a root that is not a slot.
+- **The bytes of a value**, `new` and `old`, are fixed by its kind. A number, an address, a bool or raw bytes inside a slot take `bits / 8` bytes, rounded up, big-endian with their leading zeros. A length and a slot of string or bytes data take all 32 bytes. A Solidity string or bytes value of up to 31 bytes is its content alone, and a longer one shows its length, with the kind `length`.
+- **A value is not `valid`** when its bytes are no value of the type: a bool above 1, text that is not UTF-8, a set bit beside a Vyper value, which has its slot to itself, or a Solidity string slot no compiler writes. That is a short form with a set bit past its content or a length above 31, or a long form (lowest bit 1) with a length under 32. Such a string slot is shown as all 32 bytes under its declared kind.
+- **`old`** in a value is there when the old slot value is known and reads as the same kind. `changed?` is there when the old slot value is known. It says whether a bit the value covers changed.
+- **`enum name?`** is there for a valid uint whose type lists a name for that number.
 - **In a naming**, `key kind*` says how to show each key of the path. `index*` holds the array indices of the first value. Each later value with the same label is the next element of a packed array. Values are sorted by lowest bit.
 - **The class counts** are over storage Facts: `named` when a name grade is held and nothing is unexplained, else `located` when the path has a hashing step, else `dark`.
 

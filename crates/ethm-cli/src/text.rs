@@ -89,11 +89,30 @@ fn label(text: &str) -> String {
     if plain { text.into() } else { quoted(text) }
 }
 
+/// What a JSON parser said, with every name it puts between backticks quoted.
+/// Such a name may be a member of the file.
+fn parser_error(problem: &str) -> String {
+    problem
+        .split('`')
+        .enumerate()
+        .map(|(position, piece)| match position % 2 {
+            0 => piece.into(),
+            _ => quoted(piece),
+        })
+        .collect()
+}
+
 /// Why a Layout File was refused. The labels and type names in it are the
 /// file's own text.
 pub(crate) fn layout_error(error: &LayoutError) -> String {
     match error {
-        LayoutError::Json(problem) => format!("not an EIP-8317 file: {problem}"),
+        LayoutError::Json(problem) => {
+            format!("not an EIP-8317 file: {}", parser_error(problem))
+        }
+        LayoutError::MemberTwice(name) => format!(
+            "not an EIP-8317 file: member {} is given twice",
+            quoted(name)
+        ),
         LayoutError::Compiler(problem) => format!("compiler: {problem}"),
         LayoutError::Context(problem) => format!("context: {problem}"),
         LayoutError::Type { name, problem } => format!("type {}: {problem}", quoted(name)),
@@ -117,7 +136,10 @@ pub(crate) fn envelope_error(error: &EnvelopeError) -> String {
             "entry {} has a baseSlotDerivation, so no compiler emitted it: list it under build.hand_written",
             quoted(entry)
         ),
-        EnvelopeError::Json(_) | EnvelopeError::OtherLayout { .. } => error.to_string(),
+        EnvelopeError::Json(problem) => {
+            format!("not a layout envelope: {}", parser_error(problem))
+        }
+        EnvelopeError::OtherLayout { .. } => error.to_string(),
     }
 }
 

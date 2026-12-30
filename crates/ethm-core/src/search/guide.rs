@@ -5,12 +5,14 @@
 //! search asks it first, and spends hashes only on keys the layout would
 //! accept. A path is kept when the layout then finds a value at it.
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 use alloy_primitives::U256;
-use ethm_eip8317::{HashStep, KeyType, Layout, SearchPlan, SlotPath, ValueKind, hash_key};
+use ethm_eip8317::{
+    HashStep, KeyType, Layout, LayoutId, SearchPlan, SlotPath, ValueKind, hash_key,
+};
 
-use super::{Found, Hit, Level, Placed, Search, Shown, Start, sort_hits};
+use super::{Given, Hit, Level, Search, Shown, Start, sort_hits};
 use crate::{
     grid::{self, Lanes, lanes},
     profile::guide,
@@ -26,17 +28,23 @@ struct Guide<'s> {
     slots: Index,
     first: Level,
     inner: Level,
-    /// Hashes left to spend.
+    /// Hashes left to spend. At zero the walk is over.
     left: usize,
     hits: Vec<Hit>,
 }
 
+/// Hashes of a mapping level to go on from, by who shows the key: the
+/// position of the base and of the key, and the hash.
+type Onward<'k> = BTreeMap<&'k [u32], Vec<(u32, u32, Lanes)>>;
+
 impl Search<'_> {
-    /// Places the writes of every account that has a layout, as far as its
-    /// layouts reach.
-    pub(super) fn follow_layouts(&self, layouts: &LayoutSet, found: &mut Found) {
+    /// By target: the place its account's layouts lead to. Each layout is
+    /// followed as if it were the only one, and the earliest assigned one
+    /// that places a write wins, so adding a layout takes no place away.
+    pub(super) fn follow_layouts(&self, layouts: &LayoutSet) -> Vec<Option<Given>> {
+        let mut given: Vec<Option<Given>> = vec![None; self.touched.targets.len()];
         if layouts.is_empty() {
-            return;
+            return given;
         }
         let accounts = self.input.change_list().accounts();
         let mut by_account: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -44,26 +52,42 @@ impl Search<'_> {
             by_account.entry(target.account).or_default().push(position);
         }
         for (account, targets) in by_account {
+            let mut followed: Vec<LayoutId> = Vec::new();
             for layout in layouts.of(accounts[account as usize].address) {
-                self.follow(layout, &targets, found);
+                let done = targets.iter().all(|target| given[*target].is_some());
+                if !done && !followed.contains(&layout.id()) {
+                    followed.push(layout.id());
+                    self.follow(layout, &targets, &mut given);
+                }
+            }
+        }
+        given
+    }
+
+    /// Follows one layout for the writes at `targets`, which are all of one
+    /// account's, in slot order.
+    fn follow(&self, layout: &Layout, targets: &[usize], given: &mut [Option<Given>]) {
+        let walk = self.walk(layout.search_plan(), targets, guide::HASHES);
+        let mut hits = walk.hits;
+        sort_hits(&mut hits);
+        for hit in hits {
+            for at in walk.slots.reach(hit.hash) {
+                let given = &mut given[targets[at]];
+                let slot = walk.slots.slot(at);
+                if given.is_none() {
+                    let path = hit.path.clone().plus(slot - hit.hash);
+                    if !layout.locate(slot, Some(&path)).hits.is_empty() {
+                        *given = Some(Given { path, hint: false });
+                    }
+                }
             }
         }
     }
 
-    /// Follows one layout for the writes at `targets`, which are one
-    /// account's, in slot order.
-    fn follow(&self, layout: &Layout, targets: &[usize], found: &mut Found) {
-        let open: Vec<usize> = targets
-            .iter()
-            .copied()
-            .filter(|position| found.places[*position].is_none())
-            .collect();
-        let plan = layout.search_plan();
-        if open.is_empty() || plan.roots.is_empty() {
-            return;
-        }
+    /// Walks a plan with `left` hashes to spend.
+    fn walk<'s>(&'s self, plan: &'s SearchPlan, targets: &[usize], left: usize) -> Guide<'s> {
         let target = |position: &usize| &self.touched.targets[*position];
-        let mut txs: Vec<u32> = open
+        let mut txs: Vec<u32> = targets
             .iter()
             .flat_map(|position| target(position).txs.iter().copied())
             .collect();
@@ -72,10 +96,11 @@ impl Search<'_> {
         let mut guide = Guide {
             search: self,
             plan,
-            slots: Index::new(open.iter().map(|position| target(position).slot).collect()),
-            first: Level::new(&self.keys, &txs, guide::FIRST),
+            slots: Index::new(targets.iter().map(|at| target(at).slot).collect()),
+            // Every key an inner level tries is tried at the first one too.
+            first: Level::new(&self.keys, &txs, &[guide::FIRST, guide::INNER].concat()),
             inner: Level::new(&self.keys, &txs, guide::INNER),
-            left: guide::HASHES,
+            left,
             hits: Vec::new(),
         };
         let mut roots: BTreeMap<usize, Vec<&SlotPath>> = BTreeMap::new();
@@ -86,28 +111,24 @@ impl Search<'_> {
             let bases: Vec<Lanes> = paths.iter().map(|path| lanes(path.eval())).collect();
             guide.step(node, &bases, &|position| paths[position].clone(), &txs, 1);
         }
-
-        let mut hits = guide.hits;
-        sort_hits(&mut hits);
-        for hit in hits {
-            for at in guide.slots.reach(hit.hash) {
-                let place = &mut found.places[open[at]];
-                let slot = guide.slots.slot(at);
-                if place.is_none() {
-                    let path = hit.path.clone().plus(slot - hit.hash);
-                    if !layout.locate(slot, Some(&path)).hits.is_empty() {
-                        *place = Some(Placed {
-                            path,
-                            supplied: false,
-                        });
-                    }
-                }
-            }
-        }
+        guide
     }
 }
 
 impl Guide<'_> {
+    /// Pays for `each` hashes from each of `bases`, and gives the bases that
+    /// can be paid for. When that is not all of them, the walk ends here.
+    fn afford<'b>(&mut self, bases: &'b [Lanes], each: usize) -> &'b [Lanes] {
+        let fit = self.left / each;
+        if fit < bases.len() {
+            self.left = 0;
+            &bases[..fit]
+        } else {
+            self.left -= bases.len() * each;
+            bases
+        }
+    }
+
     /// Takes the hashing step of one node from each of `bases`, and goes on
     /// from there.
     fn step(
@@ -118,28 +139,30 @@ impl Guide<'_> {
         txs: &[u32],
         depth: u8,
     ) {
+        if bases.is_empty() || self.left == 0 {
+            return;
+        }
         let node = &self.plan.nodes[node];
-        let deeper = !node.inner.is_empty() && depth < guide::DEPTH;
+        let inner = if depth < guide::DEPTH {
+            &node.inner[..]
+        } else {
+            &[]
+        };
         match node.step {
             HashStep::Deref => {
-                let bases = &bases[..bases.len().min(self.left)];
-                self.left -= bases.len();
-                let hashes = grid::derefs(bases);
+                let hashes = grid::derefs(self.afford(bases, 1));
                 for (position, hash) in hashes.iter().enumerate() {
                     self.keep(hash, || path(position).deref());
                 }
-                if deeper {
-                    self.descend(&node.inner, &hashes, &|at| path(at).deref(), txs, depth);
-                }
+                self.descend(inner, &hashes, &|at| path(at).deref(), txs, depth);
             }
             HashStep::Key(key) => match key.enc.bytes() {
-                None => self.words(&node.inner, key, bases, path, txs, depth, deeper),
+                None => self.words(inner, key, bases, path, txs, depth),
                 Some(enc) => {
                     for tx in txs {
                         for text in self.search.keys.texts(*tx) {
-                            let bases = &bases[..bases.len().min(self.left)];
-                            self.left -= bases.len();
-                            let hashes: Vec<Lanes> = bases
+                            let hashes: Vec<Lanes> = self
+                                .afford(bases, 1)
                                 .iter()
                                 .map(|base| {
                                     lanes(hash_key(grid::word(base), text, key.enc, key.order))
@@ -149,9 +172,7 @@ impl Guide<'_> {
                             for (position, hash) in hashes.iter().enumerate() {
                                 self.keep(hash, || path(position));
                             }
-                            if deeper {
-                                self.descend(&node.inner, &hashes, &path, &[*tx], depth);
-                            }
+                            self.descend(inner, &hashes, &path, &[*tx], depth);
                         }
                     }
                 }
@@ -159,11 +180,8 @@ impl Guide<'_> {
         }
     }
 
-    /// A mapping level keyed by a word.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one step of a recursion: each argument changes on the way down"
-    )]
+    /// A mapping level keyed by a word. Every key is hashed once at every
+    /// base, and gone inside at most once.
     fn words(
         &mut self,
         inner: &[(U256, usize)],
@@ -172,56 +190,51 @@ impl Guide<'_> {
         path: &dyn Fn(usize) -> SlotPath,
         txs: &[u32],
         depth: u8,
-        deeper: bool,
     ) {
-        let inside = keys_of(&self.inner, guide::WHOLE_INNER, key, txs);
         let shown = if depth == 1 {
-            &keys_of(&self.first, guide::WHOLE_FIRST, key, txs)
+            keys_of(&self.first, guide::WHOLE_FIRST, key, txs)
         } else {
-            &inside
+            keys_of(&self.inner, guide::WHOLE_INNER, key, txs)
         };
         if shown.keys.is_empty() {
             return;
         }
-        let bases = &bases[..bases.len().min(self.left / shown.keys.len())];
-        self.left -= bases.len() * shown.keys.len();
-        // The keys whose value is touched itself: what is inside them is
-        // looked at whatever class the key is of.
-        let mut touched: BTreeMap<Vec<u32>, Vec<(usize, U256, Lanes)>> = BTreeMap::new();
-        let (slots, hits) = (&self.slots, &mut self.hits);
-        grid::map(key.order, bases, &shown.lanes(), |base, position, hash| {
-            let Some(at) = slots.confirm(hash) else {
-                return;
-            };
-            let (word, owners) = (shown.keys[position], shown.owners(position));
-            let start = Start {
-                path: path(base),
-                accounts: None,
-            };
-            hits.push(start.key(word, key.order).hit(at, owners));
-            touched
-                .entry(owners.to_vec())
-                .or_default()
-                .push((base, word, *hash));
-        });
-        if !deeper {
-            return;
-        }
-        for (owners, found) in touched {
-            let hashes: Vec<Lanes> = found.iter().map(|(_, _, hash)| *hash).collect();
-            let path = |at: usize| path(found[at].0).word_key(found[at].1, key.order);
-            self.descend(inner, &hashes, &path, &owners, depth);
-        }
         // A struct is often left alone while a mapping inside it changes, so
         // the likeliest keys go on with nothing touched at their own value.
-        for (owners, positions) in inside.groups() {
-            let words: Vec<U256> = positions.iter().map(|at| inside.keys[*at]).collect();
-            let bases = &bases[..bases.len().min(self.left / words.len())];
-            self.left -= bases.len() * words.len();
-            let keys: Vec<Lanes> = words.iter().map(|word| lanes(*word)).collect();
-            let hashes = grid::map_all(key.order, bases, &keys);
-            let path =
-                |at: usize| path(at / words.len()).word_key(words[at % words.len()], key.order);
+        let likely = keys_of(&self.inner, guide::WHOLE_INNER, key, txs);
+        let likely_by: BTreeMap<U256, &[u32]> = (0..likely.keys.len())
+            .filter(|_| !inner.is_empty())
+            .map(|position| (likely.keys[position], likely.owners(position)))
+            .collect();
+        let likely_by: Vec<Option<&[u32]>> = shown
+            .keys
+            .iter()
+            .map(|word| likely_by.get(word).copied())
+            .collect();
+
+        let bases = self.afford(bases, shown.keys.len());
+        let (mut touched, mut untouched) = (Onward::new(), Onward::new());
+        let (slots, hits) = (&self.slots, &mut self.hits);
+        grid::map(key.order, bases, &shown.lanes(), |base, position, hash| {
+            let onward = (base as u32, position as u32, *hash);
+            if let Some(at) = slots.confirm(hash) {
+                let owners = shown.owners(position);
+                let start = Start {
+                    path: path(base),
+                    accounts: None,
+                };
+                hits.push(start.key(shown.keys[position], key.order).hit(at, owners));
+                touched.entry(owners).or_default().push(onward);
+            } else if let Some(owners) = likely_by[position] {
+                untouched.entry(owners).or_default().push(onward);
+            }
+        });
+        for (owners, onward) in touched.into_iter().chain(untouched) {
+            let hashes: Vec<Lanes> = onward.iter().map(|(_, _, hash)| *hash).collect();
+            let path = |at: usize| {
+                let (base, position, _) = onward[at];
+                path(base as usize).word_key(shown.keys[position as usize], key.order)
+            };
             self.descend(inner, &hashes, &path, owners, depth);
         }
     }
@@ -236,6 +249,9 @@ impl Guide<'_> {
         depth: u8,
     ) {
         for (offset, node) in inner {
+            if self.left == 0 {
+                return;
+            }
             let bases: Vec<Lanes> = hashes
                 .iter()
                 .map(|hash| lanes(grid::word(hash).wrapping_add(*offset)))
@@ -280,4 +296,70 @@ fn every_value(key: KeyType) -> Vec<U256> {
         .collect();
     values.sort_unstable();
     values
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use alloy_eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange};
+    use alloy_primitives::Address;
+    use ethm_eip8317::HashOrder;
+    use serde_json::json;
+
+    use super::*;
+    use crate::{BlockInput, ChangeList, HintSet, TxView};
+
+    /// Two entries, each keyed by a bool, a bool and a bool, so every level
+    /// has two keys and nothing the block shows adds one.
+    fn layout() -> Layout {
+        let mapping = |value: &str| json!({ "encoding": "mapping", "key": "t_bool", "value": value, "label": "m", "numberOfBytes": "32" });
+        let file = json!({
+            "compiler": { "language": "Solidity", "version": "0.8.24" },
+            "context": { "deployments": [{ "chainId": 1, "address": Address::ZERO }] },
+            "storage": [
+                { "label": "a", "type": "t_1", "slot": "5000" },
+                { "label": "b", "type": "t_1", "slot": "5001" }
+            ],
+            "types": {
+                "t_1": mapping("t_2"), "t_2": mapping("t_3"), "t_3": mapping("t_bool"),
+                "t_bool": { "encoding": "inplace", "decodeAs": "bool", "label": "bool", "numberOfBytes": "1" }
+            },
+        });
+        Layout::parse(&serde_json::to_vec(&file).unwrap()).unwrap()
+    }
+
+    fn key(path: SlotPath, key: u64) -> SlotPath {
+        path.word_key(U256::from(key), HashOrder::KeySlot)
+    }
+
+    /// Every key is paid for once at every place, whether or not something
+    /// is touched there, and the walk ends when the budget does.
+    #[test]
+    fn a_walk_hashes_each_key_once_and_ends_with_its_budget() {
+        let first = key(SlotPath::slot(U256::from(5000)), 1);
+        let deepest = key(key(first.clone(), 0), 1);
+        let mut changes = AccountChanges::new(Address::ZERO);
+        changes.storage_changes = [&first, &deepest]
+            .iter()
+            .map(|path| {
+                let change = StorageChange::new(BlockAccessIndex(1), U256::from(1));
+                SlotChanges::new(path.eval(), vec![change])
+            })
+            .collect();
+        let list = ChangeList::unverified(&alloy_rlp::encode(vec![changes])).unwrap();
+        let input = BlockInput::simulated(1, list, vec![TxView::default()]);
+        let (search, _) = Search::run(&input, &LayoutSet::empty(), &HintSet::default());
+        let layout = layout();
+        let spent = |left: usize| {
+            let walk = search.walk(layout.search_plan(), &[0, 1], left);
+            (left - walk.left, walk.hits.len())
+        };
+        // 2 places and 2 keys, then 4 places, then 8.
+        assert_eq!(spent(1000), (4 + 8 + 16, 2));
+        assert_eq!(spent(28), (28, 2));
+        // One place fits of the two, and nothing is looked at inside it.
+        assert_eq!(spent(3), (3, 1));
+        assert_eq!(spent(0), (0, 0));
+    }
 }

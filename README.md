@@ -91,7 +91,7 @@ A layout entry that a write of the block shows wrong is taken out of the answer:
 
 ### Finding places without a layout
 
-An account's own layout is followed first, and then any hint. For what is left, the key search places a write by hashing keys the block itself shows. On twelve mainnet blocks (12,913 storage writes) with no layout, 72.1% of writes get a place behind a checked hash, 21.4% sit at a fixed slot, and 6.6% get no place. With no layout and no hint, the twelve blocks take 1.8 s on one thread of an Apple M4 Pro and 0.32 s on all twelve cores. `cargo xtask bench` repeats the measurement.
+A write takes the place its account's own layout leads to, and else the one a hint gives. Failing both, the key search places it by hashing keys the block itself shows. On twelve mainnet blocks (12,913 storage writes) with no layout, 72.1% of writes get a place behind a checked hash, 21.4% sit at a fixed slot, and 6.6% get no place. With no layout and no hint, the twelve blocks take 1.9 s on one thread of an Apple M4 Pro and 0.33 s on all twelve cores. `cargo xtask bench` repeats the measurement.
 
 The bounds of the search are counts, never time, so the same block gives the same bytes on every machine. [docs/format-v1.md](docs/format-v1.md) lists every bound, tie-break and byte, so a second decoder can be written from that page and give the same Stream hash.
 

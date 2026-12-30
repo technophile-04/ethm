@@ -42,5 +42,6 @@ pub use fact::{
 };
 pub use hints::{HintError, HintSet, KeyHint};
 pub use input::{BlockError, BlockInput, InputError, RawBlock, TxView};
+pub use profile::FIXED_BELOW;
 pub use sets::{AssignError, LayoutSet, Prestate};
 pub use verify::{Header, VerifyError};

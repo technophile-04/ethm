@@ -175,6 +175,23 @@ fn a_solidity_string_slot_holds_short_text_or_the_length_of_long_text() {
     assert!(!decoded.values[0].valid);
 }
 
+/// The long form starts at 32 bytes. A shorter length in it is something no
+/// compiler writes.
+#[test]
+fn a_long_string_under_32_bytes_is_no_string() {
+    let layout = packed();
+    let located = layout.locate(U256::from(3), None);
+    for (length, valid) in [(0u64, false), (1, false), (31, false), (32, true)] {
+        let head = U256::from(2 * length + 1);
+        let value = &layout.decode(&located, head, None).values[0];
+        assert_eq!(value.valid, valid, "{length}");
+        if !valid {
+            assert_eq!(value.kind, ValueKind::String);
+            assert_eq!(U256::from_be_slice(&value.new), head);
+        }
+    }
+}
+
 #[test]
 fn string_data_behind_the_hash_is_raw_bytes() {
     let layout = packed();

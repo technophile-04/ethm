@@ -824,6 +824,41 @@ fn text_from_a_layout_or_a_fixture_cannot_forge_an_error_or_a_header() {
     assert_clean(&diff(&args));
     assert_clean_json(&args, 2);
 
+    // A member name of 90 characters, given twice and then unknown: it is
+    // quoted and cut as a label is, in a layout and in an envelope.
+    let long = "\\u001b".repeat(90);
+    // The whole message is cut at 400 characters too, which 64 escapes pass.
+    let quoted = format!("\"{}", "\\u{1b}".repeat(40));
+    let twice = Scratch::new(
+        "member-twice.json",
+        format!("{{\"types\": {{\"{long}\": 1, \"{long}\": 2}}}}").as_bytes(),
+    );
+    let unknown = Scratch::new(
+        "member-unknown.json",
+        format!("{{\"{long}\": 1}}").as_bytes(),
+    );
+    for (scratch, expected) in [
+        (&twice, format!("member {quoted}")),
+        (&unknown, format!("unknown field {quoted}")),
+    ] {
+        let args = [SEPOLIA, "--layout", scratch.path()];
+        let refused = diff(&args);
+        assert_eq!(refused.code, 2);
+        assert_clean(&refused);
+        assert!(refused.stderr.contains(&expected), "{}", refused.stderr);
+        assert!(!refused.stderr.contains(&"\\u{1b}".repeat(65)));
+        assert!(assert_clean_json(&args, 2).contains(&expected));
+    }
+    let long = format!("\\u001b{}", "x".repeat(89));
+    let twice = Scratch::new(
+        "member-twice-plain.json",
+        format!("{{\"types\": {{\"{long}\": 1, \"{long}\": 2}}}}").as_bytes(),
+    );
+    let refused = diff(&[SEPOLIA, "--layout", twice.path()]);
+    assert_clean(&refused);
+    let expected = format!("member \"\\u{{1b}}{}\"… is given twice", "x".repeat(63));
+    assert!(refused.stderr.contains(&expected), "{}", refused.stderr);
+
     // A transaction asked for by a name that is not one.
     let args = [SEPOLIA, "--tx", hostile];
     let missing = diff(&args);

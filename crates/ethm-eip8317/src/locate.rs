@@ -681,8 +681,12 @@ impl Hit {
             Read::Data => (ValueKind::Bytes, Bytes::copy_from_slice(&word), true),
             Read::SolidityHead => {
                 if word[31] & 1 == 1 {
-                    // Long form: the slot holds 2 * length + 1.
-                    let length: U256 = (slot - U256::from(1)) >> 1usize;
+                    // Long form: the slot holds 2 * length + 1. Anything
+                    // under 32 bytes is stored in the short form.
+                    let length: U256 = slot >> 1usize;
+                    if length < U256::from(32) {
+                        return (self.kind, Bytes::copy_from_slice(&word), false);
+                    }
                     return (
                         ValueKind::Length,
                         Bytes::copy_from_slice(&length.to_be_bytes::<32>()),

@@ -1181,3 +1181,193 @@ fn each_element_of_a_packed_array_has_its_own_index() {
     let naming = naming_of(storage(&stream, account, U256::ZERO)).unwrap();
     assert!(naming.indices_of(0).is_empty());
 }
+
+/// One entry `label` of one byte at `slot`, in a file bound to `account`.
+fn flagged(account: Address, label: &str, slot: u64) -> Layout {
+    let file = json!({
+        "compiler": { "language": "Solidity", "version": "0.8.24" },
+        "context": { "deployments": [{ "chainId": 1, "address": account }] },
+        "storage": [{ "label": label, "type": "t_uint8", "slot": slot.to_string() }],
+        "types": {
+            "t_uint8": { "encoding": "inplace", "decodeAs": "uint", "label": "uint8", "numberOfBytes": "1" }
+        },
+    });
+    Layout::parse(&serde_json::to_vec(&file).unwrap()).unwrap()
+}
+
+/// A layout assigned twice to one account, each time with its own evidence:
+/// a write has the grades of the assignment in use at its index.
+#[test]
+fn a_write_is_graded_by_the_assignment_in_use_at_its_index() {
+    let account = address!("00000000000000000000000000000000000000aa");
+    let (dollar, envelope) = layout(TEST_DOLLAR);
+    let supply = dollar
+        .slot_of(&ethm_eip8317::EntryPath::named("_totalSupply"))
+        .unwrap()
+        .eval();
+    let mut changes = writes(account, &[(supply, U256::from(1))]);
+    changes.storage_changes[0].changes = (1..=3)
+        .map(|idx| StorageChange::new(BlockAccessIndex(idx), U256::from(idx)))
+        .collect();
+    let input = simulated(vec![changes], vec![TxView::default(); 3]);
+    for (first, second) in [(envelope.clone(), None), (None, envelope.clone())] {
+        let graded = [first.is_some(), second.is_some(), second.is_some()];
+        let layouts = LayoutSet::empty()
+            .assign(account, 0, dollar.clone(), first)
+            .unwrap()
+            .assign(account, 2, dollar.clone(), second)
+            .unwrap();
+        let stream = decode(&input, &layouts, &HintSet::default(), &Prestate::empty());
+        let build: Vec<bool> = stream
+            .facts
+            .iter()
+            .map(|fact| {
+                assert!(is_entry(fact, "_totalSupply"));
+                name_grades(fact).contains(NameGrade::Build)
+            })
+            .collect();
+        assert_eq!(build, graded);
+    }
+}
+
+/// A hint may give a slot another path than its layout does. The layout then
+/// names the slot at its own position, which nobody supplied, and when the
+/// name is taken away the write goes back to the hint's path.
+#[test]
+fn a_write_named_past_its_hint_goes_back_to_the_hint_when_contradicted() {
+    let account = address!("00000000000000000000000000000000000000aa");
+    let id = "ethm.test.vault";
+    let root = SlotPath::at(Root::Erc7201(id.into()));
+    let slot = root.eval();
+    // The same slot as an array at the number ERC-7201 hashes, less the byte
+    // it clears.
+    let number = U256::from_be_bytes(keccak256(id).0) - U256::from(1);
+    let array = SlotPath::slot(number).deref();
+    let hint = array.clone().plus(slot.wrapping_sub(array.eval()));
+    assert_eq!(hint.eval(), slot);
+    let hints = HintSet::new(vec![KeyHint::new(slot, hint.clone()).unwrap()]);
+
+    let vault = |bytes: u64| {
+        let file = json!({
+            "compiler": { "language": "Solidity", "version": "0.8.24" },
+            "context": { "deployments": [{ "chainId": 1, "address": account }] },
+            "storage": [{ "label": "vault", "type": "t_uint",
+                "baseSlotDerivation": { "scheme": "erc7201", "namespaceId": id } }],
+            "types": { "t_uint": { "encoding": "inplace", "decodeAs": "uint", "label": "uint",
+                "numberOfBytes": bytes.to_string() } },
+        });
+        let layout = Layout::parse(&serde_json::to_vec(&file).unwrap()).unwrap();
+        LayoutSet::empty().assign(account, 0, layout, None).unwrap()
+    };
+    let input = simulated(
+        vec![writes(account, &[(slot, U256::from(0x1ff))])],
+        vec![TxView::default()],
+    );
+    let place = |layouts: &LayoutSet, hints: &HintSet| {
+        let stream = decode(&input, layouts, hints, &Prestate::empty());
+        let write = storage(&stream, account, slot).storage().unwrap().clone();
+        (write.path, write.key_origin, write.naming.is_some())
+    };
+    let supplied = (Some(hint), KeyOrigin::Supplied, false);
+    let own = |named| (Some(root.clone()), KeyOrigin::None, named);
+    let none = HintSet::default();
+    assert_eq!(place(&LayoutSet::empty(), &hints), supplied);
+    assert_eq!(place(&vault(32), &hints), own(true));
+    // One byte cannot hold the value, so the name goes. With no hint the
+    // layout's own root stays, because it is a hash.
+    assert_eq!(place(&vault(1), &hints), supplied);
+    assert_eq!(place(&vault(1), &none), own(false));
+}
+
+/// Evidence that already holds a contradiction takes the entry away from the
+/// first write on, and the stream lists only what its own block showed.
+#[test]
+fn an_entry_contradicted_before_the_block_names_nothing() {
+    let account = address!("00000000000000000000000000000000000000aa");
+    let (dollar, envelope) = layout(TEST_DOLLAR);
+    let at = |label: &str| {
+        dollar
+            .slot_of(&ethm_eip8317::EntryPath::named(label))
+            .unwrap()
+            .eval()
+    };
+    let (supply, name) = (at("_totalSupply"), at("_name"));
+    let mut slots = [(supply, U256::from(9)), (name, U256::ZERO)];
+    slots.sort();
+    let input = simulated(vec![writes(account, &slots)], vec![TxView::default()]);
+    let known = envelope
+        .unwrap()
+        .record(&Observation::twin(&ethm_eip8317::EntryPath::named(
+            "_totalSupply",
+        )));
+    let layouts = LayoutSet::empty()
+        .assign(account, 0, dollar.clone(), Some(known))
+        .unwrap();
+    let stream = decode(&input, &layouts, &HintSet::default(), &Prestate::empty());
+    let write = storage(&stream, account, supply);
+    assert_eq!(naming_of(write), None);
+    assert_eq!(write.class(), Some(Class::Dark));
+    assert_eq!(write.storage().unwrap().unexplained, U256::from(9));
+    assert!(is_entry(storage(&stream, account, name), "_name"));
+    assert!(stream.contradictions.is_empty());
+}
+
+/// Two proxies share one implementation file. What one of them shows wrong
+/// about it takes the entry away from both, whether this block shows it or
+/// the evidence of either already holds it, and leaves the proxies' own
+/// entries alone.
+#[test]
+fn a_contradiction_reaches_every_account_that_uses_the_file() {
+    let first = address!("00000000000000000000000000000000000000aa");
+    let second = address!("00000000000000000000000000000000000000bb");
+    let shared = flagged(first, "flag", 0);
+    let own = [flagged(first, "own_a", 1), flagged(second, "own_b", 1)];
+    let joined = own.each_ref().map(|proxy| {
+        Layout::compose(&[
+            LayoutPart {
+                layout: proxy,
+                role: PartRole::Proxy,
+            },
+            LayoutPart {
+                layout: &shared,
+                role: PartRole::Implementation,
+            },
+        ])
+        .unwrap()
+    });
+    assert_ne!(joined[0].id(), joined[1].id());
+    let assign = |evidence: Option<LayoutEnvelope>| {
+        LayoutSet::empty()
+            .assign(first, 0, joined[0].clone(), evidence)
+            .unwrap()
+            .assign(second, 0, joined[1].clone(), None)
+            .unwrap()
+    };
+    let named = |value: u64, layouts: &LayoutSet| {
+        let slots = |flag: u64| [(U256::ZERO, U256::from(flag)), (U256::ONE, U256::ONE)];
+        let input = simulated(
+            vec![writes(first, &slots(value)), writes(second, &slots(1))],
+            vec![TxView::default()],
+        );
+        let stream = decode(&input, layouts, &HintSet::default(), &Prestate::empty());
+        for (account, label) in [(first, "own_a"), (second, "own_b")] {
+            assert!(is_entry(storage(&stream, account, U256::ONE), label));
+        }
+        let shown: Vec<_> = stream
+            .contradictions
+            .iter()
+            .map(|(file, _)| *file)
+            .collect();
+        let flags = [first, second]
+            .map(|account| naming_of(storage(&stream, account, U256::ZERO)).is_some());
+        (flags, shown)
+    };
+    assert_eq!(named(1, &assign(None)), ([true, true], vec![]));
+    assert_eq!(
+        named(0x1ff, &assign(None)),
+        ([false, false], vec![shared.id()])
+    );
+    let known = LayoutEnvelope::empty(shared.id(), B256::ZERO, PartRole::Implementation)
+        .record(&Observation::twin(&ethm_eip8317::EntryPath::named("flag")));
+    assert_eq!(named(1, &assign(Some(known))), ([false, false], vec![]));
+}

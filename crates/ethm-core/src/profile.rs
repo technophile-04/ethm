@@ -13,7 +13,7 @@ use ethm_eip8317::HashOrder;
 
 /// A slot below this is a fixed position. It is where a hash is added to,
 /// never the result of one, so it is no target.
-pub(crate) const FIXED_BELOW: u64 = 1 << 32;
+pub const FIXED_BELOW: u64 = 1 << 32;
 /// How far past a hash a slot may sit and still be placed by it: a struct
 /// member or an array element. No two hashes of one block are this close by
 /// chance.

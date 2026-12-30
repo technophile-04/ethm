@@ -552,8 +552,10 @@ fn a_type_id_defined_twice_is_refused() {
         "\"types\":{\"t_uint8\":{\"encoding\":\"inplace\",\"decodeAs\":\"uint\",\"label\":\"uint8\",\"numberOfBytes\":\"1\"},",
         1,
     );
-    let error = Layout::parse(text.as_bytes()).unwrap_err();
-    assert!(error.to_string().contains("t_uint8"), "{error}");
+    assert_eq!(
+        Layout::parse(text.as_bytes()).unwrap_err(),
+        LayoutError::MemberTwice("t_uint8".into())
+    );
 }
 
 #[test]

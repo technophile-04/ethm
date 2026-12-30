@@ -4,8 +4,9 @@
 //! task reads them where they are, checks each block's transactions and
 //! receipts against its header, decodes it with no layout and no hint, and
 //! counts how many storage writes got a place. It decodes them twice, on one
-//! thread and on every core, and the two must give the same bytes. The last
-//! hash it prints covers every stream, so two machines compare one line.
+//! thread and on every core, and the two must give the same bytes. Both times
+//! cover decoding alone: the bytes are written and hashed off the clock. The
+//! last hash it prints covers every stream, so two machines compare one line.
 
 use std::{
     collections::BTreeMap,
@@ -21,7 +22,9 @@ use std::{
 
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::Encodable;
-use ethm_core::{BlockInput, HintSet, LayoutSet, PlaceGrade, Prestate, RawBlock, decode};
+use ethm_core::{
+    BlockInput, FIXED_BELOW, FactStream, HintSet, LayoutSet, PlaceGrade, Prestate, RawBlock, decode,
+};
 use serde_json::Value;
 
 use crate::Result;
@@ -49,10 +52,6 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 1)]
     chain_id: u64,
 }
-
-/// A slot below this counts as a fixed position, which has no hash to check.
-/// The key search uses the same line.
-const FIXED_BELOW: u64 = 1 << 32;
 
 #[derive(Default)]
 struct Tally {
@@ -129,10 +128,13 @@ fn blocks(args: &Args) -> Result<Vec<BlockInput>> {
 }
 
 /// Decodes every block on as many threads as the machine has, each block on
-/// one, and gives the stream hashes in block order.
-fn on_every_core(inputs: &[BlockInput], decode: impl Fn(&BlockInput) -> B256 + Sync) -> Vec<B256> {
+/// one, and gives the streams in block order.
+fn on_every_core(
+    inputs: &[BlockInput],
+    decode: impl Fn(&BlockInput) -> FactStream + Sync,
+) -> Vec<FactStream> {
     let next = AtomicUsize::new(0);
-    let hashes = Mutex::new(vec![B256::ZERO; inputs.len()]);
+    let streams = Mutex::new(BTreeMap::new());
     let threads = thread::available_parallelism().map_or(1, usize::from);
     thread::scope(|scope| {
         for _ in 0..threads.min(inputs.len()) {
@@ -141,13 +143,20 @@ fn on_every_core(inputs: &[BlockInput], decode: impl Fn(&BlockInput) -> B256 + S
                     let position = next.fetch_add(1, Ordering::Relaxed);
                     inputs.get(position).map(|input| (position, input))
                 } {
-                    let hash = decode(input);
-                    hashes.lock().expect("no thread panicked")[position] = hash;
+                    let stream = decode(input);
+                    streams
+                        .lock()
+                        .expect("no thread panicked")
+                        .insert(position, stream);
                 }
             });
         }
     });
-    hashes.into_inner().expect("no thread panicked")
+    streams
+        .into_inner()
+        .expect("no thread panicked")
+        .into_values()
+        .collect()
 }
 
 pub(crate) fn run(args: &Args) -> Result {
@@ -196,13 +205,17 @@ pub(crate) fn run(args: &Args) -> Result {
     println!("one thread:   {seconds:.3} s, slowest block {slowest:.3} s");
 
     let clock = Instant::now();
-    let again = on_every_core(&inputs, |input| decode(input).hash());
+    let again = on_every_core(&inputs, decode);
     println!(
         "every core:   {:.3} s on {} threads",
         clock.elapsed().as_secs_f64(),
         thread::available_parallelism().map_or(1, usize::from)
     );
-    if again != hashes {
+    if !again
+        .iter()
+        .map(FactStream::hash)
+        .eq(hashes.iter().copied())
+    {
         return Err("decoding the same blocks twice gave different bytes".into());
     }
     println!("stream hashes: {}", keccak256(hashes.concat()));

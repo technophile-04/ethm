@@ -25,7 +25,8 @@ pub(crate) struct Index {
     /// One bit per value of the top 17 bits.
     coarse: Vec<u64>,
     /// The top 64 bits a hash in reach of a slot can have, in an
-    /// open-addressed table. Zero is empty, and no hash of interest has it.
+    /// open-addressed table. The lowest of them is always set, so zero is an
+    /// empty place and never a hash.
     fine: Vec<u64>,
 }
 
@@ -50,11 +51,9 @@ impl Index {
     }
 
     fn insert(&mut self, top: u64) {
-        if top == 0 {
-            return;
-        }
         let bit = (top >> (64 - COARSE_BITS)) as usize;
         self.coarse[bit / 64] |= 1 << (bit % 64);
+        let top = top | 1;
         let mut at = self.start(top);
         while self.fine[at] != 0 && self.fine[at] != top {
             at = (at + 1) % self.fine.len();
@@ -75,6 +74,7 @@ impl Index {
         if self.coarse[bit / 64] >> (bit % 64) & 1 == 0 {
             return false;
         }
+        let top = top | 1;
         let mut at = self.start(top);
         loop {
             match self.fine[at] {
@@ -218,5 +218,31 @@ impl Touched {
         accounts.sort_unstable();
         accounts.dedup();
         accounts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A target can be as low as `FIXED_BELOW`, where the top 64 bits of a
+    /// slot and of the hash before it are zero.
+    #[test]
+    fn a_hash_with_no_top_bits_reaches_its_slot() {
+        for bits in [40u32, 191, 192, 255] {
+            let slot = U256::from(1) << bits as usize;
+            let index = Index::new(vec![slot]);
+            for before in [0, 5, SPAN - 1] {
+                let hash = slot - U256::from(before);
+                assert_eq!(
+                    index.confirm(&lanes(hash)),
+                    Some(hash),
+                    "2^{bits} - {before}"
+                );
+            }
+            for miss in [slot - U256::from(SPAN), slot + U256::from(1)] {
+                assert_eq!(index.confirm(&lanes(miss)), None);
+            }
+        }
     }
 }

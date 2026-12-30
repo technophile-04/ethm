@@ -160,7 +160,8 @@ impl<'a> Scope<'a> {
             .facts()
             .filter(|fact| fact.storage().is_some())
             .filter_map(|fact| layouts.at(fact.account, fact.at.idx))
-            .map(Layout::id)
+            .flat_map(Layout::parts)
+            .copied()
             .collect();
         scope.contradictions = stream
             .contradictions

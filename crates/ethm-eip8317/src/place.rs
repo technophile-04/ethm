@@ -576,3 +576,26 @@ impl Hashed<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use super::*;
+
+    /// A second decoder has only the format document, so it shows every
+    /// bound of a plan.
+    #[test]
+    fn the_format_document_shows_the_bounds_of_a_plan() {
+        let doc = include_str!("../../../docs/format-v1.md");
+        for (name, bound) in [
+            ("ROOT_LIMIT", ROOT_LIMIT as u64),
+            ("VISIT_LIMIT", VISIT_LIMIT as u64),
+            ("PLAN_ELEMENTS", PLAN_ELEMENTS),
+            ("PLAN_DEPTH", PLAN_DEPTH.into()),
+        ] {
+            let row = format!("| `{name}` | {bound} |\n");
+            assert!(doc.contains(&row), "docs/format-v1.md does not show {row}");
+        }
+    }
+}

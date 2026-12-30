@@ -7,12 +7,16 @@
 //! recomputed, so a wrong candidate costs time and never gives a wrong
 //! place.
 //!
-//! What a caller supplies comes first, because it is exact: the account's
-//! layouts, see [`guide`], then Key Hints. The stages of the
-//! [`profile`](crate::profile) then look for what is still unplaced, and
-//! this module is their one interpreter.
+//! What a caller supplies wins, because it is exact: a write takes the place
+//! its account's layouts lead to, see [`guide`], then the one a Key Hint
+//! gives, then the one the stages of the [`profile`](crate::profile) find.
+//! This module is the one interpreter of those stages.
 //!
-//! Two rules keep the answer free of anything but the inputs.
+//! Three rules keep the answer free of anything but the inputs.
+//!
+//! - **The stages see the block alone.** They run the same whatever was
+//!   supplied, so no layout and no hint can take the place of another write.
+//!   They stop once every write has a place from somewhere.
 //!
 //! - **Stages, not loops.** A stage reads only what the stages before it
 //!   found, and collects every hit before it places any. When several hits
@@ -21,8 +25,8 @@
 //!   hashed in never shows.
 //! - **A write is placed by its own transactions.** In a stage that skips
 //!   transactions with nothing left to place, a key places only writes of
-//!   transactions that show it. So a layout or a hint that finishes one
-//!   transaction's writes takes no key away from another's.
+//!   transactions that show it. So a transaction whose writes are finished
+//!   takes no key away from another's.
 //!
 //! A slot with no hash on the way to it, such as a constant an account's
 //! code names, gets no path here: the constant says where to look and is no
@@ -32,7 +36,7 @@ mod guide;
 
 use alloc::{
     borrow::Cow,
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     string::String,
     vec,
     vec::Vec,
@@ -63,11 +67,11 @@ pub(crate) struct Search<'a> {
     keys: Keys,
 }
 
-/// The place of one write.
+/// A place that a layout or a hint gives.
 #[derive(Clone)]
-struct Placed {
+struct Given {
     path: SlotPath,
-    supplied: bool,
+    hint: bool,
 }
 
 /// A hash with a touched slot after it. Its own slots may hold further
@@ -87,8 +91,10 @@ struct Inside {
 /// What the search has found so far.
 #[derive(Clone)]
 pub(crate) struct Found {
-    /// By target.
-    places: Vec<Option<Placed>>,
+    /// By target: the place that wins over what the stages find.
+    given: Vec<Option<Given>>,
+    /// By target: what the stages found, with nothing taken from `given`.
+    places: Vec<Option<SlotPath>>,
     /// By hash, lowest first.
     inside: BTreeMap<U256, Inside>,
 }
@@ -333,12 +339,17 @@ fn order_of(path: &SlotPath) -> Option<HashOrder> {
 impl Found {
     /// The place of a target, and where its keys came from.
     pub(crate) fn place(&self, target: usize) -> Option<(&SlotPath, KeyOrigin)> {
-        self.places[target].as_ref().map(|place| {
-            (
-                &place.path,
-                KeyOrigin::of(Some(&place.path), place.supplied),
-            )
-        })
+        let (path, hint) = match &self.given[target] {
+            Some(given) => (&given.path, given.hint),
+            None => (self.places[target].as_ref()?, false),
+        };
+        Some((path, KeyOrigin::of(Some(path), hint)))
+    }
+
+    /// The targets with no place from anywhere.
+    fn wanted(&self) -> impl Iterator<Item = usize> {
+        (0..self.places.len())
+            .filter(|target| self.given[*target].is_none() && self.places[*target].is_none())
     }
 }
 
@@ -355,25 +366,35 @@ impl<'a> Search<'a> {
             touched: Touched::new(input),
             keys: Keys::collect(input, is_hashed),
         };
-        let mut found = Found {
-            places: vec![None; search.touched.targets.len()],
-            inside: BTreeMap::new(),
-        };
-        search.follow_layouts(layouts, &mut found);
-        for (target, place) in search.touched.targets.iter().zip(&mut found.places) {
-            if place.is_none()
+        let mut given = search.follow_layouts(layouts);
+        for (target, given) in search.touched.targets.iter().zip(&mut given) {
+            if given.is_none()
                 && let Some(path) = hints.path(target.slot)
             {
-                *place = Some(Placed {
+                *given = Some(Given {
                     path: path.clone(),
-                    supplied: true,
+                    hint: true,
                 });
             }
         }
-        for stage in STAGES {
-            search.stage(stage, &Prestate::empty(), &mut found);
-        }
+        let mut found = Found {
+            places: vec![None; given.len()],
+            given,
+            inside: BTreeMap::new(),
+        };
+        search.stages(STAGES, &Prestate::empty(), &mut found);
         (search, found)
+    }
+
+    /// Runs `stages` in order. The rest of them cannot matter once every
+    /// target has a place.
+    fn stages(&self, stages: &[Stage], prestate: &Prestate, found: &mut Found) {
+        for stage in stages {
+            if found.wanted().next().is_none() {
+                return;
+            }
+            self.stage(stage, prestate, found);
+        }
     }
 
     /// What the constants in supplied code add to `found`.
@@ -382,9 +403,7 @@ impl<'a> Search<'a> {
             return Cow::Borrowed(found);
         }
         let mut found = found.clone();
-        for stage in CODE_STAGES {
-            self.stage(stage, prestate, &mut found);
-        }
+        self.stages(CODE_STAGES, prestate, &mut found);
         Cow::Owned(found)
     }
 
@@ -397,13 +416,17 @@ impl<'a> Search<'a> {
     /// The accounts with a write that has no place yet.
     pub(crate) fn unplaced(&self, found: &Found) -> Vec<Address> {
         let accounts = self.input.change_list().accounts();
-        self.open(found)
-            .accounts
-            .iter()
-            .map(|account| accounts[*account as usize].address)
+        let wanted: BTreeSet<u32> = found
+            .wanted()
+            .map(|target| self.touched.targets[target].account)
+            .collect();
+        wanted
+            .into_iter()
+            .map(|account| accounts[account as usize].address)
             .collect()
     }
 
+    /// What the stages have not placed, whether or not it was given a place.
     fn open(&self, found: &Found) -> Open {
         let mut open = Open {
             by_tx: vec![Vec::new(); self.input.txs().len()],
@@ -427,12 +450,14 @@ impl<'a> Search<'a> {
     /// Runs one stage: collects every hit, then places them.
     fn stage(&self, stage: &Stage, prestate: &Prestate, found: &mut Found) {
         let open = self.open(found);
-        if stage.open && open.accounts.is_empty() {
-            return;
-        }
         let txs: Vec<u32> = (0..open.by_tx.len() as u32)
             .filter(|tx| !stage.open || !open.by_tx[*tx as usize].is_empty())
             .collect();
+        // What a system call wrote belongs to no transaction, and an open
+        // stage places only what a transaction wrote.
+        if stage.open && txs.is_empty() {
+            return;
+        }
         let levels: Vec<Level> = match stage.form {
             Form::Map(_, levels) => levels
                 .iter()
@@ -574,6 +599,9 @@ impl<'a> Search<'a> {
                         .copied()
                         .filter(|tx| open.by_tx[*tx as usize].binary_search(account).is_ok())
                         .collect();
+                    if own.is_empty() {
+                        continue;
+                    }
                     origins.extend(constants(code).into_iter().map(|constant| Origin {
                         slot: constant,
                         path: SlotPath::slot(constant),
@@ -668,10 +696,7 @@ impl<'a> Search<'a> {
                         .as_ref()
                         .is_none_or(|accounts| accounts.binary_search(&target.account).is_ok())
                 {
-                    *place = Some(Placed {
-                        path: hit.path.clone().plus(target.slot - hit.hash),
-                        supplied: false,
-                    });
+                    *place = Some(hit.path.clone().plus(target.slot - hit.hash));
                 }
             }
             match found.inside.entry(hit.hash) {

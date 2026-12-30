@@ -26,10 +26,13 @@ pub struct LayoutId(pub B256);
 /// Why a file is not a valid EIP-8317 layout.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    /// Not JSON, or not the shape of a layout file. An unknown member or a
-    /// member given twice lands here.
+    /// Not JSON, or not the shape of a layout file. An unknown member lands
+    /// here.
     #[error("not an EIP-8317 file: {0}")]
     Json(String),
+    /// An object gives this member twice, so the file has two readings.
+    #[error("not an EIP-8317 file: member `{0}` is given twice")]
+    MemberTwice(String),
     /// The `compiler` object breaks a rule.
     #[error("compiler: {0}")]
     Compiler(String),
@@ -209,7 +212,10 @@ impl Layout {
     /// Parses and validates a layout file.
     pub fn parse(json: &[u8]) -> Result<Self, LayoutError> {
         let as_json = |error: serde_json::Error| LayoutError::Json(error.to_string());
-        let Unique(value) = serde_json::from_slice(json).map_err(as_json)?;
+        let Unique { value, twice } = serde_json::from_slice(json).map_err(as_json)?;
+        if let Some(name) = twice {
+            return Err(LayoutError::MemberTwice(name));
+        }
         let id = LayoutId(keccak256(jcs::canonical(&value)));
         let file: RawFile = serde_json::from_value(value).map_err(as_json)?;
 

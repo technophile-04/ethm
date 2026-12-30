@@ -1,9 +1,10 @@
-//! What a caller supplies comes before the blind search: a layout places the
+//! What a caller supplies wins over the blind search: a layout places the
 //! writes of its account at keys and positions no stage would try, a hint
-//! places its slot at once, and neither changes the place of any other
-//! write.
+//! places its slot, and neither changes the place of any other write.
 
 mod common;
+
+use std::collections::BTreeMap;
 
 use alloy_eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange};
 use alloy_primitives::{Address, U256, address, b256};
@@ -190,9 +191,8 @@ fn a_layout_decides_a_hash_two_compilers_read_differently() {
     assert_eq!(place(&layout("Vyper", "0.4.0", "5")), Some(vyper));
 }
 
-/// A slot with a hint is not searched for, so its Fact says the place was
-/// supplied even where the block's own keys would have found it. A layout is
-/// exact and comes first.
+/// A hint wins over the search, so the Fact says the place was supplied even
+/// where the block's own keys find it. A layout is exact and wins over both.
 #[test]
 fn a_layout_comes_before_a_hint_and_a_hint_before_the_search() {
     let user = U256::from_be_slice(&[0x5a; 20]);
@@ -225,6 +225,143 @@ fn a_layout_comes_before_a_hint_and_a_hint_before_the_search() {
     assert_eq!(origin(&LayoutSet::empty(), &none), KeyOrigin::Committed);
     assert_eq!(origin(&LayoutSet::empty(), &hints), KeyOrigin::Supplied);
     assert_eq!(origin(&layouts, &hints), KeyOrigin::Committed);
+}
+
+/// What each transaction shows and the slots it writes 1 to, by account and
+/// path, with the slots that are only read.
+fn block_of(
+    txs: Vec<(TxView, Vec<(Address, &SlotPath)>)>,
+    reads: &[(Address, &SlotPath)],
+) -> BlockInput {
+    let mut accounts: BTreeMap<Address, AccountChanges> = BTreeMap::new();
+    let mut views = Vec::new();
+    for (idx, (view, writes)) in (1..).zip(txs) {
+        for (account, path) in writes {
+            let changes = accounts
+                .entry(account)
+                .or_insert_with(|| AccountChanges::new(account));
+            let change = StorageChange::new(BlockAccessIndex(idx), U256::from(1));
+            changes
+                .storage_changes
+                .push(SlotChanges::new(path.eval(), vec![change]));
+        }
+        views.push(view);
+    }
+    for (account, path) in reads {
+        let changes = accounts
+            .entry(*account)
+            .or_insert_with(|| AccountChanges::new(*account));
+        changes.storage_reads.push(path.eval());
+    }
+    let mut accounts: Vec<AccountChanges> = accounts.into_values().collect();
+    for changes in &mut accounts {
+        changes.storage_changes.sort_by_key(|change| change.slot);
+        changes.storage_reads.sort();
+    }
+    let list = ChangeList::unverified(&alloy_rlp::encode(accounts)).unwrap();
+    BlockInput::simulated(1, list, views)
+}
+
+fn showing(topics: &[U256]) -> TxView {
+    TxView {
+        logs: vec![log(topics)],
+        ..TxView::default()
+    }
+}
+
+/// Two clones share slot numbers. The first one's array is where the search
+/// finds the place that the second one's mapping is inside of. A hint or a
+/// layout that gives the first its only write leaves the second's where it
+/// was.
+#[test]
+fn a_supplied_place_is_still_searched_inside() {
+    let clone = address!("00000000000000000000000000000000000000bb");
+    let user = U256::from_be_slice(&[0x5a; 20]);
+    let place = SlotPath::slot(U256::from(2)).word_key(user, HashOrder::KeySlot);
+    let array = place.clone().deref();
+    let inside = array.clone().word_key(U256::from(7), HashOrder::KeySlot);
+    let input = block_of(
+        vec![
+            (showing(&[user]), vec![(ACCOUNT, &array)]),
+            (showing(&[user]), vec![(clone, &inside)]),
+        ],
+        &[(ACCOUNT, &place), (clone, &array)],
+    );
+    let bare = run(&input, &LayoutSet::empty(), &HintSet::default());
+    assert_eq!(
+        places(&bare),
+        [
+            (1, ACCOUNT, array.eval(), Some(&array)),
+            (2, clone, inside.eval(), Some(&inside)),
+        ]
+    );
+
+    let hints = HintSet::new(vec![KeyHint::new(array.eval(), array.clone()).unwrap()]);
+    let hinted = run(&input, &LayoutSet::empty(), &hints);
+    assert_eq!(
+        storage(&hinted, array.eval()).key_origin,
+        KeyOrigin::Supplied
+    );
+    assert_eq!(places(&hinted), places(&bare));
+
+    // This layout knows the array and nothing inside it.
+    let layouts = assigned(
+        "Solidity",
+        "0.8.24",
+        json!([{ "label": "lists", "type": "t_lists", "slot": "2" }]),
+        json!({
+            "t_lists": mapping("t_address", "t_list"),
+            "t_list": { "encoding": "dynamic_array", "value": "t_uint256", "label": "uint256[]", "numberOfBytes": "32" },
+            "t_address": scalar("address", 20),
+            "t_uint256": scalar("uint", 32),
+        }),
+    );
+    let named = run(&input, &layouts, &HintSet::default());
+    assert!(storage(&named, array.eval()).naming.is_some());
+    assert_eq!(places(&named), places(&bare));
+}
+
+/// A proxy upgraded inside the block has two layouts. The later one is tried
+/// with the keys of every writer, so the writes the earlier one placed take
+/// none of them away.
+#[test]
+fn an_earlier_layout_takes_no_key_from_a_later_one() {
+    let user = U256::from_be_slice(&[0x5a; 20]);
+    let first = SlotPath::slot(U256::from(5000)).word_key(user, HashOrder::KeySlot);
+    let second = SlotPath::slot(U256::from(6000)).word_key(user, HashOrder::KeySlot);
+    // Only the first transaction shows the key.
+    let input = block_of(
+        vec![
+            (showing(&[user]), vec![(ACCOUNT, &first)]),
+            (TxView::default(), vec![(ACCOUNT, &second)]),
+        ],
+        &[],
+    );
+    let table = |label: &str, slot: &str| {
+        let set = assigned(
+            "Solidity",
+            "0.8.24",
+            json!([{ "label": label, "type": "t_table", "slot": slot }]),
+            json!({
+                "t_table": mapping("t_address", "t_uint256"),
+                "t_address": scalar("address", 20),
+                "t_uint256": scalar("uint", 32),
+            }),
+        );
+        set.at(ACCOUNT, 0).unwrap().clone()
+    };
+    let assign =
+        |set: LayoutSet, idx: u32, layout: Layout| set.assign(ACCOUNT, idx, layout, []).unwrap();
+    let later = assign(LayoutSet::empty(), 2, table("after", "6000"));
+    let both = assign(later.clone(), 0, table("before", "5000"));
+    let place = |layouts: &LayoutSet, path: &SlotPath| {
+        let stream = run(&input, layouts, &HintSet::default());
+        storage(&stream, path.eval()).path.clone()
+    };
+    assert_eq!(place(&LayoutSet::empty(), &second), None);
+    assert_eq!(place(&later, &second), Some(second.clone()));
+    assert_eq!(place(&both, &second), Some(second.clone()));
+    assert_eq!(place(&both, &first), Some(first.clone()));
 }
 
 /// Places by block access index, account and slot, `None` for a write with

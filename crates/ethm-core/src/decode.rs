@@ -16,7 +16,7 @@ use alloc::{
 
 use alloy_primitives::{Address, B256, U256, keccak256};
 use ethm_eip8317::{
-    Contradiction, Layout, LayoutEnvelope, LayoutId, Located, NameGrade, NameGrades, NamedValue,
+    Contradiction, Hit, LayoutEnvelope, LayoutId, Located, NameGrade, NameGrades, NamedValue,
     Observation, PartRole, Seen, SlotPath, Step,
 };
 
@@ -29,7 +29,7 @@ use crate::{
     hints::HintSet,
     input::BlockInput,
     search::{Found, Search},
-    sets::{LayoutSet, Prestate},
+    sets::{Assignment, LayoutSet, Prestate},
     standards::cross_check,
 };
 
@@ -56,11 +56,12 @@ pub struct PreparedBlock<'a> {
 
 /// Searches a block for the place of every write.
 ///
-/// - `layouts` come first: an account's own layout says where its storage
-///   starts and what its keys are, so it is followed before anything is
-///   guessed.
-/// - `hints` place what the layouts did not. A slot with a hint is not
-///   searched for, and its Fact says that the place was supplied.
+/// - `layouts` win: an account's own layout says where its storage starts
+///   and what its keys are, so nothing about the place is guessed.
+/// - `hints` place what the layouts did not, before anything the search
+///   finds. The Fact of such a write says that the place was supplied.
+///
+/// Neither changes what the search finds for any other write.
 pub fn prepare<'a>(
     input: &'a BlockInput,
     layouts: &'a LayoutSet,
@@ -90,15 +91,20 @@ pub fn decode(
 /// One Fact on its way into the stream.
 struct Draft {
     fact: Fact,
-    /// The layout its names come from, as assigned.
-    layout: Option<LayoutId>,
+    /// The position of the reading that named it.
+    named_by: Option<usize>,
 }
 
-/// What a layout says of one slot. It holds for every write of the slot.
+/// What a layout says of one slot. It holds for every write of the slot
+/// under one assignment.
 struct Reading<'a> {
-    layout: &'a Layout,
+    assignment: &'a Assignment,
     located: Located,
     grades: NameGrades,
+    key_origin: KeyOrigin,
+    /// The place the search or a hint gave the slot. The layout may have
+    /// named it at another.
+    place: Option<(&'a SlotPath, KeyOrigin)>,
 }
 
 impl PreparedBlock<'_> {
@@ -130,10 +136,11 @@ impl PreparedBlock<'_> {
     /// Turns the block into its Facts: one per entry of the Change List.
     ///
     /// A name is graded only by the evidence in the envelope of its own
-    /// Layout File. One contradiction in this block takes the entry out of
-    /// every Fact: each write it named keeps the place its hash proves and
-    /// shows a raw value, so a name the block shows wrong reaches no reader.
-    /// The stream's contradictions say what was taken.
+    /// Layout File. One contradiction, in this block or in a supplied
+    /// envelope, takes the entry of that file out of every Fact: each write
+    /// it named keeps the place a hash proves and shows a raw value, so a
+    /// name shown wrong reaches no reader. The stream's contradictions say
+    /// what this block showed.
     ///
     /// `prestate` gives old values. A slot with none has `old: None`.
     ///
@@ -144,6 +151,7 @@ impl PreparedBlock<'_> {
         let mut drafts: Vec<Draft> = Vec::new();
         // What each layout was shown wrong about, by layout and Fact order.
         let mut wrong: Vec<((LayoutId, u32, Address, U256), Observation)> = Vec::new();
+        let mut readings: Vec<Reading<'_>> = Vec::new();
         for account in self.input.change_list().accounts() {
             let address = account.address;
             for slot in &account.storage_changes {
@@ -151,15 +159,16 @@ impl PreparedBlock<'_> {
                 let mut old = prestate.slot(address, slot.slot);
                 let mut changes: Vec<_> = slot.changes.iter().collect();
                 changes.sort_by_key(|change| change.block_access_index.0);
-                let mut reading: Option<Reading<'_>> = None;
+                let mut current: Option<usize> = None;
                 for change in changes {
                     let idx = change.block_access_index.0;
-                    let layout = self.layouts.at(address, index(idx));
-                    if reading.as_ref().map(|reading| reading.layout.id()) != layout.map(Layout::id)
+                    if let Some(assignment) = self.layouts.assigned(address, index(idx))
+                        && current.is_none_or(|at| {
+                            readings[at].assignment.from_idx != assignment.from_idx
+                        })
                     {
-                        reading = layout.map(|layout| {
-                            self.reading(layout, address, index(idx), slot.slot, place)
-                        });
+                        current = Some(readings.len());
+                        readings.push(reading(assignment, slot.slot, place));
                     }
                     let mut storage = StorageFact {
                         slot: slot.slot,
@@ -168,16 +177,16 @@ impl PreparedBlock<'_> {
                         naming: None,
                         unexplained: changed_bits(change.new_value, old),
                     };
-                    let mut named_by = None;
-                    if let Some(reading) = reading.as_ref()
-                        && !reading.located.hits.is_empty()
-                    {
+                    let named_by = current.filter(|at| !readings[*at].located.hits.is_empty());
+                    if let Some(at) = named_by {
                         let Reading {
-                            layout,
+                            assignment,
                             located,
                             grades,
-                        } = reading;
-                        let decoded = layout.decode(located, change.new_value, old);
+                            key_origin,
+                            ..
+                        } = &readings[at];
+                        let decoded = assignment.layout.decode(located, change.new_value, old);
                         if decoded.contradiction().is_some() {
                             let seen = Seen {
                                 chain_id: self.input.chain_id(),
@@ -186,21 +195,20 @@ impl PreparedBlock<'_> {
                                 account: address,
                                 slot: slot.slot,
                             };
-                            wrong.push((
-                                (layout.id(), index(idx), address, slot.slot),
-                                Observation::of_write(seen, located, &decoded, old.is_some()),
-                            ));
+                            // Held against each file with a value here.
+                            for (file, of_file) in by_file(located) {
+                                wrong.push((
+                                    (file, index(idx), address, slot.slot),
+                                    Observation::of_write(seen, &of_file, &decoded, old.is_some()),
+                                ));
+                            }
                         }
-                        named_by = Some(layout.id());
                         storage.unexplained = decoded.unexplained | decoded.double_explained;
                         storage.naming = Some(naming(located, *grades, decoded.values));
                         // A layout may place a slot at a fixed position the
                         // search never looks at.
                         storage.path = located.path.clone();
-                        storage.key_origin = KeyOrigin::of(
-                            storage.path.as_ref(),
-                            storage.key_origin == KeyOrigin::Supplied,
-                        );
+                        storage.key_origin = *key_origin;
                     }
                     drafts.push(Draft {
                         fact: self.fact(
@@ -210,7 +218,7 @@ impl PreparedBlock<'_> {
                             old,
                             FactKind::Storage(storage),
                         ),
-                        layout: named_by,
+                        named_by,
                     });
                     old = Some(change.new_value);
                 }
@@ -221,7 +229,7 @@ impl PreparedBlock<'_> {
                 for (idx, new) in changes {
                     drafts.push(Draft {
                         fact: self.fact(address, idx, new, old, kind.clone()),
-                        layout: None,
+                        named_by: None,
                     });
                     old = chained.then_some(new);
                 }
@@ -263,11 +271,14 @@ impl PreparedBlock<'_> {
         // stream, wherever the layout is used.
         let contradicted: BTreeSet<(LayoutId, &str)> = contradictions
             .iter()
-            .map(|(layout, contradiction)| (*layout, contradiction.entry.as_str()))
+            .map(|(file, contradiction)| (*file, contradiction.entry.as_str()))
+            .chain(self.layouts.contradicted())
             .collect();
         if !contradicted.is_empty() {
             for draft in &mut drafts {
-                draft.clear_names(&contradicted);
+                if let Some(at) = draft.named_by {
+                    draft.clear_names(&readings[at], &contradicted);
+                }
             }
         }
         let mut facts: Vec<Fact> = drafts.into_iter().map(|draft| draft.fact).collect();
@@ -323,59 +334,80 @@ impl PreparedBlock<'_> {
             kind,
         }
     }
+}
 
-    /// Asks a layout about a slot: at the place found for it, and failing
-    /// that at a fixed position. The names it gives share the grades every
-    /// one of them has earned, each from the envelope of its own Layout
-    /// File. A file with no envelope has earned nothing.
-    fn reading<'l>(
-        &self,
-        layout: &'l Layout,
-        account: Address,
-        idx: u32,
-        slot: U256,
-        place: Option<(&SlotPath, KeyOrigin)>,
-    ) -> Reading<'l> {
-        let located = place
-            .map(|(path, _)| layout.locate(slot, Some(path)))
-            .filter(|located| !located.hits.is_empty())
-            .unwrap_or_else(|| layout.locate(slot, None));
-        let every = NameGrades::of(&[NameGrade::Build, NameGrade::Getter, NameGrade::Tested]);
-        let grades = located.hits.iter().fold(every, |shared, hit| {
-            let earned = self
-                .layouts
-                .envelope(account, idx, hit.layout)
-                .map_or(NameGrades::none(), |envelope| {
-                    envelope.name_grades(&hit.name())
-                });
-            shared.and(earned)
-        });
-        Reading {
-            layout,
-            located,
-            grades,
-        }
+/// Asks a layout about a slot: at the place found for it, and failing that at
+/// a fixed position. The names it gives share the grades every one of them
+/// has earned, each from the envelope of its own Layout File. A file with no
+/// envelope has earned nothing.
+fn reading<'a>(
+    assignment: &'a Assignment,
+    slot: U256,
+    place: Option<(&'a SlotPath, KeyOrigin)>,
+) -> Reading<'a> {
+    let layout = &assignment.layout;
+    let at_place = place
+        .map(|(path, origin)| (layout.locate(slot, Some(path)), origin))
+        .filter(|(located, _)| !located.hits.is_empty());
+    let (located, key_origin) = at_place.unwrap_or_else(|| {
+        // The layout's own position, which no hint supplied.
+        let located = layout.locate(slot, None);
+        let origin = KeyOrigin::of(located.path.as_ref(), false);
+        (located, origin)
+    });
+    let every = NameGrades::of(&[NameGrade::Build, NameGrade::Getter, NameGrade::Tested]);
+    let grades = located.hits.iter().fold(every, |shared, hit| {
+        let earned = assignment
+            .envelope(hit.layout)
+            .map_or(NameGrades::none(), |envelope| {
+                envelope.name_grades(&hit.name())
+            });
+        shared.and(earned)
+    });
+    Reading {
+        assignment,
+        located,
+        grades,
+        key_origin,
+        place,
     }
 }
 
+/// The values of a slot by the file they were read from. A joined layout may
+/// pack values of two files in one slot.
+fn by_file(located: &Located) -> BTreeMap<LayoutId, Located> {
+    let mut files: BTreeMap<LayoutId, Located> = BTreeMap::new();
+    for hit in &located.hits {
+        files
+            .entry(hit.layout)
+            .or_insert_with(|| Located {
+                path: located.path.clone(),
+                hits: Vec::new(),
+            })
+            .hits
+            .push(hit.clone());
+    }
+    files
+}
+
 impl Draft {
-    /// Takes the names out when any of them is contradicted. The hash still
-    /// proves the place, whoever found it.
-    fn clear_names(&mut self, contradicted: &BTreeSet<(LayoutId, &str)>) {
-        let (Some(layout), FactKind::Storage(storage)) = (self.layout, &mut self.fact.kind) else {
+    /// Takes the names out when any of them is contradicted. The write goes
+    /// back to the place found for it. With none, the layout's own position
+    /// stays when it is a hash.
+    fn clear_names(&mut self, by: &Reading<'_>, contradicted: &BTreeSet<(LayoutId, &str)>) {
+        let is_wrong = |hit: &Hit| contradicted.contains(&(hit.layout, hit.label[0].as_str()));
+        let FactKind::Storage(storage) = &mut self.fact.kind else {
             return;
         };
-        let Some(naming) = &storage.naming else {
-            return;
-        };
-        let is_wrong =
-            |value: &NamedValue| contradicted.contains(&(layout, value.label[0].as_str()));
-        if !naming.values.iter().any(is_wrong) {
+        if !by.located.hits.iter().any(is_wrong) {
             return;
         }
         storage.naming = None;
         storage.unexplained = changed_bits(self.fact.new, self.fact.old);
-        if storage.place() == PlaceGrade::None {
+        if let Some((path, origin)) = by.place {
+            storage.path = Some(path.clone());
+            storage.key_origin = origin;
+        } else if storage.place() == PlaceGrade::None {
             storage.path = None;
         }
     }

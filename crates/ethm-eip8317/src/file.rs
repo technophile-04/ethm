@@ -12,12 +12,23 @@ use serde::{
 };
 use serde_json::{Map, Value};
 
-/// A JSON value in which no object gives a member twice.
+/// A JSON value, and the first member an object in it gives twice.
 ///
-/// RFC 8785 is defined over such values only, and a repeated member would
-/// give one file two readings. `serde_json` keeps the last one in silence, so
-/// the file is read into this first and everything else is read from it.
-pub(crate) struct Unique(pub(crate) Value);
+/// RFC 8785 is defined over values with no such member, which would give one
+/// file two readings. `serde_json` keeps the last one in silence, so the file
+/// is read into this first and everything else is read from it. The name is
+/// kept apart from any message, because whoever prints it has to quote it.
+#[derive(Default)]
+pub(crate) struct Unique {
+    pub(crate) value: Value,
+    pub(crate) twice: Option<String>,
+}
+
+impl From<Value> for Unique {
+    fn from(value: Value) -> Self {
+        Self { value, twice: None }
+    }
+}
 
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -31,48 +42,54 @@ impl<'de> Deserialize<'de> for Unique {
             }
 
             fn visit_unit<E>(self) -> Result<Unique, E> {
-                Ok(Unique(Value::Null))
+                Ok(Value::Null.into())
             }
 
             fn visit_bool<E>(self, value: bool) -> Result<Unique, E> {
-                Ok(Unique(value.into()))
+                Ok(Value::from(value).into())
             }
 
             fn visit_i64<E>(self, value: i64) -> Result<Unique, E> {
-                Ok(Unique(value.into()))
+                Ok(Value::from(value).into())
             }
 
             fn visit_u64<E>(self, value: u64) -> Result<Unique, E> {
-                Ok(Unique(value.into()))
+                Ok(Value::from(value).into())
             }
 
             fn visit_f64<E>(self, value: f64) -> Result<Unique, E> {
-                Ok(Unique(value.into()))
+                Ok(Value::from(value).into())
             }
 
             fn visit_str<E>(self, value: &str) -> Result<Unique, E> {
-                Ok(Unique(value.into()))
+                Ok(Value::from(value).into())
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
-                let mut items = Vec::new();
-                while let Some(Unique(item)) = seq.next_element()? {
-                    items.push(item);
+                let (mut items, mut twice) = (Vec::new(), None);
+                while let Some(item) = seq.next_element::<Unique>()? {
+                    items.push(item.value);
+                    twice = twice.or(item.twice);
                 }
-                Ok(Unique(items.into()))
+                Ok(Unique {
+                    value: items.into(),
+                    twice,
+                })
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
-                let mut members = Map::new();
-                while let Some((name, Unique(member))) = map.next_entry::<String, Unique>()? {
+                let (mut members, mut twice) = (Map::new(), None);
+                while let Some((name, member)) = map.next_entry::<String, Unique>()? {
+                    twice = twice.or(member.twice);
                     if members.contains_key(&name) {
-                        return Err(serde::de::Error::custom(alloc::format!(
-                            "member `{name}` is given twice"
-                        )));
+                        twice = twice.or_else(|| Some(name.clone()));
                     }
-                    members.insert(name, member);
+                    members.insert(name, member.value);
                 }
-                Ok(Unique(members.into()))
+                Ok(Unique {
+                    value: members.into(),
+                    twice,
+                })
             }
         }
 

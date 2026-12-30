@@ -2,6 +2,7 @@
 //! binding to accounts and the join of Layout Parts.
 
 use alloc::{
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec,
@@ -12,9 +13,10 @@ use core::str::FromStr;
 use alloy_primitives::{Address, B256, U256, keccak256};
 
 use crate::{
-    file::{RawBitRange, RawDisplay, RawEntry, RawFile, RawTemplate, RawType, check_logic},
+    file::{RawBitRange, RawDisplay, RawEntry, RawFile, RawTemplate, RawType, Unique, check_logic},
     jcs,
     path::{Erc1967Role, Root, SlotPath},
+    place::{self, Place, SearchPlan, Stride, slots_of},
 };
 
 /// The identity of a Layout File: `keccak256` of its RFC 8785 canonical JSON.
@@ -24,10 +26,13 @@ pub struct LayoutId(pub B256);
 /// Why a file is not a valid EIP-8317 layout.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    /// Not JSON, or not the shape of a layout file. An unknown member or a
-    /// member given twice lands here.
+    /// Not JSON, or not the shape of a layout file. An unknown member lands
+    /// here.
     #[error("not an EIP-8317 file: {0}")]
     Json(String),
+    /// An object gives this member twice, so the file has two readings.
+    #[error("not an EIP-8317 file: member `{0}` is given twice")]
+    MemberTwice(String),
     /// The `compiler` object breaks a rule.
     #[error("compiler: {0}")]
     Compiler(String),
@@ -172,8 +177,8 @@ pub(crate) struct Entry {
     /// `root` evaluated.
     pub(crate) slot: U256,
     pub(crate) offset: u8,
-    pub(crate) ty: usize,
-    pub(crate) family: Family,
+    /// The position of its type in the layout's places.
+    pub(crate) place: usize,
     /// The file this entry was read from, which differs from the layout's own
     /// id after [`Layout::compose`].
     pub(crate) source: LayoutId,
@@ -199,21 +204,25 @@ pub struct Layout {
     parts: Vec<LayoutId>,
     binding: Binding,
     pub(crate) entries: Vec<Entry>,
-    pub(crate) types: Vec<Type>,
+    pub(crate) places: Vec<Place>,
+    plan: SearchPlan,
 }
 
 impl Layout {
     /// Parses and validates a layout file.
     pub fn parse(json: &[u8]) -> Result<Self, LayoutError> {
         let as_json = |error: serde_json::Error| LayoutError::Json(error.to_string());
-        let value: serde_json::Value = serde_json::from_slice(json).map_err(as_json)?;
-        let file: RawFile = serde_json::from_slice(json).map_err(as_json)?;
+        let Unique { value, twice } = serde_json::from_slice(json).map_err(as_json)?;
+        if let Some(name) = twice {
+            return Err(LayoutError::MemberTwice(name));
+        }
         let id = LayoutId(keccak256(jcs::canonical(&value)));
+        let file: RawFile = serde_json::from_value(value).map_err(as_json)?;
 
         let family = family(&file)?;
         let binding = binding(&file)?;
         let manual = file.compiler.language == "manual";
-        let types = Types::build(&file.types.0, family, manual)?;
+        let types = Types::build(&file.types, family, manual)?;
 
         let mut entries = Vec::with_capacity(file.storage.len());
         for raw in &file.storage {
@@ -225,21 +234,38 @@ impl Layout {
             }
             entries.push(types.entry(raw, family, id)?);
         }
-        let layout = Self {
+        let places = place::compile(&types.types, family);
+        Self::build(id, vec![id], binding, entries, places).map_err(|clash| LayoutError::Overlap {
+            first: clash.first,
+            second: clash.second,
+            slot: clash.slot,
+        })
+    }
+
+    /// The last step of both ways in: refuses entries that share a byte, and
+    /// compiles the search plan.
+    fn build(
+        id: LayoutId,
+        parts: Vec<LayoutId>,
+        binding: Binding,
+        entries: Vec<Entry>,
+        places: Vec<Place>,
+    ) -> Result<Self, Clash> {
+        check_overlap(&entries, &places)?;
+        let plan = SearchPlan::compile(&entries, &places);
+        Ok(Self {
             id,
-            parts: vec![id],
+            parts,
             binding,
             entries,
-            types: types.types,
-        };
-        layout
-            .check_overlap()
-            .map_err(|clash| LayoutError::Overlap {
-                first: clash.first,
-                second: clash.second,
-                slot: clash.slot,
-            })?;
-        Ok(layout)
+            places,
+            plan,
+        })
+    }
+
+    /// Where the layout's hashed storage starts, for a key search.
+    pub fn search_plan(&self) -> &SearchPlan {
+        &self.plan
     }
 
     /// The file's identity. For a layout joined by [`Layout::compose`] this is
@@ -310,7 +336,7 @@ impl Layout {
         let mut ids = Vec::with_capacity(parts.len() * 32);
         let mut sources: Vec<LayoutId> = Vec::new();
         let mut entries: Vec<Entry> = Vec::new();
-        let mut types: Vec<Type> = Vec::new();
+        let mut places: Vec<Place> = Vec::new();
         for part in parts {
             ids.extend_from_slice(part.layout.id.0.as_slice());
             for source in &part.layout.parts {
@@ -318,20 +344,19 @@ impl Layout {
                     sources.push(*source);
                 }
             }
-            let shift = types.len();
-            types.extend(part.layout.types.iter().map(|ty| ty.shifted(shift)));
+            let shift = places.len();
+            places.extend(part.layout.places.iter().map(|place| place.shifted(shift)));
             for entry in &part.layout.entries {
                 let mut entry = entry.clone();
-                entry.ty += shift;
+                entry.place += shift;
                 // A Vyper value explains its whole slot and a Solidity one
-                // only its own bytes, so the same scalar under two families
-                // is two readings and never a restatement.
+                // only its own bytes, so the same scalar under the two is two
+                // places and never a restatement.
                 let restated = entries.iter().any(|kept| {
                     kept.slot == entry.slot
                         && kept.offset == entry.offset
-                        && kept.family == entry.family
-                        && matches!(types[kept.ty].kind, Kind::Inplace { .. })
-                        && types[kept.ty] == types[entry.ty]
+                        && places[kept.place].is_scalar()
+                        && places[kept.place] == places[entry.place]
                 });
                 if restated {
                     continue;
@@ -342,101 +367,59 @@ impl Layout {
                 entries.push(entry);
             }
         }
-        let layout = Self {
-            id: LayoutId(keccak256(&ids)),
-            parts: sources,
-            binding: first.layout.binding.clone(),
+        Ok(Self::build(
+            LayoutId(keccak256(&ids)),
+            sources,
+            first.layout.binding.clone(),
             entries,
-            types,
-        };
-        layout.check_overlap()?;
-        Ok(layout)
+            places,
+        )?)
     }
+}
 
-    /// The number of slots a value of type `ty` holds where it is declared.
-    pub(crate) fn slots(&self, ty: usize, family: Family) -> u128 {
-        slots_of(&self.types, ty, family)
-    }
-
-    fn check_overlap(&self) -> Result<(), Clash> {
-        // (first slot, slot count, first byte, byte count) per entry.
-        let spans: Vec<(U256, u128, u8, u8)> = self
-            .entries
-            .iter()
-            .map(|entry| {
-                let ty = &self.types[entry.ty];
-                match ty.kind {
-                    Kind::Inplace { .. } | Kind::Bitfield { .. } => {
-                        (entry.slot, 1, entry.offset, ty.bytes as u8)
-                    }
-                    _ => (entry.slot, self.slots(entry.ty, entry.family), 0, 32),
-                }
-            })
-            .collect();
-        for (later, b) in spans.iter().enumerate() {
-            for (earlier, a) in spans[..later].iter().enumerate() {
-                let (low, high) = if a.0 <= b.0 { (a, b) } else { (b, a) };
-                let gap = high.0 - low.0;
-                if gap >= U256::from(low.1) {
-                    continue;
-                }
-                let shares_bytes = a.2 < b.2 + b.3 && b.2 < a.2 + a.3;
-                if low.1 > 1 || high.1 > 1 || shares_bytes {
-                    return Err(Clash {
-                        slot: high.0,
-                        first: self.entries[earlier].label.clone(),
-                        second: self.entries[later].label.clone(),
-                    });
+fn check_overlap(entries: &[Entry], places: &[Place]) -> Result<(), Clash> {
+    // (first slot, slot count, first byte, byte count) per entry.
+    let spans: Vec<(U256, u128, u8, u8)> = entries
+        .iter()
+        .map(|entry| {
+            let place = &places[entry.place];
+            let (first, bytes) = match place.shares {
+                Some(bytes) => (entry.offset, bytes),
+                None => (0, 32),
+            };
+            (entry.slot, place.slots, first, bytes)
+        })
+        .collect();
+    // Only a neighbour in slot order can share a slot, unless it is covered
+    // by an earlier entry that runs longer, so the walk keeps every entry
+    // that still reaches the current one.
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|position| (spans[*position].0, *position));
+    let mut reaching: Vec<usize> = Vec::new();
+    let mut clash: Option<(usize, usize, U256)> = None;
+    for high in order {
+        let b = spans[high];
+        reaching.retain(|low| b.0 - spans[*low].0 < U256::from(spans[*low].1));
+        for low in &reaching {
+            let a = spans[*low];
+            let shares_bytes = a.2 < b.2 + b.3 && b.2 < a.2 + a.3;
+            if a.1 > 1 || b.1 > 1 || shares_bytes {
+                // The pair a reader of the file meets first.
+                let pair = (high.max(*low), high.min(*low), b.0);
+                if clash.is_none_or(|kept| pair < kept) {
+                    clash = Some(pair);
                 }
             }
         }
-        Ok(())
+        reaching.push(high);
     }
-}
-
-impl Type {
-    fn shifted(&self, by: usize) -> Self {
-        let kind = match &self.kind {
-            Kind::Struct { members } => Kind::Struct {
-                members: members
-                    .iter()
-                    .map(|member| Member {
-                        ty: member.ty + by,
-                        ..member.clone()
-                    })
-                    .collect(),
-            },
-            Kind::Array { elem, length } => Kind::Array {
-                elem: elem + by,
-                length: *length,
-            },
-            Kind::Mapping { key, value } => Kind::Mapping {
-                key: key + by,
-                value: value + by,
-            },
-            Kind::DynArray { elem } => Kind::DynArray { elem: elem + by },
-            other => other.clone(),
-        };
-        Self {
-            bytes: self.bytes,
-            kind,
-        }
-    }
-}
-
-pub(crate) fn slots_of(types: &[Type], ty: usize, family: Family) -> u128 {
-    let ty = &types[ty];
-    let whole = u128::from(ty.bytes.div_ceil(32));
-    match (&ty.kind, family) {
-        (Kind::Inplace { .. } | Kind::Bitfield { .. } | Kind::Mapping { .. }, _) => 1,
-        // Before Vyper 0.2.13 every variable takes one slot where it is
-        // declared, and its contents sit behind a hash.
-        (_, Family::VyperLegacy) => 1,
-        (Kind::Struct { .. } | Kind::Array { .. }, _) => whole,
-        // Solidity keeps one slot and moves the data behind a hash. Vyper
-        // stores the length and then the data, in place.
-        (Kind::DynArray { .. } | Kind::Bytes { .. }, Family::Solidity) => 1,
-        (Kind::DynArray { .. } | Kind::Bytes { .. }, Family::Vyper) => whole,
+    match clash {
+        None => Ok(()),
+        Some((later, earlier, slot)) => Err(Clash {
+            slot,
+            first: entries[earlier].label.clone(),
+            second: entries[later].label.clone(),
+        }),
     }
 }
 
@@ -604,16 +587,27 @@ fn check_display(display: Option<&RawDisplay>) -> Result<(), String> {
 
 /// The type table while it is being checked.
 struct Types {
+    /// Sorted, as the file's object is read.
     names: Vec<String>,
     types: Vec<Type>,
 }
 
+fn position(names: &[String], name: &str) -> Option<usize> {
+    names
+        .binary_search_by(|known| known.as_str().cmp(name))
+        .ok()
+}
+
 impl Types {
-    fn build(raw: &[(String, RawType)], family: Family, manual: bool) -> Result<Self, LayoutError> {
-        let names: Vec<String> = raw.iter().map(|(name, _)| name.clone()).collect();
+    fn build(
+        raw: &BTreeMap<String, RawType>,
+        family: Family,
+        manual: bool,
+    ) -> Result<Self, LayoutError> {
+        let names: Vec<String> = raw.keys().cloned().collect();
         let known = names.clone();
         let index = |name: &str, from: &str| {
-            known.iter().position(|known| known == name).ok_or_else(|| {
+            position(&known, name).ok_or_else(|| {
                 type_error(
                     from,
                     format!("refers to `{name}`, which `types` does not define"),
@@ -1062,11 +1056,7 @@ impl Types {
         match &ty.kind {
             Kind::Array { elem, length } if family != Family::VyperLegacy => {
                 let elem_bytes = self.types[*elem].bytes;
-                let slots = if family == Family::Solidity && elem_bytes <= 32 {
-                    u128::from(length.div_ceil(32 / elem_bytes))
-                } else {
-                    u128::from(*length) * u128::from(elem_bytes.div_ceil(32))
-                };
+                let slots = Stride::of(elem_bytes, family).span(*length);
                 if slots.checked_mul(32) != Some(u128::from(ty.bytes)) {
                     return Err(type_error(
                         name,
@@ -1080,7 +1070,7 @@ impl Types {
             Kind::Struct { members } => {
                 let room = u128::from(ty.bytes / 32);
                 for (position, member) in members.iter().enumerate() {
-                    let size = slots_of(&self.types, member.ty, family);
+                    let size = slots_of(&self.types[member.ty], family);
                     // Before Vyper 0.2.13 a member's slot is its position, and
                     // the struct itself reports one slot.
                     if family != Family::VyperLegacy && u128::from(member.slot) + size > room {
@@ -1102,7 +1092,7 @@ impl Types {
                         ));
                     }
                     for other in &members[..position] {
-                        let other_size = slots_of(&self.types, other.ty, family);
+                        let other_size = slots_of(&self.types[other.ty], family);
                         let (low, low_size, high) = if other.slot <= member.slot {
                             (other, other_size, member)
                         } else {
@@ -1146,16 +1136,12 @@ impl Types {
         let err = |problem: String| entry_error(label, problem);
         check_label(label).map_err(&err)?;
         check_display(raw.display.as_ref()).map_err(&err)?;
-        let ty = self
-            .names
-            .iter()
-            .position(|name| *name == raw.ty)
-            .ok_or_else(|| {
-                err(format!(
-                    "refers to type `{}`, which `types` does not define",
-                    raw.ty
-                ))
-            })?;
+        let ty = position(&self.names, &raw.ty).ok_or_else(|| {
+            err(format!(
+                "refers to type `{}`, which `types` does not define",
+                raw.ty
+            ))
+        })?;
         let offset = self.packing(ty, raw.offset).map_err(&err)?;
         if family != Family::Solidity && offset != 0 {
             return Err(err("Vyper never packs, so `offset` must be 0".into()));
@@ -1241,7 +1227,7 @@ impl Types {
             }
         };
         let slot = root.eval();
-        if U256::MAX - slot < U256::from(slots_of(&self.types, ty, family) - 1) {
+        if U256::MAX - slot < U256::from(slots_of(&self.types[ty], family) - 1) {
             return Err(err("the entry runs past the last storage slot".into()));
         }
         Ok(Entry {
@@ -1249,8 +1235,7 @@ impl Types {
             root,
             slot,
             offset,
-            ty,
-            family,
+            place: ty,
             source,
             derived: raw.derivation.is_some(),
         })

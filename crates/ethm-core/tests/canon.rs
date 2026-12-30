@@ -3,15 +3,18 @@
 
 mod common;
 
-use alloy_primitives::{B256, U256, address};
+use alloy_primitives::{Address, B256, U256, address, hex};
 use common::{BLOCKS, BONDING_CURVE, HOODI_GETH, SEPOLIA_GETH, TEST_DOLLAR, block, layouts};
 use ethm_core::{
-    CanonError, Coord, Fact, FactStream, HintSet, KeyHint, LayoutSet, Prestate, StreamHeader,
-    Subject, Verdict,
+    CanonError, Coord, Fact, FactKind, FactStream, HintSet, KeyHint, KeyOrigin, LayoutSet, Naming,
+    Prestate, StorageFact, StreamHeader, ValueGrade, Verdict,
     canon::{decode_coord, decode_path, encode_coord, encode_path},
     decode,
 };
-use ethm_eip8317::{BytesKeyEnc, Erc1967Role, HashOrder, NameGrade, NameGrades, Root, SlotPath};
+use ethm_eip8317::{
+    BytesKeyEnc, Erc1967Role, HashOrder, LayoutId, NameGrade, NameGrades, NamedValue, Root,
+    SlotPath, ValueKind,
+};
 
 fn stream(name: &str, layout_files: &[&str]) -> FactStream {
     let input = block(name).input();
@@ -143,12 +146,15 @@ fn bytes_that_are_not_the_one_encoding_of_a_value_are_refused() {
     let named = sepolia
         .facts
         .iter()
-        .filter(|fact| fact.naming.is_some())
+        .filter(|fact| {
+            fact.storage()
+                .is_some_and(|storage| storage.naming.is_some())
+        })
         .step_by(40);
     let other = sepolia
         .facts
         .iter()
-        .filter(|fact| !matches!(fact.subject, Subject::Storage(_)))
+        .filter(|fact| fact.storage().is_none())
         .step_by(60);
     for fact in hoodi.facts.iter().chain(named).chain(other) {
         refuses_or_round_trips("fact", &fact.encode(), Fact::decode, Fact::encode);
@@ -304,28 +310,112 @@ fn checks_and_their_slots_out_of_order_or_repeated_are_refused() {
     assert!(refused(&backwards));
 }
 
+/// The storage Fact whose bytes [`a_storage_fact_has_the_bytes_the_format_gives_it`]
+/// pins: a packed enum in a struct in a mapping, with a prior value.
+fn storage_fact(grades: &[NameGrade]) -> Fact {
+    let holder = U256::from_be_slice(&[0x22; 20]);
+    let path = SlotPath::slot(U256::from(9))
+        .word_key(holder, HashOrder::KeySlot)
+        .plus(U256::from(1));
+    Fact {
+        at: Coord {
+            chain_id: 1,
+            block_number: 26_743_249,
+            block_hash: B256::repeat_byte(0x14),
+            idx: 7,
+        },
+        account: Address::repeat_byte(0x11),
+        new: U256::from(0x0200),
+        old: Some(U256::from(0x0100)),
+        value: ValueGrade::Chain,
+        kind: FactKind::Storage(StorageFact {
+            slot: path.eval(),
+            path: Some(path),
+            key_origin: KeyOrigin::Committed,
+            naming: Some(Naming {
+                layout: LayoutId(B256::repeat_byte(0x33)),
+                grades: NameGrades::of(grades),
+                keys: vec![ValueKind::Address],
+                indices: vec![U256::from(7)],
+                values: vec![NamedValue {
+                    label: vec!["users".into(), "phase".into()],
+                    kind: ValueKind::Uint,
+                    lo: 8,
+                    bits: 8,
+                    new: vec![2].into(),
+                    old: Some(vec![1].into()),
+                    changed: Some(true),
+                    valid: true,
+                    enum_name: Some("Closed".into()),
+                }],
+            }),
+            unexplained: U256::ZERO,
+        }),
+    }
+}
+
+/// The bytes come from an RLP encoder and a Keccak written for this test in
+/// another language, so they hold the format and not this code.
+#[test]
+fn a_storage_fact_has_the_bytes_the_format_gives_it() {
+    let fact = storage_fact(&[NameGrade::Tested, NameGrade::Build]);
+    let expected = hex!(
+        "f8eee80184019811d1a014141414141414141414141414141414141414141414141414141414
+         1414141407941111111111111111111111111111111111111111820200c3820100c180f8a580
+         a03d7fc000e3f5fa268818a8a2c201da9ba83d04d1d8c60bde02e1e461f3fe95c0efeec28009
+         eae680a00000000000000000000000002222222222222222222222222222222222222222c180
+         c180c20201c101f84ef84ca03333333333333333333333333333333333333333333333333333
+         333333333333c4c102c104c2c102c107e0dfcc857573657273857068617365c180080802c101
+         c10101c786436c6f73656480"
+    );
+    assert_eq!(fact.encode(), expected);
+    assert_eq!(Fact::decode(&expected), Ok(fact));
+}
+
+/// A path with keys says where they came from, and one without cannot. The
+/// two spellings of one Fact would be two sets of bytes for one meaning.
+#[test]
+fn a_key_origin_its_path_cannot_have_is_refused() {
+    let refused = |change: &dyn Fn(&mut StorageFact)| {
+        let mut fact = storage_fact(&[]);
+        let FactKind::Storage(storage) = &mut fact.kind else {
+            unreachable!()
+        };
+        change(storage);
+        Fact::decode(&fact.encode()) == Err(CanonError::Form("a key origin its path cannot have"))
+    };
+    assert!(!refused(&|_| ()));
+    assert!(!refused(&|storage| storage.key_origin = KeyOrigin::Supplied));
+    assert!(refused(&|storage| storage.key_origin = KeyOrigin::None));
+    assert!(refused(&|storage| storage.path = None));
+    // A fixed position has no key to supply.
+    assert!(refused(&|storage| {
+        storage.path = Some(SlotPath::slot(U256::from(9)));
+    }));
+}
+
 /// The tags in the bytes are the format's own numbers. They do not follow
 /// the order grades are printed in or the order roles are declared in.
 #[test]
 fn name_grades_and_roles_keep_the_tags_the_format_gives_them() {
-    let stream = stream(SEPOLIA_GETH, &[]);
-    let mut fact = stream.facts[0].clone();
     for (grades, tags) in [
-        (&[NameGrade::Build][..], &[0xc1, 0x02][..]),
-        (&[NameGrade::Getter][..], &[0xc1, 0x03][..]),
-        (&[NameGrade::Tested][..], &[0xc1, 0x04][..]),
+        (&[NameGrade::Build][..], &[0xc2, 0xc1, 0x02][..]),
+        (&[NameGrade::Getter][..], &[0xc2, 0xc1, 0x03][..]),
+        (&[NameGrade::Tested][..], &[0xc2, 0xc1, 0x04][..]),
         (
             &[NameGrade::Tested, NameGrade::Build][..],
-            &[0xc1, 0x02, 0xc1, 0x04][..],
+            &[0xc4, 0xc1, 0x02, 0xc1, 0x04][..],
         ),
     ] {
-        fact.grades.name = NameGrades::of(grades);
+        let fact = storage_fact(grades);
         let bytes = fact.encode();
-        // The grades are the last field of a Fact: value, place, the name
-        // set, then the key origin as one more two-byte tag.
-        let names = &bytes[bytes.len() - 2 - tags.len()..bytes.len() - 2];
-        assert_eq!(names, tags);
-        assert_eq!(Fact::decode(&bytes).unwrap().grades.name, fact.grades.name);
+        // The grades follow the layout's 32 bytes.
+        let layout = bytes
+            .windows(32)
+            .position(|window| window == [0x33; 32])
+            .unwrap();
+        assert!(bytes[layout + 32..].starts_with(tags));
+        assert_eq!(Fact::decode(&bytes), Ok(fact));
     }
 
     for (role, tag) in [

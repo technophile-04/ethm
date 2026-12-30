@@ -38,12 +38,19 @@ fn the_packed_slot_of_the_eip_decodes_to_its_three_variables() {
     let located = layout.locate(U256::ZERO, None);
     let decoded = layout.decode(&located, word("0x03040201"), Some(U256::ZERO));
 
-    let values: Vec<(&str, &[u8])> = decoded
+    let values: Vec<(String, &[u8])> = decoded
         .values
         .iter()
-        .map(|value| (value.name.as_str(), value.new.as_ref()))
+        .map(|value| (value.name(), value.new.as_ref()))
         .collect();
-    assert_eq!(values, [("a", &[1u8][..]), ("b", &[2]), ("c", &[3, 4])]);
+    assert_eq!(
+        values,
+        [
+            ("a".into(), &[1u8][..]),
+            ("b".into(), &[2]),
+            ("c".into(), &[3, 4])
+        ]
+    );
     assert_eq!(decoded.explained, word("0x03040201"));
     assert_eq!(decoded.unexplained, U256::ZERO);
     assert_eq!(decoded.double_explained, U256::ZERO);
@@ -56,14 +63,18 @@ fn only_the_variable_whose_bits_differ_is_marked_changed() {
     // `b` goes from 2 to 9 and nothing else moves.
     let decoded = layout.decode(&located, word("0x03040901"), Some(word("0x03040201")));
 
-    let changed: Vec<(&str, Option<bool>)> = decoded
+    let changed: Vec<(String, Option<bool>)> = decoded
         .values
         .iter()
-        .map(|value| (value.name.as_str(), value.changed))
+        .map(|value| (value.name(), value.changed))
         .collect();
     assert_eq!(
         changed,
-        [("a", Some(false)), ("b", Some(true)), ("c", Some(false))]
+        [
+            ("a".into(), Some(false)),
+            ("b".into(), Some(true)),
+            ("c".into(), Some(false))
+        ]
     );
     assert_eq!(decoded.values[1].old.as_ref().unwrap().as_ref(), [2]);
     assert_eq!(decoded.explained, word("0x0b00"));
@@ -96,7 +107,7 @@ fn a_bool_that_is_neither_0_nor_1_is_invalid_and_keeps_its_stored_bytes() {
 
     let paused = &decoded.values[0];
     assert_eq!(
-        (paused.name.as_str(), paused.kind),
+        (paused.name().as_str(), paused.kind),
         ("paused", ValueKind::Bool)
     );
     assert!(!paused.valid);
@@ -164,6 +175,23 @@ fn a_solidity_string_slot_holds_short_text_or_the_length_of_long_text() {
     assert!(!decoded.values[0].valid);
 }
 
+/// The long form starts at 32 bytes. A shorter length in it is something no
+/// compiler writes.
+#[test]
+fn a_long_string_under_32_bytes_is_no_string() {
+    let layout = packed();
+    let located = layout.locate(U256::from(3), None);
+    for (length, valid) in [(0u64, false), (1, false), (31, false), (32, true)] {
+        let head = U256::from(2 * length + 1);
+        let value = &layout.decode(&located, head, None).values[0];
+        assert_eq!(value.valid, valid, "{length}");
+        if !valid {
+            assert_eq!(value.kind, ValueKind::String);
+            assert_eq!(U256::from_be_slice(&value.new), head);
+        }
+    }
+}
+
 #[test]
 fn string_data_behind_the_hash_is_raw_bytes() {
     let layout = packed();
@@ -201,14 +229,14 @@ fn the_usdc_bitfield_splits_one_word_into_balance_and_flag() {
     let decoded = layout.decode(&located, new, Some(old));
 
     let balance = &decoded.values[0];
-    assert_eq!(balance.name, "balanceAndBlacklistStates.balance");
+    assert_eq!(balance.name(), "balanceAndBlacklistStates.balance");
     assert_eq!((balance.lo, balance.bits), (0, 255));
     assert_eq!(U256::from_be_slice(&balance.new), U256::from(250_000u64));
     assert_eq!(U256::from_be_slice(balance.old.as_ref().unwrap()), old);
     assert_eq!(balance.changed, Some(true));
 
     let flag = &decoded.values[1];
-    assert_eq!(flag.name, "balanceAndBlacklistStates.blacklisted");
+    assert_eq!(flag.name(), "balanceAndBlacklistStates.blacklisted");
     assert_eq!((flag.lo, flag.bits, flag.kind), (255, 1, ValueKind::Bool));
     assert_eq!(flag.new.as_ref(), [1]);
     assert_eq!(flag.changed, Some(true));

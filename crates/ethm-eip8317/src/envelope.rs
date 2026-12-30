@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use crate::{
     jcs,
     layout::{Layout, LayoutId, PartRole},
-    locate::{Decoded, EntryPath, Located},
+    locate::{Decoded, EntryPath, Located, ones},
 };
 
 /// Writes with a known old value that an entry must explain to earn `tested`.
@@ -53,12 +53,24 @@ impl NameGrades {
 
     /// The set of the given grades.
     pub fn of(grades: &[NameGrade]) -> Self {
-        Self(grades.iter().fold(0, |set, grade| set | 1 << *grade as u8))
+        grades
+            .iter()
+            .fold(Self::none(), |set, grade| set.with(*grade))
+    }
+
+    /// The set with `grade` in it.
+    pub fn with(self, grade: NameGrade) -> Self {
+        Self(self.0 | 1 << grade as u8)
     }
 
     /// Whether the set holds `grade`.
     pub fn contains(self, grade: NameGrade) -> bool {
         self.0 & (1 << grade as u8) != 0
+    }
+
+    /// The grades both sets hold.
+    pub fn and(self, other: Self) -> Self {
+        Self(self.0 & other.0)
     }
 
     /// Whether the set is empty.
@@ -186,6 +198,22 @@ pub enum Finding {
     },
 }
 
+impl Decoded {
+    /// How these values show their layout wrong, and the bits in question.
+    /// `None` when every changed bit has exactly one valid value.
+    pub fn contradiction(&self) -> Option<(ContradictionKind, U256)> {
+        if !self.double_explained.is_zero() {
+            return Some((ContradictionKind::DoubleExplained, self.double_explained));
+        }
+        if let Some(value) = self.values.iter().find(|value| !value.valid) {
+            let mask = ones(value.bits) << usize::from(value.lo);
+            return Some((ContradictionKind::InvalidValue, mask));
+        }
+        (!self.unexplained.is_zero())
+            .then_some((ContradictionKind::UnexplainedBits, self.unexplained))
+    }
+}
+
 impl Observation {
     /// Holds a layout's reading of one write against the write itself.
     ///
@@ -194,31 +222,14 @@ impl Observation {
     /// claims to describe is a contradiction either way.
     pub fn of_write(at: Seen, located: &Located, decoded: &Decoded, old_known: bool) -> Self {
         let entries: Vec<String> = located.hits.iter().map(|hit| hit.name()).collect();
-        let contradicted = |kind, mask| Finding::Contradicted {
-            kind,
-            entries: entries.clone(),
-            mask,
-        };
-        let invalid = decoded.values.iter().find(|value| !value.valid);
-        let finding = if located.hits.is_empty() {
-            Finding::Uncovered
-        } else if !decoded.double_explained.is_zero() {
-            contradicted(ContradictionKind::DoubleExplained, decoded.double_explained)
-        } else if let Some(value) = invalid {
-            let width = usize::from(value.bits);
-            let field = if width >= 256 {
-                U256::MAX
-            } else {
-                (U256::from(1) << width) - U256::from(1)
-            };
-            contradicted(
-                ContradictionKind::InvalidValue,
-                field << usize::from(value.lo),
-            )
-        } else if !decoded.unexplained.is_zero() {
-            contradicted(ContradictionKind::UnexplainedBits, decoded.unexplained)
-        } else {
-            Finding::Explained { entries, old_known }
+        let finding = match decoded.contradiction() {
+            _ if entries.is_empty() => Finding::Uncovered,
+            Some((kind, mask)) => Finding::Contradicted {
+                kind,
+                entries,
+                mask,
+            },
+            None => Finding::Explained { entries, old_known },
         };
         Self { at, finding }
     }
@@ -246,6 +257,11 @@ impl Observation {
             },
         }
     }
+}
+
+/// The top-level label of a name.
+fn top_label(name: &str) -> &str {
+    name.split('.').next().unwrap_or_default()
 }
 
 /// Why bytes are not an envelope, or why an envelope does not belong to a
@@ -371,10 +387,10 @@ impl LayoutEnvelope {
         Ok(())
     }
 
-    /// The name grades an entry has earned. One contradiction against the
-    /// entry clears all of them.
-    pub fn name_grades(&self, entry: &EntryPath) -> NameGrades {
-        let top = entry.labels.first().map(String::as_str).unwrap_or_default();
+    /// The name grades a value has earned, by its labels joined with `.`. One
+    /// contradiction against its top-level entry clears all of them.
+    pub fn name_grades(&self, name: &str) -> NameGrades {
+        let top = top_label(name);
         if self
             .contradictions
             .iter()
@@ -382,33 +398,38 @@ impl LayoutEnvelope {
         {
             return NameGrades::none();
         }
-        let mut grades = Vec::with_capacity(3);
+        let mut grades = NameGrades::none();
         if let Some(build) = &self.build
             && build.quality == "exact"
             && !build.hand_written.iter().any(|listed| listed == top)
         {
-            grades.push(NameGrade::Build);
+            grades = grades.with(NameGrade::Build);
         }
-        if let Some(evidence) = self.entries.get(&entry.name()) {
+        if let Some(evidence) = self.entries.get(name) {
             if evidence
                 .getter
                 .as_ref()
                 .is_some_and(|getter| getter.kind == "identity")
             {
-                grades.push(NameGrade::Getter);
+                grades = grades.with(NameGrade::Getter);
             }
             if evidence.writes >= TESTED_WRITES
                 && evidence.blocks >= TESTED_BLOCKS
                 && evidence.contradictions == 0
             {
-                grades.push(NameGrade::Tested);
+                grades = grades.with(NameGrade::Tested);
             }
         }
-        NameGrades::of(&grades)
+        grades
     }
 
     /// Folds one observation into the evidence. The fold is pure: the same
     /// observations in the same order give the same envelope.
+    ///
+    /// Every contradiction is counted against its entries, and the first of
+    /// each kind against each top-level entry is kept as the example. One is
+    /// enough to take an entry's grades away, so the list stays as short as
+    /// the layout however many writes disagree with it.
     pub fn record(mut self, seen: &Observation) -> Self {
         let at = seen.at;
         let is_write = !matches!(
@@ -451,18 +472,19 @@ impl LayoutEnvelope {
                 entries,
                 mask,
             } => {
-                let mut tops: Vec<&str> = Vec::new();
                 for entry in entries {
                     self.entries
                         .entry(entry.clone())
                         .or_default()
                         .contradictions += 1;
-                    let top = entry.split('.').next().unwrap_or_default();
-                    if !tops.contains(&top) {
-                        tops.push(top);
+                    let top = top_label(entry);
+                    let known = self
+                        .contradictions
+                        .iter()
+                        .any(|known| known.kind == *kind && known.entry == top);
+                    if known {
+                        continue;
                     }
-                }
-                for top in tops {
                     self.contradictions.push(Contradiction {
                         kind: *kind,
                         entry: top.into(),
@@ -478,7 +500,8 @@ impl LayoutEnvelope {
         self
     }
 
-    /// Every contradiction recorded, oldest first.
+    /// The first contradiction of each kind against each top-level entry,
+    /// oldest first.
     pub fn contradictions(&self) -> &[Contradiction] {
         &self.contradictions
     }

@@ -4,7 +4,7 @@
 use std::{fs, path::Path};
 
 use alloy_primitives::{B256, hex};
-use ethm_core::{BlockInput, ChangeList, LayoutSet, ValueGrade, verify, wire};
+use ethm_core::{BlockError, BlockInput, LayoutSet, RawBlock, ValueGrade};
 use ethm_eip8317::{Layout, LayoutEnvelope};
 use serde_json::Value;
 
@@ -111,28 +111,21 @@ pub(crate) fn load(path: &Path) -> Result<Block, Failure> {
         .ok_or_else(|| Failure::usage("the fixture's `chain_id` is not a number".into()))?;
     let network = Network::of(text("network")?, chain_id)?;
 
-    let header = verify::header(&header_rlp, hash).map_err(Failure::check)?;
-    let wire = |error: wire::WireError| Failure::usage(error.to_string());
-    let transactions = verify::transactions(
-        &wire::transactions_2718(&json("transactions")?).map_err(wire)?,
-        &header,
-    )
-    .map_err(Failure::check)?;
-    let receipts = verify::receipts(
-        &wire::receipts_2718(&json("receipts")?).map_err(wire)?,
-        &header,
-    )
-    .map_err(Failure::check)?;
-    let rlp = wire::change_list_rlp(&json("change_list")?).map_err(wire)?;
-    let input = if header.change_list_hash().is_some() {
-        let list = verify::change_list(&rlp, &header).map_err(Failure::check)?;
-        BlockInput::checked(chain_id, &header, list, &transactions, &receipts)
-    } else {
-        let list = ChangeList::unverified(&rlp)
-            .map_err(|error| Failure::usage(format!("the change list is not RLP: {error}")))?;
-        BlockInput::unverified(chain_id, &header, list, &transactions, &receipts)
+    let (input, transactions) = RawBlock {
+        chain_id,
+        hash,
+        header_rlp: &header_rlp,
+        change_list: &json("change_list")?,
+        transactions: &json("transactions")?,
+        receipts: &json("receipts")?,
     }
-    .map_err(Failure::check)?;
+    .check()
+    .map_err(|error| match error {
+        // Bytes no client serves are a broken file. Bytes that do not match
+        // what the block committed to are a failed check.
+        BlockError::Wire(_) | BlockError::ChangeList(_) => Failure::usage(error.to_string()),
+        BlockError::Verify(_) | BlockError::Input(_) => Failure::check(error),
+    })?;
 
     Ok(Block {
         network,

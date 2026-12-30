@@ -13,12 +13,12 @@ use common::{
 };
 use ethm_core::{
     AssignError, BlockInput, ChangeList, Class, Coverage, Event, Fact, FactStream, HintError,
-    HintSet, KeyHint, KeyOrigin, LayoutSet, PlaceGrade, Prestate, Subject, TrustGrade, TxView,
-    ValueGrade, Verdict, decode, needs, verify::Log,
+    HintSet, KeyHint, KeyOrigin, LayoutSet, Naming, PlaceGrade, Prestate, TrustGrade, TxView,
+    ValueGrade, Verdict, decode, prepare, verify::Log,
 };
 use ethm_eip8317::{
     ContradictionKind, EnvelopeError, Erc1967Role, Finding, HashOrder, Layout, LayoutEnvelope,
-    LayoutPart, NameGrade, Observation, PartRole, Root, Seen, SlotPath,
+    LayoutPart, NameGrade, NameGrades, Observation, PartRole, Root, Seen, SlotPath,
 };
 use serde_json::json;
 
@@ -67,11 +67,36 @@ fn writes(account: Address, slots: &[(U256, U256)]) -> AccountChanges {
     }
 }
 
+/// The slot of a storage write.
+fn slot_of(fact: &Fact) -> Option<U256> {
+    fact.storage().map(|storage| storage.slot)
+}
+
+/// The path of a storage write.
+fn path_of(fact: &Fact) -> Option<&SlotPath> {
+    fact.storage()?.path.as_ref()
+}
+
+/// The names of a storage write.
+fn naming_of(fact: &Fact) -> Option<&Naming> {
+    fact.storage()?.naming.as_ref()
+}
+
+/// The grades of the names of a storage write.
+fn name_grades(fact: &Fact) -> NameGrades {
+    fact.storage().unwrap().name_grades()
+}
+
+/// Whether a write is named, and every name is under the entry `label`.
+fn is_entry(fact: &Fact, label: &str) -> bool {
+    naming_of(fact).and_then(Naming::entry) == Some(label)
+}
+
 fn storage(stream: &FactStream, account: Address, slot: U256) -> &Fact {
     stream
         .facts
         .iter()
-        .find(|fact| fact.account == account && fact.subject == Subject::Storage(slot))
+        .find(|fact| fact.account == account && slot_of(fact) == Some(slot))
         .unwrap()
 }
 
@@ -114,15 +139,11 @@ fn every_change_list_entry_becomes_exactly_one_fact() {
             .facts
             .iter()
             .map(|fact| {
-                let slot = match fact.subject {
-                    Subject::Storage(slot) => slot,
-                    _ => U256::ZERO,
-                };
                 (
                     u64::from(fact.at.idx),
                     fact.account,
-                    fact.subject.tag(),
-                    slot,
+                    fact.kind.tag(),
+                    slot_of(fact).unwrap_or_default(),
                 )
             })
             .collect();
@@ -209,9 +230,9 @@ fn a_usdc_transfer_is_placed_at_the_slots_its_keys_hash_to() {
     for (slot, path) in expected {
         let fact = storage(&stream, usdc, slot);
         assert_eq!(fact.at.idx, 1);
-        assert_eq!(fact.path.as_ref(), Some(&path));
+        assert_eq!(path_of(fact), Some(&path));
         assert_eq!(fact.class(), Some(Class::Located));
-        assert_eq!(fact.grades.key_origin, KeyOrigin::Committed);
+        assert_eq!(fact.storage().unwrap().key_origin, KeyOrigin::Committed);
         // Before the fork the value is not committed, so no `chain`.
         assert_eq!(fact.tokens(), [TrustGrade::Hash]);
     }
@@ -227,11 +248,7 @@ fn a_layout_from_an_exact_build_names_a_write_with_three_grades() {
         .facts
         .iter()
         .filter(|fact| fact.account == dollar)
-        .filter(|fact| {
-            fact.naming
-                .as_ref()
-                .is_some_and(|naming| naming.entry == "_balances")
-        })
+        .filter(|fact| is_entry(fact, "_balances"))
         .collect();
     assert!(!balances.is_empty());
     for fact in balances {
@@ -240,7 +257,7 @@ fn a_layout_from_an_exact_build_names_a_write_with_three_grades() {
             fact.tokens(),
             [TrustGrade::Chain, TrustGrade::Hash, TrustGrade::Build]
         );
-        assert!(fact.unexplained.is_zero());
+        assert!(fact.storage().unwrap().unexplained.is_zero());
     }
     assert!(stream.contradictions.is_empty());
     assert!(stream.header.coverage.named > 400);
@@ -257,14 +274,14 @@ fn a_layout_with_no_proven_build_places_values_and_earns_no_name_grade() {
     let named: Vec<&Fact> = stream
         .facts
         .iter()
-        .filter(|fact| fact.account == usdc && fact.naming.is_some())
+        .filter(|fact| fact.account == usdc && naming_of(fact).is_some())
         .collect();
     assert!(!named.is_empty());
     for fact in named {
-        assert!(fact.grades.name.is_empty());
+        assert!(name_grades(fact).is_empty());
         // A hashed place stays located. A fixed slot with no proven name is
         // dark, layout or not.
-        let hashed = fact.path.as_ref().is_some_and(|path| path.has_hash_step());
+        let hashed = path_of(fact).is_some_and(|path| path.has_hash_step());
         let expected = if hashed { Class::Located } else { Class::Dark };
         assert_eq!(fact.class(), Some(expected));
     }
@@ -280,15 +297,15 @@ fn removing_a_layout_never_adds_a_grade() {
         assert_eq!(full.facts.len(), fewer.facts.len());
         for (more, less) in full.facts.iter().zip(&fewer.facts) {
             assert_eq!(
-                (more.at, more.account, more.subject),
-                (less.at, less.account, less.subject)
+                (more.at, more.account, slot_of(more), more.kind.tag()),
+                (less.at, less.account, slot_of(less), less.kind.tag())
             );
             let kept: BTreeSet<TrustGrade> = more.tokens().into_iter().collect();
             for grade in less.tokens() {
                 assert!(
                     kept.contains(&grade) || grade == TrustGrade::Dark,
                     "{grade:?} appeared on {:?} when a layout was removed",
-                    less.subject
+                    slot_of(less)
                 );
             }
             assert!(less.class() >= more.class());
@@ -315,8 +332,7 @@ fn a_write_that_contradicts_a_layout_takes_the_entry_out_of_every_fact() {
         assert_eq!(contradiction.mask, U256::from(12_443_005u64) << 160);
     }
     let of_state = |fact: &&Fact| {
-        fact.naming
-            .as_ref()
+        naming_of(fact)
             .is_some_and(|naming| naming.values.iter().any(|value| value.label[0] == "_state"))
     };
     assert_eq!(stream.facts.iter().filter(of_state).count(), 0);
@@ -326,29 +342,21 @@ fn a_write_that_contradicts_a_layout_takes_the_entry_out_of_every_fact() {
     let named: Vec<&Fact> = truth.facts.iter().filter(of_state).collect();
     assert!(named.len() > stream.contradictions.len());
     for was in named {
-        let Subject::Storage(slot) = was.subject else {
-            unreachable!()
-        };
+        let slot = slot_of(was);
         let fact = stream
             .facts
             .iter()
-            .find(|fact| {
-                (fact.at, fact.account, fact.subject) == (was.at, was.account, was.subject)
-            })
+            .find(|fact| (fact.at, fact.account, slot_of(fact)) == (was.at, was.account, slot))
             .unwrap();
-        assert_eq!(fact.naming, None);
-        assert!(fact.grades.name.is_empty());
+        assert_eq!(naming_of(fact), None);
+        assert!(name_grades(fact).is_empty());
         assert_eq!(fact.class(), Some(Class::Located));
-        assert_eq!(fact.path.as_ref().map(SlotPath::eval), Some(slot));
-        assert_eq!(fact.unexplained, fact.new);
+        assert_eq!(path_of(fact).map(SlotPath::eval), slot);
+        assert_eq!(fact.storage().unwrap().unexplained, fact.new);
     }
     // The other entries of the same file keep their names and grades.
     assert!(stream.facts.iter().any(|fact| {
-        fact.class() == Some(Class::Named)
-            && fact
-                .naming
-                .as_ref()
-                .is_some_and(|naming| naming.entry == "_protocolFeeAccrued")
+        fact.class() == Some(Class::Named) && is_entry(fact, "_protocolFeeAccrued")
     }));
     // The untouched file keeps its grade on the same writes.
     assert!(truth.contradictions.is_empty());
@@ -370,7 +378,7 @@ fn a_hint_places_a_dark_write_only_when_its_path_hashes_to_the_slot() {
 
     let dark = bare(&input);
     assert_eq!(storage(&dark, account, slot).class(), Some(Class::Dark));
-    assert_eq!(storage(&dark, account, slot).path, None);
+    assert_eq!(path_of(storage(&dark, account, slot)), None);
 
     let hint = KeyHint::new(slot, path.clone()).unwrap();
     let hinted = decode(
@@ -381,8 +389,8 @@ fn a_hint_places_a_dark_write_only_when_its_path_hashes_to_the_slot() {
     );
     let fact = storage(&hinted, account, slot);
     assert_eq!(fact.class(), Some(Class::Located));
-    assert_eq!(fact.path.as_ref(), Some(&path));
-    assert_eq!(fact.grades.key_origin, KeyOrigin::Supplied);
+    assert_eq!(path_of(fact), Some(&path));
+    assert_eq!(fact.storage().unwrap().key_origin, KeyOrigin::Supplied);
     assert_ne!(hinted.header.hint_set, dark.header.hint_set);
 
     let other_key =
@@ -677,13 +685,10 @@ fn with_no_layout_an_ambiguous_hash_is_read_as_solidity_reads_it() {
                 logs: Vec::new(),
             }],
         );
-        let fact = storage(&bare(&input), account, slot).clone();
-        assert_eq!(
-            fact.path.as_ref(),
-            Some(&solidity),
-            "keys shown as {keys:?}"
-        );
-        assert_eq!(fact.grades.key_origin, KeyOrigin::Committed);
+        let stream = bare(&input);
+        let fact = storage(&stream, account, slot);
+        assert_eq!(path_of(fact), Some(&solidity), "keys shown as {keys:?}");
+        assert_eq!(fact.storage().unwrap().key_origin, KeyOrigin::Committed);
     }
 
     // Vyper's order is still found where Solidity's has no reading: a key
@@ -702,7 +707,7 @@ fn with_no_layout_an_ambiguous_hash_is_read_as_solidity_reads_it() {
         }],
     );
     assert_eq!(
-        storage(&bare(&input), account, vyper.eval()).path.as_ref(),
+        path_of(storage(&bare(&input), account, vyper.eval())),
         Some(&vyper)
     );
 }
@@ -747,8 +752,8 @@ fn a_constant_in_code_is_never_the_place_of_a_write() {
     // No layout: the code alone places nothing.
     let alone = decode(&input, &LayoutSet::empty(), &HintSet::default(), &prestate);
     let fact = storage(&alone, account, base);
-    assert_eq!(fact.path, None);
-    assert_eq!(fact.grades.place, PlaceGrade::None);
+    assert_eq!(path_of(fact), None);
+    assert_eq!(fact.storage().unwrap().place(), PlaceGrade::None);
     assert_eq!(fact.class(), Some(Class::Dark));
 
     // With the layout, with and without the code: the same Fact, placed at
@@ -760,9 +765,9 @@ fn a_constant_in_code_is_never_the_place_of_a_write() {
     let without = decode(&input, &layouts, &HintSet::default(), &Prestate::empty());
     for stream in [&with_code, &without] {
         let fact = storage(stream, account, base);
-        assert_eq!(fact.path.as_ref(), Some(&root));
-        assert_eq!(fact.grades.place, PlaceGrade::Hash);
-        assert_eq!(fact.naming.as_ref().unwrap().entry, "vault");
+        assert_eq!(path_of(fact), Some(&root));
+        assert_eq!(fact.storage().unwrap().place(), PlaceGrade::Hash);
+        assert!(is_entry(fact, "vault"));
         assert_eq!(fact.class(), Some(Class::Located));
     }
     assert_eq!(
@@ -783,10 +788,10 @@ fn a_constant_in_code_is_never_the_place_of_a_write() {
         let stream = decode(&input, &LayoutSet::empty(), &HintSet::default(), &prestate);
         for fact in &stream.facts {
             assert!(
-                fact.path.as_ref().is_none_or(SlotPath::has_hash_step),
+                path_of(fact).is_none_or(SlotPath::has_hash_step),
                 "{name}: {:?} at {:?}",
-                fact.subject,
-                fact.path
+                slot_of(fact),
+                path_of(fact)
             );
         }
     }
@@ -871,9 +876,10 @@ fn old_values_from_a_prestate_turn_new_values_into_changes() {
     let dollar = address!("4eef93356089c7997528b764cbd937416c259d61");
     let empty = decode(&input, &layouts, &HintSet::default(), &Prestate::empty());
 
-    // Every written slot is asked for, once, and so is the code of every
-    // account that wrote.
-    let wanted = needs(&input, &layouts);
+    // Every written slot is asked for, once.
+    let hints = HintSet::default();
+    let prepared = prepare(&input, &layouts, &hints);
+    let wanted = prepared.needs();
     assert!(wanted.slots.is_sorted_by(|a, b| a < b));
     let written: BTreeSet<(Address, U256)> = input
         .change_list()
@@ -888,7 +894,20 @@ fn old_values_from_a_prestate_turn_new_values_into_changes() {
         .collect();
     let asked: BTreeSet<(Address, U256)> = wanted.slots.iter().copied().collect();
     assert!(written.is_subset(&asked));
-    assert!(wanted.codes.contains(&dollar));
+    // Code only helps to place a write, and the layout placed all of the
+    // token's, so its code is not asked for.
+    assert!(!wanted.codes.contains(&dollar));
+    let unplaced: BTreeSet<Address> = empty
+        .facts
+        .iter()
+        .filter(|fact| {
+            slot_of(fact).is_some_and(|slot| slot >= U256::from(1u64 << 32))
+                && path_of(fact).is_none()
+        })
+        .map(|fact| fact.account)
+        .collect();
+    assert!(!unplaced.is_empty());
+    assert_eq!(wanted.codes, unplaced.into_iter().collect::<Vec<_>>());
 
     // Give every balance the token wrote an old value one below its first
     // new one.
@@ -896,29 +915,26 @@ fn old_values_from_a_prestate_turn_new_values_into_changes() {
         .facts
         .iter()
         .filter(|fact| fact.account == dollar)
-        .filter(|fact| {
-            fact.naming
-                .as_ref()
-                .is_some_and(|naming| naming.entry == "_balances")
-        })
+        .filter(|fact| is_entry(fact, "_balances"))
         .collect();
     assert!(balances.len() >= 20);
     let mut prestate = Prestate::empty();
     let mut seeded = BTreeSet::new();
     for fact in &balances {
-        let Subject::Storage(slot) = fact.subject else {
-            unreachable!()
-        };
+        let slot = slot_of(fact).unwrap();
         assert!(asked.contains(&(dollar, slot)));
         // Facts are in block order, so the first write to a slot is the one
         // with nothing before it.
         if seeded.insert(slot) {
             assert_eq!(fact.old, None);
-            assert_eq!(fact.naming.as_ref().unwrap().values[0].changed, None);
+            assert_eq!(naming_of(fact).unwrap().values[0].changed, None);
             prestate = prestate.with_slot(dollar, slot, fact.new - U256::from(1));
         }
     }
-    let full = decode(&input, &layouts, &HintSet::default(), &prestate);
+    // The block that was asked is decoded without searching again, and gives
+    // what a search from the start gives.
+    let full = prepared.decode(&prestate);
+    assert_eq!(full, decode(&input, &layouts, &hints, &prestate));
     assert_ne!(full.header.prestate, empty.header.prestate);
     assert_ne!(full.hash(), empty.hash());
 
@@ -928,13 +944,11 @@ fn old_values_from_a_prestate_turn_new_values_into_changes() {
         stream
             .facts
             .iter()
-            .filter(|fact| fact.account == dollar && fact.naming.is_some())
+            .filter(|fact| fact.account == dollar && naming_of(fact).is_some())
             .enumerate()
             .map(|(n, fact)| {
-                let Subject::Storage(slot) = fact.subject else {
-                    unreachable!()
-                };
-                let located = dollar_layout.locate(slot, fact.path.as_ref());
+                let slot = slot_of(fact).unwrap();
+                let located = dollar_layout.locate(slot, path_of(fact));
                 let decoded = dollar_layout.decode(&located, fact.new, fact.old);
                 let seen = Seen {
                     chain_id: fact.at.chain_id,
@@ -973,10 +987,10 @@ fn old_values_from_a_prestate_turn_new_values_into_changes() {
     // has the first one's value as its old value.
     let mut last: std::collections::BTreeMap<U256, U256> = Default::default();
     for fact in full.facts.iter().filter(|fact| fact.account == dollar) {
-        let (Subject::Storage(slot), Some(naming)) = (fact.subject, &fact.naming) else {
+        let (Some(slot), Some(naming)) = (slot_of(fact), naming_of(fact)) else {
             continue;
         };
-        if naming.entry != "_balances" {
+        if naming.entry() != Some("_balances") {
             continue;
         }
         let old = last
@@ -991,12 +1005,10 @@ fn old_values_from_a_prestate_turn_new_values_into_changes() {
         assert_eq!(value.changed, Some(old != fact.new));
         // With an old value the unexplained bits are the changed bits no
         // name explains, and a balance explains its whole slot.
-        assert!(fact.unexplained.is_zero());
+        assert!(fact.storage().unwrap().unexplained.is_zero());
     }
     assert!(full.facts.iter().any(|fact| {
-        fact.naming
-            .as_ref()
-            .is_some_and(|naming| naming.values[0].changed == Some(true))
+        naming_of(fact).is_some_and(|naming| naming.values[0].changed == Some(true))
     }));
 
     // Only a write with a known old value counts toward `tested`. With no
@@ -1006,9 +1018,8 @@ fn old_values_from_a_prestate_turn_new_values_into_changes() {
     assert_eq!(before.len(), after.len());
     assert!(!seeded.is_empty());
     assert_eq!(tests(&after), tests(&before) + seeded.len());
-    let name = ethm_eip8317::EntryPath::named("_balances");
     let tested = fold(&after);
-    assert!(tested.name_grades(&name).contains(NameGrade::Tested));
+    assert!(tested.name_grades("_balances").contains(NameGrade::Tested));
     assert!(tested.contradictions().is_empty());
 
     // And that evidence, assigned with the layout, is what a Fact prints.
@@ -1019,11 +1030,7 @@ fn old_values_from_a_prestate_turn_new_values_into_changes() {
     let fact = graded
         .facts
         .iter()
-        .find(|fact| {
-            fact.naming
-                .as_ref()
-                .is_some_and(|naming| naming.entry == "_balances")
-        })
+        .find(|fact| is_entry(fact, "_balances"))
         .unwrap();
     assert_eq!(
         fact.tokens(),
@@ -1101,11 +1108,11 @@ fn a_layout_is_assigned_only_with_evidence_that_is_its_own() {
     );
     let stream = decode(&input, &set, &HintSet::default(), &Prestate::empty());
     let named = storage(&stream, account, supply);
-    assert_eq!(named.naming.as_ref().unwrap().layout, token.id());
-    assert!(named.grades.name.contains(NameGrade::Build));
+    assert_eq!(naming_of(named).unwrap().layout, token.id());
+    assert!(name_grades(named).contains(NameGrade::Build));
     let ungraded = storage(&stream, account, vault);
-    assert_eq!(ungraded.naming.as_ref().unwrap().layout, proxy.id());
-    assert!(ungraded.grades.name.is_empty());
+    assert_eq!(naming_of(ungraded).unwrap().layout, proxy.id());
+    assert!(name_grades(ungraded).is_empty());
 }
 
 /// A slot of a packed array holds several elements under one label. The
@@ -1146,11 +1153,8 @@ fn each_element_of_a_packed_array_has_its_own_index() {
     );
     let stream = decode(&input, &layouts, &HintSet::default(), &Prestate::empty());
 
-    let naming = storage(&stream, account, U256::from(2))
-        .naming
-        .clone()
-        .unwrap();
-    assert_eq!(naming.entry, "arr");
+    let naming = naming_of(storage(&stream, account, U256::from(2))).unwrap();
+    assert_eq!(naming.entry(), Some("arr"));
     assert_eq!(naming.indices, [U256::from(4)]);
     let read: Vec<(Vec<U256>, U256)> = naming
         .values
@@ -1165,10 +1169,7 @@ fn each_element_of_a_packed_array_has_its_own_index() {
     );
 
     // Only the innermost index moves.
-    let naming = storage(&stream, account, U256::from(6))
-        .naming
-        .clone()
-        .unwrap();
+    let naming = naming_of(storage(&stream, account, U256::from(6))).unwrap();
     assert_eq!(naming.indices, [U256::from(1), U256::from(4)]);
     assert_eq!(naming.indices_of(3), [U256::from(1), U256::from(7)]);
     // A value that is in no array has no index.
@@ -1177,9 +1178,196 @@ fn each_element_of_a_packed_array_has_its_own_index() {
         vec![TxView::default()],
     );
     let stream = decode(&owner, &layouts, &HintSet::default(), &Prestate::empty());
-    let naming = storage(&stream, account, U256::ZERO)
-        .naming
-        .clone()
-        .unwrap();
+    let naming = naming_of(storage(&stream, account, U256::ZERO)).unwrap();
     assert!(naming.indices_of(0).is_empty());
+}
+
+/// One entry `label` of one byte at `slot`, in a file bound to `account`.
+fn flagged(account: Address, label: &str, slot: u64) -> Layout {
+    let file = json!({
+        "compiler": { "language": "Solidity", "version": "0.8.24" },
+        "context": { "deployments": [{ "chainId": 1, "address": account }] },
+        "storage": [{ "label": label, "type": "t_uint8", "slot": slot.to_string() }],
+        "types": {
+            "t_uint8": { "encoding": "inplace", "decodeAs": "uint", "label": "uint8", "numberOfBytes": "1" }
+        },
+    });
+    Layout::parse(&serde_json::to_vec(&file).unwrap()).unwrap()
+}
+
+/// A layout assigned twice to one account, each time with its own evidence:
+/// a write has the grades of the assignment in use at its index.
+#[test]
+fn a_write_is_graded_by_the_assignment_in_use_at_its_index() {
+    let account = address!("00000000000000000000000000000000000000aa");
+    let (dollar, envelope) = layout(TEST_DOLLAR);
+    let supply = dollar
+        .slot_of(&ethm_eip8317::EntryPath::named("_totalSupply"))
+        .unwrap()
+        .eval();
+    let mut changes = writes(account, &[(supply, U256::from(1))]);
+    changes.storage_changes[0].changes = (1..=3)
+        .map(|idx| StorageChange::new(BlockAccessIndex(idx), U256::from(idx)))
+        .collect();
+    let input = simulated(vec![changes], vec![TxView::default(); 3]);
+    for (first, second) in [(envelope.clone(), None), (None, envelope.clone())] {
+        let graded = [first.is_some(), second.is_some(), second.is_some()];
+        let layouts = LayoutSet::empty()
+            .assign(account, 0, dollar.clone(), first)
+            .unwrap()
+            .assign(account, 2, dollar.clone(), second)
+            .unwrap();
+        let stream = decode(&input, &layouts, &HintSet::default(), &Prestate::empty());
+        let build: Vec<bool> = stream
+            .facts
+            .iter()
+            .map(|fact| {
+                assert!(is_entry(fact, "_totalSupply"));
+                name_grades(fact).contains(NameGrade::Build)
+            })
+            .collect();
+        assert_eq!(build, graded);
+    }
+}
+
+/// A hint may give a slot another path than its layout does. The layout then
+/// names the slot at its own position, which nobody supplied, and when the
+/// name is taken away the write goes back to the hint's path.
+#[test]
+fn a_write_named_past_its_hint_goes_back_to_the_hint_when_contradicted() {
+    let account = address!("00000000000000000000000000000000000000aa");
+    let id = "ethm.test.vault";
+    let root = SlotPath::at(Root::Erc7201(id.into()));
+    let slot = root.eval();
+    // The same slot as an array at the number ERC-7201 hashes, less the byte
+    // it clears.
+    let number = U256::from_be_bytes(keccak256(id).0) - U256::from(1);
+    let array = SlotPath::slot(number).deref();
+    let hint = array.clone().plus(slot.wrapping_sub(array.eval()));
+    assert_eq!(hint.eval(), slot);
+    let hints = HintSet::new(vec![KeyHint::new(slot, hint.clone()).unwrap()]);
+
+    let vault = |bytes: u64| {
+        let file = json!({
+            "compiler": { "language": "Solidity", "version": "0.8.24" },
+            "context": { "deployments": [{ "chainId": 1, "address": account }] },
+            "storage": [{ "label": "vault", "type": "t_uint",
+                "baseSlotDerivation": { "scheme": "erc7201", "namespaceId": id } }],
+            "types": { "t_uint": { "encoding": "inplace", "decodeAs": "uint", "label": "uint",
+                "numberOfBytes": bytes.to_string() } },
+        });
+        let layout = Layout::parse(&serde_json::to_vec(&file).unwrap()).unwrap();
+        LayoutSet::empty().assign(account, 0, layout, None).unwrap()
+    };
+    let input = simulated(
+        vec![writes(account, &[(slot, U256::from(0x1ff))])],
+        vec![TxView::default()],
+    );
+    let place = |layouts: &LayoutSet, hints: &HintSet| {
+        let stream = decode(&input, layouts, hints, &Prestate::empty());
+        let write = storage(&stream, account, slot).storage().unwrap().clone();
+        (write.path, write.key_origin, write.naming.is_some())
+    };
+    let supplied = (Some(hint), KeyOrigin::Supplied, false);
+    let own = |named| (Some(root.clone()), KeyOrigin::None, named);
+    let none = HintSet::default();
+    assert_eq!(place(&LayoutSet::empty(), &hints), supplied);
+    assert_eq!(place(&vault(32), &hints), own(true));
+    // One byte cannot hold the value, so the name goes. With no hint the
+    // layout's own root stays, because it is a hash.
+    assert_eq!(place(&vault(1), &hints), supplied);
+    assert_eq!(place(&vault(1), &none), own(false));
+}
+
+/// Evidence that already holds a contradiction takes the entry away from the
+/// first write on, and the stream lists only what its own block showed.
+#[test]
+fn an_entry_contradicted_before_the_block_names_nothing() {
+    let account = address!("00000000000000000000000000000000000000aa");
+    let (dollar, envelope) = layout(TEST_DOLLAR);
+    let at = |label: &str| {
+        dollar
+            .slot_of(&ethm_eip8317::EntryPath::named(label))
+            .unwrap()
+            .eval()
+    };
+    let (supply, name) = (at("_totalSupply"), at("_name"));
+    let mut slots = [(supply, U256::from(9)), (name, U256::ZERO)];
+    slots.sort();
+    let input = simulated(vec![writes(account, &slots)], vec![TxView::default()]);
+    let known = envelope
+        .unwrap()
+        .record(&Observation::twin(&ethm_eip8317::EntryPath::named(
+            "_totalSupply",
+        )));
+    let layouts = LayoutSet::empty()
+        .assign(account, 0, dollar.clone(), Some(known))
+        .unwrap();
+    let stream = decode(&input, &layouts, &HintSet::default(), &Prestate::empty());
+    let write = storage(&stream, account, supply);
+    assert_eq!(naming_of(write), None);
+    assert_eq!(write.class(), Some(Class::Dark));
+    assert_eq!(write.storage().unwrap().unexplained, U256::from(9));
+    assert!(is_entry(storage(&stream, account, name), "_name"));
+    assert!(stream.contradictions.is_empty());
+}
+
+/// Two proxies share one implementation file. What one of them shows wrong
+/// about it takes the entry away from both, whether this block shows it or
+/// the evidence of either already holds it, and leaves the proxies' own
+/// entries alone.
+#[test]
+fn a_contradiction_reaches_every_account_that_uses_the_file() {
+    let first = address!("00000000000000000000000000000000000000aa");
+    let second = address!("00000000000000000000000000000000000000bb");
+    let shared = flagged(first, "flag", 0);
+    let own = [flagged(first, "own_a", 1), flagged(second, "own_b", 1)];
+    let joined = own.each_ref().map(|proxy| {
+        Layout::compose(&[
+            LayoutPart {
+                layout: proxy,
+                role: PartRole::Proxy,
+            },
+            LayoutPart {
+                layout: &shared,
+                role: PartRole::Implementation,
+            },
+        ])
+        .unwrap()
+    });
+    assert_ne!(joined[0].id(), joined[1].id());
+    let assign = |evidence: Option<LayoutEnvelope>| {
+        LayoutSet::empty()
+            .assign(first, 0, joined[0].clone(), evidence)
+            .unwrap()
+            .assign(second, 0, joined[1].clone(), None)
+            .unwrap()
+    };
+    let named = |value: u64, layouts: &LayoutSet| {
+        let slots = |flag: u64| [(U256::ZERO, U256::from(flag)), (U256::ONE, U256::ONE)];
+        let input = simulated(
+            vec![writes(first, &slots(value)), writes(second, &slots(1))],
+            vec![TxView::default()],
+        );
+        let stream = decode(&input, layouts, &HintSet::default(), &Prestate::empty());
+        for (account, label) in [(first, "own_a"), (second, "own_b")] {
+            assert!(is_entry(storage(&stream, account, U256::ONE), label));
+        }
+        let shown: Vec<_> = stream
+            .contradictions
+            .iter()
+            .map(|(file, _)| *file)
+            .collect();
+        let flags = [first, second]
+            .map(|account| naming_of(storage(&stream, account, U256::ZERO)).is_some());
+        (flags, shown)
+    };
+    assert_eq!(named(1, &assign(None)), ([true, true], vec![]));
+    assert_eq!(
+        named(0x1ff, &assign(None)),
+        ([false, false], vec![shared.id()])
+    );
+    let known = LayoutEnvelope::empty(shared.id(), B256::ZERO, PartRole::Implementation)
+        .record(&Observation::twin(&ethm_eip8317::EntryPath::named("flag")));
+    assert_eq!(named(1, &assign(Some(known))), ([false, false], vec![]));
 }

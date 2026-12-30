@@ -1,9 +1,9 @@
-//! The one input `decode` takes, and the three ways to build it.
+//! The one input a block is decoded from, and how it is built.
 //!
-//! The constructors are what makes the `chain` grade unforgeable:
-//! [`BlockInput::checked`] takes only values that came out of
-//! [`verify`](crate::verify), and nothing else sets
-//! [`ValueGrade::Chain`] on an input.
+//! [`RawBlock::check`] is the whole way from what a node served to a
+//! [`BlockInput`]. The constructors are what makes the `chain` grade
+//! unforgeable: [`BlockInput::new`] takes only values that came out of
+//! [`verify`], and nothing else sets [`ValueGrade::Chain`] on an input.
 
 use alloc::vec::Vec;
 
@@ -11,7 +11,8 @@ use alloy_primitives::{Address, B256, Bytes};
 
 use crate::{
     change_list::{ChangeList, ValueGrade},
-    verify::{Header, Log, Receipts, Transactions},
+    verify::{self, Header, Log, Receipts, Transactions, VerifyError},
+    wire::{self, WireError},
 };
 
 /// What one transaction shows to a key search: who it calls, with what
@@ -53,6 +54,64 @@ pub enum InputError {
     },
 }
 
+/// Why what a node served is not a block to decode.
+#[derive(Debug, thiserror::Error)]
+pub enum BlockError {
+    /// A part is not in any shape a client serves.
+    #[error(transparent)]
+    Wire(#[from] WireError),
+    /// A Change List no header commits to is not one.
+    #[error("the change list is not RLP: {0}")]
+    ChangeList(alloy_rlp::Error),
+    /// A part does not match the header.
+    #[error(transparent)]
+    Verify(#[from] VerifyError),
+    /// The parts match the header and do not make one block.
+    #[error(transparent)]
+    Input(#[from] InputError),
+}
+
+/// One block as a node served it. Nothing in it is trusted but the hash.
+#[derive(Clone, Copy, Debug)]
+pub struct RawBlock<'a> {
+    /// The chain the caller asked.
+    pub chain_id: u64,
+    /// The block hash the caller already trusts.
+    pub hash: B256,
+    /// The header's RLP.
+    pub header_rlp: &'a [u8],
+    /// The `result` of `eth_getBlockAccessList`, in any client's shape.
+    pub change_list: &'a [u8],
+    /// The `transactions` of the full block.
+    pub transactions: &'a [u8],
+    /// The `result` of `eth_getBlockReceipts`.
+    pub receipts: &'a [u8],
+}
+
+impl RawBlock<'_> {
+    /// Checks the header against the hash and every part against the header,
+    /// and gives the block to decode with its transactions.
+    pub fn check(&self) -> Result<(BlockInput, Transactions), BlockError> {
+        let header = verify::header(self.header_rlp, self.hash)?;
+        let transactions =
+            verify::transactions(&wire::transactions_2718(self.transactions)?, &header)?;
+        let receipts = verify::receipts(&wire::receipts_2718(self.receipts)?, &header)?;
+        let rlp = wire::change_list_rlp(self.change_list)?;
+        let change_list = match header.change_list_hash() {
+            Some(_) => verify::change_list(&rlp, &header)?,
+            None => ChangeList::unverified(&rlp).map_err(BlockError::ChangeList)?,
+        };
+        let input = BlockInput::new(
+            self.chain_id,
+            &header,
+            change_list,
+            &transactions,
+            &receipts,
+        )?;
+        Ok((input, transactions))
+    }
+}
+
 /// One block's Change List with the transaction data a key search may use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockInput {
@@ -66,78 +125,34 @@ pub struct BlockInput {
 }
 
 impl BlockInput {
-    /// A block in which every part was checked against one header: the
-    /// Change List against its commitment, the transactions and the receipts
-    /// against their roots. Its values are graded [`ValueGrade::Chain`].
+    /// A block whose parts were checked against one header.
+    ///
+    /// The header decides the grade. When it commits to a Change List, only a
+    /// list that passed [`verify::change_list`] against it is taken, and the
+    /// values are graded [`ValueGrade::Chain`]. When it commits to none, as
+    /// before the fork, the list is what a node says and the values are
+    /// graded [`ValueGrade::Unverified`], whatever the list claims.
     ///
     /// The header commits to no chain id, so the caller names the chain, and
     /// a transaction signed for another one is refused.
-    pub fn checked(
+    ///
+    /// [`verify::change_list`]: crate::verify::change_list
+    pub fn new(
         chain_id: u64,
         header: &Header,
         change_list: ChangeList,
         transactions: &Transactions,
         receipts: &Receipts,
     ) -> Result<Self, InputError> {
-        let committed = change_list.grade() == ValueGrade::Chain
-            && header.change_list_hash() == Some(change_list.hash());
-        if !committed {
-            return Err(InputError::ChangeListNotChecked);
-        }
-        Self::build(
-            chain_id,
-            header,
-            change_list,
-            transactions,
-            receipts,
-            ValueGrade::Chain,
-        )
-    }
-
-    /// A block whose Change List no header commits to, such as one a node
-    /// recomputed for a block from before the fork. The transactions and
-    /// receipts are still checked. Its values are graded
-    /// [`ValueGrade::Unverified`], whatever list is passed.
-    pub fn unverified(
-        chain_id: u64,
-        header: &Header,
-        change_list: ChangeList,
-        transactions: &Transactions,
-        receipts: &Receipts,
-    ) -> Result<Self, InputError> {
-        Self::build(
-            chain_id,
-            header,
-            change_list,
-            transactions,
-            receipts,
-            ValueGrade::Unverified,
-        )
-    }
-
-    /// A diff that is in no block, such as a wallet's own simulation of one
-    /// transaction. Its coordinates are zero and its values are graded
-    /// [`ValueGrade::Unverified`].
-    pub fn simulated(chain_id: u64, change_list: ChangeList, txs: Vec<TxView>) -> Self {
-        Self {
-            chain_id,
-            number: 0,
-            hash: B256::ZERO,
-            timestamp: 0,
-            value: ValueGrade::Unverified,
-            change_list,
-            txs,
-        }
-    }
-
-    fn build(
-        chain_id: u64,
-        header: &Header,
-        change_list: ChangeList,
-        transactions: &Transactions,
-        receipts: &Receipts,
-        value: ValueGrade,
-    ) -> Result<Self, InputError> {
+        let value = match header.change_list_hash() {
+            None => ValueGrade::Unverified,
+            Some(committed)
+                if change_list.grade() == ValueGrade::Chain && change_list.hash() == committed =>
+            {
+                ValueGrade::Chain
+            }
+            Some(_) => return Err(InputError::ChangeListNotChecked),
+        };
         if transactions.block() != header.hash() {
             return Err(InputError::OtherBlock("transactions"));
         }
@@ -178,6 +193,21 @@ impl BlockInput {
                 })
                 .collect(),
         })
+    }
+
+    /// A diff that is in no block, such as a wallet's own simulation of one
+    /// transaction. Its coordinates are zero and its values are graded
+    /// [`ValueGrade::Unverified`].
+    pub fn simulated(chain_id: u64, change_list: ChangeList, txs: Vec<TxView>) -> Self {
+        Self {
+            chain_id,
+            number: 0,
+            hash: B256::ZERO,
+            timestamp: 0,
+            value: ValueGrade::Unverified,
+            change_list,
+            txs,
+        }
     }
 
     /// The chain.

@@ -439,7 +439,7 @@ fn json_carries_the_error_when_the_exit_code_is_3_or_4() {
     // The error still says where to look.
     assert_eq!(
         answer["error"]["message"],
-        "55 layout contradictions, the first: tx 48  0x1193…4c81  layout entry _state contradicted: unexplained_bits in slot 0x59f9…7fc2, bits 160-183"
+        "a layout contradiction: tx 48  0x1193…4c81  layout entry _state contradicted: unexplained_bits in slot 0x59f9…7fc2, bits 160-183"
     );
     // A contradiction comes before any policy.
     let both = diff(&[SEPOLIA, "--layout", SHIFTED, "--strict", "--json"]);
@@ -614,6 +614,23 @@ fn a_change_list_with_one_changed_byte_exits_4_and_prints_nothing() {
     }
 }
 
+/// One write that shows an entry wrong takes its names out of the whole
+/// block. So a transaction under the same layout is told why, also when
+/// another transaction's write showed it, and one that never used the layout
+/// is not.
+#[test]
+fn a_transaction_is_told_of_a_contradiction_when_it_uses_the_layout() {
+    let used = diff(&[SEPOLIA, "--tx", "52", "--layout", SHIFTED]);
+    assert_eq!(used.code, 4);
+    assert!(
+        used.stdout
+            .contains("!! tx 48  0x1193…4c81  layout entry _state")
+    );
+    let unused = diff(&[SEPOLIA, "--tx", "0", "--layout", SHIFTED]);
+    assert_eq!(unused.code, 0, "{}", unused.stderr);
+    assert!(!unused.stdout.contains("!!"));
+}
+
 /// Stored mutant: a layout with one member moved inside its slot. The block
 /// writes the bits the file no longer explains.
 #[test]
@@ -626,13 +643,14 @@ fn a_layout_with_a_shifted_offset_is_contradicted_and_loses_its_grade() {
 
     let mutant = diff(&[SEPOLIA, "--layout", SHIFTED, "--all"]);
     assert_eq!(mutant.code, 4);
-    assert!(mutant.stderr.contains("55 layout contradictions"));
+    assert!(mutant.stderr.contains("a layout contradiction: tx 48"));
     let flagged = mutant
         .stdout
         .lines()
         .filter(|line| line.contains("layout entry _state contradicted: unexplained_bits"))
         .count();
-    assert_eq!(flagged, 55);
+    // 55 writes show the same mistake in the same entry, and it is said once.
+    assert_eq!(flagged, 1);
 
     // A name the block shows wrong is not printed at all, with a mark or
     // without: no member of `_state` and no value read through it. Apart
@@ -805,6 +823,41 @@ fn text_from_a_layout_or_a_fixture_cannot_forge_an_error_or_a_header() {
     let args = [SEPOLIA, "--layout", scratch.path()];
     assert_clean(&diff(&args));
     assert_clean_json(&args, 2);
+
+    // A member name of 90 characters, given twice and then unknown: it is
+    // quoted and cut as a label is, in a layout and in an envelope.
+    let long = "\\u001b".repeat(90);
+    // The whole message is cut at 400 characters too, which 64 escapes pass.
+    let quoted = format!("\"{}", "\\u{1b}".repeat(40));
+    let twice = Scratch::new(
+        "member-twice.json",
+        format!("{{\"types\": {{\"{long}\": 1, \"{long}\": 2}}}}").as_bytes(),
+    );
+    let unknown = Scratch::new(
+        "member-unknown.json",
+        format!("{{\"{long}\": 1}}").as_bytes(),
+    );
+    for (scratch, expected) in [
+        (&twice, format!("member {quoted}")),
+        (&unknown, format!("unknown field {quoted}")),
+    ] {
+        let args = [SEPOLIA, "--layout", scratch.path()];
+        let refused = diff(&args);
+        assert_eq!(refused.code, 2);
+        assert_clean(&refused);
+        assert!(refused.stderr.contains(&expected), "{}", refused.stderr);
+        assert!(!refused.stderr.contains(&"\\u{1b}".repeat(65)));
+        assert!(assert_clean_json(&args, 2).contains(&expected));
+    }
+    let long = format!("\\u001b{}", "x".repeat(89));
+    let twice = Scratch::new(
+        "member-twice-plain.json",
+        format!("{{\"types\": {{\"{long}\": 1, \"{long}\": 2}}}}").as_bytes(),
+    );
+    let refused = diff(&[SEPOLIA, "--layout", twice.path()]);
+    assert_clean(&refused);
+    let expected = format!("member \"\\u{{1b}}{}\"… is given twice", "x".repeat(63));
+    assert!(refused.stderr.contains(&expected), "{}", refused.stderr);
 
     // A transaction asked for by a name that is not one.
     let args = [SEPOLIA, "--tx", hostile];

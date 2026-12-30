@@ -3,14 +3,27 @@
 //! The benchmark blocks are tens of megabytes, so they are not fixtures. The
 //! task reads them where they are, checks each block's transactions and
 //! receipts against its header, decodes it with no layout and no hint, and
-//! counts how many storage writes got a place.
+//! counts how many storage writes got a place. It decodes them twice, on one
+//! thread and on every core, and the two must give the same bytes. Both times
+//! cover decoding alone: the bytes are written and hashed off the clock. The
+//! last hash it prints covers every stream, so two machines compare one line.
 
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Instant,
+};
 
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::Encodable;
 use ethm_core::{
-    BlockInput, ChangeList, HintSet, LayoutSet, Prestate, Subject, decode, verify, wire,
+    BlockInput, FIXED_BELOW, FactStream, HintSet, LayoutSet, PlaceGrade, Prestate, RawBlock, decode,
 };
 use serde_json::Value;
 
@@ -39,10 +52,6 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 1)]
     chain_id: u64,
 }
-
-/// A slot below this counts as a fixed position: a place by itself, with no
-/// hash to check. The key search uses the same line.
-const FIXED_BELOW: u64 = 1 << 32;
 
 #[derive(Default)]
 struct Tally {
@@ -91,19 +100,12 @@ fn prestate(file: &PathBuf) -> Result<Prestate> {
     Ok(prestate)
 }
 
-pub(crate) fn run(args: &Args) -> Result {
+/// Reads and checks every block, so a pass over them measures decoding and
+/// nothing else.
+fn blocks(args: &Args) -> Result<Vec<BlockInput>> {
     let change_lists: Value = serde_json::from_slice(&fs::read(args.blocks.join("bals.json"))?)?;
     let blocks: Vec<Value> = serde_json::from_slice(&fs::read(args.blocks.join("rc.json"))?)?;
-    let prestate = match &args.codes {
-        Some(file) => prestate(file)?,
-        None => Prestate::empty(),
-    };
-
-    let mut total = Tally::default();
-    // (block, account, slot) of every write that got a place.
-    let mut placed: BTreeMap<(u64, Address, U256), bool> = BTreeMap::new();
-    let mut slowest = 0.0_f64;
-    let started = Instant::now();
+    let mut inputs = Vec::new();
     for entry in &blocks {
         let number = entry[0].as_str().ok_or("a block has no number")?;
         let mut header = entry[1].clone();
@@ -111,63 +113,112 @@ pub(crate) fn run(args: &Args) -> Result {
         let hash: B256 = serde_json::from_value(header["hash"].clone())?;
         let mut header_rlp = Vec::new();
         serde_json::from_value::<alloy_consensus::Header>(header)?.encode(&mut header_rlp);
-        let header = verify::header(&header_rlp, hash)?;
-        let transactions = verify::transactions(
-            &wire::transactions_2718(&serde_json::to_vec(&transactions)?)?,
-            &header,
-        )?;
-        let receipts = verify::receipts(
-            &wire::receipts_2718(&serde_json::to_vec(&entry[2])?)?,
-            &header,
-        )?;
-        let rlp = wire::change_list_rlp(&serde_json::to_vec(&change_lists[number])?)?;
-        let input = match header.change_list_hash() {
-            Some(_) => BlockInput::checked(
-                args.chain_id,
-                &header,
-                verify::change_list(&rlp, &header)?,
-                &transactions,
-                &receipts,
-            )?,
-            None => BlockInput::unverified(
-                args.chain_id,
-                &header,
-                ChangeList::unverified(&rlp)?,
-                &transactions,
-                &receipts,
-            )?,
-        };
+        let (input, _) = RawBlock {
+            chain_id: args.chain_id,
+            hash,
+            header_rlp: &header_rlp,
+            change_list: &serde_json::to_vec(&change_lists[number])?,
+            transactions: &serde_json::to_vec(&transactions)?,
+            receipts: &serde_json::to_vec(&entry[2])?,
+        }
+        .check()?;
+        inputs.push(input);
+    }
+    Ok(inputs)
+}
 
+/// Decodes every block on as many threads as the machine has, each block on
+/// one, and gives the streams in block order.
+fn on_every_core(
+    inputs: &[BlockInput],
+    decode: impl Fn(&BlockInput) -> FactStream + Sync,
+) -> Vec<FactStream> {
+    let next = AtomicUsize::new(0);
+    let streams = Mutex::new(BTreeMap::new());
+    let threads = thread::available_parallelism().map_or(1, usize::from);
+    thread::scope(|scope| {
+        for _ in 0..threads.min(inputs.len()) {
+            scope.spawn(|| {
+                while let Some((position, input)) = {
+                    let position = next.fetch_add(1, Ordering::Relaxed);
+                    inputs.get(position).map(|input| (position, input))
+                } {
+                    let stream = decode(input);
+                    streams
+                        .lock()
+                        .expect("no thread panicked")
+                        .insert(position, stream);
+                }
+            });
+        }
+    });
+    streams
+        .into_inner()
+        .expect("no thread panicked")
+        .into_values()
+        .collect()
+}
+
+pub(crate) fn run(args: &Args) -> Result {
+    let inputs = blocks(args)?;
+    let prestate = match &args.codes {
+        Some(file) => prestate(file)?,
+        None => Prestate::empty(),
+    };
+    let (layouts, hints) = (LayoutSet::empty(), HintSet::default());
+    let decode = |input: &BlockInput| decode(input, &layouts, &hints, &prestate);
+
+    let mut total = Tally::default();
+    // (block, account, slot) of every write, and whether it got a place.
+    let mut placed: BTreeMap<(u64, Address, U256), bool> = BTreeMap::new();
+    let mut hashes = Vec::new();
+    let (mut seconds, mut slowest) = (0.0_f64, 0.0_f64);
+    for input in &inputs {
         let clock = Instant::now();
-        let stream = decode(&input, &LayoutSet::empty(), &HintSet::default(), &prestate);
-        let seconds = clock.elapsed().as_secs_f64();
-        slowest = slowest.max(seconds);
+        let stream = decode(input);
+        let took = clock.elapsed().as_secs_f64();
+        seconds += took;
+        slowest = slowest.max(took);
+        hashes.push(stream.hash());
 
         let mut tally = Tally::default();
         for fact in &stream.facts {
-            let Subject::Storage(slot) = fact.subject else {
+            let Some(storage) = fact.storage() else {
                 continue;
             };
+            let hashed = storage.place() == PlaceGrade::Hash;
+            let fixed = !hashed && storage.slot < U256::from(FIXED_BELOW);
             tally.writes += 1;
-            let hashed = fact.path.as_ref().is_some_and(|path| path.has_hash_step());
-            // A fixed slot is a low position. With no layout a Fact has a
-            // path only when a hash leads to its slot, so nothing else is
-            // counted as placed.
-            let fixed = !hashed && slot < U256::from(FIXED_BELOW);
             tally.hashed += u64::from(hashed);
             tally.fixed += u64::from(fixed);
-            placed.insert((header.number(), fact.account, slot), hashed || fixed);
+            placed.insert(
+                (input.number(), fact.account, storage.slot),
+                hashed || fixed,
+            );
         }
-        println!("{number}  {seconds:5.2} s  {}", tally.line());
+        println!("{}  {took:5.3} s  {}", input.number(), tally.line());
         total.writes += tally.writes;
         total.hashed += tally.hashed;
         total.fixed += tally.fixed;
     }
+    println!("total  {}", total.line());
+    println!("one thread:   {seconds:.3} s, slowest block {slowest:.3} s");
+
+    let clock = Instant::now();
+    let again = on_every_core(&inputs, decode);
     println!(
-        "total  {:5.2} s (slowest block {slowest:.2} s)  {}",
-        started.elapsed().as_secs_f64(),
-        total.line()
+        "every core:   {:.3} s on {} threads",
+        clock.elapsed().as_secs_f64(),
+        thread::available_parallelism().map_or(1, usize::from)
     );
+    if !again
+        .iter()
+        .map(FactStream::hash)
+        .eq(hashes.iter().copied())
+    {
+        return Err("decoding the same blocks twice gave different bytes".into());
+    }
+    println!("stream hashes: {}", keccak256(hashes.concat()));
 
     if let Some(file) = &args.unplaced {
         let lines: Vec<String> = placed

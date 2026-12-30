@@ -11,12 +11,22 @@ use ethm_eip8317::{EnvelopeError, Layout, LayoutEnvelope, LayoutId};
 
 /// One layout in use for an account from a block access index on.
 #[derive(Clone, Debug)]
-struct Assignment {
+pub(crate) struct Assignment {
     account: Address,
-    from_idx: u32,
-    layout: Layout,
+    pub(crate) from_idx: u32,
+    pub(crate) layout: Layout,
     /// At most one per file the layout was read from, sorted by that file.
     envelopes: Vec<LayoutEnvelope>,
+}
+
+impl Assignment {
+    /// The evidence for the file `part` of the layout.
+    pub(crate) fn envelope(&self, part: LayoutId) -> Option<&LayoutEnvelope> {
+        self.envelopes
+            .binary_search_by_key(&part, LayoutEnvelope::layout)
+            .ok()
+            .map(|position| &self.envelopes[position])
+    }
 }
 
 /// Why a layout was not assigned.
@@ -103,25 +113,40 @@ impl LayoutSet {
     /// at block access index `idx`. `part` is the file an entry was read
     /// from, see [`Layout::parts`].
     pub fn envelope(&self, account: Address, idx: u32, part: LayoutId) -> Option<&LayoutEnvelope> {
-        let envelopes = &self.assigned(account, idx)?.envelopes;
-        envelopes
-            .binary_search_by_key(&part, LayoutEnvelope::layout)
-            .ok()
-            .map(|position| &envelopes[position])
+        self.assigned(account, idx)?.envelope(part)
     }
 
-    fn assigned(&self, account: Address, idx: u32) -> Option<&Assignment> {
+    /// Every top-level entry some supplied evidence has contradicted, with
+    /// the file it is in.
+    pub(crate) fn contradicted(&self) -> impl Iterator<Item = (LayoutId, &str)> {
         self.assignments
             .iter()
-            .rev()
-            .find(|a| a.account == account && a.from_idx <= idx)
+            .flat_map(|a| &a.envelopes)
+            .flat_map(|envelope| {
+                envelope
+                    .contradictions()
+                    .iter()
+                    .map(|known| (envelope.layout(), known.entry.as_str()))
+            })
+    }
+
+    /// What describes `account` at block access index `idx`.
+    pub(crate) fn assigned(&self, account: Address, idx: u32) -> Option<&Assignment> {
+        // The last one that starts at or before `idx`.
+        let after = self
+            .assignments
+            .partition_point(|a| (a.account, a.from_idx) <= (account, idx));
+        self.assignments[..after]
+            .last()
+            .filter(|a| a.account == account)
     }
 
     /// Every layout assigned to `account`, earliest first.
     pub(crate) fn of(&self, account: Address) -> impl Iterator<Item = &Layout> {
-        self.assignments
+        let from = self.assignments.partition_point(|a| a.account < account);
+        self.assignments[from..]
             .iter()
-            .filter(move |a| a.account == account)
+            .take_while(move |a| a.account == account)
             .map(|a| &a.layout)
     }
 
@@ -197,6 +222,11 @@ impl Prestate {
     /// The code `account` had before the block.
     pub fn code(&self, account: Address) -> Option<&Bytes> {
         self.codes.get(&account)
+    }
+
+    /// Whether the code of any account is here.
+    pub(crate) fn has_code(&self) -> bool {
+        !self.codes.is_empty()
     }
 
     /// `keccak256` of the sorted `(account, slot, value)` and `(account,

@@ -42,7 +42,7 @@ fn a_proxy_and_its_implementation_join_into_one_layout() {
 
     // The implementation's slots, read through the same layout.
     let supply = joined.locate(U256::ZERO, None);
-    assert_eq!(supply.hits[0].entry, "_totalSupply");
+    assert_eq!(supply.hits[0].label, ["_totalSupply"]);
     assert_eq!(supply.hits[0].layout, token.id());
 }
 
@@ -130,7 +130,7 @@ fn a_scalar_both_parts_state_the_same_way_is_kept_once() {
 
     let hits = joined.locate(U256::ZERO, None).hits;
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].entry, "owner");
+    assert_eq!(hits[0].label, ["owner"]);
     // So no write to the slot has a bit explained twice.
     let decoded = joined.decode(
         &joined.locate(U256::ZERO, None),

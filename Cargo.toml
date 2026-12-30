@@ -25,6 +25,8 @@ alloy-primitives = { version = "1.8.1", default-features = false }
 alloy-rlp = { version = "0.3.17", default-features = false }
 alloy-trie = { version = "0.9.9", default-features = false }
 clap = { version = "4.6.10", features = ["derive"] }
+hybrid-array = { version = "0.4.16", default-features = false }
+keccak = { version = "0.2.4", default-features = false, features = ["parallel"] }
 revm = { version = "43.0.3", default-features = false }
 revm-inspectors = { version = "0.44.3", default-features = false }
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }

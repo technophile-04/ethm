@@ -3,14 +3,99 @@
 //! Every object refuses members the EIP does not define, as its JSON Schema
 //! does with `additionalProperties: false`, and a member given twice.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::fmt;
 
 use serde::{
     Deserialize,
-    de::{MapAccess, Visitor},
+    de::{MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Value};
+
+/// A JSON value, and the first member an object in it gives twice.
+///
+/// RFC 8785 is defined over values with no such member, which would give one
+/// file two readings. `serde_json` keeps the last one in silence, so the file
+/// is read into this first and everything else is read from it. The name is
+/// kept apart from any message, because whoever prints it has to quote it.
+#[derive(Default)]
+pub(crate) struct Unique {
+    pub(crate) value: Value,
+    pub(crate) twice: Option<String>,
+}
+
+impl From<Value> for Unique {
+    fn from(value: Value) -> Self {
+        Self { value, twice: None }
+    }
+}
+
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Any;
+
+        impl<'de> Visitor<'de> for Any {
+            type Value = Unique;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_unit<E>(self) -> Result<Unique, E> {
+                Ok(Value::Null.into())
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Unique, E> {
+                Ok(Value::from(value).into())
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Unique, E> {
+                Ok(Value::from(value).into())
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Unique, E> {
+                Ok(Value::from(value).into())
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Unique, E> {
+                Ok(Value::from(value).into())
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Unique, E> {
+                Ok(Value::from(value).into())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
+                let (mut items, mut twice) = (Vec::new(), None);
+                while let Some(item) = seq.next_element::<Unique>()? {
+                    items.push(item.value);
+                    twice = twice.or(item.twice);
+                }
+                Ok(Unique {
+                    value: items.into(),
+                    twice,
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
+                let (mut members, mut twice) = (Map::new(), None);
+                while let Some((name, member)) = map.next_entry::<String, Unique>()? {
+                    twice = twice.or(member.twice);
+                    if members.contains_key(&name) {
+                        twice = twice.or_else(|| Some(name.clone()));
+                    }
+                    members.insert(name, member.value);
+                }
+                Ok(Unique {
+                    value: members.into(),
+                    twice,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(Any)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,7 +110,7 @@ pub(crate) struct RawFile {
     pub(crate) compiler: RawCompiler,
     pub(crate) context: RawContext,
     pub(crate) storage: Vec<RawEntry>,
-    pub(crate) types: RawTypes,
+    pub(crate) types: BTreeMap<String, RawType>,
 }
 
 #[derive(Deserialize)]
@@ -154,39 +239,6 @@ pub(crate) struct RawTemplateCase {
     pub(crate) condition: Option<Value>,
     #[serde(rename = "value")]
     pub(crate) _value: String,
-}
-
-/// The `types` object, in file order, with a type identifier given twice
-/// refused.
-pub(crate) struct RawTypes(pub(crate) Vec<(String, RawType)>);
-
-impl<'de> Deserialize<'de> for RawTypes {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Types;
-
-        impl<'de> Visitor<'de> for Types {
-            type Value = RawTypes;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an object mapping type identifiers to type definitions")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RawTypes, A::Error> {
-                let mut types: Vec<(String, RawType)> = Vec::new();
-                while let Some((name, ty)) = map.next_entry::<String, RawType>()? {
-                    if types.iter().any(|(seen, _)| *seen == name) {
-                        return Err(serde::de::Error::custom(alloc::format!(
-                            "type `{name}` is defined twice"
-                        )));
-                    }
-                    types.push((name, ty));
-                }
-                Ok(RawTypes(types))
-            }
-        }
-
-        deserializer.deserialize_map(Types)
-    }
 }
 
 /// Checks a condition against the JSON Logic subset the EIP defines.

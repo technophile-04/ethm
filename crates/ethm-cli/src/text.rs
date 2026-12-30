@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, I256, U256, hex};
 use ethm_core::{
-    AssignError, Class, CrossCheck, Fact, KeyOrigin, NamedValue, Subject, TrustGrade, Verdict,
+    AssignError, Class, CrossCheck, Fact, FactKind, KeyOrigin, StorageFact, TrustGrade, Verdict,
 };
 use ethm_eip8317::{
-    Contradiction, EnvelopeError, KeyEnc, LayoutError, Root, SlotPath, Step, ValueKind,
+    Contradiction, EnvelopeError, KeyEnc, LayoutError, NamedValue, Root, SlotPath, Step, ValueKind,
 };
 
 use crate::Scope;
@@ -89,11 +89,30 @@ fn label(text: &str) -> String {
     if plain { text.into() } else { quoted(text) }
 }
 
+/// What a JSON parser said, with every name it puts between backticks quoted.
+/// Such a name may be a member of the file.
+fn parser_error(problem: &str) -> String {
+    problem
+        .split('`')
+        .enumerate()
+        .map(|(position, piece)| match position % 2 {
+            0 => piece.into(),
+            _ => quoted(piece),
+        })
+        .collect()
+}
+
 /// Why a Layout File was refused. The labels and type names in it are the
 /// file's own text.
 pub(crate) fn layout_error(error: &LayoutError) -> String {
     match error {
-        LayoutError::Json(problem) => format!("not an EIP-8317 file: {problem}"),
+        LayoutError::Json(problem) => {
+            format!("not an EIP-8317 file: {}", parser_error(problem))
+        }
+        LayoutError::MemberTwice(name) => format!(
+            "not an EIP-8317 file: member {} is given twice",
+            quoted(name)
+        ),
         LayoutError::Compiler(problem) => format!("compiler: {problem}"),
         LayoutError::Context(problem) => format!("context: {problem}"),
         LayoutError::Type { name, problem } => format!("type {}: {problem}", quoted(name)),
@@ -117,7 +136,10 @@ pub(crate) fn envelope_error(error: &EnvelopeError) -> String {
             "entry {} has a baseSlotDerivation, so no compiler emitted it: list it under build.hand_written",
             quoted(entry)
         ),
-        EnvelopeError::Json(_) | EnvelopeError::OtherLayout { .. } => error.to_string(),
+        EnvelopeError::Json(problem) => {
+            format!("not a layout envelope: {}", parser_error(problem))
+        }
+        EnvelopeError::OtherLayout { .. } => error.to_string(),
     }
 }
 
@@ -263,8 +285,8 @@ pub(crate) fn path(path: &SlotPath) -> String {
 
 /// The name a layout gives the value at `position` in a slot: the entry, its
 /// keys from the path, the value's own indices, then the members down to it.
-fn name(fact: &Fact, position: usize) -> String {
-    let Some(naming) = &fact.naming else {
+fn name(storage: &StorageFact, position: usize) -> String {
+    let Some(naming) = &storage.naming else {
         return String::new();
     };
     let Some(value) = naming.values.get(position) else {
@@ -272,7 +294,7 @@ fn name(fact: &Fact, position: usize) -> String {
     };
     let mut labels = value.label.iter();
     let mut out = labels.next().map(|first| label(first)).unwrap_or_default();
-    let keys = fact
+    let keys = storage
         .path
         .iter()
         .flat_map(|path| path.steps())
@@ -311,7 +333,9 @@ fn moved(old: Option<String>, new: String) -> String {
 /// still prints `hash`, because the hash was checked, and `(hint)` right
 /// after it says where the keys came from.
 fn grades(fact: &Fact) -> String {
-    let supplied = fact.grades.key_origin == KeyOrigin::Supplied;
+    let supplied = fact
+        .storage()
+        .is_some_and(|storage| storage.key_origin == KeyOrigin::Supplied);
     let tokens: Vec<String> = fact
         .tokens()
         .into_iter()
@@ -334,7 +358,7 @@ fn when(scope: &Scope, idx: u32) -> String {
 
 /// The lines of one storage write: one per value a layout names in it, or
 /// one for the whole slot.
-fn write_lines(scope: &Scope, fact: &Fact, slot: U256) -> Vec<String> {
+fn write_lines(scope: &Scope, fact: &Fact, storage: &StorageFact) -> Vec<String> {
     let at = when(scope, fact.at.idx);
     let trust = grades(fact);
     // A name with no grade is the claim of a layout nothing has proven yet,
@@ -347,7 +371,7 @@ fn write_lines(scope: &Scope, fact: &Fact, slot: U256) -> Vec<String> {
         "?"
     };
     let mut lines = Vec::new();
-    let values = fact.naming.iter().flat_map(|naming| &naming.values);
+    let values = storage.naming.iter().flat_map(|naming| &naming.values);
     for (position, value) in values.enumerate() {
         if value.changed == Some(false) {
             continue;
@@ -359,7 +383,7 @@ fn write_lines(scope: &Scope, fact: &Fact, slot: U256) -> Vec<String> {
         };
         lines.push(format!(
             "  {at}  {}{mark}  {}{invalid}  {trust}",
-            name(fact, position),
+            name(storage, position),
             moved(
                 value.old.as_ref().map(|old| shown(value, old)),
                 shown(value, &value.new)
@@ -367,9 +391,9 @@ fn write_lines(scope: &Scope, fact: &Fact, slot: U256) -> Vec<String> {
         ));
     }
     if lines.is_empty() {
-        let place = match &fact.path {
+        let place = match &storage.path {
             Some(found) => path(found),
-            None => format!("slot {}", word(slot)),
+            None => format!("slot {}", word(storage.slot)),
         };
         lines.push(format!(
             "  {at}  {place}  {}  {trust}",
@@ -441,12 +465,9 @@ impl Page {
 /// to print, `None` for everything.
 pub(crate) fn diff(scope: &Scope, cap: Option<usize>) -> String {
     let input = &scope.block.input;
-    let writes: Vec<(&Fact, U256)> = scope
+    let writes: Vec<(&Fact, &StorageFact)> = scope
         .facts()
-        .filter_map(|fact| match fact.subject {
-            Subject::Storage(slot) => Some((fact, slot)),
-            _ => None,
-        })
+        .filter_map(|fact| Some((fact, fact.storage()?)))
         .collect();
     let count = |class: Class| {
         writes
@@ -524,10 +545,8 @@ pub(crate) fn diff(scope: &Scope, cap: Option<usize>) -> String {
     };
 
     // 2. What went wrong: a layout a write shows wrong, a log with no write.
-    for (_, found) in &scope.stream.contradictions {
-        if scope.holds(found.idx) {
-            offer(&mut page, &[format!("!! {}", contradiction(scope, found))]);
-        }
+    for (_, found) in &scope.contradictions {
+        offer(&mut page, &[format!("!! {}", contradiction(scope, found))]);
     }
     for check in checks
         .iter()
@@ -537,7 +556,7 @@ pub(crate) fn diff(scope: &Scope, cap: Option<usize>) -> String {
     }
 
     // 3. Code changes.
-    for fact in scope.facts().filter(|fact| fact.subject == Subject::Code) {
+    for fact in scope.facts().filter(|fact| fact.kind == FactKind::Code) {
         offer(
             &mut page,
             &[format!(
@@ -550,7 +569,7 @@ pub(crate) fn diff(scope: &Scope, cap: Option<usize>) -> String {
     }
 
     // 4. Dark writes, one line per contract.
-    let mut per_account: BTreeMap<Address, Vec<&(&Fact, U256)>> = BTreeMap::new();
+    let mut per_account: BTreeMap<Address, Vec<&(&Fact, &StorageFact)>> = BTreeMap::new();
     for write in &writes {
         per_account.entry(write.0.account).or_default().push(write);
     }
@@ -590,26 +609,26 @@ pub(crate) fn diff(scope: &Scope, cap: Option<usize>) -> String {
 
     // 5. Each contract's writes: the ones with a proven name first, then the
     //    ones with a place. With no cap, its dark writes too.
-    let mut accounts: Vec<(&Address, &Vec<&(&Fact, U256)>)> = per_account.iter().collect();
+    let mut accounts: Vec<(&Address, &Vec<&(&Fact, &StorageFact)>)> = per_account.iter().collect();
     accounts.sort_by_key(|(account, writes)| {
         let named = writes
             .iter()
             .any(|(fact, _)| fact.class() == Some(Class::Named));
-        let asked = writes.iter().any(|(fact, _)| fact.naming.is_some());
+        let asked = writes.iter().any(|(_, storage)| storage.naming.is_some());
         (!named, !asked, usize::MAX - writes.len(), **account)
     });
     let (mut named_cut, mut located_cut) = (0usize, 0usize);
     for (account, writes) in accounts {
         let mut titled = false;
         for class in [Class::Named, Class::Located, Class::Dark] {
-            for (fact, slot) in writes
+            for (fact, storage) in writes
                 .iter()
                 .filter(|(fact, _)| fact.class() == Some(class))
             {
                 if class == Class::Dark && cap.is_some() {
                     continue;
                 }
-                let mut lines = write_lines(scope, fact, *slot);
+                let mut lines = write_lines(scope, fact, storage);
                 if !titled {
                     let total = writes.len();
                     lines.insert(
@@ -674,7 +693,7 @@ pub(crate) fn diff(scope: &Scope, cap: Option<usize>) -> String {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{B256, Bytes};
-    use ethm_core::{Coord, Grades, Naming, PlaceGrade, ValueGrade};
+    use ethm_core::{Coord, Naming, ValueGrade};
     use ethm_eip8317::{HashOrder, LayoutId, NameGrades};
 
     use super::*;
@@ -689,6 +708,7 @@ mod tests {
             old: None,
             changed: None,
             valid,
+            enum_name: None,
         }
     }
 
@@ -703,25 +723,23 @@ mod tests {
                 idx: 1,
             },
             account: Address::repeat_byte(0xaa),
-            subject: Subject::Storage(path.eval()),
             new: U256::from(2),
             old: None,
-            path: Some(path),
-            naming,
-            unexplained: U256::ZERO,
-            grades: Grades {
-                value: ValueGrade::Chain,
-                place: PlaceGrade::Hash,
-                name: NameGrades::none(),
+            value: ValueGrade::Chain,
+            kind: FactKind::Storage(StorageFact {
+                slot: path.eval(),
+                path: Some(path),
                 key_origin,
-            },
+                naming,
+                unexplained: U256::ZERO,
+            }),
         }
     }
 
     fn naming(values: Vec<NamedValue>, indices: Vec<U256>) -> Naming {
         Naming {
             layout: LayoutId(B256::ZERO),
-            entry: values[0].label[0].clone(),
+            grades: NameGrades::none(),
             keys: Vec::new(),
             indices,
             values,
@@ -737,7 +755,6 @@ mod tests {
             "chain hash (hint)"
         );
         assert_eq!(grades(&write(KeyOrigin::Committed, None)), "chain hash");
-        assert_eq!(grades(&write(KeyOrigin::None, None)), "chain hash");
     }
 
     /// A `bool` slot that holds 2 is not `true`. Bytes that are not a value
@@ -768,7 +785,9 @@ mod tests {
             KeyOrigin::Committed,
             Some(naming(values, vec![U256::from(4)])),
         );
-        let names: Vec<String> = (0..4).map(|position| name(&fact, position)).collect();
+        let names: Vec<String> = (0..4)
+            .map(|position| name(fact.storage().unwrap(), position))
+            .collect();
         assert_eq!(names, ["arr[7][4]", "arr[7][5]", "arr[7][6]", "arr[7][7]"]);
     }
 

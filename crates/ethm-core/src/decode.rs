@@ -1,413 +1,459 @@
 //! From a block to its Facts.
 //!
-//! `decode` is total: it never fails on a block. Whatever it cannot place or
+//! [`prepare`] runs the key search, which is nearly all of the work and
+//! needs no value from outside the block. A [`PreparedBlock`] then says which
+//! prior values would sharpen the answer, and decodes with whichever of them
+//! the caller got. So a caller that asks and then decodes searches once.
+//!
+//! Decoding is total: it never fails on a block. Whatever it cannot place or
 //! name becomes a dark write, and a dark write is still a Fact.
 
 use alloc::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    string::String,
     vec::Vec,
 };
 
 use alloy_primitives::{Address, B256, U256, keccak256};
 use ethm_eip8317::{
-    Contradiction, Decoded, EntryPath, Layout, LayoutEnvelope, LayoutId, Located, NameGrade,
-    NameGrades, Observation, PartRole, Seen, SlotPath, Step,
+    Contradiction, Hit, LayoutEnvelope, LayoutId, Located, NameGrade, NameGrades, NamedValue,
+    Observation, PartRole, Seen, SlotPath, Step,
 };
 
 use crate::{
     canon::fact_order,
     fact::{
-        Coord, Coverage, FORMAT, Fact, FactStream, Grades, KeyOrigin, NamedValue, Naming,
-        PlaceGrade, StreamHeader, Subject,
+        Coord, Coverage, FORMAT, Fact, FactKind, FactStream, KeyOrigin, Naming, PlaceGrade,
+        StorageFact, StreamHeader,
     },
     hints::HintSet,
     input::BlockInput,
-    search::{Found, search},
-    sets::{LayoutSet, Prestate},
+    search::{Found, Search},
+    sets::{Assignment, LayoutSet, Prestate},
     standards::cross_check,
 };
 
-/// Prior values that would sharpen a block's Facts. `decode` works with any
+/// Prior values that would sharpen a block's Facts. Decoding works with any
 /// subset of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NeedSet {
     /// Slots whose value before the block is unknown: every written slot,
     /// and the length slot of every array or string a write lands in.
     pub slots: Vec<(Address, U256)>,
-    /// Accounts whose code would give the search more positions to try.
+    /// Accounts with a write nothing has placed yet, whose code would give
+    /// the search more positions to try.
     pub codes: Vec<Address>,
 }
 
-/// What each layout's entries showed, write by write, keyed by where the
-/// write sits so the fold is in block order.
-type Observed = BTreeMap<LayoutId, Vec<((u32, Address, U256), Observation)>>;
+/// A block whose key search is done.
+pub struct PreparedBlock<'a> {
+    input: &'a BlockInput,
+    layouts: &'a LayoutSet,
+    hints: &'a HintSet,
+    search: Search<'a>,
+    found: Found,
+}
 
-/// Lists the prior values that would sharpen the answer for this block.
-pub fn needs(input: &BlockInput, layouts: &LayoutSet) -> NeedSet {
-    let found = search(input, layouts, &Prestate::empty());
-    let mut slots: BTreeSet<(Address, U256)> = BTreeSet::new();
-    let mut codes = Vec::new();
-    for account in input.change_list().accounts() {
-        if !account.storage_changes.is_empty() {
-            codes.push(account.address);
-        }
-        for change in &account.storage_changes {
-            slots.insert((account.address, change.slot));
-            let Some(path) = found.path(account.address, change.slot) else {
-                continue;
-            };
-            // The slot before a deref holds the length of what follows it.
-            for (position, step) in path.steps().iter().enumerate() {
-                if matches!(step, Step::Deref)
-                    && let Ok(before) =
-                        SlotPath::new(path.root().clone(), path.steps()[..position].to_vec())
-                {
-                    slots.insert((account.address, before.eval()));
-                }
-            }
-        }
-    }
-    NeedSet {
-        slots: slots.into_iter().collect(),
-        codes,
+/// Searches a block for the place of every write.
+///
+/// - `layouts` win: an account's own layout says where its storage starts
+///   and what its keys are, so nothing about the place is guessed.
+/// - `hints` place what the layouts did not, before anything the search
+///   finds. The Fact of such a write says that the place was supplied.
+///
+/// Neither changes what the search finds for any other write.
+pub fn prepare<'a>(
+    input: &'a BlockInput,
+    layouts: &'a LayoutSet,
+    hints: &'a HintSet,
+) -> PreparedBlock<'a> {
+    let (search, found) = Search::run(input, layouts, hints);
+    PreparedBlock {
+        input,
+        layouts,
+        hints,
+        search,
+        found,
     }
 }
 
-/// One storage write on its way to a Fact.
-struct Write {
-    fact: Fact,
-    /// The name of each value and the Layout File it was read from, for the
-    /// name grades. Evidence is kept per file, so a value is graded by the
-    /// envelope of its own file and no other.
-    names: Vec<(LayoutId, EntryPath)>,
-    /// The layout the names come from, as assigned.
-    layout: Option<LayoutId>,
-    /// The same write as it reads with no layout at all, kept for a write a
-    /// layout names: it is what the Fact falls back to when the block shows
-    /// the layout wrong about one of those names.
-    bare: Option<Fact>,
-}
-
-fn changed_bits(new: U256, old: Option<U256>) -> U256 {
-    old.map_or(new, |old| old ^ new)
-}
-
-fn naming(located: &Located, decoded: &Decoded) -> (Naming, Vec<(LayoutId, EntryPath)>) {
-    let hits = &located.hits;
-    let shared = hits.iter().all(|hit| hit.entry == hits[0].entry);
-    let mut names = Vec::with_capacity(hits.len());
-    let values = hits
-        .iter()
-        .zip(&decoded.values)
-        .map(|(hit, value)| {
-            let mut label = Vec::with_capacity(1 + hit.labels.len());
-            label.push(hit.entry.clone());
-            label.extend(hit.labels.iter().cloned());
-            names.push((
-                hit.layout,
-                EntryPath {
-                    labels: label.clone(),
-                    ..EntryPath::default()
-                },
-            ));
-            NamedValue {
-                label,
-                kind: value.kind,
-                lo: value.lo,
-                bits: value.bits,
-                new: value.new.clone(),
-                old: value.old.clone(),
-                changed: value.changed,
-                valid: value.valid,
-            }
-        })
-        .collect();
-    let naming = Naming {
-        layout: hits[0].layout,
-        entry: if shared {
-            hits[0].entry.clone()
-        } else {
-            String::new()
-        },
-        keys: hits[0].keys.clone(),
-        indices: hits[0].indices.clone(),
-        values,
-    };
-    (naming, names)
-}
-
-/// Turns a block into its Facts: one per entry of the Change List.
-///
-/// - `layouts` name what they describe. A name is graded only by the
-///   evidence in the envelope of its own Layout File. One contradiction in
-///   this block takes the entry out of every Fact: each write it named reads
-///   as it would with no layout, located or dark, so a name the block shows
-///   wrong reaches no reader. The stream's contradictions say what was
-///   taken.
-/// - `hints` place slots the search did not. A slot the search placed keeps
-///   its own path, so a hint never changes a Fact that did not need it.
-/// - `prestate` gives old values. A slot with none has `old: None`.
-///
-/// The same four inputs always give the same bytes.
+/// [`prepare`] and [`PreparedBlock::decode`] in one step, for a caller that
+/// has its prior values already.
 pub fn decode(
     input: &BlockInput,
     layouts: &LayoutSet,
     hints: &HintSet,
     prestate: &Prestate,
 ) -> FactStream {
-    let found = search(input, layouts, prestate);
-    let coord = |idx: u64| Coord {
-        chain_id: input.chain_id(),
-        block_number: input.number(),
-        block_hash: input.hash(),
-        idx: u32::try_from(idx).unwrap_or(u32::MAX),
-    };
-    let plain = Grades {
-        value: input.value(),
-        place: PlaceGrade::None,
-        name: NameGrades::none(),
-        key_origin: KeyOrigin::None,
-    };
+    prepare(input, layouts, hints).decode(prestate)
+}
 
-    let mut facts: Vec<Fact> = Vec::new();
-    let mut writes: Vec<Write> = Vec::new();
-    // What each layout was shown, in Fact order, for its contradictions.
-    let mut observed: Observed = BTreeMap::new();
+/// One Fact on its way into the stream.
+struct Draft {
+    fact: Fact,
+    /// The position of the reading that named it.
+    named_by: Option<usize>,
+}
 
-    for account in input.change_list().accounts() {
-        let address = account.address;
-        for slot in &account.storage_changes {
-            let mut changes: Vec<_> = slot.changes.iter().collect();
-            changes.sort_by_key(|change| change.block_access_index.0);
-            let mut old = prestate.slot(address, slot.slot);
-            for change in changes {
-                let at = coord(change.block_access_index.0);
-                let write = storage_write(
-                    at,
-                    address,
-                    slot.slot,
-                    change.new_value,
-                    old,
-                    plain,
-                    &found,
-                    hints,
-                    layouts,
-                    &mut observed,
-                );
-                writes.push(write);
-                old = Some(change.new_value);
+/// What a layout says of one slot. It holds for every write of the slot
+/// under one assignment.
+struct Reading<'a> {
+    assignment: &'a Assignment,
+    located: Located,
+    grades: NameGrades,
+    key_origin: KeyOrigin,
+    /// The place the search or a hint gave the slot. The layout may have
+    /// named it at another.
+    place: Option<(&'a SlotPath, KeyOrigin)>,
+}
+
+impl PreparedBlock<'_> {
+    /// Lists the prior values that would sharpen the answer for this block.
+    pub fn needs(&self) -> NeedSet {
+        let mut slots: BTreeSet<(Address, U256)> = BTreeSet::new();
+        for account in self.input.change_list().accounts() {
+            for change in &account.storage_changes {
+                slots.insert((account.address, change.slot));
+                let Some((path, _)) = self.place(&self.found, account.address, change.slot) else {
+                    continue;
+                };
+                // The slot before a deref holds the length of what follows.
+                let mut at = path.root().eval();
+                for step in path.steps() {
+                    if matches!(step, Step::Deref) {
+                        slots.insert((account.address, at));
+                    }
+                    at = step.apply(at);
+                }
             }
         }
-        let mut other = |idx: u64, subject: Subject, new: U256, old: Option<U256>| {
-            facts.push(Fact {
-                at: coord(idx),
-                account: address,
-                subject,
-                new,
-                old,
-                path: None,
-                naming: None,
-                unexplained: U256::ZERO,
-                grades: plain,
-            });
-        };
-        let mut balances: Vec<_> = account.balance_changes.iter().collect();
-        balances.sort_by_key(|change| change.block_access_index.0);
-        let mut old = None;
-        for change in balances {
+        NeedSet {
+            slots: slots.into_iter().collect(),
+            codes: self.search.unplaced(&self.found),
+        }
+    }
+
+    /// Turns the block into its Facts: one per entry of the Change List.
+    ///
+    /// A name is graded only by the evidence in the envelope of its own
+    /// Layout File. One contradiction, in this block or in a supplied
+    /// envelope, takes the entry of that file out of every Fact: each write
+    /// it named keeps the place a hash proves and shows a raw value, so a
+    /// name shown wrong reaches no reader. The stream's contradictions say
+    /// what this block showed.
+    ///
+    /// `prestate` gives old values. A slot with none has `old: None`.
+    ///
+    /// The same block, layouts, hints and prior values always give the same
+    /// bytes.
+    pub fn decode(&self, prestate: &Prestate) -> FactStream {
+        let found: Cow<'_, Found> = self.search.with_code(&self.found, prestate);
+        let mut drafts: Vec<Draft> = Vec::new();
+        // What each layout was shown wrong about, by layout and Fact order.
+        let mut wrong: Vec<((LayoutId, u32, Address, U256), Observation)> = Vec::new();
+        let mut readings: Vec<Reading<'_>> = Vec::new();
+        for account in self.input.change_list().accounts() {
+            let address = account.address;
+            for slot in &account.storage_changes {
+                let place = self.place(&found, address, slot.slot);
+                let mut old = prestate.slot(address, slot.slot);
+                let mut changes: Vec<_> = slot.changes.iter().collect();
+                changes.sort_by_key(|change| change.block_access_index.0);
+                let mut current: Option<usize> = None;
+                for change in changes {
+                    let idx = change.block_access_index.0;
+                    if let Some(assignment) = self.layouts.assigned(address, index(idx))
+                        && current.is_none_or(|at| {
+                            readings[at].assignment.from_idx != assignment.from_idx
+                        })
+                    {
+                        current = Some(readings.len());
+                        readings.push(reading(assignment, slot.slot, place));
+                    }
+                    let mut storage = StorageFact {
+                        slot: slot.slot,
+                        path: place.map(|(path, _)| path.clone()),
+                        key_origin: place.map_or(KeyOrigin::None, |(_, origin)| origin),
+                        naming: None,
+                        unexplained: changed_bits(change.new_value, old),
+                    };
+                    let named_by = current.filter(|at| !readings[*at].located.hits.is_empty());
+                    if let Some(at) = named_by {
+                        let Reading {
+                            assignment,
+                            located,
+                            grades,
+                            key_origin,
+                            ..
+                        } = &readings[at];
+                        let decoded = assignment.layout.decode(located, change.new_value, old);
+                        if decoded.contradiction().is_some() {
+                            let seen = Seen {
+                                chain_id: self.input.chain_id(),
+                                block: self.input.number(),
+                                idx: index(idx),
+                                account: address,
+                                slot: slot.slot,
+                            };
+                            // Held against each file with a value here.
+                            for (file, of_file) in by_file(located) {
+                                wrong.push((
+                                    (file, index(idx), address, slot.slot),
+                                    Observation::of_write(seen, &of_file, &decoded, old.is_some()),
+                                ));
+                            }
+                        }
+                        storage.unexplained = decoded.unexplained | decoded.double_explained;
+                        storage.naming = Some(naming(located, *grades, decoded.values));
+                        // A layout may place a slot at a fixed position the
+                        // search never looks at.
+                        storage.path = located.path.clone();
+                        storage.key_origin = *key_origin;
+                    }
+                    drafts.push(Draft {
+                        fact: self.fact(
+                            address,
+                            idx,
+                            change.new_value,
+                            old,
+                            FactKind::Storage(storage),
+                        ),
+                        named_by,
+                    });
+                    old = Some(change.new_value);
+                }
+            }
+            let mut other = |mut changes: Vec<(u64, U256)>, chained: bool, kind: FactKind| {
+                changes.sort_unstable_by_key(|(idx, _)| *idx);
+                let mut old = None;
+                for (idx, new) in changes {
+                    drafts.push(Draft {
+                        fact: self.fact(address, idx, new, old, kind.clone()),
+                        named_by: None,
+                    });
+                    old = chained.then_some(new);
+                }
+            };
             other(
-                change.block_access_index.0,
-                Subject::Balance,
-                change.post_balance,
-                old,
+                account
+                    .balance_changes
+                    .iter()
+                    .map(|change| (change.block_access_index.0, change.post_balance))
+                    .collect(),
+                true,
+                FactKind::Balance,
             );
-            old = Some(change.post_balance);
+            other(
+                account
+                    .nonce_changes
+                    .iter()
+                    .map(|change| (change.block_access_index.0, U256::from(change.new_nonce)))
+                    .collect(),
+                true,
+                FactKind::Nonce,
+            );
+            other(
+                account
+                    .code_changes
+                    .iter()
+                    .map(|change| {
+                        let hash = keccak256(change.new_code());
+                        (change.block_access_index.0, U256::from_be_bytes(hash.0))
+                    })
+                    .collect(),
+                false,
+                FactKind::Code,
+            );
         }
-        let mut nonces: Vec<_> = account.nonce_changes.iter().collect();
-        nonces.sort_by_key(|change| change.block_access_index.0);
-        let mut old = None;
-        for change in nonces {
-            let new = U256::from(change.new_nonce);
-            other(change.block_access_index.0, Subject::Nonce, new, old);
-            old = Some(new);
-        }
-        for change in &account.code_changes {
-            let hash = U256::from_be_bytes(keccak256(change.new_code()).0);
-            other(change.block_access_index.0, Subject::Code, hash, None);
-        }
-    }
 
-    // A contradiction fails closed: the entry leaves every Fact of the
-    // stream, wherever the layout is used.
-    let mut contradicted: BTreeSet<(LayoutId, String)> = BTreeSet::new();
-    let mut contradictions: Vec<(LayoutId, Contradiction)> = Vec::new();
-    for (layout, mut seen) in observed {
-        seen.sort_by_key(|(order, _)| *order);
-        let folded = seen.iter().fold(
-            LayoutEnvelope::empty(layout, B256::ZERO, PartRole::Account),
-            |envelope, (_, observation)| envelope.record(observation),
-        );
-        for contradiction in folded.contradictions() {
-            contradicted.insert((layout, contradiction.entry.clone()));
-            contradictions.push((layout, contradiction.clone()));
-        }
-    }
-    for mut write in writes {
-        if let (Some(layout), Some(naming)) = (write.layout, &write.fact.naming) {
-            let clear = naming
-                .values
-                .iter()
-                .any(|value| contradicted.contains(&(layout, value.label[0].clone())));
-            if clear {
-                facts.extend(write.bare);
-                continue;
+        let contradictions = contradictions(wrong);
+        // A contradiction fails closed: the entry leaves every Fact of the
+        // stream, wherever the layout is used.
+        let contradicted: BTreeSet<(LayoutId, &str)> = contradictions
+            .iter()
+            .map(|(file, contradiction)| (*file, contradiction.entry.as_str()))
+            .chain(self.layouts.contradicted())
+            .collect();
+        if !contradicted.is_empty() {
+            for draft in &mut drafts {
+                if let Some(at) = draft.named_by {
+                    draft.clear_names(&readings[at], &contradicted);
+                }
             }
-            write.fact.grades.name = shared_grades(&write.names, |part| {
-                layouts.envelope(write.fact.account, write.fact.at.idx, part)
-            });
         }
-        facts.push(write.fact);
+        let mut facts: Vec<Fact> = drafts.into_iter().map(|draft| draft.fact).collect();
+        facts.sort_by_key(fact_order);
+        FactStream {
+            header: StreamHeader {
+                format: FORMAT,
+                chain_id: self.input.chain_id(),
+                block_number: self.input.number(),
+                block_hash: self.input.hash(),
+                value: self.input.value(),
+                change_list: self.input.change_list().hash(),
+                layout_set: self.layouts.root(),
+                hint_set: self.hints.root(),
+                prestate: prestate.root(),
+                coverage: Coverage::of(&facts),
+                checks: cross_check(self.input, &facts),
+            },
+            facts,
+            contradictions,
+        }
     }
 
-    facts.sort_by_key(fact_order);
-    let checks = cross_check(input, &facts);
-    FactStream {
-        header: StreamHeader {
-            format: FORMAT,
-            chain_id: input.chain_id(),
-            block_number: input.number(),
-            block_hash: input.hash(),
-            value: input.value(),
-            change_list: input.change_list().hash(),
-            layout_set: layouts.root(),
-            hint_set: hints.root(),
-            prestate: prestate.root(),
-            coverage: Coverage::of(&facts),
-            checks,
-        },
-        facts,
-        contradictions,
+    /// The place the search found for a slot an account wrote.
+    fn place<'f>(
+        &self,
+        found: &'f Found,
+        account: Address,
+        slot: U256,
+    ) -> Option<(&'f SlotPath, KeyOrigin)> {
+        found.place(self.search.target(account, slot)?)
     }
-}
 
-/// The name grades every value in a slot has earned. A Fact states all its
-/// names at once, so it can claim only what holds for each of them. Each name
-/// is graded by the envelope of the Layout File it was read from, and a file
-/// with no envelope has earned nothing.
-fn shared_grades<'a>(
-    names: &[(LayoutId, EntryPath)],
-    envelope: impl Fn(LayoutId) -> Option<&'a LayoutEnvelope>,
-) -> NameGrades {
-    let all = [NameGrade::Build, NameGrade::Getter, NameGrade::Tested];
-    let shared: Vec<NameGrade> = all
-        .into_iter()
-        .filter(|grade| {
-            !names.is_empty()
-                && names.iter().all(|(part, name)| {
-                    envelope(*part)
-                        .is_some_and(|envelope| envelope.name_grades(name).contains(*grade))
-                })
-        })
-        .collect();
-    NameGrades::of(&shared)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn storage_write(
-    at: Coord,
-    account: Address,
-    slot: U256,
-    new: U256,
-    old: Option<U256>,
-    plain: Grades,
-    found: &Found,
-    hints: &HintSet,
-    layouts: &LayoutSet,
-    observed: &mut Observed,
-) -> Write {
-    // The search's own path first, so a hint never changes a Fact that did
-    // not need one. Both kinds of path hash to the slot: the search keeps no
-    // other and a Key Hint is checked when it is read.
-    let (path, key_origin) = match (found.path(account, slot), hints.path(slot)) {
-        (Some(path), _) => (Some(path.clone()), KeyOrigin::Committed),
-        (None, Some(path)) => (Some(path.clone()), KeyOrigin::Supplied),
-        (None, None) => (None, KeyOrigin::None),
-    };
-    let mut fact = placed(
+    fn fact(
+        &self,
+        account: Address,
+        idx: u64,
+        new: U256,
+        old: Option<U256>,
+        kind: FactKind,
+    ) -> Fact {
         Fact {
-            at,
+            at: Coord {
+                chain_id: self.input.chain_id(),
+                block_number: self.input.number(),
+                block_hash: self.input.hash(),
+                idx: index(idx),
+            },
             account,
-            subject: Subject::Storage(slot),
             new,
             old,
-            path,
-            naming: None,
-            unexplained: changed_bits(new, old),
-            grades: plain,
-        },
+            value: self.input.value(),
+            kind,
+        }
+    }
+}
+
+/// Asks a layout about a slot: at the place found for it, and failing that at
+/// a fixed position. The names it gives share the grades every one of them
+/// has earned, each from the envelope of its own Layout File. A file with no
+/// envelope has earned nothing.
+fn reading<'a>(
+    assignment: &'a Assignment,
+    slot: U256,
+    place: Option<(&'a SlotPath, KeyOrigin)>,
+) -> Reading<'a> {
+    let layout = &assignment.layout;
+    let at_place = place
+        .map(|(path, origin)| (layout.locate(slot, Some(path)), origin))
+        .filter(|(located, _)| !located.hits.is_empty());
+    let (located, key_origin) = at_place.unwrap_or_else(|| {
+        // The layout's own position, which no hint supplied.
+        let located = layout.locate(slot, None);
+        let origin = KeyOrigin::of(located.path.as_ref(), false);
+        (located, origin)
+    });
+    let every = NameGrades::of(&[NameGrade::Build, NameGrade::Getter, NameGrade::Tested]);
+    let grades = located.hits.iter().fold(every, |shared, hit| {
+        let earned = assignment
+            .envelope(hit.layout)
+            .map_or(NameGrades::none(), |envelope| {
+                envelope.name_grades(&hit.name())
+            });
+        shared.and(earned)
+    });
+    Reading {
+        assignment,
+        located,
+        grades,
         key_origin,
-    );
-    let mut write_names = Vec::new();
-    let mut write_layout = None;
-    let mut bare = None;
+        place,
+    }
+}
 
-    if let Some(layout) = layouts.at(account, at.idx) {
-        let located = locate(layout, slot, fact.path.as_ref());
-        let decoded = layout.decode(&located, new, old);
-        let seen = Seen {
-            chain_id: at.chain_id,
-            block: at.block_number,
-            idx: at.idx,
-            account,
-            slot,
+/// The values of a slot by the file they were read from. A joined layout may
+/// pack values of two files in one slot.
+fn by_file(located: &Located) -> BTreeMap<LayoutId, Located> {
+    let mut files: BTreeMap<LayoutId, Located> = BTreeMap::new();
+    for hit in &located.hits {
+        files
+            .entry(hit.layout)
+            .or_insert_with(|| Located {
+                path: located.path.clone(),
+                hits: Vec::new(),
+            })
+            .hits
+            .push(hit.clone());
+    }
+    files
+}
+
+impl Draft {
+    /// Takes the names out when any of them is contradicted. The write goes
+    /// back to the place found for it. With none, the layout's own position
+    /// stays when it is a hash.
+    fn clear_names(&mut self, by: &Reading<'_>, contradicted: &BTreeSet<(LayoutId, &str)>) {
+        let is_wrong = |hit: &Hit| contradicted.contains(&(hit.layout, hit.label[0].as_str()));
+        let FactKind::Storage(storage) = &mut self.fact.kind else {
+            return;
         };
-        observed.entry(layout.id()).or_default().push((
-            (at.idx, account, slot),
-            Observation::of_write(seen, &located, &decoded, old.is_some()),
-        ));
-        if !located.hits.is_empty() {
-            bare = Some(fact.clone());
-            let (naming, names) = naming(&located, &decoded);
-            fact.naming = Some(naming);
-            fact.unexplained = decoded.unexplained | decoded.double_explained;
-            // A layout may place a slot at a fixed position the search never
-            // looks at.
-            fact.path = located.path.clone();
-            write_names = names;
-            write_layout = Some(layout.id());
+        if !by.located.hits.iter().any(is_wrong) {
+            return;
         }
-    }
-    Write {
-        fact: placed(fact, key_origin),
-        names: write_names,
-        layout: write_layout,
-        bare,
+        storage.naming = None;
+        storage.unexplained = changed_bits(self.fact.new, self.fact.old);
+        if let Some((path, origin)) = by.place {
+            storage.path = Some(path.clone());
+            storage.key_origin = origin;
+        } else if storage.place() == PlaceGrade::None {
+            storage.path = None;
+        }
     }
 }
 
-/// Grades the place of a write by its path: `hash` when a hashing step ties
-/// the path to the slot, and nothing otherwise. Only a hashed path has keys
-/// that came from somewhere.
-fn placed(mut fact: Fact, key_origin: KeyOrigin) -> Fact {
-    let hashed = fact.path.as_ref().is_some_and(SlotPath::has_hash_step);
-    fact.grades.place = if hashed {
-        PlaceGrade::Hash
-    } else {
-        PlaceGrade::None
-    };
-    fact.grades.key_origin = if hashed { key_origin } else { KeyOrigin::None };
-    fact
+/// A block access index as a Fact holds it. A Change List with one that does
+/// not fit is refused when it is read.
+fn index(idx: u64) -> u32 {
+    u32::try_from(idx).unwrap_or(u32::MAX)
 }
 
-/// What a layout says about a slot: at the path found for it, and failing
-/// that at a fixed position.
-fn locate(layout: &Layout, slot: U256, path: Option<&SlotPath>) -> Located {
-    if let Some(path) = path {
-        let located = layout.locate(slot, Some(path));
-        if !located.hits.is_empty() {
-            return located;
-        }
+fn changed_bits(new: U256, old: Option<U256>) -> U256 {
+    old.map_or(new, |old| old ^ new)
+}
+
+fn naming(located: &Located, grades: NameGrades, values: Vec<NamedValue>) -> Naming {
+    let first = &located.hits[0];
+    Naming {
+        layout: first.layout,
+        grades,
+        keys: first.keys.clone(),
+        indices: first.indices.clone(),
+        values,
     }
-    layout.locate(slot, None)
+}
+
+/// What the writes of a block showed wrong, each layout's in Fact order.
+fn contradictions(
+    mut wrong: Vec<((LayoutId, u32, Address, U256), Observation)>,
+) -> Vec<(LayoutId, Contradiction)> {
+    wrong.sort_by_key(|(order, _)| *order);
+    let mut envelopes: BTreeMap<LayoutId, LayoutEnvelope> = BTreeMap::new();
+    for ((layout, ..), observation) in &wrong {
+        let envelope = envelopes
+            .remove(layout)
+            .unwrap_or_else(|| LayoutEnvelope::empty(*layout, B256::ZERO, PartRole::Account));
+        envelopes.insert(*layout, envelope.record(observation));
+    }
+    envelopes
+        .into_iter()
+        .flat_map(|(layout, envelope)| {
+            envelope
+                .contradictions()
+                .iter()
+                .map(|contradiction| (layout, contradiction.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }

@@ -5,10 +5,12 @@
 //! tokens a line prints. The field order of every struct here is its
 //! canonical encoding, see [`canon`](crate::canon).
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
-use alloy_primitives::{Address, B256, Bytes, U256};
-use ethm_eip8317::{Contradiction, LayoutId, NameGrade, NameGrades, SlotPath, ValueKind};
+use alloy_primitives::{Address, B256, U256};
+use ethm_eip8317::{
+    Contradiction, LayoutId, NameGrade, NameGrades, NamedValue, SlotPath, Step, ValueKind,
+};
 
 use crate::change_list::ValueGrade;
 
@@ -30,11 +32,15 @@ pub struct Coord {
     pub idx: u32,
 }
 
-/// What a Fact is about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Subject {
+/// What a Fact is about. Only storage has a place and names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "most Facts of a block are storage writes, so a box would cost more than it saves"
+)]
+pub enum FactKind {
     /// A storage slot.
-    Storage(U256),
+    Storage(StorageFact),
     /// The account's balance.
     Balance,
     /// The account's nonce.
@@ -43,7 +49,7 @@ pub enum Subject {
     Code,
 }
 
-impl Subject {
+impl FactKind {
     /// The tag in the canonical bytes, which also orders Facts.
     pub fn tag(&self) -> u8 {
         match self {
@@ -64,10 +70,10 @@ pub enum PlaceGrade {
     None,
 }
 
-/// Where the keys of a hashed path came from.
+/// Where the keys of a path came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyOrigin {
-    /// The path has no key that needed finding.
+    /// There is no path, or the path has no key that needed finding.
     None,
     /// The search found the keys in the block's own data. On a checked block
     /// the header commits to that data.
@@ -76,17 +82,21 @@ pub enum KeyOrigin {
     Supplied,
 }
 
-/// The grades of one Fact: four separate claims, never blended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Grades {
-    /// What backs the value.
-    pub value: ValueGrade,
-    /// What backs the place.
-    pub place: PlaceGrade,
-    /// What backs the names.
-    pub name: NameGrades,
-    /// Where the keys came from.
-    pub key_origin: KeyOrigin,
+impl KeyOrigin {
+    /// The one origin a path can have, given whether a hint supplied it. A
+    /// path with no hashing step has no keys and is never a hint.
+    pub(crate) fn of(path: Option<&SlotPath>, supplied: bool) -> Self {
+        let has_key = |path: &SlotPath| {
+            path.steps()
+                .iter()
+                .any(|step| matches!(step, Step::Key { .. }))
+        };
+        match path {
+            Some(path) if supplied && path.has_hash_step() => Self::Supplied,
+            Some(path) if has_key(path) => Self::Committed,
+            _ => Self::None,
+        }
+    }
 }
 
 /// The printed grade tokens, in print order.
@@ -131,36 +141,13 @@ impl TrustGrade {
     }
 }
 
-/// One named value inside a slot.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NamedValue {
-    /// The labels from the top-level entry down to this value.
-    pub label: Vec<String>,
-    /// How the value is shown.
-    pub kind: ValueKind,
-    /// The lowest bit, counted from the least significant bit of the slot.
-    pub lo: u16,
-    /// The width in bits.
-    pub bits: u16,
-    /// The new value, big-endian.
-    pub new: Bytes,
-    /// The old value, when the old slot value is known.
-    pub old: Option<Bytes>,
-    /// Whether the value changed. `None` when the old value is unknown.
-    pub changed: Option<bool>,
-    /// `false` when the bytes are not a value of the type.
-    pub valid: bool,
-}
-
 /// What a layout says a slot holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Naming {
     /// The layout the names come from.
     pub layout: LayoutId,
-    /// The top-level label the values share. Empty when the slot packs
-    /// several top-level entries, whose labels then differ in their first
-    /// element.
-    pub entry: String,
+    /// What backs the names: the grades every one of the values has earned.
+    pub grades: NameGrades,
     /// How to show each `Key` step of the path, outermost first.
     pub keys: Vec<ValueKind>,
     /// The array indices of the lowest value, outermost first. In a packed
@@ -172,6 +159,14 @@ pub struct Naming {
 }
 
 impl Naming {
+    /// The top-level label the values share, and `None` when the slot packs
+    /// several top-level entries.
+    pub fn entry(&self) -> Option<&str> {
+        let mut tops = self.values.iter().map(|value| value.label.first());
+        let first = tops.next()??;
+        tops.all(|top| top == Some(first)).then_some(first)
+    }
+
     /// The array indices of the value at `position` in `values`, outermost
     /// first.
     ///
@@ -193,6 +188,52 @@ impl Naming {
     }
 }
 
+/// The place and the names of a storage write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageFact {
+    /// The slot.
+    pub slot: U256,
+    /// The place of the slot. `None` means it was not located.
+    pub path: Option<SlotPath>,
+    /// Where the keys of the path came from.
+    pub key_origin: KeyOrigin,
+    /// What a layout says the slot holds.
+    pub naming: Option<Naming>,
+    /// The changed bits no named value explains. With no old value these are
+    /// the non-zero bits no named value explains.
+    pub unexplained: U256,
+}
+
+impl StorageFact {
+    /// What backs the place. It is read off the path: a hashing step ties
+    /// the path to the slot, and nothing else does.
+    pub fn place(&self) -> PlaceGrade {
+        if self.path.as_ref().is_some_and(SlotPath::has_hash_step) {
+            PlaceGrade::Hash
+        } else {
+            PlaceGrade::None
+        }
+    }
+
+    /// What backs the names. A slot with no names has no grade for them.
+    pub fn name_grades(&self) -> NameGrades {
+        self.naming
+            .as_ref()
+            .map_or(NameGrades::none(), |naming| naming.grades)
+    }
+
+    /// The coverage class of the write.
+    pub fn class(&self) -> Class {
+        if !self.name_grades().is_empty() && self.unexplained.is_zero() {
+            Class::Named
+        } else if self.place() == PlaceGrade::Hash {
+            Class::Located
+        } else {
+            Class::Dark
+        }
+    }
+}
+
 /// One entry of a Change List.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fact {
@@ -200,22 +241,15 @@ pub struct Fact {
     pub at: Coord,
     /// The account that changed.
     pub account: Address,
-    /// What changed.
-    pub subject: Subject,
     /// The slot value, the balance, the nonce, or `keccak256` of the new
     /// code.
     pub new: U256,
     /// The value before, when known. Never a guess.
     pub old: Option<U256>,
-    /// The place of a storage slot. `None` means it was not located.
-    pub path: Option<SlotPath>,
-    /// What a layout says the slot holds.
-    pub naming: Option<Naming>,
-    /// The changed bits no named value explains. With no old value these are
-    /// the non-zero bits no named value explains.
-    pub unexplained: U256,
-    /// What backs the value, the place and the names.
-    pub grades: Grades,
+    /// What backs the value.
+    pub value: ValueGrade,
+    /// What changed.
+    pub kind: FactKind,
 }
 
 /// How much is known about a storage write.
@@ -242,22 +276,32 @@ impl Class {
 }
 
 impl Fact {
+    /// The storage write, when the Fact is one.
+    pub fn storage(&self) -> Option<&StorageFact> {
+        match &self.kind {
+            FactKind::Storage(storage) => Some(storage),
+            _ => None,
+        }
+    }
+
     /// The tokens a line prints: the union of the value, place and name
     /// grades in the fixed order. A storage write with neither place nor
     /// name prints `dark`, and `chain dark` means the write is real and
     /// nobody can read it.
     pub fn tokens(&self) -> Vec<TrustGrade> {
-        let grades = &self.grades;
         let mut tokens = Vec::with_capacity(5);
-        if grades.value == ValueGrade::Chain {
+        if self.value == ValueGrade::Chain {
             tokens.push(TrustGrade::Chain);
         }
-        if grades.place == PlaceGrade::Hash {
+        let Some(storage) = self.storage() else {
+            return tokens;
+        };
+        let (place, names) = (storage.place(), storage.name_grades());
+        if place == PlaceGrade::Hash {
             tokens.push(TrustGrade::Hash);
         }
-        tokens.extend(grades.name.iter().map(TrustGrade::of_name));
-        let unplaced = grades.place == PlaceGrade::None && grades.name.is_empty();
-        if unplaced && matches!(self.subject, Subject::Storage(_)) {
+        tokens.extend(names.iter().map(TrustGrade::of_name));
+        if place == PlaceGrade::None && names.is_empty() {
             tokens.push(TrustGrade::Dark);
         }
         tokens
@@ -266,18 +310,7 @@ impl Fact {
     /// The coverage class of a storage write, and `None` for a balance, a
     /// nonce or code.
     pub fn class(&self) -> Option<Class> {
-        if !matches!(self.subject, Subject::Storage(_)) {
-            return None;
-        }
-        let named =
-            self.naming.is_some() && !self.grades.name.is_empty() && self.unexplained.is_zero();
-        Some(if named {
-            Class::Named
-        } else if self.grades.place == PlaceGrade::Hash {
-            Class::Located
-        } else {
-            Class::Dark
-        })
+        self.storage().map(StorageFact::class)
     }
 }
 
@@ -437,8 +470,9 @@ pub struct FactStream {
     /// One Fact per entry of the Change List, ordered by block access index,
     /// account, subject and slot.
     pub facts: Vec<Fact>,
-    /// Every time a write of this block showed a layout wrong, with the
-    /// layout. These follow from the Facts and the layouts, so they are not
-    /// in the canonical bytes, and a stream read from bytes has none.
+    /// The first write of this block that showed each entry of a layout
+    /// wrong, per kind of mistake, with the layout. These follow from the
+    /// Facts and the layouts, so they are not in the canonical bytes, and a
+    /// stream read from bytes has none.
     pub contradictions: Vec<(LayoutId, Contradiction)>,
 }

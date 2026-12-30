@@ -11,15 +11,15 @@ use alloc::{string::String, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::{Encodable, Header};
 use ethm_eip8317::{
-    Erc1967Role, HashOrder, KeyEnc, LayoutId, NameGrade, NameGrades, Root, SlotPath, Step,
-    ValueKind,
+    Erc1967Role, HashOrder, KeyEnc, LayoutId, NameGrade, NameGrades, NamedValue, Root, SlotPath,
+    Step, ValueKind,
 };
 
 use crate::{
     change_list::ValueGrade,
     fact::{
-        Coord, Coverage, CrossCheck, Event, FORMAT, Fact, FactStream, Grades, KeyOrigin,
-        NamedValue, Naming, PlaceGrade, StreamHeader, Subject, Verdict,
+        Coord, Coverage, CrossCheck, Event, FORMAT, Fact, FactKind, FactStream, KeyOrigin, Naming,
+        StorageFact, StreamHeader, Verdict,
     },
     hints::{HintSet, KeyHint},
 };
@@ -41,46 +41,64 @@ impl From<alloy_rlp::Error> for CanonError {
     }
 }
 
-type Out = Vec<u8>;
+/// Canonical bytes on their way out, in one buffer.
+///
+/// A list says its length before its members, and the length is known only
+/// after them. So the members are written first and the header is rotated in
+/// front of them, and no list needs a buffer of its own.
+struct Writer(Vec<u8>);
 
-fn list(out: &mut Out, body: impl FnOnce(&mut Out)) {
-    let mut payload = Vec::new();
-    body(&mut payload);
-    Header {
-        list: true,
-        payload_length: payload.len(),
+impl Writer {
+    fn list(&mut self, body: impl FnOnce(&mut Self)) {
+        let start = self.0.len();
+        body(self);
+        let end = self.0.len();
+        Header {
+            list: true,
+            payload_length: end - start,
+        }
+        .encode(&mut self.0);
+        let header = self.0.len() - end;
+        self.0[start..].rotate_right(header);
     }
-    .encode(out);
-    out.extend_from_slice(&payload);
-}
 
-/// An integer as its minimal big-endian bytes, with zero as the empty string.
-fn uint(out: &mut Out, value: impl Encodable) {
-    value.encode(out);
-}
+    /// An integer as its minimal big-endian bytes, with zero as the empty
+    /// string.
+    fn uint(&mut self, value: impl Encodable) {
+        value.encode(&mut self.0);
+    }
 
-fn string(out: &mut Out, bytes: &[u8]) {
-    bytes.encode(out);
-}
+    fn string(&mut self, bytes: &[u8]) {
+        bytes.encode(&mut self.0);
+    }
 
-fn tag(out: &mut Out, tag: u8) {
-    list(out, |out| uint(out, tag));
-}
+    fn boolean(&mut self, value: bool) {
+        self.uint(u8::from(value));
+    }
 
-fn option<T>(out: &mut Out, value: Option<&T>, encode: impl FnOnce(&mut Out, &T)) {
-    list(out, |out| {
-        if let Some(value) = value {
-            encode(out, value);
-        }
-    });
-}
+    fn tag(&mut self, tag: u8) {
+        self.list(|out| out.uint(tag));
+    }
 
-fn each<T>(out: &mut Out, items: &[T], mut encode: impl FnMut(&mut Out, &T)) {
-    list(out, |out| {
-        for item in items {
-            encode(out, item);
-        }
-    });
+    fn option<T>(&mut self, value: Option<T>, encode: impl FnOnce(&mut Self, T)) {
+        self.list(|out| {
+            if let Some(value) = value {
+                encode(out, value);
+            }
+        });
+    }
+
+    fn each<T>(
+        &mut self,
+        items: impl IntoIterator<Item = T>,
+        mut encode: impl FnMut(&mut Self, T),
+    ) {
+        self.list(|out| {
+            for item in items {
+                encode(out, item);
+            }
+        });
+    }
 }
 
 fn kind_tag(kind: ValueKind) -> u8 {
@@ -105,7 +123,7 @@ const KINDS: [ValueKind; 7] = [
     ValueKind::Length,
 ];
 
-fn event_tag(event: Event) -> u8 {
+pub(crate) fn event_tag(event: Event) -> u8 {
     Event::ALL
         .iter()
         .position(|known| *known == event)
@@ -122,218 +140,181 @@ fn role_tag(role: Erc1967Role) -> u8 {
     }
 }
 
-const NAME_GRADES: [NameGrade; 3] = [NameGrade::Build, NameGrade::Getter, NameGrade::Tested];
+/// The name grades with their tags, lowest first. The tags are part of the
+/// format and stand on their own: the order grades are printed in may
+/// change, and these may not. They start at 2 because 0 and 1 are kept for
+/// `chain` and `hash`, which are no name grades and are refused where a name
+/// grade is read.
+const NAME_GRADES: [(NameGrade, u8); 3] = [
+    (NameGrade::Build, 2),
+    (NameGrade::Getter, 3),
+    (NameGrade::Tested, 4),
+];
 
-/// The tag of a name grade. The tags are part of the format and stand on
-/// their own: the order grades are printed in may change, and these may not.
-/// They start at 2 because 0 and 1 are kept for `chain` and `hash`, which
-/// are no name grades and are refused where a name grade is read.
-fn name_grade_tag(grade: NameGrade) -> u8 {
-    match grade {
-        NameGrade::Build => 2,
-        NameGrade::Getter => 3,
-        NameGrade::Tested => 4,
+/// The tag of a key origin.
+fn origin_tag(origin: KeyOrigin) -> u8 {
+    match origin {
+        KeyOrigin::None => 0,
+        KeyOrigin::Committed => 1,
+        KeyOrigin::Supplied => 2,
     }
 }
 
-fn coord(out: &mut Out, at: &Coord) {
-    list(out, |out| {
-        uint(out, U256::from(at.chain_id));
-        uint(out, U256::from(at.block_number));
-        string(out, at.block_hash.as_slice());
-        uint(out, U256::from(at.idx));
-    });
-}
-
-fn path(out: &mut Out, path: &SlotPath) {
-    list(out, |out| {
-        list(out, |out| match path.root() {
-            Root::Slot(slot) => {
-                uint(out, 0u8);
-                uint(out, *slot);
-            }
-            Root::Erc1967(role) => {
-                uint(out, 1u8);
-                uint(out, role_tag(*role));
-            }
-            Root::Erc7201(id) => {
-                uint(out, 2u8);
-                string(out, id.as_bytes());
-            }
-            Root::Keccak(id) => {
-                uint(out, 3u8);
-                string(out, id.as_bytes());
-            }
+impl Writer {
+    fn coord(&mut self, at: &Coord) {
+        self.list(|out| {
+            out.uint(at.chain_id);
+            out.uint(at.block_number);
+            out.string(at.block_hash.as_slice());
+            out.uint(at.idx);
         });
-        each(out, path.steps(), |out, step| {
-            list(out, |out| match step {
-                Step::Key { key, enc, order } => {
-                    uint(out, 0u8);
-                    string(out, key);
-                    tag(
-                        out,
-                        match enc {
+    }
+
+    fn path(&mut self, path: &SlotPath) {
+        self.list(|out| {
+            out.list(|out| match path.root() {
+                Root::Slot(slot) => {
+                    out.uint(0u8);
+                    out.uint(*slot);
+                }
+                Root::Erc1967(role) => {
+                    out.uint(1u8);
+                    out.uint(role_tag(*role));
+                }
+                Root::Erc7201(id) => {
+                    out.uint(2u8);
+                    out.string(id.as_bytes());
+                }
+                Root::Keccak(id) => {
+                    out.uint(3u8);
+                    out.string(id.as_bytes());
+                }
+            });
+            out.each(path.steps(), |out, step| {
+                out.list(|out| match step {
+                    Step::Key { key, enc, order } => {
+                        out.uint(0u8);
+                        out.string(key);
+                        out.tag(match enc {
                             KeyEnc::Word => 0,
                             KeyEnc::Raw => 1,
                             KeyEnc::Hashed => 2,
-                        },
-                    );
-                    tag(
-                        out,
-                        match order {
+                        });
+                        out.tag(match order {
                             HashOrder::KeySlot => 0,
                             HashOrder::SlotKey => 1,
-                        },
-                    );
-                }
-                Step::Deref => uint(out, 1u8),
-                Step::Add(n) => {
-                    uint(out, 2u8);
-                    uint(out, *n);
-                }
-            });
-        });
-    });
-}
-
-fn hint(out: &mut Out, hint: &KeyHint) {
-    list(out, |out| {
-        uint(out, hint.slot());
-        path(out, hint.path());
-    });
-}
-
-fn boolean(out: &mut Out, value: &bool) {
-    uint(out, u8::from(*value));
-}
-
-fn bytes(out: &mut Out, value: &Bytes) {
-    string(out, value);
-}
-
-fn naming(out: &mut Out, naming: &Naming) {
-    list(out, |out| {
-        string(out, naming.layout.0.as_slice());
-        string(out, naming.entry.as_bytes());
-        each(out, &naming.keys, |out, kind| tag(out, kind_tag(*kind)));
-        each(out, &naming.indices, |out, index| uint(out, *index));
-        each(out, &naming.values, |out, value| {
-            list(out, |out| {
-                each(out, &value.label, |out, label| {
-                    string(out, label.as_bytes())
+                        });
+                    }
+                    Step::Deref => out.uint(1u8),
+                    Step::Add(n) => {
+                        out.uint(2u8);
+                        out.uint(*n);
+                    }
                 });
-                tag(out, kind_tag(value.kind));
-                uint(out, value.lo);
-                uint(out, value.bits);
-                string(out, &value.new);
-                option(out, value.old.as_ref(), bytes);
-                option(out, value.changed.as_ref(), boolean);
-                boolean(out, &value.valid);
             });
         });
-    });
-}
+    }
 
-fn value_grade(out: &mut Out, grade: ValueGrade) {
-    tag(
-        out,
-        match grade {
+    fn hint(&mut self, hint: &KeyHint) {
+        self.list(|out| {
+            out.uint(hint.slot());
+            out.path(hint.path());
+        });
+    }
+
+    fn naming(&mut self, naming: &Naming) {
+        self.list(|out| {
+            out.string(naming.layout.0.as_slice());
+            // A set: the grades by their tag, lowest first.
+            out.each(NAME_GRADES, |out, (grade, tag)| {
+                if naming.grades.contains(grade) {
+                    out.tag(tag);
+                }
+            });
+            out.each(&naming.keys, |out, kind| out.tag(kind_tag(*kind)));
+            out.each(&naming.indices, |out, index| out.uint(*index));
+            out.each(&naming.values, |out, value| {
+                out.list(|out| {
+                    out.each(&value.label, |out, label| out.string(label.as_bytes()));
+                    out.tag(kind_tag(value.kind));
+                    out.uint(value.lo);
+                    out.uint(value.bits);
+                    out.string(&value.new);
+                    out.option(value.old.as_ref(), |out, old| out.string(old));
+                    out.option(value.changed, Self::boolean);
+                    out.boolean(value.valid);
+                    out.option(value.enum_name.as_ref(), |out, name| {
+                        out.string(name.as_bytes());
+                    });
+                });
+            });
+        });
+    }
+
+    fn value_grade(&mut self, grade: ValueGrade) {
+        self.tag(match grade {
             ValueGrade::Chain => 0,
             ValueGrade::Unverified => 1,
-        },
-    );
-}
-
-fn grades(out: &mut Out, grades: &Grades) {
-    list(out, |out| {
-        value_grade(out, grades.value);
-        tag(
-            out,
-            match grades.place {
-                PlaceGrade::Hash => 0,
-                PlaceGrade::None => 1,
-            },
-        );
-        // A set: the name grades by their tag, lowest first.
-        list(out, |out| {
-            let mut tags: Vec<u8> = grades.name.iter().map(name_grade_tag).collect();
-            tags.sort_unstable();
-            for name in tags {
-                tag(out, name);
-            }
         });
-        tag(
-            out,
-            match grades.key_origin {
-                KeyOrigin::None => 0,
-                KeyOrigin::Committed => 1,
-                KeyOrigin::Supplied => 2,
-            },
-        );
-    });
-}
+    }
 
-fn fact(out: &mut Out, fact: &Fact) {
-    list(out, |out| {
-        coord(out, &fact.at);
-        string(out, fact.account.as_slice());
-        list(out, |out| {
-            uint(out, fact.subject.tag());
-            if let Subject::Storage(slot) = fact.subject {
-                uint(out, slot);
-            }
+    fn fact(&mut self, fact: &Fact) {
+        self.list(|out| {
+            out.coord(&fact.at);
+            out.string(fact.account.as_slice());
+            out.uint(fact.new);
+            out.option(fact.old, |out, old| out.uint(old));
+            out.value_grade(fact.value);
+            out.list(|out| {
+                out.uint(fact.kind.tag());
+                if let FactKind::Storage(storage) = &fact.kind {
+                    out.uint(storage.slot);
+                    out.option(storage.path.as_ref(), Self::path);
+                    out.tag(origin_tag(storage.key_origin));
+                    out.option(storage.naming.as_ref(), Self::naming);
+                    out.uint(storage.unexplained);
+                }
+            });
         });
-        uint(out, fact.new);
-        option(out, fact.old.as_ref(), |out, old| uint(out, *old));
-        option(out, fact.path.as_ref(), path);
-        option(out, fact.naming.as_ref(), naming);
-        uint(out, fact.unexplained);
-        grades(out, &fact.grades);
-    });
-}
+    }
 
-fn stream_header(out: &mut Out, header: &StreamHeader) {
-    list(out, |out| {
-        uint(out, U256::from(header.format));
-        uint(out, U256::from(header.chain_id));
-        uint(out, U256::from(header.block_number));
-        string(out, header.block_hash.as_slice());
-        value_grade(out, header.value);
-        string(out, header.change_list.as_slice());
-        string(out, header.layout_set.as_slice());
-        string(out, header.hint_set.as_slice());
-        string(out, header.prestate.as_slice());
-        list(out, |out| {
+    fn stream_header(&mut self, header: &StreamHeader) {
+        self.list(|out| {
+            out.uint(header.format);
+            out.uint(header.chain_id);
+            out.uint(header.block_number);
+            out.string(header.block_hash.as_slice());
+            out.value_grade(header.value);
+            out.string(header.change_list.as_slice());
+            out.string(header.layout_set.as_slice());
+            out.string(header.hint_set.as_slice());
+            out.string(header.prestate.as_slice());
             let coverage = header.coverage;
-            for count in [
-                coverage.writes,
-                coverage.named,
-                coverage.located,
-                coverage.dark,
-            ] {
-                uint(out, U256::from(count));
-            }
-        });
-        each(out, &header.checks, |out, check| {
-            list(out, |out| {
-                uint(out, U256::from(check.idx));
-                string(out, check.account.as_slice());
-                tag(out, event_tag(check.event));
-                option(out, check.log.as_ref(), |out, log| {
-                    uint(out, U256::from(*log))
-                });
-                tag(
-                    out,
-                    match check.verdict {
+            out.each(
+                [
+                    coverage.writes,
+                    coverage.named,
+                    coverage.located,
+                    coverage.dark,
+                ],
+                Self::uint,
+            );
+            out.each(&header.checks, |out, check| {
+                out.list(|out| {
+                    out.uint(check.idx);
+                    out.string(check.account.as_slice());
+                    out.tag(event_tag(check.event));
+                    out.option(check.log, Self::uint);
+                    out.tag(match check.verdict {
                         Verdict::Matched => 0,
                         Verdict::LogWithoutWrite => 1,
                         Verdict::WriteWithoutLog => 2,
-                    },
-                );
-                each(out, &check.slots, |out, slot| uint(out, *slot));
+                    });
+                    out.each(&check.slots, |out, slot| out.uint(*slot));
+                });
             });
         });
-    });
+    }
 }
 
 /// A cursor over canonical RLP. Every read refuses the long spelling of a
@@ -496,7 +477,7 @@ impl<'a> Reader<'a> {
         let mut inner = self.list()?;
         let naming = Naming {
             layout: LayoutId(B256::from(inner.fixed::<32>()?)),
-            entry: inner.text()?,
+            grades: inner.name_grades()?,
             keys: inner.each(Reader::kind)?,
             indices: inner.each(Reader::u256)?,
             values: inner.each(|values| {
@@ -510,6 +491,7 @@ impl<'a> Reader<'a> {
                     old: value.option(|old| Ok(Bytes::copy_from_slice(old.string()?)))?,
                     changed: value.option(Reader::boolean)?,
                     valid: value.boolean()?,
+                    enum_name: value.option(Reader::text)?,
                 };
                 value.end()?;
                 Ok(parsed)
@@ -530,65 +512,60 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn grades(&mut self) -> Read<Grades> {
-        let mut inner = self.list()?;
-        let value = inner.value_grade()?;
-        let place = match inner.tag()? {
-            0 => PlaceGrade::Hash,
-            1 => PlaceGrade::None,
-            _ => return Err(CanonError::Form("an unknown place grade")),
-        };
-        let tags = inner.each(Reader::tag)?;
+    fn name_grades(&mut self) -> Read<NameGrades> {
+        let tags = self.each(Reader::tag)?;
         if !tags.is_sorted_by(|a, b| a < b) {
             return Err(CanonError::Form("name grades out of order or repeated"));
         }
-        let names = tags
-            .iter()
-            .map(|tag| {
-                NAME_GRADES
-                    .into_iter()
-                    .find(|grade| name_grade_tag(*grade) == *tag)
-                    .ok_or(CanonError::Form("a grade that is not a name grade"))
-            })
-            .collect::<Read<Vec<_>>>()?;
-        let key_origin = match inner.tag()? {
-            0 => KeyOrigin::None,
-            1 => KeyOrigin::Committed,
-            2 => KeyOrigin::Supplied,
-            _ => return Err(CanonError::Form("an unknown key origin")),
-        };
-        inner.end()?;
-        Ok(Grades {
-            value,
-            place,
-            name: NameGrades::of(&names),
-            key_origin,
+        tags.iter().try_fold(NameGrades::none(), |set, tag| {
+            NAME_GRADES
+                .iter()
+                .find(|(_, known)| known == tag)
+                .map(|(grade, _)| set.with(*grade))
+                .ok_or(CanonError::Form("a grade that is not a name grade"))
         })
+    }
+
+    fn storage(&mut self) -> Read<StorageFact> {
+        let storage = StorageFact {
+            slot: self.u256()?,
+            path: self.option(Reader::path)?,
+            key_origin: match self.tag()? {
+                0 => KeyOrigin::None,
+                1 => KeyOrigin::Committed,
+                2 => KeyOrigin::Supplied,
+                _ => return Err(CanonError::Form("an unknown key origin")),
+            },
+            naming: self.option(Reader::naming)?,
+            unexplained: self.u256()?,
+        };
+        let supplied = storage.key_origin == KeyOrigin::Supplied;
+        if storage.key_origin != KeyOrigin::of(storage.path.as_ref(), supplied) {
+            return Err(CanonError::Form("a key origin its path cannot have"));
+        }
+        Ok(storage)
     }
 
     fn fact(&mut self) -> Read<Fact> {
         let mut inner = self.list()?;
-        let at = inner.coord()?;
-        let account = Address::from(inner.fixed::<20>()?);
-        let mut subject = inner.list()?;
-        let parsed = match subject.int::<u8>()? {
-            0 => Subject::Storage(subject.u256()?),
-            1 => Subject::Balance,
-            2 => Subject::Nonce,
-            3 => Subject::Code,
-            _ => return Err(CanonError::Form("an unknown subject")),
-        };
-        subject.end()?;
         let fact = Fact {
-            at,
-            account,
-            subject: parsed,
+            at: inner.coord()?,
+            account: Address::from(inner.fixed::<20>()?),
             new: inner.u256()?,
             old: inner.option(Reader::u256)?,
-            path: inner.option(Reader::path)?,
-            naming: inner.option(Reader::naming)?,
-            unexplained: inner.u256()?,
-            grades: inner.grades()?,
+            value: inner.value_grade()?,
+            kind: {
+                let mut kind = inner.list()?;
+                let parsed = match kind.int::<u8>()? {
+                    0 => FactKind::Storage(kind.storage()?),
+                    1 => FactKind::Balance,
+                    2 => FactKind::Nonce,
+                    3 => FactKind::Code,
+                    _ => return Err(CanonError::Form("an unknown kind of fact")),
+                };
+                kind.end()?;
+                parsed
+            },
         };
         inner.end()?;
         Ok(fact)
@@ -671,19 +648,16 @@ fn whole<'a, T>(bytes: &'a [u8], read: impl FnOnce(&mut Reader<'a>) -> Read<T>) 
     Ok(value)
 }
 
-fn encoded<T: ?Sized>(value: &T, encode: impl FnOnce(&mut Out, &T)) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode(&mut out, value);
-    out
+fn encoded(encode: impl FnOnce(&mut Writer)) -> Vec<u8> {
+    let mut out = Writer(Vec::new());
+    encode(&mut out);
+    out.0
 }
 
 /// The order of Facts in a stream.
 pub(crate) fn fact_order(fact: &Fact) -> (u32, Address, u8, U256) {
-    let slot = match fact.subject {
-        Subject::Storage(slot) => slot,
-        _ => U256::ZERO,
-    };
-    (fact.at.idx, fact.account, fact.subject.tag(), slot)
+    let slot = fact.storage().map_or(U256::ZERO, |storage| storage.slot);
+    (fact.at.idx, fact.account, fact.kind.tag(), slot)
 }
 
 /// The order of the cross-checks in a header: by transaction, then by log
@@ -700,7 +674,7 @@ pub(crate) fn check_order(check: &CrossCheck) -> (u32, u32, Address, u8) {
 
 /// The canonical bytes of a coordinate.
 pub fn encode_coord(at: &Coord) -> Vec<u8> {
-    encoded(at, coord)
+    encoded(|out| out.coord(at))
 }
 
 /// Reads a coordinate from its canonical bytes.
@@ -710,7 +684,7 @@ pub fn decode_coord(bytes: &[u8]) -> Result<Coord, CanonError> {
 
 /// The canonical bytes of a Slot Path.
 pub fn encode_path(slot_path: &SlotPath) -> Vec<u8> {
-    encoded(slot_path, path)
+    encoded(|out| out.path(slot_path))
 }
 
 /// Reads a Slot Path from its canonical bytes. A path out of normal form is
@@ -722,7 +696,7 @@ pub fn decode_path(bytes: &[u8]) -> Result<SlotPath, CanonError> {
 impl KeyHint {
     /// The canonical bytes of the hint.
     pub fn encode(&self) -> Vec<u8> {
-        encoded(self, hint)
+        encoded(|out| out.hint(self))
     }
 
     /// Reads a hint from its canonical bytes. A hint whose path does not
@@ -735,7 +709,7 @@ impl KeyHint {
 impl HintSet {
     /// The canonical bytes of the set: its hints in slot order.
     pub fn encode(&self) -> Vec<u8> {
-        encoded(self.hints(), |out, hints| each(out, hints, hint))
+        encoded(|out| out.each(self.hints(), Writer::hint))
     }
 
     /// Reads a set from its canonical bytes. Hints out of slot order, or two
@@ -757,7 +731,7 @@ impl HintSet {
 impl Fact {
     /// The canonical bytes of the Fact.
     pub fn encode(&self) -> Vec<u8> {
-        encoded(self, fact)
+        encoded(|out| out.fact(self))
     }
 
     /// Reads a Fact from its canonical bytes.
@@ -774,7 +748,7 @@ impl Fact {
 impl StreamHeader {
     /// The canonical bytes of the header.
     pub fn encode(&self) -> Vec<u8> {
-        encoded(self, stream_header)
+        encoded(|out| out.stream_header(self))
     }
 
     /// Reads a header from its canonical bytes. A header of another
@@ -788,10 +762,10 @@ impl StreamHeader {
 impl FactStream {
     /// The canonical bytes of the stream: the header, then the Facts.
     pub fn encode(&self) -> Vec<u8> {
-        encoded(self, |out, stream| {
-            list(out, |out| {
-                stream_header(out, &stream.header);
-                each(out, &stream.facts, fact);
+        encoded(|out| {
+            out.list(|out| {
+                out.stream_header(&self.header);
+                out.each(&self.facts, Writer::fact);
             });
         })
     }
@@ -803,7 +777,7 @@ impl FactStream {
     /// grades in them are what their writer claimed. Only [`decode`] on a
     /// block it checked itself earns a grade. See ADR-0005.
     ///
-    /// [`decode`]: crate::decode
+    /// [`decode`]: crate::decode()
     pub fn decode(bytes: &[u8]) -> Result<Self, CanonError> {
         let stream = whole(bytes, |reader| {
             let mut inner = reader.list()?;

@@ -1986,6 +1986,8 @@ dependencies = [
  "alloy-rlp",
  "alloy-trie",
  "ethm-eip8317",
+ "hybrid-array",
+ "keccak",
  "serde",
  "serde_json",
  "thiserror",
@@ -2775,6 +2777,7 @@ checksum = "28996985e93b439ec41d932c04b414f8cdfacc0d6b7e98814eee1fe68f1eceb8"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
+ "hybrid-array",
 ]
 
 [[package]]

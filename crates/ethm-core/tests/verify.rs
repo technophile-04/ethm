@@ -86,7 +86,7 @@ fn a_checked_input_refuses_parts_that_were_not_checked_against_its_header() {
     // The same bytes, never checked.
     let unchecked = ChangeList::unverified(&rlp).unwrap();
     assert_eq!(
-        BlockInput::checked(
+        BlockInput::new(
             sepolia.chain_id,
             &header,
             unchecked,
@@ -105,7 +105,7 @@ fn a_checked_input_refuses_parts_that_were_not_checked_against_its_header() {
     )
     .unwrap();
     assert_eq!(
-        BlockInput::checked(
+        BlockInput::new(
             sepolia.chain_id,
             &header,
             other_list,
@@ -122,7 +122,7 @@ fn a_checked_input_refuses_parts_that_were_not_checked_against_its_header() {
     )
     .unwrap();
     assert_eq!(
-        BlockInput::checked(
+        BlockInput::new(
             sepolia.chain_id,
             &header,
             list(),
@@ -134,15 +134,13 @@ fn a_checked_input_refuses_parts_that_were_not_checked_against_its_header() {
 
     // The right parts under the wrong chain.
     assert_eq!(
-        BlockInput::checked(1, &header, list(), &transactions, &receipts),
+        BlockInput::new(1, &header, list(), &transactions, &receipts),
         Err(InputError::ChainId {
             expected: 1,
             found: sepolia.chain_id
         })
     );
-    assert!(
-        BlockInput::checked(sepolia.chain_id, &header, list(), &transactions, &receipts).is_ok()
-    );
+    assert!(BlockInput::new(sepolia.chain_id, &header, list(), &transactions, &receipts).is_ok());
 }
 
 #[test]

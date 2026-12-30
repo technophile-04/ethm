@@ -8,10 +8,8 @@
 //! lowercase `0x` hex.
 
 use alloy_primitives::U256;
-use ethm_core::{
-    Class, Coverage, FORMAT, Fact, KeyOrigin, NamedValue, PlaceGrade, Subject, ValueGrade,
-};
-use ethm_eip8317::{HashOrder, KeyEnc, Root, SlotPath, Step, ValueKind};
+use ethm_core::{Class, Coverage, FORMAT, Fact, FactKind, KeyOrigin, PlaceGrade, ValueGrade};
+use ethm_eip8317::{HashOrder, KeyEnc, NamedValue, Root, SlotPath, Step, ValueKind};
 use serde_json::{Value, json};
 
 use crate::{Failure, Scope, text};
@@ -83,13 +81,15 @@ fn kind(kind: ValueKind) -> &'static str {
 }
 
 fn fact(fact: &Fact) -> Value {
-    let (subject, slot) = match fact.subject {
-        Subject::Storage(slot) => ("storage", Some(word(slot))),
-        Subject::Balance => ("balance", None),
-        Subject::Nonce => ("nonce", None),
-        Subject::Code => ("code", None),
+    let subject = match fact.kind {
+        FactKind::Storage(_) => "storage",
+        FactKind::Balance => "balance",
+        FactKind::Nonce => "nonce",
+        FactKind::Code => "code",
     };
-    let naming = fact.naming.as_ref().map(|naming| {
+    // What only a storage write has is null for the rest.
+    let storage = fact.storage();
+    let naming = storage.and_then(|storage| storage.naming.as_ref()).map(|naming| {
         let values: Vec<Value> = naming
             .values
             .iter()
@@ -107,13 +107,14 @@ fn fact(fact: &Fact) -> Value {
                     "old": value.old.as_ref().map(|old| decoded(value, old)),
                     "changed": value.changed,
                     "valid": value.valid,
+                    "enum_name": value.enum_name.as_deref().map(untrusted),
                     "text": text,
                 })
             })
             .collect();
         json!({
             "layout": naming.layout.0,
-            "entry": untrusted(&naming.entry),
+            "entry": naming.entry().map(untrusted),
             "keys": naming.keys.iter().map(|key| kind(*key)).collect::<Vec<_>>(),
             "indices": naming.indices.iter().copied().map(decimal).collect::<Vec<_>>(),
             "values": values,
@@ -124,27 +125,27 @@ fn fact(fact: &Fact) -> Value {
         "idx": fact.at.idx,
         "account": fact.account,
         "subject": subject,
-        "slot": slot,
+        "slot": storage.map(|storage| word(storage.slot)),
         "new": word(fact.new),
         "old": fact.old.map(word),
-        "path": fact.path.as_ref().map(path),
+        "path": storage.and_then(|storage| storage.path.as_ref()).map(path),
         "naming": naming,
-        "unexplained": word(fact.unexplained),
+        "unexplained": storage.map(|storage| word(storage.unexplained)),
         "grades": {
-            "value": match fact.grades.value {
+            "value": match fact.value {
                 ValueGrade::Chain => "chain",
                 ValueGrade::Unverified => "unverified",
             },
-            "place": match fact.grades.place {
+            "place": storage.map(|storage| match storage.place() {
                 PlaceGrade::Hash => "hash",
                 PlaceGrade::None => "none",
-            },
-            "name": fact.grades.name.iter().map(|grade| format!("{grade:?}").to_lowercase()).collect::<Vec<_>>(),
-            "key_origin": match fact.grades.key_origin {
+            }),
+            "name": storage.map(|storage| storage.name_grades().iter().map(|grade| format!("{grade:?}").to_lowercase()).collect::<Vec<_>>()),
+            "key_origin": storage.map(|storage| match storage.key_origin {
                 KeyOrigin::None => "none",
                 KeyOrigin::Committed => "committed",
                 KeyOrigin::Supplied => "supplied",
-            },
+            }),
         },
         "tokens": fact.tokens().into_iter().map(|token| token.token()).collect::<Vec<_>>(),
         "class": fact.class().map(Class::word),
@@ -176,10 +177,8 @@ pub(crate) fn diff(scope: &Scope, refusal: Option<&Failure>) -> Value {
         })
         .collect();
     let contradictions: Vec<Value> = scope
-        .stream
         .contradictions
         .iter()
-        .filter(|(_, contradiction)| scope.holds(contradiction.idx))
         .map(|(layout, contradiction)| {
             json!({
                 "layout": layout.0,
@@ -259,6 +258,7 @@ mod tests {
             old: None,
             changed: None,
             valid,
+            enum_name: None,
         }
     }
 

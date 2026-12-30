@@ -8,7 +8,9 @@
 //!
 //! Start at [`verify`]: it is the only code that can mint a [`Header`], or a
 //! [`ChangeList`] graded [`ValueGrade::Chain`]. Checked parts make a
-//! [`BlockInput`], and [`decode`] turns that into a [`FactStream`].
+//! [`BlockInput`], and [`RawBlock::check`] is the whole way there from what a
+//! node served. [`prepare`] searches it once, and the [`PreparedBlock`]
+//! says which prior values it could use and decodes into a [`FactStream`].
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -19,22 +21,26 @@ pub mod canon;
 mod change_list;
 mod decode;
 mod fact;
+mod grid;
 mod hints;
 mod input;
+mod keys;
+mod profile;
 mod search;
 mod sets;
 mod standards;
+mod touched;
 pub mod verify;
 pub mod wire;
 
 pub use canon::CanonError;
 pub use change_list::{ChangeList, ValueGrade};
-pub use decode::{NeedSet, decode, needs};
+pub use decode::{NeedSet, PreparedBlock, decode, prepare};
 pub use fact::{
-    Class, Coord, Coverage, CrossCheck, Event, FORMAT, Fact, FactStream, Grades, KeyOrigin,
-    NamedValue, Naming, PlaceGrade, StreamHeader, Subject, TrustGrade, Verdict,
+    Class, Coord, Coverage, CrossCheck, Event, FORMAT, Fact, FactKind, FactStream, KeyOrigin,
+    Naming, PlaceGrade, StorageFact, StreamHeader, TrustGrade, Verdict,
 };
 pub use hints::{HintError, HintSet, KeyHint};
-pub use input::{BlockInput, InputError, TxView};
+pub use input::{BlockError, BlockInput, InputError, RawBlock, TxView};
 pub use sets::{AssignError, LayoutSet, Prestate};
 pub use verify::{Header, VerifyError};

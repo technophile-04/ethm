@@ -439,7 +439,7 @@ fn json_carries_the_error_when_the_exit_code_is_3_or_4() {
     // The error still says where to look.
     assert_eq!(
         answer["error"]["message"],
-        "55 layout contradictions, the first: tx 48  0x1193…4c81  layout entry _state contradicted: unexplained_bits in slot 0x59f9…7fc2, bits 160-183"
+        "a layout contradiction: tx 48  0x1193…4c81  layout entry _state contradicted: unexplained_bits in slot 0x59f9…7fc2, bits 160-183"
     );
     // A contradiction comes before any policy.
     let both = diff(&[SEPOLIA, "--layout", SHIFTED, "--strict", "--json"]);
@@ -614,6 +614,23 @@ fn a_change_list_with_one_changed_byte_exits_4_and_prints_nothing() {
     }
 }
 
+/// One write that shows an entry wrong takes its names out of the whole
+/// block. So a transaction under the same layout is told why, also when
+/// another transaction's write showed it, and one that never used the layout
+/// is not.
+#[test]
+fn a_transaction_is_told_of_a_contradiction_when_it_uses_the_layout() {
+    let used = diff(&[SEPOLIA, "--tx", "52", "--layout", SHIFTED]);
+    assert_eq!(used.code, 4);
+    assert!(
+        used.stdout
+            .contains("!! tx 48  0x1193…4c81  layout entry _state")
+    );
+    let unused = diff(&[SEPOLIA, "--tx", "0", "--layout", SHIFTED]);
+    assert_eq!(unused.code, 0, "{}", unused.stderr);
+    assert!(!unused.stdout.contains("!!"));
+}
+
 /// Stored mutant: a layout with one member moved inside its slot. The block
 /// writes the bits the file no longer explains.
 #[test]
@@ -626,13 +643,14 @@ fn a_layout_with_a_shifted_offset_is_contradicted_and_loses_its_grade() {
 
     let mutant = diff(&[SEPOLIA, "--layout", SHIFTED, "--all"]);
     assert_eq!(mutant.code, 4);
-    assert!(mutant.stderr.contains("55 layout contradictions"));
+    assert!(mutant.stderr.contains("a layout contradiction: tx 48"));
     let flagged = mutant
         .stdout
         .lines()
         .filter(|line| line.contains("layout entry _state contradicted: unexplained_bits"))
         .count();
-    assert_eq!(flagged, 55);
+    // 55 writes show the same mistake in the same entry, and it is said once.
+    assert_eq!(flagged, 1);
 
     // A name the block shows wrong is not printed at all, with a mark or
     // without: no member of `_state` and no value read through it. Apart

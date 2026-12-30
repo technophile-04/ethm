@@ -9,11 +9,12 @@ mod block;
 mod json;
 mod text;
 
-use std::{fmt::Display, io::Write, path::PathBuf, process::ExitCode};
+use std::{collections::BTreeSet, fmt::Display, io::Write, path::PathBuf, process::ExitCode};
 
 use alloy_primitives::B256;
 use clap::{Parser, Subcommand, ValueEnum};
-use ethm_core::{Class, Fact, FactStream, HintSet, Prestate, ValueGrade, decode};
+use ethm_core::{Class, Fact, FactStream, HintSet, LayoutSet, Prestate, ValueGrade, decode};
+use ethm_eip8317::{Contradiction, Layout, LayoutId};
 
 /// Reads live Ethereum state as named, graded facts.
 #[derive(Parser)]
@@ -134,9 +135,42 @@ struct Scope<'a> {
     stream: &'a FactStream,
     /// The transaction asked for, as its index in the block.
     tx: Option<u32>,
+    /// What the block showed wrong about the layouts used in the scope.
+    contradictions: Vec<(LayoutId, &'a Contradiction)>,
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
+    fn new(
+        block: &'a block::Block,
+        layouts: &LayoutSet,
+        stream: &'a FactStream,
+        tx: Option<u32>,
+    ) -> Self {
+        let mut scope = Self {
+            block,
+            stream,
+            tx,
+            contradictions: Vec::new(),
+        };
+        // One write that shows an entry wrong takes its names out of the
+        // whole block, and the stream keeps the first such write. So a
+        // transaction that wrote under the same layout is told about it,
+        // whichever transaction it was.
+        let used: BTreeSet<LayoutId> = scope
+            .facts()
+            .filter(|fact| fact.storage().is_some())
+            .filter_map(|fact| layouts.at(fact.account, fact.at.idx))
+            .map(Layout::id)
+            .collect();
+        scope.contradictions = stream
+            .contradictions
+            .iter()
+            .filter(|(layout, _)| used.contains(layout))
+            .map(|(layout, contradiction)| (*layout, contradiction))
+            .collect();
+        scope
+    }
+
     /// The block access index a transaction index maps to: index 0 of the
     /// Change List is what runs before the first transaction.
     fn idx(&self) -> Option<u32> {
@@ -147,7 +181,7 @@ impl Scope<'_> {
         self.idx().is_none_or(|scope| scope == idx)
     }
 
-    fn facts(&self) -> impl Iterator<Item = &Fact> {
+    fn facts(&self) -> impl Iterator<Item = &'a Fact> {
         self.stream
             .facts
             .iter()
@@ -178,17 +212,14 @@ fn transaction(wanted: &str, block: &block::Block) -> Result<u32, Failure> {
 /// commit to. `unverified` says nothing about names, so a checked block
 /// passes it with any number of dark writes.
 fn refusal(scope: &Scope, policy: Option<Strict>) -> Option<Failure> {
-    let shown: Vec<_> = scope
-        .stream
-        .contradictions
-        .iter()
-        .filter(|(_, contradiction)| scope.holds(contradiction.idx))
-        .collect();
+    let shown = &scope.contradictions;
     if let Some((_, first)) = shown.first() {
         return Some(Failure::contradiction(format!(
-            "{} layout contradiction{}, the first: {}",
-            shown.len(),
-            if shown.len() == 1 { "" } else { "s" },
+            "{}: {}",
+            match shown.len() {
+                1 => "a layout contradiction".into(),
+                count => format!("{count} layout contradictions, the first"),
+            },
             text::contradiction(scope, first),
         )));
     }
@@ -201,7 +232,7 @@ fn refusal(scope: &Scope, policy: Option<Strict>) -> Option<Failure> {
     let (dark, located) = (count(Class::Dark), count(Class::Located));
     let unverified = scope
         .facts()
-        .filter(|fact| fact.grades.value != ValueGrade::Chain)
+        .filter(|fact| fact.value != ValueGrade::Chain)
         .count();
     let message = match policy? {
         Strict::Dark if dark > 0 => format!("{dark} dark writes in scope"),
@@ -231,11 +262,7 @@ fn diff(args: &Diff) -> Result<(), Reported> {
         &HintSet::default(),
         &Prestate::empty(),
     );
-    let scope = Scope {
-        block: &block,
-        stream: &stream,
-        tx,
-    };
+    let scope = Scope::new(&block, &layouts, &stream, tx);
 
     let refusal = refusal(&scope, args.strict);
     if args.json {

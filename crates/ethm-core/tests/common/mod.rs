@@ -4,7 +4,7 @@
 use std::{fs, path::Path};
 
 use alloy_primitives::{B256, hex};
-use ethm_core::{BlockInput, ChangeList, verify, wire};
+use ethm_core::{BlockInput, RawBlock};
 use serde_json::Value;
 
 pub(crate) const HOODI_GETH: &str = "hoodi-4318120-geth.json";
@@ -32,22 +32,17 @@ impl Block {
     /// The block as `decode` takes it: checked where the header commits to
     /// the Change List, unverified where it does not.
     pub(crate) fn input(&self) -> BlockInput {
-        let header = verify::header(&self.header_rlp, self.hash).unwrap();
-        let transactions = verify::transactions(
-            &wire::transactions_2718(&self.transactions_json).unwrap(),
-            &header,
-        )
-        .unwrap();
-        let receipts =
-            verify::receipts(&wire::receipts_2718(&self.receipts_json).unwrap(), &header).unwrap();
-        let rlp = wire::change_list_rlp(&self.change_list_json).unwrap();
-        if header.change_list_hash().is_some() {
-            let list = verify::change_list(&rlp, &header).unwrap();
-            BlockInput::checked(self.chain_id, &header, list, &transactions, &receipts).unwrap()
-        } else {
-            let list = ChangeList::unverified(&rlp).unwrap();
-            BlockInput::unverified(self.chain_id, &header, list, &transactions, &receipts).unwrap()
+        RawBlock {
+            chain_id: self.chain_id,
+            hash: self.hash,
+            header_rlp: &self.header_rlp,
+            change_list: &self.change_list_json,
+            transactions: &self.transactions_json,
+            receipts: &self.receipts_json,
         }
+        .check()
+        .unwrap()
+        .0
     }
 }
 

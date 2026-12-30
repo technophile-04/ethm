@@ -111,17 +111,21 @@ impl LayoutSet {
     }
 
     fn assigned(&self, account: Address, idx: u32) -> Option<&Assignment> {
-        self.assignments
-            .iter()
-            .rev()
-            .find(|a| a.account == account && a.from_idx <= idx)
+        // The last one that starts at or before `idx`.
+        let after = self
+            .assignments
+            .partition_point(|a| (a.account, a.from_idx) <= (account, idx));
+        self.assignments[..after]
+            .last()
+            .filter(|a| a.account == account)
     }
 
     /// Every layout assigned to `account`, earliest first.
     pub(crate) fn of(&self, account: Address) -> impl Iterator<Item = &Layout> {
-        self.assignments
+        let from = self.assignments.partition_point(|a| a.account < account);
+        self.assignments[from..]
             .iter()
-            .filter(move |a| a.account == account)
+            .take_while(move |a| a.account == account)
             .map(|a| &a.layout)
     }
 
@@ -197,6 +201,11 @@ impl Prestate {
     /// The code `account` had before the block.
     pub fn code(&self, account: Address) -> Option<&Bytes> {
         self.codes.get(&account)
+    }
+
+    /// Whether the code of any account is here.
+    pub(crate) fn has_code(&self) -> bool {
+        !self.codes.is_empty()
     }
 
     /// `keccak256` of the sorted `(account, slot, value)` and `(account,

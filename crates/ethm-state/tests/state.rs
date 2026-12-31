@@ -1009,20 +1009,28 @@ fn old_state_that_a_node_does_not_have_is_asked_for_once() {
             refuses,
             asked: AtomicUsize::new(0),
         });
-        let slots = |slot: B256| {
+        // A command can name a block by its hash, and then nobody has asked
+        // for the head yet.
+        let slots = |slot: B256, knows_head: bool| {
             let state = over(
                 Network::Hoodi,
                 node.clone(),
                 &chain,
                 Arc::new(RecordedHead(chain.clone())),
             );
-            state.find(BlockId::Latest).unwrap();
+            if knows_head {
+                state.find(BlockId::Latest).unwrap();
+            }
             let one = |slot: B256| state.slots(PROXY, &[slot.into()], read);
             [one(slot), one(slot)].map(|it| it.map_err(|error| (error.is_too_old(), error)))
         };
         // Eight blocks behind the head every node has it at hand, so one
         // that does not answer is waited for and one that refuses is wrong.
-        for near in slots(IMPLEMENTATION) {
+        for near in [true, false]
+            .map(|knows| slots(IMPLEMENTATION, knows))
+            .into_iter()
+            .flatten()
+        {
             match near {
                 Ok(values) => assert_eq!(Address::from_word(values[0].into()), SECOND),
                 Err((is_too_old, error)) => assert!(refuses && !is_too_old, "{error}"),
@@ -1031,15 +1039,17 @@ fn old_state_that_a_node_does_not_have_is_asked_for_once() {
 
         let head = chain.add_child(head, b"[]", "one more").unwrap();
         chain.set_heads(head, read.block);
-        let before = node.asked.load(Ordering::Relaxed);
-        for old in slots(IMPLEMENTATION) {
-            let (is_too_old, error) = old.unwrap_err();
-            assert!(is_too_old && error.is_missing(), "{error}");
-            let text = error.to_string();
-            let says = "the state at block 4317230, 9 blocks behind the head: the node ";
-            assert!(text.starts_with(says), "{text}");
+        for knows_head in [true, false] {
+            let before = node.asked.load(Ordering::Relaxed);
+            for old in slots(IMPLEMENTATION, knows_head) {
+                let (is_too_old, error) = old.unwrap_err();
+                assert!(is_too_old && error.is_missing(), "{error}");
+                let text = error.to_string();
+                let says = "the state at block 4317230, 9 blocks behind the head: the node ";
+                assert!(text.starts_with(says), "{text}");
+            }
+            assert_eq!(node.asked.load(Ordering::Relaxed), before + 1);
         }
-        assert_eq!(node.asked.load(Ordering::Relaxed), before + 1);
     }
 }
 

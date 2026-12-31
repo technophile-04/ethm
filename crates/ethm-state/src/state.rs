@@ -444,7 +444,11 @@ impl State {
         })?;
         // What checks the proof needs this header too.
         let number = self.header(block).ok()?.number();
-        let behind = self.behind(number)?;
+        // Whoever names a block by its hash has not asked for the head yet.
+        let behind = self.behind(number).or_else(|| {
+            self.head().ok()?;
+            self.behind(number)
+        })?;
         (behind > AT_HAND).then_some(OldState {
             block,
             number,
@@ -1626,6 +1630,31 @@ impl State {
         asked: &[Address],
         budget: ProofBudget,
     ) -> Result<Prestate> {
+        self.prestate_but_for(is_absent, block, needs, asked, budget)
+    }
+
+    /// The same for a job whose result counts what it read: state that is too
+    /// old for the node is an error, since another node can have it.
+    pub fn prestate_unless_too_old(
+        &self,
+        block: &Listed,
+        needs: &NeedSet,
+        asked: &[Address],
+        budget: ProofBudget,
+    ) -> Result<Prestate> {
+        let can_miss = |error: &StateError| is_absent(error) && !error.is_too_old();
+        self.prestate_but_for(can_miss, block, needs, asked, budget)
+    }
+
+    /// The values from before a block, without those whose error `can_miss`.
+    fn prestate_but_for(
+        &self,
+        can_miss: impl Fn(&StateError) -> bool,
+        block: &Listed,
+        needs: &NeedSet,
+        asked: &[Address],
+        budget: ProofBudget,
+    ) -> Result<Prestate> {
         let before = StatePoint::end(block.header.parent_hash());
         let mut wanted: BTreeMap<Address, Vec<U256>> = BTreeMap::new();
         for account in asked {
@@ -1662,19 +1691,23 @@ impl State {
             }
         }
         // What the backend does not have is not asked for a second time.
-        let gathered = wants.iter().zip(self.gather(&wants));
-        let gone: BTreeSet<Address> = gathered
-            .filter_map(|(want, result)| match (want, result) {
-                (Want::Proof { account, .. }, Err(error)) => is_absent(&error).then_some(*account),
-                _ => None,
-            })
-            .collect();
+        let mut gone: BTreeSet<Address> = BTreeSet::new();
+        for (want, result) in wants.iter().zip(self.gather(&wants)) {
+            if let (Want::Proof { account, .. }, Err(error)) = (want, result)
+                && is_absent(&error)
+            {
+                if !can_miss(&error) {
+                    return Err(error);
+                }
+                gone.insert(*account);
+            }
+        }
         let mut prestate = Prestate::empty();
         for (account, slots) in &wanted {
             let values = if gone.contains(account) {
                 None
             } else {
-                present(self.slots(*account, slots, before))?
+                unless(self.slots(*account, slots, before), &can_miss)?
             };
             let mut found = BTreeMap::new();
             match values {
@@ -1686,7 +1719,7 @@ impl State {
                 prestate = prestate.with_slot(*account, slot, value);
             }
             if needs.codes.contains(account)
-                && let Some(code) = present(self.code(*account, before))?
+                && let Some(code) = unless(self.code(*account, before), &can_miss)?
                 && !code.is_empty()
             {
                 prestate = prestate.with_code(*account, code);
@@ -2037,9 +2070,14 @@ fn is_absent(error: &StateError) -> bool {
 /// An answer, or `None` when the backend does not have it. An unreachable
 /// backend and a failed check are still errors.
 fn present<T>(read: Result<T>) -> Result<Option<T>> {
+    unless(read, is_absent)
+}
+
+/// An answer, or `None` when its error `can_miss`.
+fn unless<T>(read: Result<T>, can_miss: impl Fn(&StateError) -> bool) -> Result<Option<T>> {
     match read {
         Ok(value) => Ok(Some(value)),
-        Err(error) if is_absent(&error) => Ok(None),
+        Err(error) if can_miss(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }

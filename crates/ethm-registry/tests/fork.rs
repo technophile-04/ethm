@@ -6,6 +6,7 @@ mod common;
 
 use std::{
     fs,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -13,13 +14,13 @@ use std::{
 };
 
 use alloy_consensus::Header;
-use alloy_primitives::{B256, Bytes, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::Decodable;
 use common::{FIRST_AFTER, Fork, LAST_BEFORE, NEXT, Partly, Scratch, fixtures};
 use ethm_core::verify;
 use ethm_registry::{
-    ArchiveError, Archived, ChooseError, LocalTree, Pinned, Row, compare, ingest_answers, score,
-    seal, verify as whole,
+    ArchiveError, Archived, ChooseError, Gate, LocalTree, Pinned, Proposal, Row, compare,
+    ingest_answers, score, seal, verify as whole,
 };
 use ethm_state::{
     BackendError, BlockId, Network, RecordedBlock, RecordedHead, ServedBlock, State, StateBackend,
@@ -81,14 +82,9 @@ fn the_label_changes_with_the_first_committed_block_and_nothing_else() {
     assert_eq!(score(&again, Some(&pinned), &block).unwrap(), after);
 }
 
-/// A block of a busy network writes to hundreds of accounts. A node that
-/// keeps no state from then refuses each of them, and a row that says so of
-/// all of them counts nothing: it is an error, after the first refusals.
-#[test]
-fn a_block_too_old_for_the_node_is_no_row() {
-    let fork = Fork::at(NEXT);
-    let (scratch, _) = registry();
-    let pinned = scratch.read().unwrap();
+/// A node that has left the blocks around the fork behind, and the state of
+/// one of them that is too old for it.
+fn left_behind(fork: &Fork, refuses: fn(&Want) -> bool) -> (Arc<Partly>, State) {
     let mut head = NEXT;
     for number in 0..8 {
         let tag = number.to_string();
@@ -101,18 +97,81 @@ fn a_block_too_old_for_the_node_is_no_row() {
         serves: |_, block| Some(block),
         says: None,
         live: true,
-        refused: Some(AtomicUsize::new(0)),
+        refuses,
+        refused: AtomicUsize::new(0),
     });
     let state = fork.state(node.clone());
     state.find(BlockId::Latest).unwrap();
-    let block = state.block(FIRST_AFTER).unwrap();
-    let Err(ChooseError::State(error)) = score(&state, Some(&pinned), &block) else {
-        panic!("it has a row");
+    (node, state)
+}
+
+/// A block of a busy network writes to hundreds of accounts. A node that
+/// keeps no state from then refuses each of them, and a row that says so of
+/// all of them counts nothing: it is an error, after the first refusals. It
+/// is one too when only the code is gone.
+#[test]
+fn a_block_too_old_for_the_node_is_no_row() {
+    let (scratch, _) = registry();
+    let pinned = scratch.read().unwrap();
+    let refusals: [fn(&Want) -> bool; 2] = [
+        |want| matches!(want, Want::Proof { .. }),
+        |want| matches!(want, Want::Code { .. }),
+    ];
+    for refuses in refusals {
+        let fork = Fork::at(NEXT);
+        let (node, state) = left_behind(&fork, refuses);
+        let block = state.block(FIRST_AFTER).unwrap();
+        let Err(ChooseError::State(error)) = score(&state, Some(&pinned), &block) else {
+            panic!("it has a row");
+        };
+        assert!(error.is_too_old() && error.is_missing(), "{error}");
+        // As many as are asked at one time.
+        let refused = node.refused.load(Ordering::Relaxed);
+        assert!((1..=6).contains(&refused), "{refused}");
+    }
+}
+
+/// Without the values from before, a gate would count less evidence and say
+/// that the layout needs more. It needs another node.
+#[test]
+fn a_gate_says_that_the_values_from_before_are_too_old() {
+    let (scratch, _) = registry();
+    let read = |file: &Path| -> Value { serde_json::from_slice(&fs::read(file).unwrap()).unwrap() };
+    let mut proposals = Vec::new();
+    for envelope in fs::read_dir(scratch.0.join("envelopes")).unwrap() {
+        let envelope = envelope.unwrap().path();
+        let code_hash = envelope.file_stem().unwrap().to_str().unwrap();
+        let id = read(&envelope)[0]["layout"].as_str().unwrap().to_owned();
+        let mut file = read(&scratch.0.join(format!("layouts/{id}.json")));
+        file["context"] = json!({ "codeHashes": [code_hash] });
+        proposals.push(Proposal::read(file.to_string().as_bytes(), None).unwrap());
+    }
+    let held = |refuses: fn(&Want) -> bool| {
+        let fork = Fork::at(NEXT);
+        let (node, state) = left_behind(&fork, refuses);
+        let block = state.block(LAST_BEFORE).unwrap();
+        let wrote = block.input.change_list().accounts().iter();
+        let wrote = wrote.filter(|it| !it.storage_changes.is_empty());
+        let wrote: Vec<Address> = wrote.map(|it| it.address).collect();
+        let mut ran = 0;
+        for proposal in &proposals {
+            let mut gate = Gate::new(proposal, None);
+            gate.block(&state, &block, &wrote)?;
+            ran += gate.ran().count();
+        }
+        assert_eq!(node.refused.load(Ordering::Relaxed), 0);
+        Ok(ran)
     };
-    assert!(error.is_too_old() && error.is_missing(), "{error}");
-    // As many as are asked at one time.
-    let refused = node.refused.as_ref().unwrap().load(Ordering::Relaxed);
-    assert!((1..=6).contains(&refused), "{refused}");
+    assert!(held(|_| false).unwrap() > 0);
+    // Which code an account runs is known, and its first slots are not.
+    let values = |want: &Want| match want {
+        Want::Proof { slots, .. } => slots.iter().any(|slot| *slot < U256::from(1_000)),
+        _ => false,
+    };
+    let Err(ChooseError::State(error)) = held(values) else {
+        panic!("it counts what it could not read");
+    };
+    assert!(error.is_too_old(), "{error}");
 }
 
 /// In a batch, a node is asked for what the snapshot does not have and for
@@ -133,7 +192,8 @@ fn a_batch_asks_the_node_only_for_what_the_snapshot_lacks() {
         },
         says: None,
         live: false,
-        refused: None,
+        refuses: |_| false,
+        refused: AtomicUsize::new(0),
     };
     let archived = Archived::new(scratch.read().unwrap(), Network::Hoodi, Arc::new(node));
     let list = |hash| Ok(fork.chain.block(hash).unwrap().change_list.into());
@@ -315,7 +375,8 @@ fn a_block_that_was_read_before_does_not_stand_in() {
                 serves,
                 says: None,
                 live: true,
-                refused: None,
+                refuses: |_| false,
+                refused: AtomicUsize::new(0),
             }),
             Arc::new(RecordedHead(fork.chain.clone())),
             fork.chain.clone(),

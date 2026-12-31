@@ -679,7 +679,8 @@ fn tail_breaks(tail: &Tail) -> Vec<Line> {
         ));
     }
     if let Some((first, last)) = tail.skipped {
-        // Without an end the same newest blocks would be shown again.
+        // Without an end the same newest blocks would be shown again, and
+        // with one that is too late the first of those.
         let contracts: String = tail
             .contracts
             .iter()
@@ -689,7 +690,7 @@ fn tail_breaks(tail: &Tail) -> Vec<Line> {
             format!(
                 "… {} not read: {first}..{last} · ethm tail {contracts}--from {first} --block {}",
                 plural(last - first + 1, "block"),
-                first + TAIL - 1
+                last.min(first + TAIL - 1)
             )
             .into(),
         );

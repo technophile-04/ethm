@@ -480,15 +480,37 @@ fn part(name: &'static str, rank: u8, line: impl Into<Line>) -> Part {
     Part { name, rank, lines }
 }
 
-/// The parts that fit, in the order they are given.
-fn fitting(parts: Vec<Part>, cap: Option<usize>) -> Vec<Line> {
-    let mut page = Page::new(cap);
-    let lines = parts.iter().flat_map(|part| &part.lines);
-    let whole = page.fits(&lines.cloned().collect::<Vec<_>>());
-    if !whole {
-        // The last line has room for every name it can have.
-        page.room = page.room.map(|room| room.saturating_sub(100));
+/// The parts that fit, in the order they are given, and a last line that names
+/// the others.
+fn fitting(parts: &[Part], cap: Option<usize>) -> Vec<Line> {
+    let fits = |lines: &[Line]| Page::new(cap).fits(lines);
+    let mut reserved = 0;
+    loop {
+        let (mut lines, cut) = chosen(parts, cap, reserved);
+        if cut.is_empty() {
+            return lines;
+        }
+        // How long the last line is depends on what is left out for it.
+        let names = not_shown(&cut.join(", "));
+        let needed = names.width() + 1;
+        lines.push(names);
+        if fits(&lines) {
+            return lines;
+        }
+        if needed <= reserved {
+            // The first line leaves no room for the names.
+            lines.pop();
+            lines.push(not_shown(&plural(cut.len() as u64, "part")));
+            return lines;
+        }
+        reserved = needed;
     }
+}
+
+/// The lines of the parts that fit when `reserved` characters are kept free,
+/// and the names of the others.
+fn chosen(parts: &[Part], cap: Option<usize>, reserved: usize) -> (Vec<Line>, Vec<&'static str>) {
+    let mut page = Page::new(cap.map(|cap| cap.saturating_sub(reserved)));
     let mut order: Vec<usize> = (0..parts.len()).collect();
     order.sort_by_key(|at| parts[*at].rank);
     let mut fits = vec![true; parts.len()];
@@ -502,21 +524,21 @@ fn fitting(parts: Vec<Part>, cap: Option<usize>) -> Vec<Line> {
         }
     }
     let mut lines = Vec::new();
-    let mut cut: Vec<&str> = Vec::new();
-    for (part, fits) in parts.into_iter().zip(fits) {
+    let mut cut = Vec::new();
+    for (part, fits) in parts.iter().zip(fits) {
         if fits {
-            lines.extend(part.lines);
+            lines.extend(part.lines.clone());
         } else if !cut.contains(&part.name) {
             cut.push(part.name);
         }
     }
-    if !cut.is_empty() {
-        lines.push(Line::new().styled(
-            Style::Faint,
-            format!("… not shown: {} · {}", cut.join(", "), text::RERUN),
-        ));
-    }
-    lines
+    (lines, cut)
+}
+
+/// The line that says what was left out.
+fn not_shown(what: &str) -> Line {
+    let text = format!("… not shown: {what} · {}", text::RERUN);
+    Line::new().styled(Style::Faint, text)
 }
 
 /// Renders the daemon's answer to `inspect`. No hash in it is shortened: a
@@ -645,7 +667,7 @@ pub(crate) fn inspected(
             parts.extend(notes.into_iter().map(|note| part("notes", 0, note)));
         }
     }
-    fitting(parts, cap)
+    fitting(&parts, cap)
 }
 
 /// The value, the place and the name of one write, each with its grade.

@@ -8,12 +8,14 @@
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::{Address, B256, FixedBytes, keccak256};
 use ethm_state::{CodeIdentity, State, StateError, StatePoint, in_parallel};
 use ethm_views::{
-    BlockEnv, CallError, ProbeError, ViewCall, ViewError, function, probe_getter, probe_layout,
+    BlockEnv, CallError, NotGetter, ProbeError, ViewCall, ViewError, function, probe_getter,
+    probe_layout,
 };
 use serde_json::Value;
 
@@ -24,6 +26,10 @@ const GETTERS: &str = include_str!("../rules/getters.txt");
 /// The most functions tried on a contract a reader waits for. Each takes a
 /// proof or two of a node.
 const TRIED: usize = 24;
+/// How long an answer with a failed call in it is used at other blocks. Many
+/// contracts have one that always fails, such as the owner of a token that
+/// nobody made, so they are not asked again at each block.
+const AGAIN: Duration = Duration::from_secs(60);
 /// Contracts whose answer is kept.
 const KEPT: usize = 256;
 
@@ -31,20 +37,47 @@ const KEPT: usize = 256;
 /// nothing else describes the code they run.
 ///
 /// Whether a function is a getter is about its code, so what was found is kept
-/// for the account and that code. An answer a node left holes in is not.
-#[derive(Default)]
+/// for the account and that code. An answer a node left holes in is not. Nor
+/// is one with a call that failed kept for long at other blocks: it can be
+/// that the contract was paused.
 pub struct Getters {
-    found: Mutex<HashMap<(Address, B256), Asked>>,
+    found: Mutex<HashMap<Contract, Asked>>,
+    again: Duration,
 }
 
+impl Default for Getters {
+    fn default() -> Self {
+        Self::again_after(AGAIN)
+    }
+}
+
+/// An account, the code it runs, and whether its ABI was there to try more
+/// functions.
+type Contract = (Address, B256, bool);
+
 /// What a contract said, once it was asked everything.
-type Asked = Arc<Mutex<Option<Option<Described>>>>;
+type Asked = Arc<Mutex<Option<Answer>>>;
+
+struct Answer {
+    described: Option<Described>,
+    /// The block and the time of an answer in which a call failed.
+    failed: Option<(B256, Instant)>,
+}
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Getters {
+    /// With another time after which a contract that failed a call is asked
+    /// again at another block.
+    pub fn again_after(again: Duration) -> Self {
+        Self {
+            found: Mutex::default(),
+            again,
+        }
+    }
+
     /// The layout that the getters of a contract make, or `None` when none of
     /// its functions is one. `identity` is what it runs at `at`, and `abi` is
     /// that of its verified source.
@@ -63,13 +96,17 @@ impl Getters {
             if found.len() >= KEPT {
                 found.clear();
             }
-            let key = (identity.account, code_hash);
+            let key = (identity.account, code_hash, abi.is_some());
             found.entry(key).or_default().clone()
         };
         // One who asks at the same time waits here, and asks for nothing.
         let mut asked = held(&asked);
-        if let Some(known) = &*asked {
-            return Ok(known.clone());
+        let holds = |answer: &&Answer| {
+            let failed = answer.failed;
+            failed.is_none_or(|(block, when)| block == at.block || when.elapsed() < self.again)
+        };
+        if let Some(known) = asked.as_ref().filter(holds) {
+            return Ok(known.described.clone());
         }
         let signatures = known("").into_iter().chain(abi.into_iter().flat_map(views));
         let code = state.code(running, at)?;
@@ -78,55 +115,84 @@ impl Getters {
         let mut seen = BTreeSet::new();
         calls.retain(|call| seen.insert(call.function.selector()));
         calls.truncate(TRIED);
-        let (described, whole) = if calls.is_empty() {
-            (None, true)
+        let Probed {
+            described,
+            whole,
+            failed,
+        } = if calls.is_empty() {
+            Probed {
+                whole: true,
+                ..Probed::default()
+            }
         } else {
             probed(state, identity, at, calls)?
         };
+        if !whole && let Some(before) = &*asked {
+            return Ok(before.described.clone());
+        }
         if whole {
-            *asked = Some(described.clone());
+            *asked = Some(Answer {
+                described: described.clone(),
+                failed: failed.then(|| (at.block, Instant::now())),
+            });
         }
         Ok(described)
     }
 }
 
-/// The layout of the getters among `calls`, and whether the node had all that
-/// it took to tell.
+/// What some calls say.
+#[derive(Default)]
+struct Probed {
+    /// The layout of the getters among them.
+    described: Option<Described>,
+    /// Whether the node had all that it took to tell.
+    whole: bool,
+    /// Whether one of them failed, which it may not do at another block.
+    failed: bool,
+}
+
+/// Tells the getters among `calls`, and makes their layout.
 fn probed(
     state: &State,
     identity: &CodeIdentity,
     at: StatePoint,
     calls: Vec<ViewCall>,
-) -> Result<(Option<Described>, bool), StateError> {
+) -> Result<Probed, StateError> {
     let missing = |error: ViewError| match error {
         ViewError::State(error) if !error.is_missing() => Err(error),
         _ => Ok(()),
     };
     let env = match BlockEnv::of(state, &state.header(at.block)?) {
         Ok(env) => env,
-        Err(error) => return missing(error).map(|()| (None, false)),
+        Err(error) => return missing(error).map(|()| Probed::default()),
     };
     let reader = state.at(at)?;
     // Each waits for its own slots, and what they read is known after.
     let tried = in_parallel(&calls, |call| {
         match probe_getter(reader, &env, &call.spec) {
-            Ok(probe) => Ok(Some(probe.getter.is_ok())),
+            Ok(probe) => Ok(Some(probe.getter.map(drop))),
             Err(error) => missing(error).map(|()| None),
         }
     });
-    let mut whole = true;
+    let (mut whole, mut failed) = (true, false);
     let mut getters = Vec::new();
     for (call, is_getter) in calls.into_iter().zip(tried) {
         match is_getter? {
-            Some(true) => getters.push(call),
-            Some(false) => {}
+            Some(Ok(())) => getters.push(call),
+            Some(Err(why)) => failed |= why == NotGetter::Fails,
             None => whole = false,
         }
     }
     let probed = match probe_layout(reader, &env, identity, &getters) {
         Ok(probed) => probed,
-        Err(ProbeError::View(error)) => return missing(error).map(|()| (None, false)),
-        Err(ProbeError::Unbound | ProbeError::Layout(_)) => return Ok((None, whole)),
+        Err(ProbeError::View(error)) => return missing(error).map(|()| Probed::default()),
+        Err(ProbeError::Unbound | ProbeError::Layout(_)) => {
+            return Ok(Probed {
+                described: None,
+                whole,
+                failed,
+            });
+        }
     };
     let named = probed.layout.labels().next().is_some();
     let described = named.then(|| Described {
@@ -134,7 +200,11 @@ fn probed(
         envelopes: vec![probed.envelope],
         grade: LayoutGrade::Getter,
     });
-    Ok((described, whole))
+    Ok(Probed {
+        described,
+        whole,
+        failed,
+    })
 }
 
 /// The signatures of the functions in an ABI that could be getters: they

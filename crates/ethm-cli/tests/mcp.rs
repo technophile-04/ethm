@@ -1036,6 +1036,37 @@ fn a_new_session_is_new_each_time() {
     assert_eq!(write["isError"], false, "{write}");
 }
 
+/// A host puts every part before its model, so the name of the session has
+/// its room in the same characters.
+#[test]
+fn the_name_of_a_new_session_is_within_the_room_of_an_answer() {
+    let user = User::on(HOODI);
+    let mut cut = 0;
+    for most in (400..1_200).step_by(20) {
+        let mut client = user.mcp(&["--max-chars", &most.to_string()]);
+        for (tool, given) in [
+            (
+                "ethm_source",
+                json!({ "contract": PROXY, "session": "new" }),
+            ),
+            (
+                "ethm_show",
+                json!({ "target": "4317229", "session": "new" }),
+            ),
+        ] {
+            let result = client.call(tool, &given);
+            assert_eq!(result["isError"], false, "{result}");
+            session_of(&result);
+            let parts = result["content"].as_array().unwrap().iter();
+            let texts: Vec<&str> = parts.map(|it| it["text"].as_str().unwrap()).collect();
+            let length: usize = texts.iter().map(|text| text.chars().count()).sum();
+            assert!(length <= most, "{length} of {most}: {texts:?}");
+            cut += usize::from(texts[0].contains("--all"));
+        }
+    }
+    assert!(cut > 0);
+}
+
 #[test]
 fn the_manual_and_the_state_of_the_daemon_start_nothing() {
     let user = User::on(HOODI);

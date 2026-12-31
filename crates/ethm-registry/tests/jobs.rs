@@ -272,14 +272,16 @@ fn a_long_round_says_how_far_it_is() {
     let (code, out, error) = me.run(&format!("archive --once --from 4219716 {}", fork(&chain)));
     assert_eq!(code, 0, "{error}");
     assert!(out.contains("4219716-4219788: 73 of 73 blocks"), "{out}");
-    let blocks: Vec<&str> = error.lines().filter(|it| it.contains("blocks")).collect();
-    assert_eq!(
-        blocks,
-        [
-            "hoodi: 32 of 73 blocks, 0 missing",
-            "hoodi: 64 of 73 blocks, 0 missing"
-        ]
-    );
+    // On a slow machine there are more of them, for some time goes by too.
+    let mut before = 0;
+    for line in error.lines().filter(|it| it.contains("blocks")) {
+        let done = line.strip_prefix("hoodi: ").unwrap();
+        let done = done.strip_suffix(" of 73 blocks, 0 missing").unwrap();
+        let done: u64 = done.parse().unwrap();
+        assert!(before < done && done <= before + 32, "{error}");
+        before = done;
+    }
+    assert!((64..=73).contains(&before), "{error}");
 }
 
 /// Text of a contract's author on the operator's terminal: it starts no new

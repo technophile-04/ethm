@@ -510,6 +510,16 @@ pub(super) fn call(set: ToolSet, globals: &Globals, params: &Value) -> Result<Va
         Some(_) => return Err(Fault::params("arguments is an object")),
     };
     let (given, minted) = &in_new_session(given);
+    let named = minted
+        .as_ref()
+        .map(|name| format!("session {name}: give it to a later call to use these handles\n"));
+    // A host puts every part of an answer before its model.
+    let globals = &Globals {
+        max_chars: globals
+            .max_chars
+            .saturating_sub(named.as_ref().map_or(0, String::len)),
+        ..globals.clone()
+    };
     let has_all = set == ToolSet::All;
     let (kept, ended) = match name {
         BATCH if has_all => batch(given, globals),
@@ -550,8 +560,7 @@ pub(super) fn call(set: ToolSet, globals: &Globals, params: &Value) -> Result<Va
     };
     // Beside the answer and not in it: that is what the command prints. An
     // answer that a policy failed made handles too.
-    if let (Some(name), Some(parts)) = (minted, result["content"].as_array_mut()) {
-        let text = format!("session {name}: give it to a later call to use these handles\n");
+    if let (Some(text), Some(parts)) = (named, result["content"].as_array_mut()) {
         parts.push(json!({ "type": "text", "text": text }));
     }
     Ok(result)

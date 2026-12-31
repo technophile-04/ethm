@@ -1056,22 +1056,26 @@ fn progress(network: Network) -> impl Fn(Going) + Sync {
     let last = Mutex::new((Instant::now(), 0));
     move |going| {
         let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
-        let (at, before) = *last;
         let (done, text) = match going {
             Going::Headers { at, first } => (0, format!("headers down to {at}, of {first}")),
             Going::Blocks { done, of, missing } => {
                 (done, format!("{done} of {of} blocks, {missing} missing"))
             }
         };
-        // A count that went down is that of another round.
-        let is_far = done
-            .checked_sub(before)
-            .is_none_or(|new| new >= QUIET_BLOCKS);
-        if at.elapsed() >= QUIET || (done > 0 && is_far) {
+        let (at, before) = *last;
+        if is_news(before, done, at.elapsed()) {
             eprintln!("{network}: {text}");
             *last = (Instant::now(), done);
         }
     }
+}
+
+/// Whether to say that `done` blocks are there, `quiet` after it was said of
+/// `before`.
+fn is_news(before: usize, done: usize, quiet: Duration) -> bool {
+    // A count that went down is that of another round.
+    let new = done.checked_sub(before);
+    quiet >= QUIET || (done > 0 && new.is_none_or(|new| new >= QUIET_BLOCKS))
 }
 
 fn print_round(network: Network, round: &Round) {
@@ -1243,5 +1247,35 @@ fn print_rest(rows: &[Row]) {
             dark.code_hash
                 .map_or("code not read".into(), |hash| format!("code {hash}"))
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_is_said_every_few_seconds_and_every_32_blocks() {
+        let soon = Duration::from_millis(4_999);
+        let late = Duration::from_secs(5);
+        for (before, done, quiet, is_said) in [
+            (0, 31, soon, false),
+            (0, 32, soon, true),
+            (32, 63, soon, false),
+            (32, 64, soon, true),
+            (32, 33, late, true),
+            // The headers come before the first block.
+            (0, 0, soon, false),
+            (0, 0, late, true),
+            // Another round starts.
+            (64, 1, soon, true),
+            (64, 0, soon, false),
+        ] {
+            assert_eq!(
+                is_news(before, done, quiet),
+                is_said,
+                "{before} {done} {quiet:?}"
+            );
+        }
     }
 }

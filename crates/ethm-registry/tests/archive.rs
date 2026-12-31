@@ -2,7 +2,10 @@
 
 mod common;
 
-use std::{fs, sync::Arc};
+use std::{
+    fs,
+    sync::{Arc, atomic::AtomicUsize},
+};
 
 use alloy_primitives::B256;
 use common::{FIRST_AFTER, Fork, LAST_BEFORE, NEXT, Partly, Scratch};
@@ -20,7 +23,8 @@ fn partly(
         serves,
         says: None,
         live: false,
-        refused: None,
+        refuses: |_| false,
+        refused: AtomicUsize::new(0),
     })
 }
 
@@ -119,7 +123,8 @@ fn a_reorg_at_the_same_height_is_followed() {
         serves: |_, block| Some(block),
         says: Some(orphan),
         live: false,
-        refused: None,
+        refuses: |_| false,
+        refused: AtomicUsize::new(0),
     });
     let round = |head| {
         fork.moves_to(head);

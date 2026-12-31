@@ -8,6 +8,7 @@
 mod common;
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::{BufRead, BufReader, Read},
     path::PathBuf,
@@ -744,35 +745,65 @@ fn following_gives_handles_to_what_it_prints() {
 /// newest blocks again, for ever.
 #[test]
 fn the_command_for_blocks_that_were_not_read_reads_them() {
-    let moving = Moving::new();
-    let from = 4_317_231;
-    for number in 0..70 {
-        let owner = sets([(OWNER, U256::from(number + 1))]);
-        moving.grow(&owner);
-    }
-    let read = |line: &[&str]| -> Vec<u64> {
-        let answer = moving.user.run(&[line, &["--json", "--all"]].concat());
-        assert_eq!(answer.code, 0, "{}", answer.stderr);
-        let answer = answer.json();
-        let blocks = answer["data"]["blocks"].as_array().unwrap();
-        let numbers = blocks.iter().map(|it| it["number"].as_u64().unwrap());
-        numbers.collect()
-    };
-    let start = ["tail", PROXY, "--from", &from.to_string()];
-    let text = moving.user.text(&start);
-    let rest = text.lines().find(|line| line.contains(" not read: "));
-    let (what, line) = rest.unwrap().split_once(" · ").unwrap();
-    assert_eq!(what, format!("… 38 blocks not read: {from}..{}", from + 37));
-    let end = from + 31;
-    assert_eq!(
-        line,
-        format!("ethm tail {PROXY} --from {from} --block {end}")
-    );
+    // More than one `tail` reads, and fewer: that one ends where the blocks
+    // begin that were shown.
+    for (grown, end) in [(70, 31), (44, 11)] {
+        let moving = Moving::new();
+        let from = 4_317_231;
+        for number in 0..grown {
+            let owner = sets([(OWNER, U256::from(number + 1))]);
+            moving.grow(&owner);
+        }
+        let read = |line: &[&str]| -> Vec<u64> {
+            let answer = moving.user.run(&[line, &["--json", "--all"]].concat());
+            assert_eq!(answer.code, 0, "{}", answer.stderr);
+            let answer = answer.json();
+            let blocks = answer["data"]["blocks"].as_array().unwrap();
+            let numbers = blocks.iter().map(|it| it["number"].as_u64().unwrap());
+            numbers.collect()
+        };
+        let start = ["tail", PROXY, "--from", &from.to_string()];
+        let text = moving.user.text(&start);
+        let rest = text.lines().find(|line| line.contains(" not read: "));
+        let (what, line) = rest.unwrap().split_once(" · ").unwrap();
+        let shown = from + grown - 32;
+        let count = shown - from;
+        let last = shown - 1;
+        assert_eq!(what, format!("… {count} blocks not read: {from}..{last}"));
+        let end = from + end;
+        assert_eq!(
+            line,
+            format!("ethm tail {PROXY} --from {from} --block {end}")
+        );
 
-    // As it is printed, and as it was before: the newest ones once more.
-    let line: Vec<&str> = line.split(' ').skip(1).collect();
-    assert_eq!(read(&line), (from..=end).collect::<Vec<_>>());
-    assert_eq!(read(&start), (from + 38..from + 70).collect::<Vec<_>>());
+        // As it is printed, and as it was before: the newest ones once more.
+        let line: Vec<&str> = line.split(' ').skip(1).collect();
+        assert_eq!(read(&line), (from..=end).collect::<Vec<_>>());
+        assert_eq!(read(&start), (shown..from + grown).collect::<Vec<_>>());
+    }
+}
+
+/// The line that says what was left out takes room as well.
+#[test]
+fn a_card_with_its_last_line_is_no_longer_than_it_may_be() {
+    let user = User::on(GETTERS);
+    user.text(&["show", USDT]);
+    user.text(&["show", GETTERS_AT]);
+    let mut cut = BTreeSet::new();
+    for handle in ["@c1", "@w1"] {
+        let whole = user.text(&["inspect", handle, "--all"]);
+        for most in (250..1_500).step_by(50) {
+            let line = ["inspect", handle, "--max-chars", &most.to_string()];
+            let text = user.text(&line);
+            let first = whole.lines().next().unwrap().chars().count();
+            let length = text.chars().count();
+            assert!(length <= most || first > most, "{length} of {most}: {text}");
+            if text.contains("… not shown: ") {
+                cut.insert(handle);
+            }
+        }
+    }
+    assert_eq!(cut, BTreeSet::from(["@c1", "@w1"]));
 }
 
 /// A block with no write in it can still be on another branch.

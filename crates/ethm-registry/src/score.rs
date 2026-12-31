@@ -201,7 +201,7 @@ pub fn score(
             return Ok(None);
         };
         match state.code(*address, before) {
-            Err(error) if error.is_missing() => Ok(None),
+            Err(error) if error.is_missing() && !error.is_too_old() => Ok(None),
             code => code.map(Some),
         }
     });

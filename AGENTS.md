@@ -12,7 +12,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked   # one crate: -p ethm-core; one file: -p ethm-core --test live_blocks
 ```
 
-Finish gate, before calling work done. These are the remaining CI jobs:
+Finish gate, before calling work done (the other CI jobs):
 
 ```sh
 cargo build --locked -p ethm-eip8317 -p ethm-core --target thumbv7em-none-eabihf
@@ -25,32 +25,33 @@ cargo build --locked -p xtask --example stream
 python3 tools/reference-decoder/verify.py
 ```
 
-Snapshots in `crates/ethm-cli/tests/snapshots` hold the text, and a test runs the examples in `README.md` and `crates/ethm-cli/skills`. After a change to the text, write both again and read the diff. `ethm-registry` examples are held by its `tests/jobs.rs` and edited by hand:
+Snapshots in `crates/ethm-cli/tests/snapshots` hold the text, and a test runs the examples in `README.md` and `crates/ethm-cli/skills`. When the text changes, write both again and read the diff. `ethm-registry` examples are held by its `tests/jobs.rs` and edited by hand:
 
 ```sh
 ETHM_UPDATE_SNAPSHOTS=1 cargo test -p ethm-cli --test diff --test chain
 ETHM_UPDATE_EXAMPLES=1 cargo test -p ethm-cli --test skills
 ```
 
-Record a live block as a fixture. It is written only if it passes its own checks:
+Record a live block as a fixture, written only if it passes its checks:
 
 ```sh
 cargo xtask record --chain hoodi --rpc <url> --block <number>
 ```
 
-Record a stretch of a chain, from its `recording.json` (about 3 minutes):
+Record a stretch of a chain from its `recording.json` (3 minutes), and what live providers answer (`--check` writes nothing):
 
 ```sh
 cargo xtask record-chain hoodi-upgrade
+cargo xtask record-rpc [--check] [<name>]
 ```
 
-Measure the key search on blocks kept outside the repo. It may get faster and must print the same `stream hashes` line:
+Measure the key search on blocks outside the repo. The `stream hashes` line must stay the same:
 
 ```sh
 cargo xtask bench --blocks <dir> [--codes <file>]
 ```
 
-Time a warm daemon on the recorded chains. The hash on each line must stay the same:
+Time a warm daemon on the recorded chains. Each line's hash must stay the same:
 
 ```sh
 cargo xtask bench-state
@@ -64,7 +65,7 @@ ethm-daemon     sessions, handles, baselines, head and reorg feed
 ethm-registry   layouts, evidence, recipes, hints, archive, gate; `ethm-registry` binary
 ethm-views      local revm, Read Sets, why, the getter probe
 ethm-state      backends, trusted headers, slot journal, code identity
-ethm-providers  what a node or a repository said: HTTP, JSON-RPC
+ethm-providers  what was told: nodes, ABIs, names, history, chain profiles
 ethm-core       checks, key search, Facts, canonical bytes         <- ethm-wasm
 ethm-eip8317    layout format, formulas, decoding, the envelope    <- ethm-wasm
 ```
@@ -95,6 +96,7 @@ A crate depends only on crates below it, and `ethm-providers` on no kernel crate
 - Only a Telling Write counts toward `tested`. The rule is in `ethm-eip8317/src/envelope.rs`; `gate` adds what a file may not be.
 - The jobs of `ethm-registry` are behind its feature `ops`, and `ethm` never links them.
 - A View that is skipped over a block gives what a run there gives (P8), and the steps of its change join up (P9). Anything a run can read goes into its Read Set.
+- Only `Rpc` asks a node what is told. A question about state names one block hash.
 - The daemon returns typed data and never text. A session's answers do not depend on other sessions.
 
 ## Things the config won't tell you
@@ -102,10 +104,10 @@ A crate depends only on crates below it, and `ethm-providers` on no kernel crate
 - **Default features are off in `[workspace.dependencies]`,** so that the two pure crates build for bare metal. A crate turns on what it needs in its own `Cargo.toml`. Cargo unifies features across members, so a workspace build hides what is missing: only the `thumbv7em-none-eabihf` build tells.
 - **Clients answer `eth_getBlockAccessList` in different JSON shapes.** `ethm_core::wire` turns all of them into the canonical RLP that the header commits to. Add a shape there, with a recorded fixture.
 - **Fixtures are what a node served, verbatim.** `fixtures/blocks/<chain>-<number>-<client>.json` holds the header, its RLP, the Change List, the transactions and the receipts. The client name is the node's own `web3_clientVersion`. The one exception is the Change List of Hoodi 4,219,716, which `xtask/src/rebuild.rs` made from a trace.
-- **`fixtures/contracts/getters.sol` has functions that only look like getters.** The command in it makes `getters.hex`. A new way to fool the probe goes in there first.
+- **`fixtures/contracts/getters.sol` has functions that only look like getters.** The command in it makes `getters.hex`. A new way to fool the probe goes there.
 - **Mainnet headers have no Change List commitment until the fork.** `verify::change_list` returns `NotCommitted` for them, and `ChangeList::unverified` is the labelled way in.
 - **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, what to corrupt in it and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them. When you add a check to `verify`, add a mutant that only that check catches. The subdirectories hold those of other tests. In `source` are changes to the code itself, which `cargo xtask guardrails` makes in a copy of the workspace.
-- **Guardrails are tested too.** When you add a dependency rule to `xtask/src/guardrails.rs`, first add the small graph that breaks it.
-- **A test daemon needs a home of its own.** `ETHM_HOME` with a short path: a socket path has at most 103 bytes. `tests/common` in `ethm-cli` makes one and stops the daemon after. A rebuilt binary replaces a running daemon by itself.
+- **Guardrails are tested too.** Before adding a dependency rule to `xtask/src/guardrails.rs`, add a small graph that breaks it.
+- **A test daemon needs a home of its own.** `ETHM_HOME` with a short path: a socket path has at most 103 bytes. `tests/common` in `ethm-cli` makes one and stops the daemon after. A rebuilt binary replaces it.
 - **A recording answers only what was asked when it was made.** Exit 5 on `fixture:` means a question is missing in `recording.json`. The new recording must answer every question before it replaces the old one.
 - **The toolchain is pinned in `rust-toolchain.toml`,** with both cross targets, so `rustup` installs what CI uses.

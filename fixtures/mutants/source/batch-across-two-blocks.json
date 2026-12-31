@@ -1,0 +1,9 @@
+{
+  "about": "A question about state names the newest block, which is another one by the next question.",
+  "file": "crates/ethm-providers/src/rpc.rs",
+  "find": "json!({ \"blockHash\": at.hash })",
+  "replace": "json!(if at.number == 0 { \"earliest\" } else { \"latest\" })",
+  "package": "ethm-providers",
+  "test": "rpc",
+  "caught_by": "everything_asked_of_state_names_one_block_by_its_hash"
+}

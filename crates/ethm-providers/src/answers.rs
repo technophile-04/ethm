@@ -1,0 +1,167 @@
+//! What a node says of blocks, receipts and logs, as types.
+//!
+//! A chain can have fields that no other chain has. They are skipped, and what
+//! only some chains have is an [`Option`].
+
+use alloy_primitives::{Address, B256, Bytes, U64, U256};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Which block a question is about, before anyone looked it up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockRef {
+    /// The newest one the node has.
+    Latest,
+    /// The newest one that is final.
+    Finalized,
+    /// The one with this number.
+    Number(u64),
+    /// The one with this hash.
+    Hash(B256),
+    /// One that was looked up.
+    At(Pinned),
+}
+
+/// One block that everything a command asks is asked at. It always has a
+/// hash, so no two questions can be about two blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pinned {
+    /// Its number.
+    pub number: u64,
+    /// Its hash.
+    pub hash: B256,
+}
+
+/// Blocks from one to another, both included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockRange {
+    /// The first.
+    pub from: u64,
+    /// The last.
+    pub to: u64,
+}
+
+impl BlockRange {
+    /// How many blocks there are in it.
+    pub fn blocks(self) -> u64 {
+        (self.to + 1).saturating_sub(self.from)
+    }
+
+    /// Itself in parts of at most `width` blocks, in order.
+    pub(crate) fn parts(self, width: u64) -> impl Iterator<Item = Self> {
+        let width = width.max(1);
+        (0..self.blocks().div_ceil(width)).map(move |part| {
+            let from = self.from + part * width;
+            let to = from.saturating_add(width - 1).min(self.to);
+            Self { from, to }
+        })
+    }
+}
+
+/// A block with its transactions.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Block {
+    /// Its number.
+    #[serde(deserialize_with = "quantity")]
+    pub number: u64,
+    /// Its hash.
+    pub hash: B256,
+    /// The hash of the one before.
+    pub parent_hash: B256,
+    /// Its time in seconds.
+    #[serde(deserialize_with = "quantity")]
+    pub timestamp: u64,
+    /// The gas its transactions used.
+    #[serde(deserialize_with = "quantity")]
+    pub gas_used: u64,
+    /// The gas there was room for.
+    #[serde(deserialize_with = "quantity")]
+    pub gas_limit: u64,
+    /// The price of gas that is burned.
+    #[serde(default)]
+    pub base_fee_per_gas: Option<U256>,
+    /// Its transactions in order.
+    pub transactions: Vec<Transaction>,
+}
+
+/// A transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transaction {
+    /// Its hash.
+    pub hash: B256,
+    /// Who sent it.
+    pub from: Address,
+    /// Whom it calls. None when it makes a contract.
+    #[serde(default)]
+    pub to: Option<Address>,
+    /// What it sends, in wei.
+    pub value: U256,
+    /// What it calls with.
+    pub input: Bytes,
+    /// The gas it may use.
+    #[serde(deserialize_with = "quantity")]
+    pub gas: u64,
+    /// Which one of its sender it is.
+    #[serde(deserialize_with = "quantity")]
+    pub nonce: u64,
+}
+
+/// What came of a transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Receipt {
+    /// The transaction's hash.
+    pub transaction_hash: B256,
+    /// Its place in the block.
+    pub transaction_index: U64,
+    /// The block's number.
+    pub block_number: U64,
+    /// The block's hash.
+    pub block_hash: B256,
+    /// Who sent it.
+    pub from: Address,
+    /// Whom it called.
+    #[serde(default)]
+    pub to: Option<Address>,
+    /// The contract it made.
+    #[serde(default)]
+    pub contract_address: Option<Address>,
+    /// One when it succeeded and zero when it reverted. Blocks from before
+    /// 2017 do not say.
+    #[serde(default)]
+    pub status: Option<U64>,
+    /// The gas it used.
+    pub gas_used: U256,
+    /// What it paid for each.
+    #[serde(default)]
+    pub effective_gas_price: Option<U256>,
+    /// What it emitted.
+    pub logs: Vec<Log>,
+}
+
+/// One log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Log {
+    /// The contract that emitted it.
+    pub address: Address,
+    /// Its topics. The first one names the event, unless it is anonymous.
+    pub topics: Vec<B256>,
+    /// The rest of it.
+    pub data: Bytes,
+    /// The block's number.
+    pub block_number: U64,
+    /// The block's hash.
+    pub block_hash: B256,
+    /// The transaction's hash.
+    pub transaction_hash: B256,
+    /// The transaction's place in the block.
+    pub transaction_index: U64,
+    /// Its own place in the block.
+    pub log_index: U64,
+}
+
+fn quantity<'de, D: Deserializer<'de>>(from: D) -> Result<u64, D::Error> {
+    U64::deserialize(from).map(|quantity| quantity.to())
+}

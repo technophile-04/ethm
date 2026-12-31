@@ -2148,6 +2148,9 @@ dependencies = [
 name = "ethm-providers"
 version = "0.0.0"
 dependencies = [
+ "alloy-json-abi",
+ "alloy-primitives",
+ "alloy-sol-types",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
@@ -5459,6 +5462,7 @@ dependencies = [
  "clap",
  "ethm-core",
  "ethm-eip8317",
+ "ethm-providers",
  "ethm-registry",
  "ethm-state",
  "ethm-views",

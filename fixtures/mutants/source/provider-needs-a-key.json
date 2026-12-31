@@ -1,0 +1,9 @@
+{
+  "about": "Sourcify is only asked when the environment has a key for it.",
+  "file": "crates/ethm-providers/src/abi/sourcify.rs",
+  "find": "let (status, answer) = self.0.fetch(&Fetch {",
+  "replace": "std::env::var(\"SOURCIFY_API_KEY\").map_err(|_| self.odd(\"it needs a key\".into()))?;\n        let (status, answer) = self.0.fetch(&Fetch {",
+  "package": "ethm-providers",
+  "test": "keys",
+  "caught_by": "every_built_in_provider_answers_without_a_key"
+}

@@ -9,7 +9,9 @@ A default answer needs more than state: an ABI for the code that runs, a name fo
 | `NameProvider` | Which address is this name, and which name is this address? | ENS through its Universal Resolver, and **Labels** | Another naming system |
 | `HistoryProvider` | What did this account do? | The logs of recent blocks, and a recording | An indexer the user names |
 
-The transport under them is here now. The traits come with their adapters, two for each, since a seam with one adapter is only indirection.
+All four are in the crate, and no command asks them yet. Each has two adapters or more, since a seam with one is only indirection. The logs of recent blocks are the one adapter still to come, and until then `HistoryProvider` has a recording alone.
+
+**An `AbiProvider` is given the code, and not only its hash.** An immutable value or the address of a library is in the code that runs and not in the build artifact. A hash would then find no contract that has one, and most proxies do. A repository is held to the hash: what it says of an address is used only when it is about this code.
 
 **Only the node is required, and nothing built in needs a key.** A provider that does not answer takes names or history away from an answer. The answer says what is missing, and is still given. An adapter that needs a key is for whoever has one to plug in, and no key is looked for in the environment.
 
@@ -22,7 +24,7 @@ The transport under them is here now. The traits come with their adapters, two f
 - Put more of a URL than its scheme and host into a name or an error. The rest may be a key.
 - Send a request to a host that nobody chose. The hosts are those of the node, the built-in repositories, what the user named, and a gateway that an ENS resolver names.
 - Follow such a gateway anywhere. That address comes from a contract, so it is `https` only, never this machine or a private range, for at most four hops, three seconds and 64 KB.
-- Keep a private node's state from one command to the next. A local chain can be reset, and then the same block number is another block.
+- Keep a private node's state from one command to the next. What it says of code is kept by the hash of the code, which is true anywhere. A local chain can be reset, and then the same block number is another block.
 
 **`ChainRpc` is a sibling of `StateBackend`.** One gives told answers and the other bytes to check, and both send their requests over one transport. That part, with its limits, its second try and its batches, has one owner.
 

@@ -9,6 +9,11 @@ use std::{
 };
 
 use serde_json::Value;
+use ureq::{
+    config::ConfigBuilder, typestate::AgentScope, unversioned::transport::DefaultConnector,
+};
+
+use crate::hosts::PublicOnly;
 
 /// Why an endpoint gave no answer.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -49,17 +54,28 @@ const PAUSE: Duration = Duration::from_millis(400);
 /// The connections of this process. Every endpoint uses them.
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| config().build().new_agent())
+}
+
+/// The connections to hosts that a contract names. They go to public
+/// addresses only. A proxy would look the name up by itself and a redirect is
+/// a second URL, so there is neither.
+fn guarded_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_connect(Some(CONNECT))
-            .http_status_as_error(false)
-            .max_idle_connections(IDLE * 4)
-            .max_idle_connections_per_host(IDLE)
-            .max_idle_age(IDLE_AGE)
-            .user_agent("ethm")
-            .build()
-            .new_agent()
+        let config = config().https_only(true).max_redirects(0).proxy(None);
+        ureq::Agent::with_parts(config.build(), DefaultConnector::default(), PublicOnly)
     })
+}
+
+fn config() -> ConfigBuilder<AgentScope> {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT))
+        .http_status_as_error(false)
+        .max_idle_connections(IDLE * 4)
+        .max_idle_connections_per_host(IDLE)
+        .max_idle_age(IDLE_AGE)
+        .user_agent("ethm")
 }
 
 /// A URL reduced to what is safe to print. The path, the query and the user
@@ -148,17 +164,35 @@ pub struct Endpoint {
     pub(crate) most: u64,
     /// How long to wait for one.
     longest: Duration,
+    /// The connections it is reached over.
+    agent: &'static ureq::Agent,
 }
 
 impl Endpoint {
     /// The endpoint at `url`. Nothing is sent yet.
     pub fn new(url: &str) -> Self {
+        Self::exactly(url.trim_end_matches('/'))
+    }
+
+    /// The same for a URL that nothing is added to and that is sent as it is.
+    pub(crate) fn exactly(url: &str) -> Self {
         Self {
-            url: url.trim_end_matches('/').into(),
+            url: url.into(),
             name: public_name(url),
             maybe_keys: maybe_keys(url),
             most: MAX_ANSWER,
             longest: ANSWER,
+            agent: agent(),
+        }
+    }
+
+    /// A URL that a contract named, of which at most this much is read. See
+    /// [`guarded_agent`].
+    pub(crate) fn gateway(url: &str, most: u64) -> Self {
+        Self {
+            most,
+            agent: guarded_agent(),
+            ..Self::exactly(url)
         }
     }
 
@@ -224,14 +258,15 @@ impl Endpoint {
         let url = format!("{}{path}", self.url);
         // An answer cannot send a reader on to a server that anyone in
         // between can speak for.
-        let tls = url.starts_with("https://");
+        let tls = url.starts_with("https://") || self.agent.config().https_only();
         let once = || -> Result<Served, ureq::Error> {
             let longest = left().map_or(self.longest, |left| left.min(self.longest));
             if longest.is_zero() {
                 return Err(ureq::Error::Timeout(ureq::Timeout::Global));
             }
             let response = match body {
-                Some(body) => agent()
+                Some(body) => self
+                    .agent
                     .post(&url)
                     .config()
                     .https_only(tls)
@@ -239,7 +274,8 @@ impl Endpoint {
                     .build()
                     .header("content-type", "application/json")
                     .send(body.to_string())?,
-                None => agent()
+                None => self
+                    .agent
                     .get(&url)
                     .config()
                     .https_only(tls)

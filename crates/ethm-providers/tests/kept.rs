@@ -1,0 +1,117 @@
+//! What is left on disk for the next command.
+
+mod common;
+mod questions;
+
+use std::sync::Arc;
+
+use common::{Scratch, replay};
+use ethm_providers::{
+    AbiLookup, BlockRef, Code, NameOrigin, ReplayRpc, Rpc, Sourcify, ToldCache, UNIVERSAL_RESOLVER,
+};
+
+/// Asks for a block and its receipts as two commands do, and gives how often
+/// the node was asked by each.
+fn two_commands(node_name: &str, home: &Scratch) -> [usize; 2] {
+    let (node, at) = replay("hoodi-block");
+    let mut recording = node.recording().clone();
+    recording.node = node_name.into();
+    [(); 2].map(|()| {
+        let node = Arc::new(ReplayRpc::new(recording.clone()));
+        let rpc = Rpc::new(node.clone(), Some(ToldCache::new(&home.0)));
+        let block = rpc.block(BlockRef::At(at)).unwrap();
+        assert_eq!(
+            block.transactions.len(),
+            rpc.block_receipts(at).unwrap().len()
+        );
+        node.asked().len()
+    })
+}
+
+#[test]
+fn a_block_of_a_public_node_is_asked_for_once() {
+    let home = Scratch::new("public");
+    assert_eq!(two_commands("https://node.example", &home), [2, 0]);
+    let files = home.files();
+    assert_eq!(files.len(), 2);
+    assert!(
+        files
+            .iter()
+            .all(|it| it.starts_with("blocks/https___node.example/"))
+    );
+    // Another node did not say it, so it is asked.
+    assert_eq!(two_commands("https://other.example", &home), [2, 0]);
+}
+
+/// A chain on this machine or in its network can be reset, and is nobody
+/// else's business.
+#[test]
+fn nothing_of_a_private_node_is_kept() {
+    let home = Scratch::new("private");
+    for node in [
+        "http://127.0.0.1:8545",
+        "http://localhost:8545",
+        "http://[::1]:8545",
+        "http://192.168.1.20:8545",
+        "https://node.internal",
+        "http://anvil:8545",
+    ] {
+        assert_eq!(two_commands(node, &home), [2, 2], "{node}");
+        assert_eq!(home.files(), Vec::<String>::new(), "{node}");
+    }
+}
+
+/// What a repository says of code is true of that code on every chain, so it
+/// is kept whichever node gave the code.
+#[test]
+fn what_is_known_of_code_is_kept_by_its_hash() {
+    let home = Scratch::new("code");
+    let (web, at) = replay("mainnet-abis");
+    let code = Rpc::new(web.clone(), None)
+        .code(UNIVERSAL_RESOLVER, at)
+        .unwrap();
+    let code = Code::new(code);
+    let lookup = |sourcify| {
+        AbiLookup::new(
+            None,
+            None,
+            vec![Box::new(sourcify)],
+            Some(ToldCache::new(&home.0)),
+        )
+        .contract(1, UNIVERSAL_RESOLVER, &code)
+    };
+    let first = lookup(Sourcify::over(web.clone()));
+    assert_eq!(first.found.as_ref().unwrap().origin, NameOrigin::Exact);
+    assert_eq!(home.files(), [format!("code/{}.json", code.hash())]);
+    // Nothing answers now but the directory.
+    let mut silent = web.recording().clone();
+    silent.fetched.clear();
+    let second = lookup(Sourcify::over(Arc::new(ReplayRpc::new(silent))));
+    assert_eq!(second, first);
+}
+
+/// Another command may reach the one that did not answer, and it may know the
+/// code better.
+#[test]
+fn what_is_known_while_a_repository_is_silent_is_not_kept() {
+    let home = Scratch::new("silent");
+    let (web, at) = replay("mainnet-abis");
+    let code = Rpc::new(web.clone(), None)
+        .code(UNIVERSAL_RESOLVER, at)
+        .unwrap();
+    let mut silent = web.recording().clone();
+    silent.fetched.clear();
+    let looked = AbiLookup::new(
+        None,
+        None,
+        vec![
+            Box::new(Sourcify::over(Arc::new(ReplayRpc::new(silent)))),
+            Box::new(Sourcify::over(web)),
+        ],
+        Some(ToldCache::new(&home.0)),
+    )
+    .contract(1, UNIVERSAL_RESOLVER, &Code::new(code));
+    assert!(looked.found.is_some());
+    assert_eq!(looked.silent.len(), 1);
+    assert_eq!(home.files(), Vec::<String>::new());
+}

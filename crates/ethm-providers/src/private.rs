@@ -12,7 +12,7 @@ use std::{
 };
 
 /// Whether a path is a directory itself, and not a link to one.
-pub(crate) fn is_own_dir(path: &Path) -> bool {
+pub fn is_own_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|found| found.is_dir())
 }
 

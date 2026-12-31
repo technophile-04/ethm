@@ -10,6 +10,7 @@ mod mutants;
 mod probe;
 mod rebuild;
 mod record;
+mod record_rpc;
 mod wasm;
 
 use std::{
@@ -39,6 +40,8 @@ enum Task {
     Record(record::Args),
     /// Record a stretch of a live chain, from its recording.json.
     RecordChain(chain::Args),
+    /// Ask live providers what the tests ask, and record what they say.
+    RecordRpc(record_rpc::Args),
     /// Print what the getters of a recording say about slots.
     Probe(probe::Args),
     /// Measure the key search on recorded blocks kept outside the repo.
@@ -56,6 +59,7 @@ fn main() -> ExitCode {
         Task::WasmTest => wasm::test(),
         Task::Record(args) => record::run(&args),
         Task::RecordChain(args) => chain::run(&args),
+        Task::RecordRpc(args) => record_rpc::run(&args),
         Task::Probe(args) => probe::run(&args),
         Task::Bench(args) => bench::run(&args),
         Task::BenchState => bench_state::run(),

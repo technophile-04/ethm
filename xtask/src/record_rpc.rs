@@ -1,0 +1,428 @@
+//! Asks live providers what the tests of `ethm-providers` ask, and records the
+//! exchange for `ReplayRpc`.
+//!
+//! It goes through the code that a command goes through, so a recording has
+//! the requests that are really sent. Each answer is held against what is known
+//! of it before anything is written. With `--check` nothing is, and it is a
+//! test of the providers as they are today.
+
+#[path = "../../crates/ethm-providers/tests/questions/mod.rs"]
+mod questions;
+
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+use ethm_providers::{
+    AbiProvider, BlockRange, BlockRef, Called, ChainRpc, Code, ContractCall, EndpointError,
+    EnsUniversal, Exchange, Fetch, Fetched, Labels, LiveRpc, LiveWeb, NameOrigin, NameProvider,
+    NodeChoice, Pinned, Recording, Resolution, ResolvedBy, Rpc, RpcCall, RpcError, Sourcify,
+    UNIVERSAL_RESOLVER, Web,
+};
+use serde_json::{json, value::RawValue};
+
+use crate::{Result, root};
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    /// The recordings to make: every one but `local-calls` by default, which
+    /// needs an Anvil that was just started.
+    recordings: Vec<String>,
+    /// Ask and compare, and write nothing.
+    #[arg(long)]
+    check: bool,
+    /// Ask this node in place of the chain's own.
+    #[arg(long, value_name = "URL")]
+    rpc: Option<String>,
+}
+
+/// What is asked for one recording.
+type Questions = fn(&Asked) -> Result;
+
+/// Each recording: its name, its chain and its questions.
+const RECORDINGS: [(&str, &str, Questions); 7] = [
+    ("mainnet-calls", "mainnet", calls),
+    ("mainnet-state", "mainnet", state),
+    ("mainnet-names", "mainnet", names),
+    ("mainnet-abis", "mainnet", abis),
+    ("base-calls", "base", base),
+    ("hoodi-block", "hoodi", block),
+    ("local-calls", "local", local),
+];
+
+pub(crate) fn run(args: &Args) -> Result {
+    for name in &args.recordings {
+        if !RECORDINGS.iter().any(|(known, ..)| known == name) {
+            return Err(format!("no recording is called {name}").into());
+        }
+    }
+    for (name, chain, questions) in RECORDINGS {
+        let wanted = match args.recordings.is_empty() {
+            true => chain != "local",
+            false => args.recordings.iter().any(|it| it == name),
+        };
+        if wanted {
+            record(args, name, chain, questions).map_err(|error| format!("{name}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn record(args: &Args, name: &str, chain: &str, questions: Questions) -> Result {
+    println!("{name}");
+    let rpc_url = args.rpc.as_deref();
+    let choice = NodeChoice::new(Some(chain), rpc_url, |_| None)?;
+    let recorder = Arc::new(Recorder::new(LiveRpc::new(choice.url())));
+    let (profile, rpc) = choice.open_over(recorder.clone(), None)?;
+    let chain_id = rpc.chain_id()?;
+    let client = recorder.send(&[RpcCall {
+        method: "web3_clientVersion",
+        params: json!([]),
+    }]);
+    let client = client.into_iter().next().ok_or("no answer")??;
+    let at = rpc.pin(BlockRef::Latest)?;
+    // The questions of a test start from the block, and not from the newest.
+    recorder.forget();
+    let asked = Asked {
+        rpc: Arc::new(rpc),
+        recorder: recorder.clone(),
+        at,
+    };
+    questions(&asked)?;
+
+    let kept = recorder.kept.lock().map_err(|_| "a question panicked")?;
+    let recording = Recording {
+        node: recorder.name(),
+        client: serde_json::from_str(client.get())?,
+        chain_id,
+        block: at.number,
+        block_hash: at.hash.to_string(),
+        exchanges: kept.exchanges.clone(),
+        fetched: kept.fetched.clone(),
+    };
+    let bytes = serde_json::to_vec(&recording)?;
+    println!(
+        "  {} at block {}: {} questions, {:.1} KB from {}",
+        profile.name,
+        at.number,
+        recording.exchanges.len() + recording.fetched.len(),
+        bytes.len() as f64 / 1024.0,
+        recording.client,
+    );
+    if !args.check {
+        let directory = root().join("fixtures/rpc");
+        fs::create_dir_all(&directory)?;
+        fs::write(directory.join(format!("{name}.json")), bytes)?;
+    }
+    Ok(())
+}
+
+/// What the questions are asked of.
+struct Asked {
+    rpc: Arc<Rpc>,
+    recorder: Arc<Recorder>,
+    at: Pinned,
+}
+
+impl Asked {
+    /// Asks one question and prints how long it took, and how often the node
+    /// was asked for it.
+    fn timed<T>(&self, what: &str, ask: impl FnOnce() -> T) -> T {
+        let before = self.recorder.round_trips();
+        let start = Instant::now();
+        let answer = ask();
+        println!(
+            "  {what}: {} ms, {} round trips",
+            start.elapsed().as_millis(),
+            self.recorder.round_trips() - before
+        );
+        answer
+    }
+}
+
+/// Folds, and the same calls one by one.
+fn calls(asked: &Asked) -> Result {
+    let Asked { rpc, at, .. } = asked;
+    let tokens = questions::tokens();
+    let what = format!("{} calls in one fold", tokens.len());
+    let folded = asked.timed(&what, || rpc.call_batch(&tokens, *at));
+    same_alone(asked, &tokens, folded)?;
+
+    let endings = questions::endings();
+    let folded = asked.timed("calls that end in five ways", || {
+        rpc.call_batch(&endings, *at)
+    });
+    same_alone(asked, &endings, folded)?;
+
+    let somebody = questions::as_somebody();
+    for called in asked.timed("calls with a caller", || rpc.call_batch(&somebody, *at)) {
+        called?;
+    }
+    labels(asked, 1)
+}
+
+/// Holds the answers of a fold to those of each call by itself.
+fn same_alone(
+    asked: &Asked,
+    calls: &[ContractCall],
+    folded: Vec<std::result::Result<Called, ethm_providers::RpcFailure>>,
+) -> Result {
+    for (call, folded) in calls.iter().zip(folded) {
+        if folded? != asked.rpc.call(call, asked.at)? {
+            return Err(format!("{} says another thing in a fold", call.to).into());
+        }
+    }
+    Ok(())
+}
+
+/// Every token of the built-in labels answers for its symbol, and every other
+/// label has code. Nothing of it is recorded.
+fn labels(asked: &Asked, chain_id: u64) -> Result {
+    let before = asked.recorder.copy();
+    let labels = Labels::open(chain_id, None, None)?;
+    let tokens: Vec<_> = labels.tokens().collect();
+    let symbol = |address| ContractCall::new(address, questions::SYMBOL);
+    let calls: Vec<ContractCall> = tokens.iter().map(|it| symbol(it.address)).collect();
+    let said = asked.timed(&format!("the symbols of {} labels", tokens.len()), || {
+        asked.rpc.call_batch(&calls, asked.at)
+    });
+    for (label, said) in tokens.iter().zip(said) {
+        let said = match said? {
+            Called::Returned(said) => String::from_utf8_lossy(&said).into_owned(),
+            Called::Reverted(_) => String::new(),
+        };
+        // Arbitrum's USDT renamed itself to `USD₮0`.
+        if !said.contains(&label.name) && !said.contains("USD\u{20ae}0") {
+            return Err(format!("{} does not call itself {}", label.address, label.name).into());
+        }
+    }
+    asked.recorder.restore(before);
+    Ok(())
+}
+
+/// What an account holds, what a call reads, what a transaction does, and logs
+/// of a range that the node refuses at once.
+fn state(asked: &Asked) -> Result {
+    let Asked { rpc, at, .. } = asked;
+    let (at, resolver) = (*at, UNIVERSAL_RESOLVER);
+    rpc.pin(BlockRef::Hash(at.hash))?;
+    rpc.balance(questions::VITALIK, at)?;
+    rpc.nonce(questions::VITALIK, at)?;
+    rpc.storage(resolver, questions::IMPLEMENTATION, at)?;
+    rpc.code(questions::EMPTY, at)?;
+    let read = ContractCall::new(questions::USDC, questions::DECIMALS);
+    asked.timed("an access list", || rpc.access_list(&read, at))?;
+    let simulated = asked.timed("a simulation", || {
+        rpc.simulate(&questions::transactions(), at)
+    })?;
+    if simulated.len() != 2 || simulated[0].logs.len() != 2 {
+        return Err("the simulation has no ETH transfer beside the deposit".into());
+    }
+
+    let range = BlockRange {
+        from: at.number + 1 - questions::WINDOW,
+        to: at.number,
+    };
+    let mut filter = questions::new_owners();
+    let halved = asked.timed("logs of any contract over 8 blocks", || {
+        rpc.logs(&filter, range)
+    })?;
+    // The node takes the range in one when it is told whose logs they are.
+    filter.addresses = halved.iter().map(|log| log.address).collect();
+    filter.addresses.sort();
+    filter.addresses.dedup();
+    if filter.addresses.is_empty() {
+        return Err("nothing got a new owner in these blocks, record again".into());
+    }
+    if rpc.logs(&filter, range)? != halved {
+        return Err("the logs of the range are others when it is halved".into());
+    }
+    Ok(())
+}
+
+fn names(asked: &Asked) -> Result {
+    let ens = EnsUniversal::over(asked.rpc.clone(), asked.recorder.clone());
+    let at = BlockRef::At(asked.at);
+    for (name, known) in questions::NAMES {
+        let resolution = asked.timed(name, || ens.resolve(name, at))?;
+        match resolution {
+            Resolution::Found(found) => {
+                let ResolvedBy::Ens { resolver, gateways } = &found.by else {
+                    return Err("ENS gave a label".into());
+                };
+                println!("    {} by {resolver}, gateways {gateways:?}", found.address);
+                if known.is_some_and(|known| known != found.address) {
+                    return Err(format!("{name} is {}", found.address).into());
+                }
+            }
+            Resolution::Nothing(why) if known.is_none() => println!("    nothing: {why}"),
+            Resolution::Nothing(why) => return Err(format!("{name}: {why}").into()),
+        }
+    }
+    let addresses = [questions::VITALIK, questions::EMPTY];
+    let names = asked.timed("the names of two addresses", || ens.reverse(&addresses, at))?;
+    if names != [Some("vitalik.eth".into()), None] {
+        return Err(format!("the names are {names:?}").into());
+    }
+    Ok(())
+}
+
+fn abis(asked: &Asked) -> Result {
+    let sourcify = Sourcify::over(asked.recorder.clone());
+    for (address, expected, name) in [
+        (
+            questions::POOL_MANAGER,
+            NameOrigin::PartialAbi,
+            "PoolManager",
+        ),
+        (
+            UNIVERSAL_RESOLVER,
+            NameOrigin::Exact,
+            "UpgradableUniversalResolverProxy",
+        ),
+    ] {
+        let code = Code::new(asked.rpc.code(address, asked.at)?);
+        let found = asked.timed(name, || sourcify.contract(1, address, &code))?;
+        let found = found.ok_or_else(|| format!("Sourcify has no {name}"))?;
+        println!(
+            "    {:?}: {} functions, {} events, {} errors, {} files, {}",
+            found.origin,
+            found.abi.functions().count(),
+            found.abi.events().count(),
+            found.abi.errors().count(),
+            found.files.len(),
+            found.compiler,
+        );
+        if (found.origin, found.name.as_str()) != (expected, name) {
+            return Err(format!("{address} is {} by {:?}", found.name, found.origin).into());
+        }
+    }
+    let found = asked.timed("three selectors", || {
+        sourcify.signatures(&questions::SELECTORS)
+    })?;
+    for signatures in found.values() {
+        println!("    {}", signatures.join(" or "));
+    }
+    if found.len() != questions::SELECTORS.len() {
+        return Err("a selector has no signature".into());
+    }
+    Ok(())
+}
+
+fn base(asked: &Asked) -> Result {
+    let tokens = questions::tokens_on_base();
+    let what = format!("{} calls in one fold", tokens.len());
+    for called in asked.timed(&what, || asked.rpc.call_batch(&tokens, asked.at)) {
+        called?;
+    }
+    labels(asked, 8453)
+}
+
+fn block(asked: &Asked) -> Result {
+    let Asked { rpc, at, .. } = asked;
+    let block = asked.timed("a block", || rpc.block(BlockRef::Hash(at.hash)))?;
+    let receipts = asked.timed("its receipts", || rpc.block_receipts(*at))?;
+    if block.transactions.len() != receipts.len() || receipts.is_empty() {
+        return Err("the block has no receipt for each transaction, record again".into());
+    }
+    labels(asked, 560_048)
+}
+
+/// Anvil has no `Multicall3` unless it forks a chain that has it.
+fn local(asked: &Asked) -> Result {
+    let calls = questions::tokens();
+    for called in asked.timed("calls with nothing to fold them", || {
+        asked.rpc.call_batch(&calls, asked.at)
+    }) {
+        called?;
+    }
+    asked.rpc.block(BlockRef::Hash(asked.at.hash))?;
+    asked.rpc.block_receipts(asked.at)?;
+    Ok(())
+}
+
+/// A live node and the live web, and everything they said.
+struct Recorder {
+    node: LiveRpc,
+    kept: Mutex<Kept>,
+}
+
+#[derive(Clone, Default)]
+struct Kept {
+    exchanges: Vec<Exchange>,
+    fetched: Vec<Fetched>,
+    round_trips: usize,
+}
+
+impl Recorder {
+    fn new(node: LiveRpc) -> Self {
+        Self {
+            node,
+            kept: Mutex::default(),
+        }
+    }
+
+    fn copy(&self) -> Kept {
+        self.kept.lock().expect("nothing panics with it").clone()
+    }
+
+    fn restore(&self, kept: Kept) {
+        *self.kept.lock().expect("nothing panics with it") = kept;
+    }
+
+    fn forget(&self) {
+        self.restore(Kept::default());
+    }
+
+    fn round_trips(&self) -> usize {
+        self.copy().round_trips
+    }
+}
+
+impl ChainRpc for Recorder {
+    fn name(&self) -> String {
+        self.node.name()
+    }
+
+    fn is_public(&self) -> bool {
+        self.node.is_public()
+    }
+
+    fn send(&self, calls: &[RpcCall]) -> Vec<std::result::Result<Box<RawValue>, RpcError>> {
+        let answers = self.node.send(calls);
+        let mut kept = self.kept.lock().expect("nothing panics with it");
+        kept.round_trips += 1;
+        for (call, answer) in calls.iter().zip(&answers) {
+            let is_it = |it: &Exchange| it.method == call.method && it.params == call.params;
+            if kept.exchanges.iter().any(is_it) {
+                continue;
+            }
+            kept.exchanges.push(Exchange {
+                method: call.method.into(),
+                params: call.params.clone(),
+                result: answer.as_ref().ok().cloned(),
+                error: answer.as_ref().err().cloned(),
+            });
+        }
+        answers
+    }
+}
+
+impl Web for Recorder {
+    fn fetch(&self, fetch: &Fetch) -> std::result::Result<(u16, Vec<u8>), EndpointError> {
+        let (status, answer) = LiveWeb.fetch(fetch)?;
+        self.kept
+            .lock()
+            .expect("nothing panics with it")
+            .fetched
+            .push(Fetched {
+                url: fetch.url.clone(),
+                body: fetch.body.clone(),
+                status,
+                answer: String::from_utf8_lossy(&answer).into_owned(),
+            });
+        Ok((status, answer))
+    }
+}

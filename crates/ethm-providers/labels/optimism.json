@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "chain_id": 10,
+  "labels": [
+    { "name": "USDC", "address": "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", "kind": "token" },
+    { "name": "USDT", "address": "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58", "kind": "token" },
+    { "name": "WETH", "address": "0x4200000000000000000000000000000000000006", "kind": "token" },
+    { "name": "WBTC", "address": "0x68f180fcCe6836688e9084f035309E29Bf0A2095", "kind": "token" },
+    { "name": "DAI", "address": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1", "kind": "token" },
+    { "name": "wstETH", "address": "0x1F32b1c2345538c0c6f582fCB022739c4A194Ebb", "kind": "token" },
+    { "name": "OP", "address": "0x4200000000000000000000000000000000000042", "kind": "token" },
+    { "name": "VELO", "address": "0x9560e827aF36c94D2Ac33a39bCE1Fe78631088Db", "kind": "token" },
+    { "name": "PoolManager", "address": "0x9a13F98Cb987694C9F086b1F5eB990EeA8264Ec3", "kind": "contract" },
+    { "name": "UniswapV3Factory", "address": "0x1F98431c8aD98523631AE4a59f267346ea31F984", "kind": "contract" },
+    { "name": "UniswapV3QuoterV2", "address": "0x61fFE014bA17989E743c5F6cB21bF9697530B21e", "kind": "contract" },
+    { "name": "Permit2", "address": "0x000000000022D473030F116dDEE9F6B43aC78BA3", "kind": "contract" },
+    { "name": "AaveV3Pool", "address": "0x794a61358D6845594F94dc1DB02A252b5b4814aD", "kind": "contract" },
+    { "name": "BalancerV2Vault", "address": "0xBA12222222228d8Ba445958a75a0704d566BF2C8", "kind": "contract" },
+    { "name": "EntryPointV07", "address": "0x0000000071727De22E5E9d8BAf0edAc6f37da032", "kind": "contract" },
+    { "name": "Multicall3", "address": "0xcA11bde05977b3631167028862bE2a173976CA11", "kind": "contract" }
+  ]
+}

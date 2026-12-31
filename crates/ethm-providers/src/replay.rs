@@ -1,0 +1,174 @@
+//! What a node, a repository and a gateway once answered, given again.
+
+use std::{
+    fs,
+    path::Path,
+    sync::{Mutex, PoisonError},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{
+    Value,
+    value::{RawValue, to_raw_value},
+};
+
+use crate::{
+    chain_rpc::{ChainRpc, RpcCall, RpcError},
+    endpoint::EndpointError,
+    hosts,
+    web::{Fetch, Web},
+};
+
+/// A recorded exchange. `cargo xtask record-rpc` writes it, and nobody writes
+/// one by hand: that would be a node that may not exist.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Recording {
+    /// The scheme and host of the node.
+    pub node: String,
+    /// What the node calls itself.
+    pub client: String,
+    /// The chain it is on.
+    pub chain_id: u64,
+    /// The block the questions are about.
+    pub block: u64,
+    /// That block's hash.
+    pub block_hash: String,
+    /// What the node was asked, each question once.
+    pub exchanges: Vec<Exchange>,
+    /// What was fetched beside the node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fetched: Vec<Fetched>,
+}
+
+/// One question to a node, and its answer. With neither a result nor an error
+/// the answer was `null`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Exchange {
+    /// The method.
+    pub method: String,
+    /// Its parameters.
+    pub params: Value,
+    /// The result as it was served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Box<RawValue>>,
+    /// Why there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+/// One URL, and what it served.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Fetched {
+    /// The URL.
+    pub url: String,
+    /// What was sent to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Value>,
+    /// The HTTP status.
+    pub status: u16,
+    /// The body of the answer.
+    pub answer: String,
+}
+
+/// A recording cannot be read.
+#[derive(Debug, thiserror::Error)]
+#[error("the recording {file} cannot be read: {problem}")]
+pub struct RecordingError {
+    file: String,
+    problem: String,
+}
+
+/// A node, and the web beside it, that answer what a [`Recording`] has.
+///
+/// It remembers what it was asked, which is what a budget of round trips is
+/// held to.
+pub struct ReplayRpc {
+    recording: Recording,
+    asked: Mutex<Vec<Vec<RpcCall>>>,
+}
+
+impl ReplayRpc {
+    /// Answers from this recording.
+    pub fn new(recording: Recording) -> Self {
+        Self {
+            recording,
+            asked: Mutex::default(),
+        }
+    }
+
+    /// Answers from a file.
+    pub fn open(file: &Path) -> Result<Self, RecordingError> {
+        let failed = |problem: String| RecordingError {
+            file: file.display().to_string(),
+            problem,
+        };
+        let bytes = fs::read(file).map_err(|error| failed(error.to_string()))?;
+        let recording =
+            serde_json::from_slice(&bytes).map_err(|error| failed(error.to_string()))?;
+        Ok(Self::new(recording))
+    }
+
+    /// The recording.
+    pub fn recording(&self) -> &Recording {
+        &self.recording
+    }
+
+    /// What the node was asked so far: the calls of each round trip.
+    pub fn asked(&self) -> Vec<Vec<RpcCall>> {
+        let asked = self.asked.lock();
+        asked.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+impl ChainRpc for ReplayRpc {
+    fn name(&self) -> String {
+        self.recording.node.clone()
+    }
+
+    /// By its name: nothing is looked up for a recording.
+    fn is_public(&self) -> bool {
+        hosts::url_may_be_public(&self.recording.node)
+    }
+
+    fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
+        let asked = self.asked.lock();
+        asked
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(calls.to_vec());
+        let answer = |call: &RpcCall| {
+            let known = self
+                .recording
+                .exchanges
+                .iter()
+                .find(|it| it.method == call.method && it.params == call.params)
+                .ok_or_else(|| {
+                    RpcError::Silent(format!(
+                        "the recording has no answer to {} {}",
+                        call.method, call.params
+                    ))
+                })?;
+            match (&known.result, &known.error) {
+                (_, Some(error)) => Err(error.clone()),
+                (Some(result), None) => Ok(result.clone()),
+                (None, None) => Ok(to_raw_value(&()).expect("null is JSON")),
+            }
+        };
+        calls.iter().map(answer).collect()
+    }
+}
+
+impl Web for ReplayRpc {
+    fn fetch(&self, fetch: &Fetch) -> Result<(u16, Vec<u8>), EndpointError> {
+        let known = self
+            .recording
+            .fetched
+            .iter()
+            .find(|it| it.url == fetch.url && it.body == fetch.body);
+        known
+            .map(|it| (it.status, it.answer.clone().into_bytes()))
+            .ok_or_else(|| EndpointError::Unreachable {
+                endpoint: self.recording.node.clone(),
+                problem: format!("the recording has no answer from {}", fetch.url),
+            })
+    }
+}

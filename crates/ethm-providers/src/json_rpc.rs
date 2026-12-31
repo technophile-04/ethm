@@ -7,13 +7,41 @@ use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
 use crate::{
+    chain_rpc::RpcError,
     endpoint::{Endpoint, EndpointError},
+    failure::reverted,
     parallel::in_parallel,
 };
 
 /// Calls in one request. Public nodes take about a hundred, and a smaller
 /// batch is answered sooner beside others.
 const BATCH: usize = 24;
+
+/// The most of a node's own words that is passed on. They are cut after the
+/// URL was taken out of them.
+const WORDS: usize = 2_000;
+
+/// Why a call has no result.
+#[derive(Clone, Debug)]
+pub(crate) struct NoResult {
+    /// What is said of it to a caller who knows no more than bytes.
+    pub(crate) error: EndpointError,
+    /// What went wrong as it was heard. Without it the node said that there
+    /// is no such thing.
+    pub(crate) heard: Option<RpcError>,
+}
+
+impl From<EndpointError> for NoResult {
+    fn from(error: EndpointError) -> Self {
+        let heard = Some(RpcError::Silent(match &error {
+            EndpointError::Unreachable { problem, .. } => problem.clone(),
+            EndpointError::NotFound(why) | EndpointError::TooOld(why) => why.clone(),
+        }));
+        Self { error, heard }
+    }
+}
+
+type Found = Result<Json, NoResult>;
 
 impl Endpoint {
     /// Calls a JSON-RPC method and gives its `result`. Nothing in it was
@@ -25,26 +53,45 @@ impl Endpoint {
         params: Value,
         what: &str,
     ) -> Result<Value, EndpointError> {
-        let result = self.ask(&Call::new(method, params, what), None)?;
+        let call = Call::new(method, params, what);
+        let result = self.ask(&call, None).map_err(|none| none.error)?;
         serde_json::from_str(result.get()).map_err(|error| self.failed(error))
     }
 
-    fn ask(&self, call: &Call, patience: Option<Duration>) -> Result<Json, EndpointError> {
+    fn ask(&self, call: &Call, patience: Option<Duration>) -> Found {
         let (status, body) = self.send_one("", Some(&call.request(1)), patience)?;
         let answer = serde_json::from_slice(&body).map_err(|_| {
             let method = call.method;
-            self.failed(format!("{method} answered {status} with no JSON"))
+            NoResult {
+                error: self.failed(format!("{method} answered {status} with no JSON")),
+                heard: Some(RpcError::Status(status)),
+            }
         })?;
         self.read(status, call, &answer)
     }
 
     /// The `result` in a JSON-RPC answer. No result means that there is no
     /// such thing.
-    fn read(&self, status: u16, call: &Call, answer: &Answer<'_>) -> Result<Json, EndpointError> {
+    fn read(&self, status: u16, call: &Call, answer: &Answer<'_>) -> Found {
+        // What stands in front of a node has JSON of its own, and an error of
+        // JSON-RPC has a code.
+        let has_code = |error: &Value| error["code"].is_number();
+        let is_answer = answer.result.is_some() || answer.error.as_ref().is_some_and(has_code);
+        if !is_answer && !(200..300).contains(&status) {
+            return Err(self.only_status(status));
+        }
         let Some(error) = &answer.error else {
-            return answer.result.map(ToOwned::to_owned).ok_or_else(|| {
-                EndpointError::NotFound(format!("{} does not have {}", self.name(), call.what))
-            });
+            return answer
+                .result
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| NoResult {
+                    error: EndpointError::NotFound(format!(
+                        "{} does not have {}",
+                        self.name(),
+                        call.what
+                    )),
+                    heard: None,
+                });
         };
         let method = call.method;
         let start = |text: &str| text.chars().take(200).collect::<String>();
@@ -53,16 +100,39 @@ impl Endpoint {
             .unwrap_or("an error with no message");
         // What kind of error it is comes from the node's own words.
         let message = start(said);
-        let shown = start(&self.without_key(said));
-        if says_later(status, &error["code"], &message) {
-            return Err(self.failed(format!("{method}: {shown}")));
-        }
+        let without_key = self.without_key(said);
+        let shown = start(&without_key);
+        let heard = Some(if status == 429 {
+            RpcError::Status(status)
+        } else {
+            RpcError::Refused {
+                code: error["code"].as_i64().unwrap_or_default(),
+                message: without_key.chars().take(WORDS).collect(),
+                data: error["data"].as_str().map(|data| self.without_key(data)),
+                status: (!(200..300).contains(&status)).then_some(status),
+            }
+        });
         let refused = format!("{} refused {method}: {shown}", self.name());
-        Err(if call.is_state && says_too_old(&error["code"], &message) {
+        // A contract chooses the words it reverts with.
+        let is_revert = heard.as_ref().and_then(|it| reverted(method, it)).is_some();
+        let error = if is_revert {
+            EndpointError::NotFound(refused)
+        } else if says_later(status, &error["code"], &message) {
+            self.failed(format!("{method}: {shown}"))
+        } else if call.is_state && says_too_old(&error["code"], &message) {
             EndpointError::TooOld(refused)
         } else {
             EndpointError::NotFound(refused)
-        })
+        };
+        Err(NoResult { error, heard })
+    }
+
+    /// An answer of which the HTTP status is all that is of use.
+    fn only_status(&self, status: u16) -> NoResult {
+        NoResult {
+            error: self.failed(format!("answered {status}")),
+            heard: Some(RpcError::Status(status)),
+        }
     }
 }
 
@@ -124,7 +194,7 @@ struct Old {
     /// state can still be asked for more than it takes at one time.
     patience: Duration,
     /// Why the first of them had none. The others are then not sent.
-    gone: OnceLock<EndpointError>,
+    gone: OnceLock<NoResult>,
 }
 
 impl Old {
@@ -139,14 +209,15 @@ impl Old {
         old.map(|old| old.patience)
     }
 
-    fn gone(&self) -> Option<EndpointError> {
+    fn gone(&self) -> Option<NoResult> {
         self.gone.get().cloned()
     }
 
     /// Takes note of an error that says the state is not there.
-    fn seen(old: Option<&Self>, error: EndpointError) -> EndpointError {
+    fn seen(old: Option<&Self>, error: impl Into<NoResult>) -> NoResult {
+        let error = error.into();
         if let Some(old) = old
-            && matches!(error, EndpointError::TooOld(_))
+            && matches!(error.error, EndpointError::TooOld(_))
         {
             let _ = old.gone.set(error.clone());
         }
@@ -161,8 +232,9 @@ impl Old {
 /// believe the rest: nothing a node says is checked here.
 pub struct Node {
     endpoint: Endpoint,
-    /// The chain it must be on: its id, and its name for the message.
-    chain: (u64, String),
+    /// The chain it must be on: its id, and its name for the message. A node
+    /// that anyone may name can be on any.
+    chain: Option<(u64, String)>,
     /// Whether it was seen to be on that chain.
     on_chain: OnceLock<()>,
     /// Whether it refused more than one call in a request.
@@ -174,11 +246,24 @@ impl Node {
     /// sent yet.
     pub fn new(url: &str, chain_id: u64, chain_name: &str) -> Self {
         Self {
-            endpoint: Endpoint::new(url),
-            chain: (chain_id, chain_name.into()),
+            chain: Some((chain_id, chain_name.into())),
+            ..Self::on_any_chain(Endpoint::new(url))
+        }
+    }
+
+    /// The node there, whichever chain it is on.
+    pub(crate) fn on_any_chain(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
+            chain: None,
             on_chain: OnceLock::new(),
             one_by_one: OnceLock::new(),
         }
+    }
+
+    /// Whether it still has to say which chain it is on.
+    fn greets(&self) -> bool {
+        self.chain.is_some() && self.on_chain.get().is_none()
     }
 
     /// Where it is reached.
@@ -200,12 +285,9 @@ impl Node {
         calls: &[Call],
         patience: Option<Duration>,
     ) -> Vec<Result<Json, EndpointError>> {
-        let old = patience.map(Old::new);
-        let some: Vec<&[Call]> = calls.chunks(BATCH).collect();
-        let answers = in_parallel(&some, |calls| self.together(calls, old.as_ref()));
-        let answers = calls.iter().zip(answers.into_iter().flatten());
+        let answers = calls.iter().zip(self.hear(calls, patience));
         answers
-            .map(|(call, answer)| match answer {
+            .map(|(call, answer)| match answer.map_err(|none| none.error) {
                 // Only state is ever too old. The rest was just late.
                 Err(EndpointError::TooOld(why)) if !call.is_state => Err(self.endpoint.failed(why)),
                 answer => answer,
@@ -213,17 +295,25 @@ impl Node {
             .collect()
     }
 
+    /// The same with what the node itself said when there is no result.
+    pub(crate) fn hear(&self, calls: &[Call], patience: Option<Duration>) -> Vec<Found> {
+        let old = patience.map(Old::new);
+        let some: Vec<&[Call]> = calls.chunks(BATCH).collect();
+        let answers = in_parallel(&some, |calls| self.together(calls, old.as_ref()));
+        answers.into_iter().flatten().collect()
+    }
+
     /// Asks in one request. What only the batch was too much for is asked
     /// again by itself.
-    fn together(&self, calls: &[Call], old: Option<&Old>) -> Vec<Result<Json, EndpointError>> {
+    fn together(&self, calls: &[Call], old: Option<&Old>) -> Vec<Found> {
         if let Some(gone) = old.and_then(Old::gone) {
             return vec![Err(gone); calls.len()];
         }
-        let greets = self.on_chain.get().is_none();
+        let greets = self.greets();
         if self.one_by_one.get().is_some() || (calls.len() == 1 && !greets) {
             return self.each(calls, old);
         }
-        let failed = |error: EndpointError| vec![Err(error); calls.len()];
+        let failed = |none: NoResult| vec![Err(none); calls.len()];
         // The number of a call is its place, and the greeting comes last.
         let mut requests: Vec<Value> = (0..).zip(calls).map(|(id, it)| it.request(id)).collect();
         if greets {
@@ -243,15 +333,23 @@ impl Node {
             // One answer for all of them, or none.
             let one = serde_json::from_slice::<Answer<'_>>(&body);
             let refused = one.map(|one| self.endpoint.read(status, &calls[0], &one));
+            let is_busy = status == 429 || status >= 500;
             return match refused {
-                Ok(Err(EndpointError::NotFound(_) | EndpointError::TooOld(_))) => {
+                Ok(Err(
+                    NoResult {
+                        error: EndpointError::NotFound(_) | EndpointError::TooOld(_),
+                        ..
+                    }
+                    | NoResult {
+                        heard: Some(RpcError::Status(_)),
+                        ..
+                    },
+                )) if !is_busy => {
                     let _ = self.one_by_one.set(());
                     self.each(calls, old)
                 }
                 Ok(Err(later)) => failed(later),
-                _ if status == 429 || status >= 500 => {
-                    failed(self.endpoint.failed(format!("answered {status}")))
-                }
+                _ if is_busy => failed(self.endpoint.only_status(status)),
                 _ => self.each(calls, old),
             };
         };
@@ -265,15 +363,16 @@ impl Node {
                 return failed(other);
             }
         }
-        let mut found: Vec<Option<Result<Json, EndpointError>>> = (0..)
+        let mut found: Vec<Option<Found>> = (0..)
             .zip(calls)
             .map(|(id, call)| {
                 let answer = answers.remove(&id)?;
                 let read = self.endpoint.read(status, call, &answer);
-                match read.map_err(|error| Old::seen(old, error)) {
+                let read = read.map_err(|none| Old::seen(old, none));
+                match read.as_ref().map_err(|none| &none.error) {
                     Err(EndpointError::Unreachable { .. }) => None,
-                    Err(EndpointError::NotFound(why)) if is_too_much(&why) => None,
-                    read => Some(read),
+                    Err(EndpointError::NotFound(why)) if is_too_much(why) => None,
+                    _ => Some(read),
                 }
             })
             .collect();
@@ -290,8 +389,8 @@ impl Node {
         found.into_iter().flatten().collect()
     }
 
-    fn each(&self, calls: &[Call], old: Option<&Old>) -> Vec<Result<Json, EndpointError>> {
-        if self.on_chain.get().is_none()
+    fn each(&self, calls: &[Call], old: Option<&Old>) -> Vec<Found> {
+        if self.greets()
             && let Err(other) = self.greeted(self.alone(&Call::chain_id(), old))
         {
             return vec![Err(other); calls.len()];
@@ -299,7 +398,7 @@ impl Node {
         in_parallel(calls, |call| self.alone(call, old))
     }
 
-    fn alone(&self, call: &Call, old: Option<&Old>) -> Result<Json, EndpointError> {
+    fn alone(&self, call: &Call, old: Option<&Old>) -> Found {
         if let Some(gone) = old.and_then(Old::gone) {
             return Err(gone);
         }
@@ -308,9 +407,11 @@ impl Node {
     }
 
     /// Takes a node's chain id.
-    fn greeted(&self, id: Result<Json, EndpointError>) -> Result<(), EndpointError> {
+    fn greeted(&self, id: Found) -> Result<(), NoResult> {
+        let Some((expected, name)) = &self.chain else {
+            return Ok(());
+        };
         let id = text(&id?).and_then(|id| u64::from_str_radix(id.strip_prefix("0x")?, 16).ok());
-        let (expected, name) = &self.chain;
         if id != Some(*expected) {
             // No word of this is the node's, and the name of the chain can be
             // in the URL too.
@@ -320,7 +421,8 @@ impl Node {
                     "is chain {}, and {name} is chain {expected}",
                     id.map_or("unknown".into(), |id| id.to_string()),
                 ),
-            });
+            }
+            .into());
         }
         let _ = self.on_chain.set(());
         Ok(())
@@ -330,7 +432,7 @@ impl Node {
 /// Whether an error is about the moment and not about what was asked: a rate
 /// limit, a node that is overloaded, a request that took too long. The code
 /// is the one EIP-1474 gives a limit. The rest is only in the words.
-fn says_later(status: u16, code: &Value, message: &str) -> bool {
+pub(crate) fn says_later(status: u16, code: &Value, message: &str) -> bool {
     const WORDS: [&str; 8] = [
         "rate limit",
         "too many requests",
@@ -350,7 +452,7 @@ fn says_later(status: u16, code: &Value, message: &str) -> bool {
 
 /// Whether an error says that the node does not keep state from so long ago.
 /// No standard gives this a code, and each client has its own words for it.
-fn says_too_old(code: &Value, message: &str) -> bool {
+pub(crate) fn says_too_old(code: &Value, message: &str) -> bool {
     const WORDS: [&str; 6] = [
         // Reth, and the public nodes that run it.
         "maximum proof window",

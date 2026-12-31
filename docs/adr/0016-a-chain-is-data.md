@@ -10,7 +10,7 @@ This amends [ADR 0007](0007-the-backend-seam-is-blocking-and-headers-are-trusted
 
 **A local fork is read like any other node.** Its answers are told, so its headers need no commitment and it needs no fork time of its own. Nothing in the proven path was loosened for it ([ADR 0014](0014-a-default-answer-is-told-and-types-keep-it-apart-from-proven-state.md)).
 
-The type is called `Chain` now, and `--chain` and `ETHM_CHAIN` name one. It still knows mainnet, Sepolia and Hoodi alone. Profiles replace the variants together with the default path, which is the first to have a use for them.
+The type is called `Chain` now, and `--chain` and `ETHM_CHAIN` name one. It still knows mainnet, Sepolia and Hoodi alone. `ChainProfile` in `ethm-providers` has the profiles, and `Chain` takes its ids, endpoints and fork times from there. Profiles replace the variants together with the default path, which is the first to have a use for them.
 
 ## Considered Options
 

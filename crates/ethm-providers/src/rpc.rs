@@ -1,0 +1,450 @@
+//! What a node is asked, as typed questions.
+
+mod fold;
+mod logs;
+
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use alloy_primitives::{Address, B256, Bytes, U64, U256, hex};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json, value::RawValue};
+
+pub use fold::MULTICALL3;
+pub use logs::LogFilter;
+
+use crate::{
+    answers::{Block, BlockRef, Pinned, Receipt},
+    cache::ToldCache,
+    chain_rpc::{ChainRpc, RpcCall, RpcError},
+    failure::{Failure, RpcFailure, unreadable},
+};
+
+type Answer<T> = Result<T, RpcFailure>;
+
+/// A call of a contract that changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContractCall {
+    /// The contract.
+    pub to: Address,
+    /// The function and its arguments.
+    pub data: Bytes,
+    /// Who calls. A call that says so is never folded with others: inside
+    /// `Multicall3` the caller is `Multicall3`.
+    pub from: Option<Address>,
+}
+
+/// What came of a call. A revert is an answer too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Called {
+    /// It returned this.
+    Returned(Bytes),
+    /// It reverted with this.
+    Reverted(Bytes),
+}
+
+/// A transaction to try.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsent {
+    /// Who would send it.
+    pub from: Address,
+    /// Whom it calls. None makes a contract.
+    pub to: Option<Address>,
+    /// What it sends, in wei.
+    pub value: U256,
+    /// What it calls with.
+    pub data: Bytes,
+}
+
+/// What a transaction would do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Simulated {
+    /// What it returns or reverts with.
+    pub outcome: Called,
+    /// The gas it uses.
+    pub gas_used: u64,
+    /// What it emits, in order. ETH that moves is here as a `Transfer` from
+    /// [`ETH`].
+    pub logs: Vec<SimulatedLog>,
+}
+
+/// A log of a transaction that was never sent, so it has no place in a block.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct SimulatedLog {
+    /// The contract that emits it, or [`ETH`].
+    pub address: Address,
+    /// Its topics.
+    pub topics: Vec<B256>,
+    /// The rest of it.
+    pub data: Bytes,
+}
+
+/// The methods that a node can be without. It is asked for one of them once.
+const OPTIONAL: [&str; 3] = [
+    "eth_createAccessList",
+    "eth_getBlockReceipts",
+    "eth_simulateV1",
+];
+
+/// The address `eth_simulateV1` gives ETH that moves.
+pub const ETH: Address = Address::repeat_byte(0xee);
+
+/// What a node expects a call to read. It says what to fetch first, and
+/// nothing more: only a run shows what a call reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessList {
+    /// The accounts, each with its slots.
+    pub accounts: Vec<(Address, Vec<B256>)>,
+    /// The gas the call uses with this list.
+    pub gas_used: u64,
+}
+
+/// A node, asked in types.
+///
+/// This is the one owner of how a node is asked: that every question about
+/// state names one block by its hash, that calls are folded into one, that a
+/// range of logs is split when a node refuses it, what a node was seen not to
+/// do, what its errors mean, and what is kept of its answers.
+///
+/// All of it is told. See ADR 0014.
+pub struct Rpc {
+    node: Arc<dyn ChainRpc>,
+    /// What is kept from one command to the next. It is reached through
+    /// [`Rpc::cache`] alone.
+    kept: Option<ToldCache>,
+    unsupported: Mutex<BTreeSet<&'static str>>,
+    widths: logs::Widths,
+    folds: fold::Folds,
+}
+
+impl Rpc {
+    /// Asks `node`. What it says of a block is kept in `cache`, except when
+    /// the node is on this machine or in its network: such a chain can be
+    /// reset, and it is somebody's own.
+    pub fn new(node: Arc<dyn ChainRpc>, cache: Option<ToldCache>) -> Self {
+        Self {
+            node,
+            kept: cache,
+            unsupported: Mutex::default(),
+            widths: logs::Widths::default(),
+            folds: fold::Folds::default(),
+        }
+    }
+
+    /// The node's scheme and host.
+    pub fn node(&self) -> String {
+        self.node.name()
+    }
+
+    /// The id of the chain it is on.
+    pub fn chain_id(&self) -> Answer<u64> {
+        self.ask::<U64>("eth_chainId", json!([])).map(|id| id.to())
+    }
+
+    /// Finds the block that a command is about, for every question after.
+    pub fn pin(&self, at: BlockRef) -> Answer<Pinned> {
+        #[derive(Deserialize)]
+        struct Head {
+            number: U64,
+            hash: B256,
+        }
+        if let BlockRef::At(pinned) = at {
+            return Ok(pinned);
+        }
+        let (method, id) = block_id(at);
+        let head: Head = self.found(method, json!([id, false]), "that block")?;
+        Ok(Pinned {
+            number: head.number.to(),
+            hash: self.same(method, at, head.hash)?,
+        })
+    }
+
+    /// A block with its transactions.
+    pub fn block(&self, at: BlockRef) -> Answer<Block> {
+        const PART: &str = "block";
+        if let BlockRef::Hash(hash) | BlockRef::At(Pinned { hash, .. }) = at
+            && let Some(block) = self.kept(hash, PART)
+        {
+            return Ok(block);
+        }
+        let (method, id) = block_id(at);
+        let said = self.one(method, json!([id, true]))?;
+        let block: Block = self.read(method, &said, "that block")?;
+        self.same(method, at, block.hash)?;
+        self.keep(block.hash, PART, &said);
+        Ok(block)
+    }
+
+    /// What came of each transaction of a block, in order.
+    pub fn block_receipts(&self, at: Pinned) -> Answer<Vec<Receipt>> {
+        const METHOD: &str = "eth_getBlockReceipts";
+        const PART: &str = "receipts";
+        if let Some(receipts) = self.kept(at.hash, PART) {
+            return Ok(receipts);
+        }
+        let said = self.one(METHOD, json!([at.hash]))?;
+        let receipts: Vec<Receipt> = self.read(METHOD, &said, "that block's receipts")?;
+        for receipt in &receipts {
+            self.same(METHOD, BlockRef::At(at), receipt.block_hash)?;
+        }
+        self.keep(at.hash, PART, &said);
+        Ok(receipts)
+    }
+
+    /// Calls a contract.
+    pub fn call(&self, call: &ContractCall, at: Pinned) -> Answer<Called> {
+        let mut answers = self.each(std::slice::from_ref(call), at);
+        answers.pop().expect("each call has an answer")
+    }
+
+    /// Runs transactions one after another on the state after a block, without
+    /// sending any.
+    pub fn simulate(&self, transactions: &[Unsent], at: Pinned) -> Answer<Vec<Simulated>> {
+        const METHOD: &str = "eth_simulateV1";
+        #[derive(Deserialize)]
+        struct Ran {
+            calls: Vec<One>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct One {
+            return_data: Bytes,
+            gas_used: U64,
+            status: U64,
+            #[serde(default)]
+            logs: Vec<SimulatedLog>,
+            #[serde(default)]
+            error: Option<Value>,
+        }
+        let calls: Vec<Value> = transactions
+            .iter()
+            .map(|it| json!({ "from": it.from, "to": it.to, "value": it.value, "input": it.data }))
+            .collect();
+        let blocks = json!({ "blockStateCalls": [{ "calls": calls }], "traceTransfers": true });
+        let ran: Vec<Ran> = self.found(METHOD, json!([blocks, by_hash(at)]), "that run")?;
+        let ran: Vec<One> = ran.into_iter().flat_map(|block| block.calls).collect();
+        if ran.len() != transactions.len() {
+            return Err(self.odd(METHOD, "another number of results than of transactions"));
+        }
+        let one = |it: One| {
+            // A client can leave the bytes of the revert in the error alone.
+            let said = it.error.as_ref().and_then(|error| error["data"].as_str());
+            let said = said
+                .and_then(|data| hex::decode(data).ok())
+                .map(Bytes::from);
+            Simulated {
+                outcome: if it.status.is_zero() {
+                    Called::Reverted(
+                        said.filter(|_| it.return_data.is_empty())
+                            .unwrap_or(it.return_data),
+                    )
+                } else {
+                    Called::Returned(it.return_data)
+                },
+                gas_used: it.gas_used.to(),
+                logs: it.logs,
+            }
+        };
+        Ok(ran.into_iter().map(one).collect())
+    }
+
+    /// Asks what a call is going to read.
+    pub fn access_list(&self, call: &ContractCall, at: Pinned) -> Answer<AccessList> {
+        const METHOD: &str = "eth_createAccessList";
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Listed {
+            access_list: Vec<Entry>,
+            gas_used: U64,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Entry {
+            address: Address,
+            storage_keys: Vec<B256>,
+        }
+        let listed: Listed =
+            self.found(METHOD, json!([call.request(), by_hash(at)]), "that list")?;
+        let accounts = listed.access_list.into_iter();
+        Ok(AccessList {
+            accounts: accounts.map(|it| (it.address, it.storage_keys)).collect(),
+            gas_used: listed.gas_used.to(),
+        })
+    }
+
+    /// The code of an account. It is empty when there is none.
+    pub fn code(&self, account: Address, at: Pinned) -> Answer<Bytes> {
+        self.ask("eth_getCode", json!([account, by_hash(at)]))
+    }
+
+    /// The ETH of an account, in wei.
+    pub fn balance(&self, account: Address, at: Pinned) -> Answer<U256> {
+        self.ask("eth_getBalance", json!([account, by_hash(at)]))
+    }
+
+    /// How many transactions an account sent, or contracts it made.
+    pub fn nonce(&self, account: Address, at: Pinned) -> Answer<u64> {
+        self.ask::<U64>("eth_getTransactionCount", json!([account, by_hash(at)]))
+            .map(|nonce| nonce.to())
+    }
+
+    /// The word in one storage slot.
+    pub fn storage(&self, account: Address, slot: B256, at: Pinned) -> Answer<B256> {
+        // Some clients leave out the zeros in front.
+        self.ask::<U256>("eth_getStorageAt", json!([account, slot, by_hash(at)]))
+            .map(B256::from)
+    }
+
+    fn ask<T: DeserializeOwned>(&self, method: &'static str, params: Value) -> Answer<T> {
+        self.found(method, params, "it")
+    }
+
+    fn found<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: Value,
+        what: &str,
+    ) -> Answer<T> {
+        self.read(method, &self.one(method, params)?, what)
+    }
+
+    fn one(&self, method: &'static str, params: Value) -> Answer<Box<RawValue>> {
+        let mut answers = self.send(vec![RpcCall { method, params }]);
+        let answer = answers.pop().expect("each call has an answer");
+        answer.map_err(|error| self.failed(method, &error))
+    }
+
+    /// Sends calls in one round trip. A method that the node was seen not to
+    /// have is not sent again.
+    fn send(&self, calls: Vec<RpcCall>) -> Vec<Result<Box<RawValue>, RpcError>> {
+        let lacks = {
+            let lacks = self.unsupported.lock();
+            lacks.unwrap_or_else(PoisonError::into_inner).clone()
+        };
+        let has = |call: &&RpcCall| !lacks.contains(call.method);
+        let sent: Vec<RpcCall> = calls.iter().filter(has).cloned().collect();
+        let mut answers = match sent.is_empty() {
+            true => Vec::new(),
+            false => self.node.send(&sent),
+        }
+        .into_iter();
+        let answer = |call: &RpcCall| {
+            if lacks.contains(call.method) {
+                return Err(RpcError::Refused {
+                    code: -32601,
+                    message: "method not found".into(),
+                    data: None,
+                    status: None,
+                });
+            }
+            let answer = answers
+                .next()
+                .unwrap_or_else(|| Err(RpcError::Silent("fewer answers than questions".into())));
+            if let Err(error) = &answer
+                && OPTIONAL.contains(&call.method)
+                && Failure::of(call.method, error) == Failure::Unsupported
+            {
+                let lacks = self.unsupported.lock();
+                lacks
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(call.method);
+            }
+            answer
+        };
+        calls.iter().map(answer).collect()
+    }
+
+    fn read<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        said: &RawValue,
+        what: &str,
+    ) -> Answer<T> {
+        if said.get() == "null" {
+            return Err(self.odd(method, &format!("it does not have {what}")));
+        }
+        serde_json::from_str(said.get()).map_err(|error| self.odd(method, &unreadable(&error)))
+    }
+
+    fn failed(&self, method: &'static str, error: &RpcError) -> RpcFailure {
+        RpcFailure {
+            node: self.node.name(),
+            method,
+            failure: Failure::of(method, error),
+        }
+    }
+
+    fn odd(&self, method: &'static str, problem: &str) -> RpcFailure {
+        RpcFailure {
+            node: self.node.name(),
+            method,
+            failure: Failure::Refused(problem.into()),
+        }
+    }
+
+    /// Holds an answer to the block it was asked of.
+    fn same(&self, method: &'static str, asked: BlockRef, said: B256) -> Answer<B256> {
+        match asked {
+            BlockRef::Hash(hash) | BlockRef::At(Pinned { hash, .. }) if hash != said => Err(self
+                .odd(
+                    method,
+                    &format!("asked of block {hash}, it answered of {said}"),
+                )),
+            _ => Ok(said),
+        }
+    }
+
+    /// Where the node's answers are kept. Whether it is a public one is asked
+    /// each time: its name can lead to another address by now.
+    fn cache(&self) -> Option<&ToldCache> {
+        self.kept.as_ref().filter(|_| self.node.is_public())
+    }
+
+    fn kept<T: DeserializeOwned>(&self, hash: B256, part: &str) -> Option<T> {
+        let said = self.cache()?.of_block(&self.node.name(), hash, part)?;
+        serde_json::from_str(said.get()).ok()
+    }
+
+    fn keep(&self, hash: B256, part: &str, said: &RawValue) {
+        if let Some(cache) = self.cache() {
+            cache.keep_of_block(&self.node.name(), hash, part, said);
+        }
+    }
+}
+
+impl ContractCall {
+    /// A call by nobody in particular.
+    pub fn new(to: Address, data: impl Into<Bytes>) -> Self {
+        Self {
+            to,
+            data: data.into(),
+            from: None,
+        }
+    }
+
+    fn request(&self) -> Value {
+        match self.from {
+            Some(from) => json!({ "from": from, "to": self.to, "data": self.data }),
+            None => json!({ "to": self.to, "data": self.data }),
+        }
+    }
+}
+
+/// The block parameter of [EIP-1898](https://eips.ethereum.org/EIPS/eip-1898).
+fn by_hash(at: Pinned) -> Value {
+    json!({ "blockHash": at.hash })
+}
+
+fn block_id(at: BlockRef) -> (&'static str, Value) {
+    const BY_NUMBER: &str = "eth_getBlockByNumber";
+    match at {
+        BlockRef::Latest => (BY_NUMBER, json!("latest")),
+        BlockRef::Finalized => (BY_NUMBER, json!("finalized")),
+        BlockRef::Number(number) => (BY_NUMBER, json!(U64::from(number))),
+        BlockRef::Hash(hash) | BlockRef::At(Pinned { hash, .. }) => {
+            ("eth_getBlockByHash", json!(hash))
+        }
+    }
+}

@@ -9,6 +9,11 @@ use std::{
 };
 
 use serde_json::Value;
+use ureq::{
+    config::ConfigBuilder, typestate::AgentScope, unversioned::transport::DefaultConnector,
+};
+
+use crate::hosts::{self, Noted, PublicOnly};
 
 /// Why an endpoint gave no answer.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -50,21 +55,35 @@ const PAUSE: Duration = Duration::from_millis(400);
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_connect(Some(CONNECT))
-            .http_status_as_error(false)
-            .max_idle_connections(IDLE * 4)
-            .max_idle_connections_per_host(IDLE)
-            .max_idle_age(IDLE_AGE)
-            .user_agent("ethm")
-            .build()
-            .new_agent()
+        let connector = DefaultConnector::default();
+        ureq::Agent::with_parts(config().build(), connector, <Noted>::default())
     })
+}
+
+/// The connections to hosts that a contract names. They go to public
+/// addresses only. A proxy would look the name up by itself and a redirect is
+/// a second URL, so there is neither.
+fn guarded_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        let config = config().https_only(true).max_redirects(0).proxy(None);
+        ureq::Agent::with_parts(config.build(), DefaultConnector::default(), PublicOnly)
+    })
+}
+
+fn config() -> ConfigBuilder<AgentScope> {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT))
+        .http_status_as_error(false)
+        .max_idle_connections(IDLE * 4)
+        .max_idle_connections_per_host(IDLE)
+        .max_idle_age(IDLE_AGE)
+        .user_agent("ethm")
 }
 
 /// A URL reduced to what is safe to print. The path, the query and the user
 /// part of an RPC URL often hold a key.
-fn public_name(url: &str) -> String {
+pub(crate) fn public_name(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host = authority.rsplit('@').next().unwrap_or_default();
@@ -83,7 +102,7 @@ const SURELY_KEY: usize = 8;
 
 /// The parts of a URL that may be a key, longest first: the user and the
 /// password, each segment of the path and each value of the query, as they are
-/// written and as they are read.
+/// written and as they are read. One in hex can be written without its `0x`.
 fn maybe_keys(url: &str) -> Vec<String> {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let (authority, rest) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
@@ -95,6 +114,10 @@ fn maybe_keys(url: &str) -> Vec<String> {
     let parts = user.split(':').chain(path.split(['/', '#'])).chain(values);
     let mut keys: Vec<String> = parts
         .flat_map(|part| [part.to_owned(), percent_decoded(part)])
+        .flat_map(|part| {
+            let digits = part.strip_prefix("0x").map(str::to_owned);
+            [Some(part), digits].into_iter().flatten()
+        })
         .filter(|part| part.len() >= LEAST_KEY)
         .collect();
     keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -120,12 +143,14 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// `text` with `…` where `key` was.
+/// `text` with `…` where `key` was, in capitals or not.
 fn without(text: &str, key: &str) -> String {
     let in_word = |it: char| it.is_alphanumeric() || it == '_' || it == '-';
     let mut kept = String::with_capacity(text.len());
     let mut from = 0;
-    for (at, _) in text.match_indices(key) {
+    // Both keep their length, so a place in one is the same place in the other.
+    let (lower, key) = (text.to_ascii_lowercase(), key.to_ascii_lowercase());
+    for (at, _) in lower.match_indices(&key) {
         let end = at + key.len();
         let alone = !text[..at].ends_with(in_word) && !text[end..].starts_with(in_word);
         if alone || key.len() >= SURELY_KEY {
@@ -148,17 +173,40 @@ pub struct Endpoint {
     pub(crate) most: u64,
     /// How long to wait for one.
     longest: Duration,
+    /// Whether it is asked once more after a failure.
+    asks_again: bool,
+    /// The connections it is reached over.
+    pub(crate) agent: &'static ureq::Agent,
 }
 
 impl Endpoint {
     /// The endpoint at `url`. Nothing is sent yet.
     pub fn new(url: &str) -> Self {
+        Self::exactly(url.trim_end_matches('/'))
+    }
+
+    /// The same for a URL that nothing is added to and that is sent as it is.
+    pub(crate) fn exactly(url: &str) -> Self {
         Self {
-            url: url.trim_end_matches('/').into(),
+            url: url.into(),
             name: public_name(url),
             maybe_keys: maybe_keys(url),
             most: MAX_ANSWER,
             longest: ANSWER,
+            asks_again: true,
+            agent: agent(),
+        }
+    }
+
+    /// A URL that a contract named, of which at most this much is read. It is
+    /// asked once: a contract chose how many there are, and ERC-3668 ends the
+    /// lookup at a status of 4xx. See [`guarded_agent`].
+    pub(crate) fn gateway(url: &str, most: u64) -> Self {
+        Self {
+            most,
+            asks_again: false,
+            agent: guarded_agent(),
+            ..Self::exactly(url)
         }
     }
 
@@ -183,6 +231,13 @@ impl Endpoint {
             || address
                 .parse::<IpAddr>()
                 .is_ok_and(|address| address.is_loopback())
+    }
+
+    /// Whether it is on the public internet, by its name and by every address
+    /// that the name led to.
+    pub(crate) fn is_public(&self) -> bool {
+        let url = self.url.parse::<ureq::http::Uri>();
+        url.is_ok_and(|url| hosts::is_public(&url))
     }
 
     /// The scheme and the host.
@@ -210,7 +265,8 @@ impl Endpoint {
     }
 
     /// Sends one request, a `POST` when there is a body. A connection that
-    /// fails and an answer that says to come back are tried once more. An
+    /// fails and an answer that says to come back are tried once more, but not
+    /// at a gateway. An
     /// answer that is longer than what is read is `None`. With `patience`, the
     /// time starts when it is sent, and no answer after it is `TooOld`.
     pub(crate) fn send(
@@ -224,14 +280,15 @@ impl Endpoint {
         let url = format!("{}{path}", self.url);
         // An answer cannot send a reader on to a server that anyone in
         // between can speak for.
-        let tls = url.starts_with("https://");
+        let tls = url.starts_with("https://") || self.agent.config().https_only();
         let once = || -> Result<Served, ureq::Error> {
             let longest = left().map_or(self.longest, |left| left.min(self.longest));
             if longest.is_zero() {
                 return Err(ureq::Error::Timeout(ureq::Timeout::Global));
             }
             let response = match body {
-                Some(body) => agent()
+                Some(body) => self
+                    .agent
                     .post(&url)
                     .config()
                     .https_only(tls)
@@ -239,7 +296,8 @@ impl Endpoint {
                     .build()
                     .header("content-type", "application/json")
                     .send(body.to_string())?,
-                None => agent()
+                None => self
+                    .agent
                     .get(&url)
                     .config()
                     .https_only(tls)
@@ -276,7 +334,7 @@ impl Endpoint {
             Ok((status, _)) => *status == 429 || *status >= 500,
             Err(_) => true,
         };
-        if !again || left().is_some_and(|left| left <= PAUSE) {
+        if !again || !self.asks_again || left().is_some_and(|left| left <= PAUSE) {
             return whole(first);
         }
         thread::sleep(PAUSE);

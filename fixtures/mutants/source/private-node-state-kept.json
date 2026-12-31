@@ -1,0 +1,9 @@
+{
+  "about": "What a node on this machine said of a block is kept for the next command.",
+  "file": "crates/ethm-providers/src/rpc.rs",
+  "find": "self.kept.as_ref().filter(|_| self.node.is_public())",
+  "replace": "self.kept.as_ref().filter(|_| self.node.is_public() || cfg!(unix))",
+  "package": "ethm-providers",
+  "test": "kept",
+  "caught_by": "nothing_of_a_private_node_is_kept"
+}

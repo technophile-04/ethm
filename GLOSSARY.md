@@ -60,6 +60,14 @@ _Avoid_: Archive node, history
 Something outside this machine that can be asked: a node, an ABI repository, a name resolver or a history index. Nothing it says is trusted, and only a node is required.
 _Avoid_: API, indexer, service
 
+**Fold**:
+Many calls of contracts sent as one call of `Multicall3`, so that they see one state and take one round trip. A call that says who calls is never in one.
+_Avoid_: Multicall, batch (for a fold)
+
+**Gateway**:
+A web server that a contract names for an answer it does not have on the chain, by [ERC-3668](https://eips.ethereum.org/EIPS/eip-3668). The contract checks what it gives.
+_Avoid_: Offchain resolver, oracle
+
 **Told Value**:
 A value that a **Provider** said and nothing checked. It never becomes a checked input: a check starts again from bytes and a **Trusted Head**.
 _Avoid_: Unverified value, cached value
@@ -129,7 +137,7 @@ The one or two words at the top of an answer that say where its values and its n
 _Avoid_: Score, status
 
 **Name Origin**:
-Where a name came from: exact source, partial source, a local build artifact, a signature database or a **Label**. It is no **Trust Grade** and earns none.
+Where a name came from: exact source, partial source, a local build artifact, a file the user gives, a signature database or a **Label**. It is no **Trust Grade** and earns none.
 _Avoid_: Confidence
 
 **Located Write**:

@@ -1,6 +1,6 @@
 [package]
 name = "ethm-providers"
-description = "What is asked of somebody else: one HTTP transport for nodes and repositories"
+description = "What is asked of somebody else: nodes, ABIs, names and history"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,9 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+alloy-json-abi = { workspace = true, features = ["std"] }
+alloy-primitives = { workspace = true, features = ["std", "serde"] }
+alloy-sol-types = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
 thiserror = { workspace = true, features = ["std"] }

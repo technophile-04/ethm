@@ -1,0 +1,9 @@
+{
+  "about": "Calls that could be folded into one are sent each by itself.",
+  "file": "crates/ethm-providers/src/rpc/fold.rs",
+  "find": "let folds = calls.len() > 1\n",
+  "replace": "let folds = calls.len() > 100_000\n",
+  "package": "ethm-providers",
+  "test": "rpc",
+  "caught_by": "many_calls_are_one_question"
+}

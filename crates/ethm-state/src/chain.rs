@@ -7,6 +7,7 @@ use std::{fmt, str::FromStr};
 
 use alloy_primitives::{B256, FixedBytes, b256};
 use ethm_core::Header;
+use ethm_providers as profile;
 
 /// A chain this build knows.
 #[derive(
@@ -106,18 +107,26 @@ impl FromStr for Chain {
     }
 }
 
+/// What the profile of a chain with a beacon chain always has.
+const fn known<T: Copy>(field: Option<T>) -> T {
+    match field {
+        Some(known) => known,
+        None => panic!("a chain that is proven has all of these"),
+    }
+}
+
 const fn version(bytes: [u8; 4]) -> FixedBytes<4> {
     FixedBytes(bytes)
 }
 
 // Fork epochs and versions are from `metadata/config.yaml` of
-// eth-clients/{mainnet,sepolia,hoodi}. Each `fork_time` is the genesis time
-// plus the Gloas epoch times 384 seconds.
+// eth-clients/{mainnet,sepolia,hoodi}. Ids, endpoints and fork times are those
+// of the chain's profile. Each `fork_time` is the genesis time plus the Gloas
+// epoch times 384 seconds.
 
-/// Gloas at epoch 505,600: 26 January 2027, 14:40:23 UTC.
 const MAINNET: ChainConfig = ChainConfig {
-    chain_id: 1,
-    fork_time: 1_800_974_423,
+    chain_id: profile::MAINNET.chain_id,
+    fork_time: known(profile::MAINNET.fork_time),
     genesis_time: 1_606_824_023,
     genesis_root: b256!("4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95"),
     forks: [
@@ -130,15 +139,14 @@ const MAINNET: ChainConfig = ChainConfig {
         (411_392, version([6, 0, 0, 0])),
         (505_600, version([7, 0, 0, 0])),
     ],
-    rpc_url: "https://ethereum-rpc.publicnode.com",
-    beacon_url: "https://ethereum-beacon-api.publicnode.com",
+    rpc_url: known(profile::MAINNET.rpc_url),
+    beacon_url: known(profile::MAINNET.beacon_url),
     checkpoint_url: "https://mainnet.checkpoint.sigp.io",
 };
 
-/// The first header with a commitment is block 11,856,337.
 const SEPOLIA: ChainConfig = ChainConfig {
-    chain_id: 11_155_111,
-    fork_time: 1_791_294_816,
+    chain_id: profile::SEPOLIA.chain_id,
+    fork_time: known(profile::SEPOLIA.fork_time),
     genesis_time: 1_655_733_600,
     genesis_root: b256!("d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078"),
     forks: [
@@ -151,15 +159,14 @@ const SEPOLIA: ChainConfig = ChainConfig {
         (272_640, version([0x90, 0, 0, 0x75])),
         (353_024, version([0x90, 0, 0, 0x76])),
     ],
-    rpc_url: "https://ethereum-sepolia-rpc.publicnode.com",
-    beacon_url: "https://ethereum-sepolia-beacon-api.publicnode.com",
+    rpc_url: known(profile::SEPOLIA.rpc_url),
+    beacon_url: known(profile::SEPOLIA.beacon_url),
     checkpoint_url: "https://checkpoint-sync.sepolia.ethpandaops.io",
 };
 
-/// The first header with a commitment is block 4,219,717.
 const HOODI: ChainConfig = ChainConfig {
-    chain_id: 560_048,
-    fork_time: 1_797_361_944,
+    chain_id: profile::HOODI.chain_id,
+    fork_time: known(profile::HOODI.fork_time),
     genesis_time: 1_742_213_400,
     genesis_root: b256!("212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f"),
     forks: [
@@ -172,8 +179,8 @@ const HOODI: ChainConfig = ChainConfig {
         (50_688, version([0x70, 0, 0x09, 0x10])),
         (143_616, version([0x80, 0, 0x09, 0x10])),
     ],
-    rpc_url: "https://ethereum-hoodi-rpc.publicnode.com",
-    beacon_url: "https://ethereum-hoodi-beacon-api.publicnode.com",
+    rpc_url: known(profile::HOODI.rpc_url),
+    beacon_url: known(profile::HOODI.beacon_url),
     checkpoint_url: "https://checkpoint-sync.hoodi.ethpandaops.io",
 };
 

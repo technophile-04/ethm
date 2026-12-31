@@ -1,0 +1,177 @@
+//! What was told once and is worth keeping.
+//!
+//! It is apart from what `ethm-state` keeps for the proven path: nothing in
+//! here is ever read as something that was checked. What is about a block is
+//! kept by the block's hash and by who said it, so one node never speaks for
+//! another. What is about code is kept by the hash of the code, and is true of
+//! that code wherever it runs.
+//!
+//! ```text
+//! blocks/<node>/<block hash>-<part>.json   what that node said of the block
+//! code/<code hash>.json                    what a repository said of the code
+//! ```
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::SystemTime,
+};
+
+use alloy_primitives::B256;
+use serde_json::value::RawValue;
+
+use crate::{
+    abi::Described,
+    private::{is_own_dir, write_private},
+};
+
+/// The most to keep: some hundred full blocks of mainnet.
+const LIMIT: u64 = 256 << 20;
+
+/// A directory of told data.
+#[derive(Clone, Debug)]
+pub struct ToldCache {
+    dir: PathBuf,
+    limit: u64,
+    /// The bytes written since the last look at the limit.
+    written: Arc<AtomicU64>,
+}
+
+impl ToldCache {
+    /// The cache in `dir`, which nothing else may use. Nothing is made there
+    /// until something is kept.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            limit: LIMIT,
+            written: Arc::default(),
+        }
+    }
+
+    pub(crate) fn of_block(&self, node: &str, hash: B256, part: &str) -> Option<Box<RawValue>> {
+        self.read(&block_file(node, hash, part))
+    }
+
+    pub(crate) fn keep_of_block(&self, node: &str, hash: B256, part: &str, said: &RawValue) {
+        self.write(&block_file(node, hash, part), said.get().as_bytes());
+    }
+
+    pub(crate) fn of_code(&self, code_hash: B256) -> Option<Described> {
+        self.read(&code_file(code_hash))
+    }
+
+    pub(crate) fn keep_of_code(&self, code_hash: B256, described: &Described) {
+        if let Ok(file) = serde_json::to_vec(described) {
+            self.write(&code_file(code_hash), &file);
+        }
+    }
+
+    /// A file that is not whole counts as none, and is written again.
+    fn read<T: serde::de::DeserializeOwned>(&self, file: &str) -> Option<T> {
+        serde_json::from_slice(&fs::read(self.dir.join(file)).ok()?).ok()
+    }
+
+    /// Keeps a file. One that cannot be written is asked for again next time.
+    fn write(&self, file: &str, bytes: &[u8]) {
+        if write_private(&self.dir.join(file), bytes).is_err() {
+            return;
+        }
+        let size = bytes.len() as u64;
+        let written = self.written.fetch_add(size, Ordering::Relaxed) + size;
+        // The first write looks too: the last process left what it left.
+        if written == size || written > self.limit / 16 {
+            self.written.store(1, Ordering::Relaxed);
+            self.trim();
+        }
+    }
+
+    /// Removes what was written longest ago, until the rest fits.
+    fn trim(&self) {
+        let mut files = Vec::new();
+        files_in(&self.dir, &mut files);
+        files.sort();
+        let mut size: u64 = files.iter().map(|(_, size, _)| size).sum();
+        for (_, bytes, path) in files {
+            if size <= self.limit {
+                break;
+            }
+            if fs::remove_file(path).is_ok() {
+                size -= bytes;
+            }
+        }
+    }
+}
+
+/// The files under a directory. What a link points at is not ours.
+fn files_in(dir: &Path, files: &mut Vec<(SystemTime, u64, PathBuf)>) {
+    if !is_own_dir(dir) {
+        return;
+    }
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            files_in(&entry.path(), files);
+        } else {
+            let written = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            files.push((written, metadata.len(), entry.path()));
+        }
+    }
+}
+
+fn block_file(node: &str, hash: B256, part: &str) -> String {
+    // A host can have a port, and an address of IPv6 has more colons.
+    let node: String = node
+        .chars()
+        .map(|it| match it {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' => it,
+            '.' => '.',
+            _ => '_',
+        })
+        .collect();
+    format!("blocks/{node}/{hash}-{part}.json")
+}
+
+fn code_file(code_hash: B256) -> String {
+    format!("code/{code_hash}.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_oldest_goes_when_there_is_no_room() {
+        let dir = std::env::temp_dir().join(format!("ethm-told-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = ToldCache {
+            limit: 64,
+            ..ToldCache::new(&dir)
+        };
+        let said = RawValue::from_string(format!("\"{}\"", "a".repeat(28))).unwrap();
+        let hash = B256::repeat_byte;
+        for of in 1..=4 {
+            cache.keep_of_block("https://node.example", hash(of), "block", &said);
+            // The clock of a file system can be coarse.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let kept = (1..=4).map(|of| {
+            cache
+                .of_block("https://node.example", hash(of), "block")
+                .is_some()
+        });
+        assert_eq!(kept.collect::<Vec<_>>(), [false, false, true, true]);
+        // Another node said nothing of it.
+        assert!(
+            cache
+                .of_block("https://other.example", hash(4), "block")
+                .is_none()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -29,13 +29,11 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, Bytes, U256, hex, keccak256};
+use ethm_providers::{is_own_dir, write_private};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
-use crate::{
-    backend::ServedBlock,
-    private::{is_own_dir, write_private},
-};
+use crate::backend::ServedBlock;
 
 /// A block file. The parts are the JSON a node served, which can be several
 /// megabytes, so they are passed on and not read here.

@@ -325,6 +325,12 @@ It accepts the JSON that Geth, Nethermind and reth each serve for `eth_getBlockA
 cargo xtask record-chain hoodi-upgrade
 ```
 
+`cargo xtask record-rpc` does the same for what `ethm-providers` asks nodes, Sourcify and ENS. Its recordings are in `fixtures/rpc`, and the questions are the ones the tests ask. With `--check` it writes nothing and only holds today's answers to what is known of them:
+
+```sh
+cargo xtask record-rpc --check
+```
+
 ## Make a registry
 
 Without one, `ethm` asks Sourcify about each contract you name, and a whole block has no names. When a contract you name is from before compilers gave storage layouts, as USDT and WETH are, `ethm` runs its public getters to see which slot each returns, and names those with the grade `getter`. [ADR 0013](docs/adr/0013-a-contract-nothing-describes-is-asked-for-its-own-getters.md) has the limits. With `--registry` it takes them from a **Registry**: a directory of plain files, on your disk or on any static web server. `ethm` checks every file it takes against one hash, the root of a **Snapshot**.
@@ -486,7 +492,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two.
 | `ethm-registry` | The registry of layouts, envelopes, recipes, hints, blocks and rows, and the `ethm-registry` binary that makes it | All of it |
 | `ethm-views` | Local runs of read functions, Read Sets, attribution | All of it, and layouts made from getters |
 | `ethm-state` | Backends, trusted headers, the slot journal, code identity | A live and a recorded backend, a light client, six proxy patterns |
-| `ethm-providers` | The HTTP and JSON-RPC transport. What it returns is told and not checked, so it links no crate that checks | One transport for nodes, beacon nodes, Sourcify and registries |
+| `ethm-providers` | What is asked of nodes, ABI repositories, ENS and history, and the transport for it. What it returns is told and not checked, so it links no crate that checks | One transport for nodes, beacon nodes, Sourcify and registries |
 | `ethm-core` | Input checks, key search, Facts, canonical bytes | Checks, key search (profile 1), Facts, canonical bytes, log cross-check |
 | `ethm-eip8317` | The layout format, slot formulas, decoding, the envelope | Parse, locate, decode, compose, envelope |
 | `ethm-wasm` | Browser bindings for the two crates above it | Every check and the whole decoder, for blocks and simulations |
@@ -509,7 +515,7 @@ python3 tools/reference-decoder/verify.py   # its README has the two builds and 
 
 `cargo xtask wasm-size` fails when the module grows over its limit, raw or gzipped. `cargo xtask wasm-test` needs Node, and fails when the module gives one byte that the native build does not.
 
-`cargo xtask guardrails` checks what a compiler cannot: the layer rule, that `ethm-providers` links no kernel crate, that the pure crates link no async runtime, EVM or network client, that every stored mutant in `fixtures/mutants` is still caught, that every example in this file and in the embedded skills is what the binary prints today, and that default answers stay under 400 tokens by a real tokenizer. A stored mutant is an input, or a line of the source, with one thing wrong that a check must refuse: a flipped byte in a header, a Change List, a transaction, a receipt or a proof node, a stream that lost a Dark Write, a Layout File with a member moved inside its slot, an example with one digit changed, a text cap raised until the answers leave the token budget, a snapshot with one digit of a root changed, a header from after the fork with no commitment, or a Read Set that forgets the block time.
+`cargo xtask guardrails` checks what a compiler cannot: the layer rule, that `ethm-providers` links no kernel crate, that the pure crates link no async runtime, EVM or network client, that every stored mutant in `fixtures/mutants` is still caught, that every example in this file and in the embedded skills is what the binary prints today, and that default answers stay under 400 tokens by a real tokenizer. A stored mutant is an input, or a line of the source, with one thing wrong that a check must refuse: a flipped byte in a header, a Change List, a transaction, a receipt or a proof node, a stream that lost a Dark Write, a Layout File with a member moved inside its slot, an example with one digit changed, a text cap raised until the answers leave the token budget, a snapshot with one digit of a root changed, a header from after the fork with no commitment, a Read Set that forgets the block time, or a gateway of a contract that is asked on this machine.
 
 ## Fixtures
 
@@ -523,6 +529,8 @@ python3 tools/reference-decoder/verify.py   # its README has the two builds and 
 | `mainnet-26743249-reth.json` | reth 2.12.1 | Unverified: the header has no commitment yet |
 
 `fixtures/chains` holds stretches of live chains that `--rpc fixture:<directory>` reads: a Hoodi proxy from its creation to an upgrade in the middle of a block, seven whole Hoodi blocks in which a token balance moves, a beacon proxy and a Safe on Sepolia, an ENS name on mainnet, four mainnet tokens from before compilers gave storage layouts, and the three blocks around the fork on Hoodi. The Change List of the last block before that fork is the one part no node served: none has it any more, so `cargo xtask record-chain hoodi-fork` rebuilds it from a trace of the block, after the same steps gave every change that a later block's served list has. `fixtures/light-client` holds what a Hoodi beacon node served to a light client.
+
+`fixtures/rpc` holds what nodes, Sourcify, a signature database and an ENS gateway answered to the questions in `crates/ethm-providers/tests/questions`. `fixtures/artifacts` holds one small contract and its library built by Foundry and by Hardhat 2, and a proxy as OpenZeppelin publishes it, with the code each has once deployed.
 
 `fixtures/proofs` holds two `eth_getProof` answers with their headers: an account with two of its slots, and an account that does not exist.
 

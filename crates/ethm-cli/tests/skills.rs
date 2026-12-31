@@ -127,6 +127,9 @@ fn core_fits_in_its_room_and_tells_to_check_the_deployed_layout() {
 fn every_topic_in_the_list_can_be_read_and_names_its_version() {
     let user = User::on(HOODI);
     let list = user.text(&["skills", "list"]);
+    // An agent types the first word and wants to know what there is.
+    assert_eq!(user.text(&["skills"]), list);
+    let list = list.strip_suffix("Run: ethm skills get core\n").unwrap();
     let topics: Vec<&str> = list
         .lines()
         .map(|line| line.split_whitespace().next().unwrap())

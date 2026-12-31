@@ -6,7 +6,7 @@ The examples run on a recorded stretch of Hoodi: `ETHM_NETWORK=hoodi ETHM_RPC_HO
 
 ## Ask
 
-`ethm why <contract> <function> [args...]`. A name is enough when the source is verified. Otherwise give the signature as `cast` takes it, in quotes: `'balanceOf(address)(uint256)'`. An argument can be a handle such as `@c1`.
+`ethm why <contract> <function> [args...]`. A name is enough when the source is verified. Otherwise give the signature as `cast` takes it, in quotes: `'balanceOf(address)(uint256)'`. An argument can be a handle such as `@c1`. With verified source, a call with its values inside works too: `'balanceOf(0x1b4b…)'`.
 
 ```console
 $ ethm why 0x79a6e25e15181f8593b6f0c77e63665429d39312 balanceOf 0x1b4b1811f172ef5c313228a1046f0264bc361c8c --block 4320590

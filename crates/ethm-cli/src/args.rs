@@ -31,7 +31,7 @@ pub(crate) enum Command {
     /// What an agent needs to know to use this program, for this version.
     Skills {
         #[command(subcommand)]
-        command: Skills,
+        command: Option<Skills>,
     },
     /// The warm process that answers. It starts by itself.
     Daemon {
@@ -115,8 +115,9 @@ pub(crate) enum Reading {
         /// A contract, or a handle: a View such as @v1, or a write such as
         /// @w1.
         target: String,
-        /// The function, as `balanceOf(address)(uint256)`. Its name alone is
-        /// enough when the contract has verified source.
+        /// The function, as `balanceOf(address)(uint256)`. Its name alone, or
+        /// a call such as `balanceOf(0x…)`, is enough when the contract has
+        /// verified source.
         #[arg(value_name = "FUNCTION")]
         function: Option<String>,
         /// The function's arguments. @c1 stands for its address.

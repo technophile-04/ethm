@@ -1498,3 +1498,36 @@ fn a_warm_show_takes_less_than_300_ms() {
     println!("warm show: p50 {p50:.1?}, p95 {p95:.1?}");
     assert!(p50 < Duration::from_millis(300), "p50 is {p50:?}");
 }
+
+/// An agent writes a call as it stands in the source, with its values inside.
+#[test]
+fn a_call_with_its_values_inside_is_the_same_question() {
+    let after = User::on(VIEWS);
+    let expected = after.text(&["why", TOKEN, "balanceOf", HOLDER, "--block", "4320590"]);
+    let user = User::on(VIEWS);
+    let call = format!("balanceOf({HOLDER})");
+    let inside = user.text(&["why", TOKEN, &call, "--block", "4320590"]);
+    assert_eq!(inside, expected);
+
+    let wrong = |function: &str| {
+        let run = user.run(&["why", TOKEN, function, "--block", "4320590"]);
+        assert_eq!((run.code, run.stdout.as_str()), (2, ""), "{function}");
+        run.stderr
+    };
+    // What it lacks is said, and with what it would work.
+    let typed = wrong(&format!("{call}(uint256)"));
+    let instead = format!("try: ethm why <contract> balanceOf {HOLDER}");
+    assert!(typed.contains(&instead), "{typed}");
+    let number = wrong("balanceOf(x7)");
+    assert!(
+        number.contains("is not a value of type address"),
+        "{number}"
+    );
+    let two = wrong("balanceOf(1, 2)");
+    assert!(two.contains("takes 1 arguments, and 2 were given"), "{two}");
+    let none = wrong("balanceOf(address)");
+    assert!(
+        none.contains("takes 1 arguments, and 0 were given"),
+        "{none}"
+    );
+}

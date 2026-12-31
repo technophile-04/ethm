@@ -25,7 +25,7 @@ mod trial;
 mod why;
 
 pub use alloy_json_abi::{Function, JsonAbi, StateMutability};
-pub use call::{CallError, Output, Value, ViewCall, called, function};
+pub use call::{CallError, Output, Value, ViewCall, called, function, split};
 pub use env::BlockEnv;
 pub use getter::{GetterProbe, GetterSlot, NotGetter, probe_getter};
 pub use layout::{LeftOut, ProbeError, ProbedLayout, probe_layout};

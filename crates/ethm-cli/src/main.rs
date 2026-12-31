@@ -130,8 +130,8 @@ fn run(command: Command, globals: &Globals) -> Result<(), Reported> {
         Command::Read(reading) => Ask::new(globals)?.answer(reading),
         Command::Skills { command } => {
             let text = match command {
-                Skills::List => skills::list(),
-                Skills::Get { topic, full } => skills::get(&topic, full)?,
+                None | Some(Skills::List) => skills::list(),
+                Some(Skills::Get { topic, full }) => skills::get(&topic, full)?,
             };
             if globals.json {
                 let data = serde_json::json!({ "text": text });

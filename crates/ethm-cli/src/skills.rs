@@ -50,11 +50,12 @@ pub(crate) const TOPICS: [Topic; 6] = [
     },
 ];
 
-/// `ethm skills list`.
+/// `ethm skills`, and `ethm skills list`.
 pub(crate) fn list() -> String {
-    TOPICS
-        .iter()
-        .map(|topic| format!("{:<8} {}\n", topic.name, topic.about))
+    let topics = TOPICS.iter();
+    let lines = topics.map(|topic| format!("{:<8} {}\n", topic.name, topic.about));
+    lines
+        .chain(["Run: ethm skills get core\n".to_owned()])
         .collect()
 }
 

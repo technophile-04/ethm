@@ -55,14 +55,22 @@ pub enum CallError {
     Signature(String),
     /// Only a name was given, and no verified ABI says the rest.
     #[error(
-        "no verified ABI says what `{0}` takes and returns: write it as `{0}(address)(uint256)`, with its own types"
+        "no verified ABI says what `{0}` takes and returns: write it as `{0}(address)(uint256)`, with its own types, and the arguments after it"
     )]
     NoAbi(String),
+    /// It has values where its types go, and more than those.
+    #[error("`{signature}` has values where its types go, try: ethm why <contract> {instead}")]
+    Values {
+        /// What was given.
+        signature: String,
+        /// The name with every value after it.
+        instead: String,
+    },
     /// The ABI has no function like that.
     #[error("the verified ABI has no function `{0}` that takes {1} arguments")]
     Unknown(String, usize),
     /// The ABI has several.
-    #[error("the verified ABI has more than one: give one of {0}")]
+    #[error("the verified ABI has more than one: give one of {0}, and the arguments after it")]
     Several(String),
     /// Not as many arguments as the function takes.
     #[error("`{signature}` takes {takes} arguments, and {given} were given")]
@@ -84,6 +92,81 @@ pub enum CallError {
         /// The type.
         ty: String,
     },
+}
+
+/// The function and the arguments of a call that can have its values inside,
+/// as in `balanceOf(0x…)`. That is `balanceOf` with one argument, and a
+/// verified ABI has to say the rest.
+///
+/// Solidity types are never values, so a signature stays what it is.
+pub fn split<'s>(signature: &'s str, args: &[String]) -> Result<(&'s str, Vec<String>), CallError> {
+    let as_it_is = Ok((signature, args.to_vec()));
+    let Some((name, values, returns)) = inside(signature) else {
+        return as_it_is;
+    };
+    let is_whole = args.is_empty() && returns.is_empty();
+    if let Ok(function) = Function::parse(signature)
+        // A type with a name of its own, such as `IERC20`, reads as one too.
+        && (!is_whole || function.inputs.iter().all(|input| input.resolve().is_ok()))
+    {
+        return as_it_is;
+    }
+    if is_whole {
+        return Ok((name, values));
+    }
+    let given = values.iter().chain(args).map(|value| in_shell(value));
+    let words: Vec<String> = std::iter::once(name.to_owned()).chain(given).collect();
+    Err(CallError::Values {
+        signature: signature.into(),
+        instead: words.join(" "),
+    })
+}
+
+/// The name, what stands between its brackets, and what comes after them.
+/// `None` when it is not written like a call, or has nothing inside.
+fn inside(signature: &str) -> Option<(&str, Vec<String>, &str)> {
+    let (name, rest) = signature.split_once('(')?;
+    if !is_name(name) {
+        return None;
+    }
+    let mut values = vec![String::new()];
+    let (mut depth, mut quoted) = (0_usize, false);
+    for (at, one) in rest.char_indices() {
+        match one {
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            ')' if depth == 0 => {
+                let returns = rest[at + 1..].trim();
+                let values: Vec<String> = values.iter().map(|one| one.trim().into()).collect();
+                let is_call = returns.is_empty() || returns.starts_with('(');
+                return (is_call && values != [""]).then_some((name, values, returns));
+            }
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                values.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        values.last_mut()?.push(one);
+    }
+    None
+}
+
+fn is_name(name: &str) -> bool {
+    let fits = |byte: u8| byte.is_ascii_alphanumeric() || b"_$".contains(&byte);
+    !name.is_empty() && name.bytes().all(fits)
+}
+
+/// A value as one word of a command.
+fn in_shell(value: &str) -> String {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_-.@".contains(&byte);
+    if !value.is_empty() && value.bytes().all(plain) {
+        value.into()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }
 
 /// The function a reader means: a signature as `cast` takes it, or only a
@@ -109,8 +192,7 @@ pub fn function(
             });
         return Ok(known.unwrap_or(function));
     }
-    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || b"_$".contains(&byte);
-    if signature.is_empty() || !signature.bytes().all(is_name) {
+    if !is_name(signature) {
         return Err(wrong());
     }
     let abi = abi.ok_or_else(|| CallError::NoAbi(signature.into()))?;
@@ -295,6 +377,63 @@ mod tests {
         }
         let bare = function("balanceOf", 1, None).unwrap_err().to_string();
         assert!(bare.contains("no verified ABI"), "{bare}");
+    }
+
+    #[test]
+    fn values_inside_a_call_are_its_arguments_and_types_are_not() {
+        let none: &[String] = &[];
+        for (call, name, values) in [
+            (
+                "stateRootHashes(33043418)",
+                "stateRootHashes",
+                &["33043418"][..],
+            ),
+            ("f(-5, true)", "f", &["-5", "true"]),
+            ("f(@c1)", "f", &["@c1"]),
+            ("f([1,2],(3,4))", "f", &["[1,2]", "(3,4)"]),
+            (r#"f("a, b)", 1)"#, "f", &[r#""a, b)""#, "1"]),
+            ("f(1,)", "f", &["1", ""]),
+        ] {
+            let values: Vec<String> = values.iter().map(|one| (*one).into()).collect();
+            assert_eq!(split(call, none), Ok((name, values)), "{call}");
+        }
+        for signature in [
+            "balanceOf",
+            "totalSupply()",
+            "balanceOf(address)",
+            "balanceOf(address)(uint256)",
+            "f(uint, bytes32[] calldata)",
+            "f((address,uint8)[2])",
+            "f(1",
+            "f(1))",
+            "f(1) view",
+            "a b(1)",
+            "(1)",
+        ] {
+            assert_eq!(
+                split(signature, none),
+                Ok((signature, vec![])),
+                "{signature}"
+            );
+        }
+        // A type of the contract's own stays a type when there are arguments.
+        let one = ["1".to_owned()];
+        assert_eq!(split("f(IERC20)", &one), Ok(("f(IERC20)", one.to_vec())));
+        for (call, args, instead) in [
+            ("f(5)(uint256)", none, "f 5"),
+            ("f(5, [1, 2])", &one, "f 5 '[1, 2]' 1"),
+        ] {
+            let error = split(call, args).unwrap_err().to_string();
+            assert!(error.ends_with(&format!("<contract> {instead}")), "{error}");
+        }
+
+        let who = "0x00000000000000000000000000000000000000aa";
+        let call = format!("balanceOf({who})");
+        let (name, args) = split(&call, none).unwrap();
+        let found = function(name, args.len(), Some(&abi())).unwrap();
+        let after = ViewCall::new(Address::ZERO, found.clone(), &[who.into()]);
+        assert_eq!(ViewCall::new(Address::ZERO, found, &args), after);
+        assert!(after.is_ok());
     }
 
     #[test]

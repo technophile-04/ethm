@@ -11,7 +11,7 @@ use ethm_eip8317::Contradiction;
 use ethm_state::{BlockId, CodeIdentity, StatePoint, in_parallel};
 use ethm_views::{
     BlockEnv, CallError, Cause, JsonAbi, ReadSet, StateMutability, Value, ViewCall, ViewDelta,
-    ViewError, ViewEval, called, eval, eval_at, follow, function, probe_getter,
+    ViewError, ViewEval, called, eval, eval_at, follow, function, probe_getter, split,
 };
 
 use super::{RANGE, Reader, Result, Subject, line, missing, transaction_at, used_and_wrong};
@@ -127,6 +127,7 @@ impl Reader<'_> {
                 header.number()
             )));
         }
+        let (signature, args) = split(signature, args)?;
         let args = args
             .iter()
             .map(|arg| {

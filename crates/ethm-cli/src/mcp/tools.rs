@@ -1,0 +1,653 @@
+//! What the tools are, and how a call becomes a command.
+//!
+//! A tool is a row in a table. The arguments of a call are written as the
+//! words of a command line and read by the grammar in `args`, so a tool takes
+//! what its command takes and refuses what it refuses. An option is always
+//! one word, `--name=value`, and a target always stands after `--`: no value
+//! can turn into an option. An argument that is in no row does not exist, and
+//! no row has one that reads a file or names a node.
+
+use clap::Parser;
+use serde_json::{Map, Value, json};
+
+use super::Fault;
+use crate::{
+    args::{Cli, Command, Globals, Reading, ToolSet},
+    ask::{self, Ask, Kept},
+    bounded::bounded,
+    failure::Failure,
+    json as object, skills, words,
+};
+
+/// The most commands of one batch.
+const STEPS: usize = 8;
+/// The room for the text of a whole batch, in answers.
+const BATCH_ANSWERS: usize = 4;
+/// The room of the object beside a text, in characters for each character
+/// the text may have. It holds the facts the text shows, and it is what a
+/// host may put before its model too.
+const OBJECT: usize = 4;
+
+/// What a value is in JSON, and how it is written in a command.
+#[derive(Clone, Copy)]
+enum Kind {
+    Text,
+    Texts,
+    Count,
+    Switch,
+    OneOf(&'static [&'static str]),
+}
+
+/// One argument of a tool. Its name with `-` for `_` is the option of the
+/// command, unless it has a place.
+struct Arg {
+    name: &'static str,
+    kind: Kind,
+    is_placed: bool,
+    about: &'static str,
+}
+
+const fn placed(name: &'static str, kind: Kind, about: &'static str) -> Arg {
+    Arg {
+        name,
+        kind,
+        is_placed: true,
+        about,
+    }
+}
+
+const fn option(name: &'static str, kind: Kind, about: &'static str) -> Arg {
+    Arg {
+        name,
+        kind,
+        is_placed: false,
+        about,
+    }
+}
+
+const NETWORK: Arg = option("network", Kind::OneOf(&["mainnet", "sepolia", "hoodi"]), "");
+const SESSION: Arg = option("session", Kind::Text, "");
+const BLOCK: Arg = option("block", Kind::Text, "number, latest, finalized or hash");
+const ALL: Arg = option("all", Kind::Switch, "");
+const DELTA: Arg = option("delta", Kind::Switch, "only what is new since the last one");
+const STRICT: Arg = option(
+    "strict",
+    Kind::OneOf(&["dark", "unnamed", "unverified"]),
+    "",
+);
+
+/// A command as a tool.
+struct Tool {
+    command: &'static str,
+    title: &'static str,
+    about: &'static str,
+    args: &'static [Arg],
+    /// How many of the first arguments have to be there.
+    needs: usize,
+    /// What every answer has in `data`.
+    data: &'static [&'static str],
+    /// Whether the same call says the same again. `tail` goes on from where
+    /// it was, and so does `why` with a View.
+    is_repeatable: bool,
+}
+
+const CORE: [Tool; 6] = [
+    Tool {
+        command: "show",
+        title: "Show a contract, transaction or block",
+        about: "What is this? Code, verified source, named storage values and recent writes of a contract, or the writes of a transaction or block.",
+        args: &[
+            placed(
+                "target",
+                Kind::Text,
+                "address, ENS name, tx hash, block or @handle",
+            ),
+            option(
+                "check_slot",
+                Kind::Texts,
+                "SLOT=NAME: fail if the deployed layout differs",
+            ),
+            DELTA,
+            NETWORK,
+            SESSION,
+            BLOCK,
+            STRICT,
+            ALL,
+        ],
+        needs: 1,
+        data: &["block"],
+        is_repeatable: true,
+    },
+    Tool {
+        command: "diff",
+        title: "Diff a contract between blocks",
+        about: "What did this contract's storage change between two blocks? Give a range or last.",
+        args: &[
+            placed("target", Kind::Text, "contract or @handle"),
+            placed("range", Kind::Text, "AFTER..TO"),
+            option("last", Kind::Count, "last N blocks"),
+            DELTA,
+            NETWORK,
+            SESSION,
+            STRICT,
+            ALL,
+        ],
+        needs: 1,
+        data: &["account", "after", "to", "facts"],
+        is_repeatable: true,
+    },
+    Tool {
+        command: "why",
+        title: "Explain why a value moved",
+        about: "Runs a contract's own view function locally and lists the writes that moved its answer; with a write's handle, the transaction behind it.",
+        args: &[
+            placed("target", Kind::Text, "contract, @v1 or @w1"),
+            placed(
+                "function",
+                Kind::Text,
+                "balanceOf(address)(uint256), or its name",
+            ),
+            placed("args", Kind::Texts, ""),
+            NETWORK,
+            SESSION,
+            BLOCK,
+            STRICT,
+            ALL,
+        ],
+        needs: 1,
+        data: &["block"],
+        is_repeatable: false,
+    },
+    Tool {
+        command: "inspect",
+        title: "Inspect the evidence of a handle",
+        about: "Everything behind a handle: whole hashes and the proof of a slot, step by step.",
+        args: &[
+            placed("handle", Kind::Text, "such as @w1"),
+            NETWORK,
+            SESSION,
+            STRICT,
+            ALL,
+        ],
+        needs: 1,
+        data: &["block"],
+        is_repeatable: true,
+    },
+    Tool {
+        command: "source",
+        title: "Read verified source",
+        about: "Verified files of the code a contract runs; with file, abi or layout, that part.",
+        args: &[
+            placed("contract", Kind::Text, "contract or @handle"),
+            option("file", Kind::Text, "path or its end"),
+            option("lines", Kind::Text, "FROM-TO of file"),
+            option("abi", Kind::Switch, ""),
+            option("layout", Kind::Switch, ""),
+            NETWORK,
+            SESSION,
+            BLOCK,
+            STRICT,
+            ALL,
+        ],
+        needs: 1,
+        data: &["block", "code", "untrusted"],
+        is_repeatable: true,
+    },
+    Tool {
+        command: "tail",
+        title: "Tail new writes",
+        about: "What happened since this session's last tail? Returns at once.",
+        args: &[
+            placed("contracts", Kind::Texts, "all writes if empty"),
+            option("from", Kind::Count, "first block"),
+            option("only", Kind::OneOf(&["named", "located", "dark"]), ""),
+            NETWORK,
+            SESSION,
+            BLOCK,
+            STRICT,
+            ALL,
+        ],
+        needs: 0,
+        data: &["head", "blocks"],
+        is_repeatable: false,
+    },
+];
+
+const BATCH: &str = "ethm_batch";
+const STATUS: &str = "ethm_status";
+const SKILL: &str = "ethm_skill";
+
+fn annotations(is_repeatable: bool, asks_a_chain: bool) -> Value {
+    json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": is_repeatable,
+        "openWorldHint": asks_a_chain,
+    })
+}
+
+impl Arg {
+    fn schema(&self) -> Value {
+        let mut schema = match self.kind {
+            Kind::Text => json!({ "type": "string" }),
+            Kind::Texts => json!({ "type": "array", "items": { "type": "string" } }),
+            Kind::Count => json!({ "type": "integer", "minimum": 0 }),
+            Kind::Switch => json!({ "type": "boolean" }),
+            Kind::OneOf(words) => json!({ "type": "string", "enum": words }),
+        };
+        if !self.about.is_empty() {
+            schema["description"] = json!(self.about);
+        }
+        schema
+    }
+
+    /// The value as words of a command: one for each, and none for a switch
+    /// that is off.
+    fn words(&self, value: &Value) -> Result<Vec<String>, Failure> {
+        let wrong = |what: &str| Failure::usage(format!("`{}` is {what}", self.name));
+        // A model writes a block as a number too. One that JSON cannot hold
+        // whole is refused: it would be another number.
+        let text = |value: &Value| match value {
+            Value::String(text) => Some(text.clone()),
+            Value::Number(number) if !number.is_f64() => Some(number.to_string()),
+            _ => None,
+        };
+        let values = match (self.kind, value) {
+            (Kind::Switch, Value::Bool(false)) => return Ok(Vec::new()),
+            (Kind::Switch, Value::Bool(true)) => return Ok(vec![self.flag()]),
+            (Kind::Switch, _) => return Err(wrong("true or false")),
+            (Kind::Texts, Value::Array(values)) => values
+                .iter()
+                .map(text)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| wrong("a list of strings; write a large number as one"))?,
+            (Kind::Texts, _) => return Err(wrong("a list of strings")),
+            (Kind::Count, value) => match value.as_u64() {
+                Some(count) => vec![count.to_string()],
+                None => return Err(wrong("a whole number")),
+            },
+            (Kind::Text | Kind::OneOf(_), value) => {
+                vec![text(value).ok_or_else(|| wrong("a string"))?]
+            }
+        };
+        Ok(if self.is_placed {
+            values
+        } else {
+            let flag = self.flag();
+            values
+                .iter()
+                .map(|value| format!("{flag}={value}"))
+                .collect()
+        })
+    }
+
+    fn flag(&self) -> String {
+        format!("--{}", self.name.replace('_', "-"))
+    }
+}
+
+impl Tool {
+    fn name(&self) -> String {
+        format!("ethm_{}", self.command)
+    }
+
+    fn definition(&self) -> Value {
+        let required = |names: &[&str]| json!(names);
+        let args: Map<String, Value> = self
+            .args
+            .iter()
+            .map(|arg| (arg.name.into(), arg.schema()))
+            .collect();
+        let needed: Vec<&str> = self.args[..self.needs].iter().map(|arg| arg.name).collect();
+        let mut input = json!({
+            "type": "object",
+            "properties": args,
+            "additionalProperties": false,
+        });
+        if !needed.is_empty() {
+            input["required"] = required(&needed);
+        }
+        json!({
+            "name": self.name(),
+            "title": self.title,
+            "description": self.about,
+            "inputSchema": input,
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "data": { "type": "object", "required": self.data },
+                    "refs": { "type": "object" },
+                },
+                "required": ["network", "trust", "data", "refs", "truncated"],
+            },
+            "annotations": annotations(self.is_repeatable, true),
+        })
+    }
+
+    /// The command line of a call, read by the grammar of the commands.
+    fn parse(&self, given: &Map<String, Value>) -> Result<Cli, Failure> {
+        if let Some(name) = given
+            .keys()
+            .find(|name| self.args.iter().all(|arg| arg.name != name.as_str()))
+        {
+            return Err(Failure::usage(format!(
+                "{} has no argument {}",
+                self.name(),
+                words::quoted(name)
+            )));
+        }
+        let (mut options, mut places) = (Vec::new(), Vec::new());
+        let mut left_out = None;
+        for (position, arg) in self.args.iter().enumerate() {
+            let value = given.get(arg.name).filter(|value| !value.is_null());
+            let words = value.map(|value| arg.words(value)).transpose()?;
+            let words = words.unwrap_or_default();
+            if words.is_empty() {
+                if position < self.needs {
+                    return Err(Failure::usage(format!("`{}` is missing", arg.name)));
+                }
+                if arg.is_placed {
+                    left_out = left_out.or(Some(arg.name));
+                }
+            } else if !arg.is_placed {
+                options.extend(words);
+            } else if let Some(before) = left_out {
+                // The places are counted, so this value would be read as the
+                // one that is not there.
+                return Err(Failure::usage(format!(
+                    "`{}` needs `{before}` too",
+                    arg.name
+                )));
+            } else {
+                places.extend(words);
+            }
+        }
+        let start = ["ethm", self.command].map(String::from);
+        let line = start.into_iter().chain(options).chain(["--".into()]);
+        Cli::try_parse_from(line.chain(places)).map_err(|error| {
+            let text = error.to_string();
+            let first = text.split("\n\n").next().unwrap_or_default();
+            let first = first.strip_prefix("error: ").unwrap_or(first);
+            let words: Vec<&str> = first.split_whitespace().collect();
+            Failure::usage(words.join(" "))
+        })
+    }
+
+    /// What a call asks, with the options it runs with. Nothing is asked yet.
+    fn read(&self, given: &Map<String, Value>, server: &Globals) -> Result<Question, Failure> {
+        let cli = self.parse(given)?;
+        let globals = server.for_call(cli.globals)?;
+        match cli.command {
+            Command::Read(reading) => Ok((reading, globals)),
+            _ => Err(Failure::usage("no such tool".into())),
+        }
+    }
+}
+
+type Question = (Reading, Globals);
+
+fn answer((reading, globals): Question) -> (Kept, Result<(), Failure>) {
+    let (mut kept, ended) = Ask::keep(&globals, reading);
+    if ended.is_ok() {
+        kept.object = object::neutral(kept.object);
+        if !globals.all {
+            kept.object = bounded(kept.object, globals.max_chars * OBJECT);
+        }
+    }
+    (kept, ended)
+}
+
+/// No answer, and why.
+fn none(failure: Failure) -> (Kept, Result<(), Failure>) {
+    (Kept::default(), Err(failure))
+}
+
+fn find(name: &str) -> Option<&'static Tool> {
+    let command = name.strip_prefix("ethm_")?;
+    CORE.iter().find(|tool| tool.command == command)
+}
+
+/// The answer to `tools/list`.
+pub(super) fn list(set: ToolSet) -> Vec<Value> {
+    let mut tools: Vec<Value> = CORE.iter().map(Tool::definition).collect();
+    if set == ToolSet::Core {
+        return tools;
+    }
+    let names: Vec<String> = CORE.iter().map(Tool::name).collect();
+    let topics: Vec<&str> = skills::TOPICS.iter().map(|topic| topic.name).collect();
+    tools.push(json!({
+        "name": BATCH,
+        "title": "Ask several things in order",
+        "description": format!("Up to {STEPS} calls in one session, in order. A later step can use the handles of an earlier one: in a new session the first contract is @c1 and the first write @w1. Stops at the first step that fails."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": STEPS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tool": { "type": "string", "enum": names },
+                            "arguments": { "type": "object" },
+                        },
+                        "required": ["tool"],
+                        "additionalProperties": false,
+                    },
+                },
+                "network": NETWORK.schema(),
+                "session": SESSION.schema(),
+            },
+            "required": ["steps"],
+            "additionalProperties": false,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "steps": { "type": "array", "items": {
+                    "type": "object",
+                    "properties": {
+                        "tool": { "type": "string" },
+                        "answer": { "type": "object" },
+                    },
+                    "required": ["tool", "answer"],
+                } },
+            },
+            "required": ["steps"],
+        },
+        "annotations": annotations(false, true),
+    }));
+    tools.push(json!({
+        "name": STATUS,
+        "title": "Show the state of the daemon",
+        "description": "The process that answers: its version, sessions, networks, head and trust. Starts nothing.",
+        "inputSchema": { "type": "object", "additionalProperties": false },
+        "outputSchema": {
+            "type": "object",
+            "properties": { "data": {
+                "type": "object",
+                "properties": { "running": { "type": "boolean" } },
+                "required": ["running"],
+            } },
+            "required": ["data"],
+        },
+        // It asks each node in use for its head.
+        "annotations": annotations(true, true),
+    }));
+    tools.push(json!({
+        "name": SKILL,
+        "title": "Read how to use ethm",
+        "description": "One topic of the manual of this version. Start with core.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "topic": { "type": "string", "enum": topics } },
+            "required": ["topic"],
+            "additionalProperties": false,
+        },
+        "annotations": annotations(true, false),
+    }));
+    tools
+}
+
+/// The answer to `tools/call`. A tool that is not there is a fault of the
+/// message. Everything after that is an answer of the tool, which its caller
+/// can read and do better.
+pub(super) fn call(set: ToolSet, globals: &Globals, params: &Value) -> Result<Value, Fault> {
+    let name = params["name"]
+        .as_str()
+        .ok_or_else(|| Fault::params("tools/call needs the name of a tool"))?;
+    let nothing = Map::new();
+    let given = match params.get("arguments") {
+        None | Some(Value::Null) => &nothing,
+        Some(Value::Object(given)) => given,
+        Some(_) => return Err(Fault::params("arguments is an object")),
+    };
+    let has_all = set == ToolSet::All;
+    let (kept, ended) = match name {
+        BATCH if has_all => batch(given, globals),
+        STATUS if has_all => match only(given, &[]).and_then(|()| ask::status_of_daemon(false)) {
+            Ok(kept) => {
+                let object = object::neutral(kept.object);
+                (Kept { object, ..kept }, Ok(()))
+            }
+            Err(failure) => none(failure),
+        },
+        SKILL if has_all => return Ok(skill(given)),
+        _ => match find(name) {
+            Some(tool) => match tool.read(given, globals) {
+                Ok(question) => answer(question),
+                Err(failure) => none(failure),
+            },
+            None => {
+                return Err(Fault::params(format!(
+                    "Unknown tool: {}",
+                    words::escaped(name)
+                )));
+            }
+        },
+    };
+    Ok(match ended {
+        Ok(()) => {
+            let mut result = said(&kept.text, false);
+            result["structuredContent"] = kept.object;
+            result
+        }
+        // A program gets no object it could take for an answer. The text
+        // says what a terminal would show: the answer when there is one, then
+        // what is wrong with it.
+        Err(failure) => said(&refused(&kept.text, failure), true),
+    })
+}
+
+fn said(text: &str, is_error: bool) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
+}
+
+fn refused(answer: &str, failure: Failure) -> String {
+    let failure = failure.for_tool();
+    format!(
+        "{answer}{}\nexit: {} {}\n",
+        failure.text(),
+        failure.exit,
+        failure.code
+    )
+}
+
+/// Refuses an argument that is not one of these.
+fn only(given: &Map<String, Value>, names: &[&str]) -> Result<(), Failure> {
+    match given.keys().find(|name| !names.contains(&name.as_str())) {
+        Some(name) => Err(Failure::usage(format!(
+            "there is no argument {}",
+            words::quoted(name)
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn skill(given: &Map<String, Value>) -> Value {
+    let text = only(given, &["topic"]).and_then(|()| {
+        let topic = given.get("topic").and_then(Value::as_str);
+        let topic = topic.ok_or_else(|| Failure::usage("`topic` is a string".into()))?;
+        skills::get(topic, true)
+    });
+    match text {
+        Ok(text) => said(&text, false),
+        Err(failure) => said(&refused("", failure), true),
+    }
+}
+
+/// Runs several calls in order, in one session, and stops at the first that
+/// fails: a later step may ask about what that one was to find.
+fn batch(given: &Map<String, Value>, server: &Globals) -> (Kept, Result<(), Failure>) {
+    let steps = match steps(given, server) {
+        Ok(steps) => steps,
+        Err(failure) => return none(failure),
+    };
+    let mut kept = Kept::default();
+    let mut answers = Vec::new();
+    let all = steps.len();
+    for (position, (tool, question)) in steps.into_iter().enumerate() {
+        let (one, ended) = answer(question);
+        kept.text += &format!("[{}/{all}] {}\n{}", position + 1, tool.name(), one.text);
+        if ended.is_err() {
+            return (kept, ended);
+        }
+        answers.push(json!({ "tool": tool.name(), "answer": one.object }));
+    }
+    kept.object = json!({ "steps": answers });
+    (kept, Ok(()))
+}
+
+type Step = (&'static Tool, Question);
+
+/// The steps of a batch. All of them are read, and held to the policy of the
+/// server, before the first one runs: a `tail` moves its session on, and a
+/// batch that is refused must not.
+fn steps(given: &Map<String, Value>, server: &Globals) -> Result<Vec<Step>, Failure> {
+    only(given, &["steps", "network", "session"])?;
+    let wrong = || Failure::usage(format!("`steps` is a list of 1 to {STEPS} calls"));
+    let steps = given.get("steps").and_then(Value::as_array);
+    let steps = steps
+        .filter(|steps| (1..=STEPS).contains(&steps.len()))
+        .ok_or_else(wrong)?;
+    let room = server.max_chars * BATCH_ANSWERS / steps.len();
+    let server = Globals {
+        max_chars: room.min(server.max_chars),
+        ..server.clone()
+    };
+    steps
+        .iter()
+        .map(|step| {
+            let step = step
+                .as_object()
+                .ok_or_else(|| Failure::usage("a step is an object".into()))?;
+            only(step, &["tool", "arguments"])?;
+            let tool = step.get("tool").and_then(Value::as_str).and_then(find);
+            let tool = tool.ok_or_else(|| {
+                Failure::usage("the `tool` of a step is one that reads a chain".into())
+            })?;
+            let mut args = match step.get("arguments") {
+                None | Some(Value::Null) => Map::new(),
+                Some(Value::Object(args)) => args.clone(),
+                Some(_) => return Err(Failure::usage("`arguments` is an object".into())),
+            };
+            for shared in ["network", "session"] {
+                if args.contains_key(shared) {
+                    return Err(Failure::usage(format!(
+                        "`{shared}` is for the whole batch, beside `steps`"
+                    )));
+                }
+                if let Some(value) = given.get(shared) {
+                    args.insert(shared.into(), value.clone());
+                }
+            }
+            if args.contains_key(ALL.name) {
+                return Err(Failure::usage(
+                    "a step has no `all`; call its tool by itself for a whole answer".into(),
+                ));
+            }
+            Ok((tool, tool.read(&args, &server)?))
+        })
+        .collect()
+}

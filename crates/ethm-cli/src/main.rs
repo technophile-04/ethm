@@ -1,18 +1,21 @@
 //! The `ethm` binary.
 //!
 //! This crate owns the argument grammar, the text renderer and its budget,
-//! JSON output, exit codes, and the embedded skills. Everything about a live
-//! chain is asked of the daemon, which knows nothing of how it is printed.
+//! JSON output, exit codes, the embedded skills and the MCP server. Everything
+//! about a live chain is asked of the daemon, which knows nothing of how it is
+//! printed.
 
 #![forbid(unsafe_code)]
 
 mod args;
 mod ask;
 mod block;
+mod bounded;
 mod cards;
 mod failure;
 mod json;
 mod line;
+mod mcp;
 mod scope;
 mod skills;
 mod text;
@@ -28,10 +31,10 @@ use std::{
 use alloy_primitives::B256;
 use clap::Parser;
 use ethm_core::{HintSet, Prestate, decode};
-use ethm_daemon::{Build, Home, SourceWant};
+use ethm_daemon::{Build, Home};
 
 use crate::{
-    args::{Cli, Command, Daemon, Given, Globals, Skills},
+    args::{Cli, Command, Daemon, Given, Globals, Reading, Skills},
     ask::Ask,
     failure::{Failure, Reported},
     scope::Scope,
@@ -50,6 +53,12 @@ fn transaction(wanted: &str, block: &block::Block) -> Result<u32, Failure> {
             words::quoted(wanted)
         ))
     })
+}
+
+/// Whether a target of `diff` is a file. One that names something on a chain
+/// is only when there is a file of that name.
+fn is_recorded(target: &str) -> bool {
+    args::target(target).is_err() || Path::new(target).exists()
 }
 
 /// `ethm diff` on a recorded block. It needs no daemon and no network.
@@ -99,66 +108,22 @@ fn recorded(
 
 fn run(command: Command, globals: &Globals) -> Result<(), Reported> {
     match command {
-        Command::Show {
-            target,
-            check_slot,
-            given,
-        } => Ask::new(globals)?.show(&target, check_slot, &given.layout),
-        Command::Tail {
-            contracts,
-            from,
-            follow,
-            only,
-            given,
-        } => Ask::new(globals)?.tail(&contracts, from, only, follow, &given.layout),
-        Command::Diff {
+        Command::Read(Reading::Diff {
             target,
             range,
             last,
             tx,
             given,
-        } => {
-            // A target that names something on a chain is never a file.
-            let file = Path::new(&target);
-            if args::target(&target).is_err() || file.exists() {
-                if range.is_some() || last.is_some() {
-                    return Err(Failure::usage(
-                        "a recorded block is one block, so no range and not --last".into(),
-                    )
-                    .into());
-                }
-                return recorded(file, tx.as_deref(), &given, globals);
-            }
-            if tx.is_some() {
+        }) if is_recorded(&target) => {
+            if range.is_some() || last.is_some() {
                 return Err(Failure::usage(
-                    "--tx is for a recorded block; `ethm show <hash>` shows a transaction".into(),
+                    "a recorded block is one block, so no range and not --last".into(),
                 )
                 .into());
             }
-            Ask::new(globals)?.diff(&target, range.as_deref(), last, &given.layout)
+            recorded(Path::new(&target), tx.as_deref(), &given, globals)
         }
-        Command::Inspect { handle, given } => Ask::new(globals)?.inspect(&handle, &given.layout),
-        Command::Why {
-            target,
-            function,
-            args,
-            given,
-        } => Ask::new(globals)?.why(&target, function.as_deref(), &args, &given.layout),
-        Command::Source {
-            contract,
-            file,
-            abi,
-            layout,
-            lines,
-        } => {
-            let want = match (file, abi, layout) {
-                (Some(file), ..) => SourceWant::File(file),
-                (None, true, _) => SourceWant::Abi,
-                (None, false, true) => SourceWant::Layout,
-                (None, false, false) => SourceWant::Files,
-            };
-            Ask::new(globals)?.source(&contract, want, lines)
-        }
+        Command::Read(reading) => Ask::new(globals)?.answer(reading),
         Command::Skills { command } => {
             let text = match command {
                 Skills::List => skills::list(),
@@ -177,6 +142,10 @@ fn run(command: Command, globals: &Globals) -> Result<(), Reported> {
                 Daemon::Status => ask::status(globals)?,
                 Daemon::Stop => ask::stop(globals)?,
             }
+            Ok(())
+        }
+        Command::Mcp { tools } => {
+            mcp::over_stdio(&mcp::Server::new(tools, globals));
             Ok(())
         }
         Command::Serve => Ok(serve()?),
@@ -216,7 +185,7 @@ fn main() -> ExitCode {
     // of the answer, or this one when there is none. Text goes to stderr, so
     // it cannot pass for a line of the answer.
     if !globals.json {
-        eprintln!("error: {}\nhint: {}", failure.message, failure.hint);
+        eprintln!("{}", failure.text());
     } else if !written {
         emit(&json::line(&json::error(&failure)));
     }

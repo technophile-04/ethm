@@ -1,0 +1,372 @@
+//! An answer cut to a size, for a reader that pays for each character.
+//!
+//! What goes first is detail, and what stays longest is what a reader must
+//! not miss: counts, then what is wrong, then how much there is of it. Every
+//! cut is said where it was made. A list `x` that lost elements has their
+//! number beside it, in `x_left_out`, and `truncated` is true.
+
+use serde_json::{Value, json};
+
+/// Lists that say something is wrong or has changed. They are cut last, and
+/// never to nothing.
+const WARNINGS: [&str; 4] = ["contradictions", "upgrades", "checks", "slot_checks"];
+/// A part of an answer is worth cutting when it has more characters.
+const LONG: usize = 200;
+
+/// `answer` in at most `room` characters, where its counts and one of each
+/// warning fit in that. A Fact is there whole or not at all, and a long
+/// string is there whole or null.
+pub(crate) fn bounded(mut answer: Value, room: usize) -> Value {
+    let is_over = |answer: &Value| answer.to_string().len() > room;
+    if !is_over(&answer) {
+        return answer;
+    }
+    answer["truncated"] = json!(true);
+    drop_matched(&mut answer["data"]);
+    while is_over(&answer) && cut(&mut answer["data"], false) {}
+    while is_over(&answer) && fold(&mut answer["data"], true) {}
+    while is_over(&answer) && cut(&mut answer["data"], true) {}
+    while is_over(&answer) && fold(&mut answer["data"], false) {}
+    answer
+}
+
+/// The elements a list has here and those it lost.
+fn count(holder: &Value, list: &str) -> u64 {
+    let here = holder[list].as_array().map_or(0, Vec::len) as u64;
+    here + holder[format!("{list}_left_out")].as_u64().unwrap_or(0)
+}
+
+fn leave_out(holder: &mut Value, list: &str, number: usize) {
+    if number > 0 {
+        let member = format!("{list}_left_out");
+        let before = holder[&member].as_u64().unwrap_or(0);
+        holder[member] = json!(before + number as u64);
+    }
+}
+
+/// Takes out the standard events that agree with their writes. The ones that
+/// do not are the reason to look, and `check_counts` has both.
+fn drop_matched(data: &mut Value) {
+    // Indexing would write a `checks` where there is none.
+    let Some(checks) = data.get_mut("checks").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let all = checks.len();
+    checks.retain(|check| check["verdict"] != "matched");
+    let gone = all - checks.len();
+    leave_out(data, "checks", gone);
+}
+
+/// Cuts the part that takes the most room to half. `false` when nothing is
+/// left to cut.
+fn cut(data: &mut Value, with_warnings: bool) -> bool {
+    let Some(at) = longest(data, "", "", with_warnings) else {
+        return false;
+    };
+    let Some(part) = data.pointer_mut(&at) else {
+        return false;
+    };
+    let gone = match part {
+        Value::Array(items) => {
+            let before = items.len();
+            items.truncate(before / 2);
+            before - items.len()
+        }
+        Value::Object(entries) => {
+            let kept = entries.len() / 2;
+            let gone = entries.len() - kept;
+            *entries = std::mem::take(entries).into_iter().take(kept).collect();
+            gone
+        }
+        text => {
+            *text = Value::Null;
+            0
+        }
+    };
+    if let Some((holder, name)) = at.rsplit_once('/')
+        && let Some(holder) = data.pointer_mut(holder)
+        && holder.is_object()
+    {
+        leave_out(holder, &name.replace("~1", "/").replace("~0", "~"), gone);
+    }
+    true
+}
+
+/// Where the part to cut is, as a JSON Pointer: on the way down through the
+/// largest parts, the first list that no single element accounts for. `name`
+/// is the member that holds `value`.
+fn longest(value: &Value, at: &str, name: &str, with_warnings: bool) -> Option<String> {
+    let size = |value: &Value| value.to_string().len();
+    let whole = size(value);
+    if whole <= LONG {
+        return None;
+    }
+    let (is_list, parts): (bool, Vec<(String, &Value)>) = match value {
+        Value::Array(items) => {
+            let parts = items.iter().enumerate();
+            let parts = parts.map(|(position, item)| (position.to_string(), item));
+            (true, parts.collect())
+        }
+        Value::Object(entries) => {
+            // One with an entry for each account is a list by another name.
+            let is_list = entries
+                .keys()
+                .next()
+                .is_some_and(|key| key.starts_with("0x"));
+            let parts = entries.iter().map(|(key, value)| (key.clone(), value));
+            (is_list, parts.collect())
+        }
+        Value::String(_) => return Some(at.into()),
+        _ => return None,
+    };
+    if WARNINGS.contains(&name) {
+        return (with_warnings && parts.len() > 1).then(|| at.into());
+    }
+    // Blocks are folded and not cut: each has counts of its own.
+    let is_list = is_list && name != "blocks";
+    let mut parts: Vec<_> = parts
+        .into_iter()
+        .map(|(key, part)| (size(part), key, part))
+        .collect();
+    parts.sort_by_key(|(size, ..)| std::cmp::Reverse(*size));
+    let is_even = parts.first().is_none_or(|(size, ..)| size * 2 <= whole);
+    if is_list && (name == "facts" || is_even) {
+        return Some(at.into());
+    }
+    parts
+        .into_iter()
+        .find_map(|(_, key, part)| {
+            let member = key.replace('~', "~0").replace('/', "~1");
+            longest(part, &format!("{at}/{member}"), &key, with_warnings)
+        })
+        .or_else(|| is_list.then(|| at.into()))
+}
+
+/// Takes half of the blocks out of a `tail`, the last ones, and adds what
+/// they had to the counts in `folded`. With `only_quiet`, a block with
+/// something wrong or upgraded in it stays.
+fn fold(data: &mut Value, only_quiet: bool) -> bool {
+    let warns = |block: &Value| {
+        block["failed_checks"].as_u64() != Some(0)
+            || count(block, "upgrades") > 0
+            || count(block, "contradictions") > 0
+    };
+    let Some(blocks) = data.get_mut("blocks").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let can_go: Vec<usize> = (1..blocks.len())
+        .filter(|position| !(only_quiet && warns(&blocks[*position])))
+        .collect();
+    if can_go.is_empty() {
+        return false;
+    }
+    let going = &can_go[can_go.len() / 2..];
+    let gone: Vec<Value> = going
+        .iter()
+        .rev()
+        .map(|position| blocks.remove(*position))
+        .collect();
+
+    let folded = &mut data["folded"];
+    let add = |sum: &mut Value, more: u64| *sum = json!(sum.as_u64().unwrap_or(0) + more);
+    for block in gone {
+        let number = block["number"].as_u64().unwrap_or(0);
+        let ends = [
+            folded["first"]
+                .as_u64()
+                .map_or(number, |first| first.min(number)),
+            folded["last"]
+                .as_u64()
+                .map_or(number, |last| last.max(number)),
+        ];
+        folded["first"] = json!(ends[0]);
+        folded["last"] = json!(ends[1]);
+        add(&mut folded["blocks"], 1);
+        for class in ["writes", "named", "located", "dark"] {
+            let writes = block["coverage"][class].as_u64().unwrap_or(0);
+            add(&mut folded["coverage"][class], writes);
+        }
+        let failed = block["failed_checks"].as_u64().unwrap_or(0);
+        add(&mut folded["failed_checks"], failed);
+        for list in ["upgrades", "contradictions"] {
+            add(&mut folded[list], count(&block, list));
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use ethm_core::{HintSet, LayoutSet, Prestate, decode};
+
+    use super::*;
+    use crate::{block, json, scope::Scope};
+
+    /// What a tool with the default cap may give.
+    const ROOM: usize = 4_000;
+
+    fn fact() -> Value {
+        json!({ "id": "f".repeat(300), "path": vec!["a step"; 50] })
+    }
+
+    fn answer(data: Value) -> Value {
+        json!({ "data": data, "truncated": false })
+    }
+
+    #[test]
+    fn a_small_answer_is_untouched() {
+        let small = answer(json!({ "facts": [1, 2], "checks": [{ "verdict": "matched" }] }));
+        assert_eq!(bounded(small.clone(), 1_000), small);
+    }
+
+    /// 686 writes, and 126 events that matched them, which alone are eight
+    /// times the room.
+    #[test]
+    fn a_real_block_fits_with_its_counts() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/blocks/sepolia-12443005-geth.json");
+        let Ok(block) = block::load(&file) else {
+            panic!("the fixture does not load");
+        };
+        let layouts = LayoutSet::empty();
+        let stream = decode(
+            &block.input,
+            &layouts,
+            &HintSet::default(),
+            &Prestate::empty(),
+        );
+        let scope = Scope::recorded(&block, &layouts, &stream, None);
+        let whole = json::recorded(&scope, stream.hash(), None);
+        assert!(whole["data"]["checks"].to_string().len() > 6 * ROOM);
+
+        let mut cut = bounded(whole.clone(), ROOM);
+        let size = cut.to_string().len();
+        assert!(size <= ROOM, "{size}");
+        assert_eq!(cut["truncated"], true);
+        for same in ["coverage", "check_counts", "stream_hash", "block"] {
+            assert_eq!(cut["data"][same], whole["data"][same], "{same}");
+        }
+        assert_eq!(cut["data"]["coverage"]["writes"], 686);
+        assert_eq!(cut["data"]["check_counts"]["matched"], 126);
+        for list in ["facts", "checks"] {
+            assert_eq!(count(&cut["data"], list), count(&whole["data"], list));
+        }
+        let facts = cut["data"]["facts"].as_array().unwrap();
+        assert!(!facts.is_empty());
+        assert_eq!(
+            facts[..],
+            whole["data"]["facts"].as_array().unwrap()[..facts.len()]
+        );
+
+        // One event with no write stays when all that matched are gone.
+        let mut wrong = whole;
+        wrong["data"]["checks"][77]["verdict"] = json!("log_without_write");
+        cut = bounded(wrong.clone(), ROOM);
+        assert!(cut.to_string().len() <= ROOM);
+        assert_eq!(cut["data"]["checks"], json!([wrong["data"]["checks"][77]]));
+    }
+
+    /// As many blocks as a `tail` gives, each full. The one with an upgrade
+    /// and the one with a failed check stay, and no write goes uncounted.
+    #[test]
+    fn blocks_are_folded_into_counts_and_never_dropped() {
+        let hash = "0x".to_owned() + &"ab".repeat(32);
+        let blocks: Vec<Value> = (100..132)
+            .map(|number| {
+                json!({
+                    "number": number,
+                    "hash": hash,
+                    "transactions": vec![hash.clone(); 40],
+                    "coverage": { "writes": 20, "named": 5, "located": 5, "dark": 10 },
+                    "facts": vec![fact(); 20],
+                    "failed_checks": u32::from(number == 120) * 3,
+                    "upgrades": if number == 110 { vec!["an upgrade"] } else { vec![] },
+                    "contradictions": [],
+                })
+            })
+            .collect();
+        let cut = bounded(answer(json!({ "blocks": blocks })), ROOM);
+        assert!(cut.to_string().len() <= ROOM, "{cut}");
+        let left = cut["data"]["blocks"].as_array().unwrap();
+        let numbers: Vec<u64> = left
+            .iter()
+            .map(|one| one["number"].as_u64().unwrap())
+            .collect();
+        assert!(
+            numbers.contains(&110) && numbers.contains(&120),
+            "{numbers:?}"
+        );
+        let folded = &cut["data"]["folded"];
+        assert_eq!(folded["blocks"].as_u64().unwrap() as usize + left.len(), 32);
+        assert_eq!(folded["last"], 131);
+        let writes: u64 = left
+            .iter()
+            .map(|one| one["coverage"]["writes"].as_u64().unwrap())
+            .sum();
+        assert_eq!(
+            folded["coverage"]["writes"].as_u64().unwrap() + writes,
+            32 * 20
+        );
+        for block in left {
+            assert_eq!(count(block, "facts"), 20);
+        }
+    }
+
+    /// Nothing but warnings, and too many: some are there, and how many
+    /// there were.
+    #[test]
+    fn warnings_go_last_and_are_counted() {
+        let warnings = vec![json!({ "kind": "x".repeat(90) }); 400];
+        let cut = bounded(
+            answer(json!({
+                "facts": vec![fact(); 5],
+                "contradictions": warnings,
+                "names": { "0x01": "a".repeat(150), "0x02": "b".repeat(150) },
+            })),
+            ROOM,
+        );
+        assert!(cut.to_string().len() <= ROOM);
+        assert_eq!(cut["data"]["facts"], json!([]));
+        assert!(!cut["data"]["contradictions"].as_array().unwrap().is_empty());
+        assert_eq!(count(&cut["data"], "contradictions"), 400);
+
+        // Every block has one, so blocks with warnings are folded too.
+        let block = |number: u64| {
+            json!({
+                "number": number, "failed_checks": 1, "coverage": { "writes": 1 },
+                "upgrades": vec!["u".repeat(150); 4], "contradictions": [], "facts": [],
+            })
+        };
+        let blocks: Vec<Value> = (0..32).map(block).collect();
+        let cut = bounded(answer(json!({ "blocks": blocks })), 1_500);
+        assert!(cut.to_string().len() <= 1_500, "{cut}");
+        let left = cut["data"]["blocks"].as_array().unwrap();
+        let upgrades: u64 = left.iter().map(|one| count(one, "upgrades")).sum();
+        assert_eq!(
+            cut["data"]["folded"]["upgrades"].as_u64().unwrap() + upgrades,
+            128
+        );
+    }
+
+    /// A type name of a Layout File is a member too, and may have any
+    /// character in it.
+    #[test]
+    fn a_member_with_a_slash_or_a_tilde_is_found() {
+        let cut = bounded(
+            answer(json!({ "types": { "t_struct(a/b~1)": { "members": vec!["m"; 900] } } })),
+            1_000,
+        );
+        assert!(cut.to_string().len() <= 1_000, "{cut}");
+        assert_eq!(
+            count(&cut["data"]["types"]["t_struct(a/b~1)"], "members"),
+            900
+        );
+        let cut = bounded(answer(json!({ "a/b~1": vec!["m"; 900] })), 1_000);
+        assert_eq!(count(&cut["data"], "a/b~1"), 900);
+        // What an answer did not have it does not get.
+        let members: Vec<&String> = cut["data"].as_object().unwrap().keys().collect();
+        assert_eq!(members, ["a/b~1", "a/b~1_left_out"]);
+    }
+}

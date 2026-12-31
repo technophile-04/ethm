@@ -1,0 +1,208 @@
+[
+  {
+    "name": "Hoodi from Geth",
+    "block": "hoodi-4318120-geth.json",
+    "trusted": true,
+    "value": "chain"
+  },
+  {
+    "name": "Hoodi from Nethermind",
+    "block": "hoodi-4318120-nethermind.json",
+    "trusted": true,
+    "value": "chain"
+  },
+  {
+    "name": "Sepolia from Geth",
+    "block": "sepolia-12443005-geth.json",
+    "trusted": true,
+    "value": "chain"
+  },
+  {
+    "name": "Mainnet from reth, before the fork",
+    "block": "mainnet-26743249-reth.json",
+    "trusted": true,
+    "value": "unverified"
+  },
+  {
+    "name": "a block whose hash only its node vouches for",
+    "block": "sepolia-12443005-geth.json",
+    "trusted": false,
+    "value": "unverified"
+  },
+  {
+    "name": "layouts from an exact build",
+    "block": "sepolia-12443005-geth.json",
+    "trusted": true,
+    "value": "chain",
+    "expect": "named",
+    "layouts": [
+      {
+        "account": "0x11935f80d8986cc9deeeb97fa0d4c398a2504c81",
+        "file": "layouts/sourcify/sepolia-bonding-curve.json"
+      },
+      {
+        "account": "0x4eef93356089c7997528b764cbd937416c259d61",
+        "file": "layouts/sourcify/sepolia-kenomic-test-dollar.json"
+      }
+    ]
+  },
+  {
+    "name": "a layout the block shows wrong",
+    "block": "sepolia-12443005-geth.json",
+    "trusted": true,
+    "value": "chain",
+    "expect": "contradiction",
+    "layouts": [
+      {
+        "account": "0x11935f80d8986cc9deeeb97fa0d4c398a2504c81",
+        "file": "mutants/layouts/sepolia-bonding-curve-shifted-offset.json"
+      }
+    ]
+  },
+  {
+    "name": "a layout, a preimage and a prior value",
+    "block": "mainnet-26743249-reth.json",
+    "trusted": true,
+    "value": "unverified",
+    "layouts": [
+      {
+        "account": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "file": "layouts/eip-8317/example-usdc-v2-2.json"
+      }
+    ],
+    "preimages": [
+      "0x0000000000000000000000009aae10b8d4a80185052827062d20d82e400dfc510000000000000000000000000000000000000000000000000000000000000009"
+    ],
+    "prestate": {
+      "slots": {
+        "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": {
+          "0x7b818e6af3f4c05db3cda2344d4848f179a659f3fc0e25742c7de0e100d16331": "0x1"
+        }
+      }
+    }
+  },
+  {
+    "name": "preimages with no layout",
+    "block": "mainnet-26743249-reth.json",
+    "trusted": true,
+    "value": "unverified",
+    "expect": "supplied",
+    "preimages": [
+      "0x0000000000000000000000009aae10b8d4a80185052827062d20d82e400dfc510000000000000000000000000000000000000000000000000000000000000009",
+      "0x00000000000000000000000055fe002aeff02f77364de339a1292923a15844b80000000000000000000000000000000000000000000000000000000000000009"
+    ]
+  },
+  {
+    "name": "a simulated transfer",
+    "simulated": {
+      "chain_id": 1,
+      "change_list": [
+        {
+          "address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+          "storageChanges": [
+            {
+              "key": "0x7b818e6af3f4c05db3cda2344d4848f179a659f3fc0e25742c7de0e100d16331",
+              "changes": [
+                {
+                  "index": "0x1",
+                  "value": "0x3b9aca00"
+                }
+              ]
+            },
+            {
+              "key": "0x1f21a62c4538bacf2aabeca410f0fe63151869f172e03c0e00357ba26a341eff",
+              "changes": [
+                {
+                  "index": "0x1",
+                  "value": "0x1dcd6500"
+                }
+              ]
+            }
+          ],
+          "storageReads": [],
+          "balanceChanges": [],
+          "nonceChanges": [],
+          "codeChanges": []
+        }
+      ],
+      "transactions": [
+        {
+          "to": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+          "input": "0xa9059cbb00000000000000000000000088e6a0c2ddd26feeb64f039a2c41296fcb3f5640000000000000000000000000000000000000000000000000000000001dcd6500",
+          "logs": [
+            {
+              "address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000009aae10b8d4a80185052827062d20d82e400dfc51",
+                "0x00000000000000000000000088e6a0c2ddd26feeb64f039a2c41296fcb3f5640"
+              ],
+              "data": "0x000000000000000000000000000000000000000000000000000000001dcd6500"
+            }
+          ]
+        }
+      ]
+    },
+    "value": "unverified",
+    "layouts": [
+      {
+        "account": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "file": "layouts/eip-8317/example-usdc-v2-2.json"
+      }
+    ],
+    "prestate": {
+      "slots": {
+        "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": {
+          "0x7b818e6af3f4c05db3cda2344d4848f179a659f3fc0e25742c7de0e100d16331": "0x59682f00",
+          "0x1f21a62c4538bacf2aabeca410f0fe63151869f172e03c0e00357ba26a341eff": "0x0"
+        }
+      }
+    }
+  },
+  {
+    "name": "a simulated write whose key only a preimage shows",
+    "simulated": {
+      "chain_id": 1,
+      "change_list": [
+        {
+          "address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+          "storageChanges": [
+            {
+              "key": "0xae55e23f4e6c2cfa7bf61d59b20f5c1957edf81d74e5907c58bf21b6844eeca1",
+              "changes": [
+                {
+                  "index": "0x1",
+                  "value": "0x1"
+                }
+              ]
+            },
+            {
+              "key": "0x5",
+              "changes": [
+                {
+                  "index": "0x1",
+                  "value": "0x2"
+                }
+              ]
+            }
+          ],
+          "storageReads": [],
+          "balanceChanges": [],
+          "nonceChanges": [],
+          "codeChanges": []
+        }
+      ],
+      "transactions": [
+        {
+          "to": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+          "input": "0x"
+        }
+      ]
+    },
+    "value": "unverified",
+    "expect": "supplied",
+    "preimages": [
+      "0x0000000000000000000000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0000000000000000000000000000000000000000000000000000000000000009"
+    ]
+  }
+]

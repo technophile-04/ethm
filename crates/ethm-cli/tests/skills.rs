@@ -2,14 +2,15 @@
 //!
 //! A `console` block holds commands after `$ ` and what they printed. The
 //! blocks of one document run in order in one session, on the recording that
-//! the document tells its reader to use. Set `ETHM_UPDATE_EXAMPLES=1` to write the output again after a
-//! change to the text, then read the diff.
+//! the document tells its reader to use. An `mcp` block holds calls after `> `,
+//! a tool and its arguments, and the text it gave. Set `ETHM_UPDATE_EXAMPLES=1`
+//! to write the output again after a change to the text, then read the diff.
 
 mod common;
 
 use std::{fs, path::PathBuf};
 
-use common::{HOODI, User, root};
+use common::{HOODI, User, root, said};
 
 /// The documents with examples, from the workspace root.
 fn documents() -> Vec<PathBuf> {
@@ -41,10 +42,23 @@ fn run_again(text: &str) -> (String, usize) {
     let user = User::on(recording(text));
     let mut out = String::new();
     let mut commands = 0;
+    let mut client = user.mcp(&["--tools", "all"]);
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         out += line;
         out.push('\n');
+        if line == "```mcp" {
+            for line in lines.by_ref().take_while(|line| *line != "```") {
+                if let Some(call) = line.strip_prefix("> ") {
+                    let (tool, arguments) = call.split_once(' ').unwrap();
+                    let arguments = serde_json::from_str(arguments).unwrap();
+                    out += &format!("{line}\n{}", said(&client.call(tool, &arguments)));
+                    commands += 1;
+                }
+            }
+            out += "```\n";
+            continue;
+        }
         let ours = |line: &&str| line.starts_with("$ ethm ");
         if line != "```console" || !lines.peek().is_some_and(ours) {
             continue;
@@ -93,14 +107,18 @@ fn a_stale_example_is_caught() {
     assert!(mutants > 0);
 }
 
-/// An agent reads `core` first, and before anything else it does.
+/// An agent reads `core` first, and before anything else it does. One that
+/// has the tools reads `mcp` with it.
 #[test]
 fn core_fits_in_its_room_and_tells_to_check_the_deployed_layout() {
     let user = User::on(HOODI);
     let core = user.text(&["skills", "get", "core"]);
-    let characters = core.chars().count();
-    println!("core is {characters} characters");
-    assert!(characters <= 6_000, "core is {characters} characters");
+    for topic in ["core", "mcp"] {
+        let text = user.text(&["skills", "get", topic]);
+        let characters = text.chars().count();
+        println!("{topic} is {characters} characters");
+        assert!(characters <= 6_000, "{topic} is {characters} characters");
+    }
     assert!(core.contains("--check-slot"));
     assert!(core.contains("before you trust a slot constant"));
 }

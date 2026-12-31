@@ -28,8 +28,22 @@ impl Failure {
         }
     }
 
+    /// The failure as a terminal shows it.
+    pub(crate) fn text(&self) -> String {
+        format!("error: {}\nhint: {}", self.message, self.hint)
+    }
+
     pub(crate) fn usage(message: String) -> Self {
         Self::new(2, "usage", &message, "ethm <command> --help")
+    }
+
+    /// The failure as the caller of a tool reads it, who has no `--help`.
+    pub(crate) fn for_tool(self) -> Self {
+        let hint = match self.exit {
+            2 => "the tool's input schema says what it takes",
+            _ => self.hint,
+        };
+        Self { hint, ..self }
     }
 
     pub(crate) fn strict(message: String) -> Self {

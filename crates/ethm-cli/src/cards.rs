@@ -2,7 +2,7 @@
 //! handle, source, and the daemon.
 
 use alloy_primitives::{B256, U256, hex};
-use ethm_core::{Coverage, Fact, FactKind, KeyOrigin};
+use ethm_core::{Coverage, Fact, FactKind, KeyOrigin, json};
 use ethm_daemon::{
     BlockLine, Card, Inspected, LayoutLine, LiveValue, SlotCheck, SlotVerdict, SourceAnswer,
     SourceLine, SourcePart, Standing, Status, Thing, Token,
@@ -16,7 +16,7 @@ use crate::{
     line::{Line, Page, Style},
     scope::Span,
     text::{self, ether, plural, short, standing},
-    words::{address, escaped, grades, grouped, label, name_grade, path, quoted, raw, typed, word},
+    words::{address, escaped, grades, grouped, label, path, quoted, raw, typed, word},
 };
 
 /// How the last line of a card says to get the values a cap cut.
@@ -134,7 +134,7 @@ fn value_line(value: &LiveValue, checked: bool, token: Option<&Token>) -> Line {
     let grade: Vec<&str> = checked
         .then_some("chain")
         .into_iter()
-        .chain(value.grades.iter().map(name_grade))
+        .chain(json::name_grades(value.grades))
         .collect();
     Line::from(format!(
         "  {}{mark}  {before}{}{unit}  ",
@@ -751,7 +751,10 @@ pub(crate) fn source(
                 file_path(path),
                 all.len()
             ));
-            let shown = all.get(from - 1..to).unwrap_or_default().to_vec();
+            // The author can write a line that looks like one of ours, and
+            // none of ours starts like this.
+            let shown = all.get(from - 1..to).unwrap_or_default();
+            let shown = shown.iter().map(|line| format!("| {line}")).collect();
             (shown, "line", from)
         }
         SourcePart::Abi(abi) => {

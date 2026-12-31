@@ -156,6 +156,7 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | `ethm inspect <handle>` | What proves this line? |
 | `ethm source <contract>` | What code runs here? `--file`, `--abi`, `--layout` |
 | `ethm skills get core` | What an agent should read first |
+| `ethm mcp` | The same questions, as tools for a program that speaks MCP |
 | `ethm daemon status` | Which networks, sessions and nodes are in use, and how headers are trusted |
 
 `--delta` prints only what changed since this session's last look, `--session <name>` keeps agents apart, and `--json` prints one typed object that is never cut.
@@ -172,6 +173,47 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | `ETHM_HOME` | One directory for the socket, the cache and the sessions, in place of the XDG ones |
 
 ENS names are resolved by the node, and the answer says so: that is the one thing here nobody checks.
+
+## Use it from an agent
+
+An agent with a shell needs nothing more than `ethm skills get core`. For one that speaks MCP, `ethm mcp` serves the same commands as tools over stdin and stdout:
+
+```json
+{ "mcpServers": { "ethm": { "command": "ethm", "args": ["mcp", "--network", "hoodi"] } } }
+```
+
+There are six tools: `ethm_show`, `ethm_diff`, `ethm_why`, `ethm_inspect`, `ethm_source` and `ethm_tail`. `--tools all` adds several calls in one, the state of the daemon and the skills. A tool gives the text its command prints, inside the same cap, and the object of `--json` beside it. It shares sessions and handles with the terminal, and an answer that fails a check or a `--strict` policy comes back as an error. A call can choose its network, session and block. The node, the light client and the policy are for whoever starts the server. `ethm skills get mcp` has examples.
+
+## Use it in a wallet
+
+`ethm-wasm` is the same decoder for a browser, Node, Bun or a Worker, with TypeScript types. It takes a block as a node served it, checks every part against the block hash, and gives the Facts with the canonical bytes that the native build gives. `cargo xtask wasm-test` builds the package into `target/ethm-wasm` and runs this:
+
+```js
+import { readFileSync } from "node:fs";
+import { decodeBlock, initSync } from "./target/ethm-wasm/ethm_wasm.js";
+
+// In a browser: await init()
+initSync({ module: readFileSync("target/ethm-wasm/ethm_wasm_bg.wasm") });
+
+const { chain_id, block_hash, header_rlp, change_list, transactions, receipts } =
+  JSON.parse(readFileSync("fixtures/blocks/hoodi-4318120-geth.json", "utf8"));
+
+// `trusted` says that something other than this node vouches for the hash.
+const { stream_hash, header, facts } = decodeBlock({
+  chain_id, block_hash, trusted: true, header: header_rlp, change_list, transactions, receipts,
+});
+console.log(header.coverage, stream_hash);
+console.log(facts.find((fact) => fact.class === "located").tokens);
+```
+
+```text
+{ dark: 10, located: 1, named: 0, writes: 11 } 0x4243519c0b353e0ce8445455bc0732fa64b9de4cabb6ca27be0a845b2e2709e5
+[ 'chain', 'hash' ]
+```
+
+`decodeSimulated` does the same for what a transaction would change before it is signed. No value of it is ever graded `chain`. Both take Layout Files, the inputs of the `KECCAK256` operations a simulation ran, and values from before the block. A part that does not match the header throws, and nothing of the block is returned. A layout whose `context` names a factory needs the `factory` that deployed the account.
+
+The steps are there on their own too. `verifyHeader`, `verifyChangeList`, `verifyAccount` and `verifyStorage` each check one thing a node said, the last two from an `eth_getProof` result. `parseLayout` reads a Layout File, and `slotOf` says which slot a name in it leads to.
 
 ## Read a recorded block
 
@@ -351,14 +393,14 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two.
 
 | Crate | Owns | State |
 | --- | --- | --- |
-| `ethm-cli` | The `ethm` binary: arguments, text, JSON, skills, MCP | `show`, `tail`, `diff`, `why`, `inspect`, `source`, `skills`, `daemon`. No MCP yet |
+| `ethm-cli` | The `ethm` binary: arguments, text, JSON, skills, MCP | `show`, `tail`, `diff`, `why`, `inspect`, `source`, `skills`, `daemon`, `mcp` |
 | `ethm-daemon` | Sessions, handles, baselines, the head and reorg feed | All of it, on a Unix socket |
 | `ethm-registry` | The registry of layouts, envelopes, hints, blocks and rows, and the `ethm-registry` binary that makes it | All of it but recipes. The daemon does not use its Key Hints yet |
 | `ethm-views` | Local runs of read functions, Read Sets, attribution | All of it, and layouts made from getters |
 | `ethm-state` | Backends, trusted headers, the slot journal, code identity | A live and a recorded backend, a light client, six proxy patterns |
 | `ethm-core` | Input checks, key search, Facts, canonical bytes | Checks, key search (profile 1), Facts, canonical bytes, log cross-check |
 | `ethm-eip8317` | The layout format, slot formulas, decoding, the envelope | Parse, locate, decode, compose, envelope |
-| `ethm-wasm` | Browser bindings for the two crates above it | Change List check |
+| `ethm-wasm` | Browser bindings for the two crates above it | Every check and the whole decoder, for blocks and simulations |
 
 `ethm-core` and `ethm-eip8317` are `no_std`, hold no state and never touch a network, a clock or the EVM, so the same decoder runs in a terminal and in a wallet.
 
@@ -371,8 +413,11 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --locked -p ethm-eip8317 -p ethm-core --target thumbv7em-none-eabihf
 cargo xtask wasm-size
+cargo xtask wasm-test
 cargo xtask guardrails
 ```
+
+`cargo xtask wasm-size` fails when the module grows over its limit, raw or gzipped. `cargo xtask wasm-test` needs Node, and fails when the module gives one byte that the native build does not.
 
 `cargo xtask guardrails` checks what a compiler cannot: the layer rule, that the pure crates link no async runtime, EVM or network client, that every stored mutant in `fixtures/mutants` is still caught, that every example in this file and in the embedded skills is what the binary prints today, and that default answers stay under 400 tokens by a real tokenizer. A stored mutant is an input, or a line of the source, with one thing wrong that a check must refuse: a flipped byte in a header, a Change List, a transaction, a receipt or a proof node, a stream that lost a Dark Write, a Layout File with a member moved inside its slot, an example with one digit changed, a text cap raised until the answers leave the token budget, a snapshot with one digit of a root changed, a header from after the fork with no commitment, or a Read Set that forgets the block time.
 

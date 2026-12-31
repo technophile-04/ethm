@@ -5,7 +5,7 @@
 //! request. It answers only for blocks it holds, by hash, and gives `None`
 //! for anything it does not know.
 
-use std::collections::{BTreeMap, VecDeque, btree_map};
+use std::collections::{HashMap, VecDeque};
 
 use alloy_primitives::{Address, B256, U256, keccak256};
 use ethm_core::ChangeList;
@@ -22,7 +22,7 @@ const MAX_VALUES: usize = 1_000_000;
 const END: u32 = u32::MAX;
 
 /// What of an account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Field {
     /// A storage slot.
     Slot(U256),
@@ -53,20 +53,33 @@ pub enum Advance {
     Restarted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A place in the state.
+type Place = (Address, Field);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Link {
     number: u64,
     hash: B256,
     parent: B256,
+    /// Every place with a point at this block. To undo the block or to push
+    /// it out is a look at these alone, and not at all that is held.
+    touched: Vec<Place>,
 }
 
 /// A value at a point in the chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Entry {
+struct Point {
+    /// The block number and the block access index.
+    at: (u64, u32),
     value: U256,
     /// Whether the block changed it to this. The alternative is a value that
-    /// was proven to be there.
+    /// was proven to be there, or that a block before the oldest one wrote.
     written: bool,
+}
+
+/// How many of a place's points are before `at`.
+fn before(points: &[Point], at: (u64, u32)) -> usize {
+    points.partition_point(|point| point.at < at)
 }
 
 /// The writes of one unbroken run of blocks.
@@ -74,9 +87,17 @@ struct Entry {
 pub struct Journal {
     /// Oldest first, each the parent of the next.
     blocks: VecDeque<Link>,
-    /// By place, then by block number and block access index.
-    entries: BTreeMap<(Address, Field), BTreeMap<(u64, u32), Entry>>,
-    /// How many entries there are.
+    /// The number of each of them.
+    numbers: HashMap<B256, u64>,
+    /// The points of each place, in the order of the chain. A place whose
+    /// last write was pushed out keeps one point where that write was.
+    points: HashMap<Place, Vec<Point>>,
+    /// The places with a proven value at the parent of the oldest block.
+    below: Vec<Place>,
+    /// Whether a block was pushed out. The run then grows at the new end
+    /// only: which places the blocks before it touched is forgotten.
+    cut: bool,
+    /// How many points there are.
     held: usize,
     /// How many there may be.
     most: usize,
@@ -84,12 +105,7 @@ pub struct Journal {
 
 impl Default for Journal {
     fn default() -> Self {
-        Self {
-            blocks: VecDeque::new(),
-            entries: BTreeMap::new(),
-            held: 0,
-            most: MAX_VALUES,
-        }
+        Self::holding(MAX_VALUES)
     }
 }
 
@@ -99,9 +115,47 @@ impl Journal {
         Self::default()
     }
 
+    /// An empty journal that keeps at most this many values.
+    pub(crate) fn holding(most: usize) -> Self {
+        Self {
+            blocks: VecDeque::new(),
+            numbers: HashMap::new(),
+            points: HashMap::new(),
+            below: Vec::new(),
+            cut: false,
+            held: 0,
+            most,
+        }
+    }
+
     /// The blocks held, oldest first.
     pub fn blocks(&self) -> impl Iterator<Item = B256> {
         self.blocks.iter().map(|link| link.hash)
+    }
+
+    /// The number of the newest block.
+    pub(crate) fn newest(&self) -> Option<u64> {
+        self.blocks.back().map(|link| link.number)
+    }
+
+    /// Whether a block is here, or can be joined to what is.
+    pub(crate) fn joins(&self, number: u64, hash: B256, parent: B256) -> bool {
+        self.numbers.contains_key(&hash)
+            || self.ancestor(number, parent).is_some()
+            || self.joins_front(number, hash)
+    }
+
+    /// The number of a block's parent, when that is here.
+    fn ancestor(&self, number: u64, parent: B256) -> Option<u64> {
+        let ancestor = self.numbers.get(&parent).copied()?;
+        (ancestor + 1 == number).then_some(ancestor)
+    }
+
+    fn joins_front(&self, number: u64, hash: B256) -> bool {
+        let first = self.blocks.front();
+        first.is_some_and(|first| first.parent == hash && first.number == number + 1)
+            && !self.cut
+            && self.blocks.len() < MAX_BLOCKS
     }
 
     /// Adds a block, undoing blocks of another branch first when it is on
@@ -113,31 +167,23 @@ impl Journal {
         parent: B256,
         change_list: &ChangeList,
     ) -> Advance {
-        let link = Link {
+        let mut link = Link {
             number,
             hash,
             parent,
+            touched: Vec::new(),
         };
-        if self.link(hash).is_some() {
+        if self.numbers.contains_key(&hash) {
             return Advance::Known;
         }
-        if let Some(before) = self.blocks.iter().position(|link| link.hash == parent) {
-            let dropped: Vec<B256> = self
-                .blocks
-                .drain(before + 1..)
-                .rev()
-                .map(|link| link.hash)
-                .collect();
-            let ancestor = self.blocks[before].number;
-            if !dropped.is_empty() {
-                self.entries.retain(|_, entries| {
-                    entries.split_off(&(ancestor + 1, 0));
-                    !entries.is_empty()
-                });
-                self.count();
+        if let Some(ancestor) = self.ancestor(number, parent) {
+            let mut dropped = Vec::new();
+            while let Some(newest) = self.blocks.pop_back_if(|newest| newest.number > ancestor) {
+                self.undo(&newest);
+                dropped.push(newest.hash);
             }
+            self.write(&mut link, change_list);
             self.blocks.push_back(link);
-            self.write(number, change_list);
             self.trim();
             return if dropped.is_empty() {
                 Advance::Extended
@@ -146,23 +192,19 @@ impl Journal {
             };
         }
         // A reader that walks back adds older blocks at the other end.
-        let joins_front = self
-            .blocks
-            .front()
-            .is_some_and(|first| first.parent == hash);
-        if joins_front && self.blocks.len() < MAX_BLOCKS {
+        if self.joins_front(number, hash) {
+            // What was proven at its end is a value at a block that is here
+            // from now on.
+            link.touched = std::mem::take(&mut self.below);
+            self.write(&mut link, change_list);
             self.blocks.push_front(link);
-            self.write(number, change_list);
             self.trim();
             return Advance::Extended;
         }
         let restarted = !self.blocks.is_empty();
-        *self = Self {
-            most: self.most,
-            ..Self::default()
-        };
+        *self = Self::holding(self.most);
+        self.write(&mut link, change_list);
         self.blocks.push_back(link);
-        self.write(number, change_list);
         if restarted {
             Advance::Restarted
         } else {
@@ -176,32 +218,47 @@ impl Journal {
         let Some(number) = self.number(at, END) else {
             return;
         };
-        let known = self.entries.entry((account, field)).or_default();
-        if let btree_map::Entry::Vacant(free) = known.entry((number, END)) {
-            free.insert(Entry {
-                value,
-                written: false,
-            });
-            self.held += 1;
-            self.trim();
+        let place = (account, field);
+        let points = self.points.entry(place).or_default();
+        // A point at or before this one has the same value: nothing wrote
+        // the place since, or that would be a point too.
+        if points
+            .first()
+            .is_some_and(|first| first.at <= (number, END))
+        {
+            return;
         }
+        let point = Point {
+            at: (number, END),
+            value,
+            written: false,
+        };
+        points.insert(0, point);
+        self.held += 1;
+        let first = self.blocks.front().map_or(0, |first| first.number);
+        let position = number.checked_sub(first).map(|position| position as usize);
+        match position.and_then(|position| self.blocks.get_mut(position)) {
+            Some(link) => link.touched.push(place),
+            None => self.below.push(place),
+        }
+        self.trim();
     }
 
     /// The value after everything up to block access index `after` of a
     /// block, or `None` when no write and no proof here says.
     pub fn value(&self, account: Address, field: Field, block: B256, after: u32) -> Option<U256> {
-        let number = self.number(block, after)?;
-        let entries = self.entries.get(&(account, field))?;
-        if let Some((_, entry)) = entries.range(..=(number, after)).next_back() {
-            return Some(entry.value);
+        let at = (self.number(block, after)?, after);
+        let points = self.points.get(&(account, field))?;
+        let next = points.partition_point(|point| point.at <= at);
+        if let Some(last) = next.checked_sub(1) {
+            return Some(points[last].value);
         }
         // Nothing before is known. A value proven later was already there
         // when nothing in between wrote it.
-        entries
-            .range((number, after)..)
-            .find(|(at, _)| **at > (number, after))
-            .filter(|(_, entry)| !entry.written)
-            .map(|(_, entry)| entry.value)
+        points
+            .get(next)
+            .filter(|point| !point.written)
+            .map(|point| point.value)
     }
 
     /// The number of a block that is here. The one right before them all
@@ -212,107 +269,133 @@ impl Journal {
         if first.parent == hash {
             return first.number.checked_sub(1).filter(|_| after == END);
         }
-        self.link(hash).map(|link| link.number)
+        self.numbers.get(&hash).copied()
     }
 
-    fn link(&self, hash: B256) -> Option<&Link> {
-        self.blocks.iter().find(|link| link.hash == hash)
-    }
-
-    fn write(&mut self, number: u64, change_list: &ChangeList) {
+    /// Adds what a block wrote, and the block's number.
+    fn write(&mut self, link: &mut Link, change_list: &ChangeList) {
+        let number = link.number;
+        self.numbers.insert(link.hash, number);
         for account in change_list.accounts() {
-            let mut put = |field: Field, idx: u64, value: U256| {
-                // A list with an index that does not fit is refused when it
-                // is read.
-                let idx = u32::try_from(idx).unwrap_or(END - 1);
-                let entry = Entry {
-                    value,
-                    written: true,
-                };
-                let place = self.entries.entry((account.address, field)).or_default();
-                self.held += usize::from(place.insert((number, idx), entry).is_none());
+            let mut put = |field: Field, writes: &mut dyn ExactSizeIterator<Item = (u64, U256)>| {
+                if writes.len() == 0 {
+                    return;
+                }
+                let place = (account.address, field);
+                link.touched.push(place);
+                let points = self.points.entry(place).or_default();
+                points.reserve_exact(writes.len());
+                for (idx, value) in writes {
+                    // A list with an index that does not fit is refused when
+                    // it is read.
+                    let point = Point {
+                        at: (number, u32::try_from(idx).unwrap_or(END - 1)),
+                        value,
+                        written: true,
+                    };
+                    let position = before(points, point.at);
+                    match points.get_mut(position).filter(|it| it.at == point.at) {
+                        Some(same) => *same = point,
+                        None => {
+                            points.insert(position, point);
+                            self.held += 1;
+                        }
+                    }
+                }
             };
             for slot in &account.storage_changes {
-                for change in &slot.changes {
-                    put(
-                        Field::Slot(slot.slot),
-                        change.block_access_index.0,
-                        change.new_value,
-                    );
-                }
-            }
-            for change in &account.balance_changes {
+                let writes = slot.changes.iter();
                 put(
-                    Field::Balance,
-                    change.block_access_index.0,
-                    change.post_balance,
+                    Field::Slot(slot.slot),
+                    &mut writes.map(|it| (it.block_access_index.0, it.new_value)),
                 );
             }
-            for change in &account.nonce_changes {
-                put(
-                    Field::Nonce,
-                    change.block_access_index.0,
-                    U256::from(change.new_nonce),
-                );
-            }
-            for change in &account.code_changes {
-                put(
-                    Field::CodeHash,
-                    change.block_access_index.0,
-                    U256::from_be_bytes(keccak256(change.new_code()).0),
-                );
-            }
+            let writes = account.balance_changes.iter();
+            put(
+                Field::Balance,
+                &mut writes.map(|it| (it.block_access_index.0, it.post_balance)),
+            );
+            let writes = account.nonce_changes.iter();
+            put(
+                Field::Nonce,
+                &mut writes.map(|it| (it.block_access_index.0, U256::from(it.new_nonce))),
+            );
+            let writes = account.code_changes.iter();
+            put(
+                Field::CodeHash,
+                &mut writes.map(|it| {
+                    let hash = keccak256(it.new_code());
+                    (it.block_access_index.0, U256::from_be_bytes(hash.0))
+                }),
+            );
         }
     }
 
-    fn count(&mut self) {
-        self.held = self.entries.values().map(BTreeMap::len).sum();
+    /// Takes back everything at the newest block and after it.
+    fn undo(&mut self, newest: &Link) {
+        self.numbers.remove(&newest.hash);
+        for place in &newest.touched {
+            self.keep(place, |points| {
+                points.truncate(before(points, (newest.number, 0)));
+            });
+        }
+    }
+
+    /// Changes the points of a place, which has none any more when it was
+    /// touched twice and is gone already.
+    fn keep(&mut self, place: &Place, change: impl FnOnce(&mut Vec<Point>)) {
+        let Some(points) = self.points.get_mut(place) else {
+            return;
+        };
+        let count = points.len();
+        change(points);
+        self.held -= count - points.len();
+        if points.is_empty() {
+            self.points.remove(place);
+        }
     }
 
     /// Keeps the journal under both limits. What it forgets is only asked
     /// for again.
     fn trim(&mut self) {
         while self.blocks.len() > MAX_BLOCKS {
-            self.drop_oldest();
+            self.push_out(1);
         }
-        while self.held > self.most {
-            // First what was proven or carried over, then a block.
-            self.entries.retain(|_, entries| {
-                entries.retain(|_, entry| entry.written);
-                !entries.is_empty()
-            });
-            self.count();
-            if self.held > self.most {
-                if self.blocks.len() == 1 {
-                    return;
-                }
-                self.drop_oldest();
-            }
+        if self.held <= self.most {
+            return;
+        }
+        // First what was proven or carried over, then whole blocks. That is
+        // a look at everything, so some room is made for the next ones.
+        self.points.retain(|_, points| {
+            points.retain(|point| point.written);
+            !points.is_empty()
+        });
+        self.held = self.points.values().map(Vec::len).sum();
+        self.below.clear();
+        while self.held > self.most - self.most / 8 && self.blocks.len() > 1 {
+            self.push_out(0);
         }
     }
 
-    /// Drops the oldest block. The last value of each place in it stays, as
-    /// a value known to be there at its end.
-    fn drop_oldest(&mut self) {
-        self.blocks.pop_front();
-        let Some(first) = self.blocks.front().map(|link| link.number) else {
+    /// Drops the oldest block. The last value of each place in it stays when
+    /// `carried` is 1, as a value known to be there at its end.
+    fn push_out(&mut self, carried: usize) {
+        let Some(oldest) = self.blocks.pop_front() else {
             return;
         };
-        for entries in self.entries.values_mut() {
-            let kept = entries.split_off(&(first, 0));
-            let last = entries.pop_last();
-            *entries = kept;
-            if let Some((_, entry)) = last {
-                entries.insert(
-                    (first - 1, END),
-                    Entry {
-                        written: false,
-                        ..entry
-                    },
-                );
-            }
+        self.numbers.remove(&oldest.hash);
+        self.below.clear();
+        self.cut = true;
+        for place in &oldest.touched {
+            self.keep(place, |points| {
+                let old = before(points, (oldest.number + 1, 0));
+                points.drain(..old.saturating_sub(carried));
+                if carried == 1 && old > 0 {
+                    points[0].at = (oldest.number, END);
+                    points[0].written = false;
+                }
+            });
         }
-        self.count();
     }
 }
 
@@ -353,7 +436,7 @@ mod tests {
         for number in 1..=MAX_BLOCKS as u64 * 2 {
             journal.advance(number, hash(number), hash(number - 1), &list(number, 10));
             journal.observe(Address::ZERO, Field::Nonce, hash(number), U256::from(1));
-            let held: usize = journal.entries.values().map(BTreeMap::len).sum();
+            let held: usize = journal.points.values().map(Vec::len).sum();
             assert_eq!(held, journal.held);
             assert!(held <= 100, "block {number}: {held} values");
         }

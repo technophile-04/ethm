@@ -8,9 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, U256};
 use ethm_core::Header;
-use ethm_eip8317::{ContradictionKind, EntryPath, Layout, Observation, Seen};
+use ethm_eip8317::{ContradictionKind, EntryPath, Hit, Layout, Observation, Seen, ValueKind};
 use ethm_state::{CodeIdentity, State, StatePoint};
 use ethm_views::{BlockEnv, GetterSlot, ViewCall, probe_getter};
 
@@ -19,7 +19,9 @@ use crate::{
     tree::{LocalTree, RegistryError},
 };
 
-/// Names a variable has that its getter does not, each with the getter's.
+/// Names a variable has that its getter does not, each with the getter's. They
+/// are common words, so one says something only of an entry that
+/// [`could_be`] what the getter returns.
 const ALIASES: [(&str, &str); 4] = [
     ("balances", "balanceOf"),
     ("allowed", "allowance"),
@@ -129,13 +131,17 @@ pub fn check_names(
     Ok(found)
 }
 
+/// A label without what marks a variable as one of the contract's own.
+fn bare(label: &str) -> &str {
+    let bare = label.trim_matches('_');
+    bare.strip_prefix("s_")
+        .or_else(|| bare.strip_prefix("m_"))
+        .unwrap_or(bare)
+}
+
 /// The names a getter of a variable with this label can have.
 fn names(label: &str) -> BTreeSet<String> {
-    let bare = label.trim_matches('_');
-    let bare = bare
-        .strip_prefix("s_")
-        .or_else(|| bare.strip_prefix("m_"))
-        .unwrap_or(bare);
+    let bare = bare(label);
     let is_word = |text: &str| {
         text.starts_with(|first: char| first.is_ascii_alphabetic())
             && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -149,16 +155,56 @@ fn names(label: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Whether a getter has the entry's name only through [`ALIASES`].
+fn is_alias(label: &str, function: &str) -> bool {
+    bare(label) != function && label != function
+}
+
+/// Whether the entry could hold what the getter returns, wherever it is: its
+/// keys have the types of the getter's arguments, and no value under them is
+/// narrower than the answer. The owners of a wallet are in a mapping from an
+/// address, and `ownerOf` takes a number. A list of who is allowed holds a
+/// `bool`, and `allowance` gives an amount.
+fn could_be(layout: &Layout, label: &str, view: &ViewCall, getter: &GetterSlot) -> bool {
+    let takes = |hit: &Hit| {
+        let mut keys = hit.keys.iter().zip(&view.function.inputs);
+        keys.all(|(key, input)| match key {
+            ValueKind::Address => input.ty == "address",
+            ValueKind::Uint => input.ty == "uint256",
+            _ => false,
+        })
+    };
+    let arguments = view.spec.call.get(4..).unwrap_or_default();
+    let mut entry = EntryPath::named(label);
+    // A value can be behind fewer keys than the getter has arguments.
+    for argument in arguments.chunks_exact(32) {
+        entry = entry.word_key(U256::from_be_slice(argument));
+        let Ok(path) = layout.slot_of(&entry) else {
+            return false;
+        };
+        let under = layout.locate(path.eval(), Some(&path)).hits;
+        if !under.is_empty() {
+            return under
+                .iter()
+                .all(|hit| takes(hit) && hit.bits >= getter.bits);
+        }
+    }
+    false
+}
+
 /// Whether what a getter returns is the entry with this label.
 fn compared(layout: &Layout, label: &str, view: &ViewCall, getter: &GetterSlot) -> Said {
     let located = layout.locate(getter.slot, Some(&getter.path));
-    let of_entry = |hit: &&ethm_eip8317::Hit| hit.label[0] == label && hit.lo == getter.lo;
+    let of_entry = |hit: &&Hit| hit.label[0] == label && hit.lo == getter.lo;
     match located.hits.iter().find(of_entry) {
         Some(hit) if hit.bits == getter.bits => Said::Agrees,
         Some(hit) if hit.bits > getter.bits => Said::Nothing(format!(
             "{} returns {} of its {} bits",
             view.function.name, getter.bits, hit.bits
         )),
+        _ if is_alias(label, &view.function.name) && !could_be(layout, label, view, getter) => {
+            Said::Nothing("its answer has another type than the entry".into())
+        }
         _ => Said::Differs(getter.clone()),
     }
 }

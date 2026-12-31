@@ -7,18 +7,19 @@ use std::{fs, sync::Arc};
 
 use alloy_primitives::{Address, address};
 use common::{Scratch, fixtures};
+use ethm_core::Header;
 use ethm_eip8317::{ContradictionKind, Layout, LayoutEnvelope, NameGrade};
 use ethm_registry::{Converted, LocalTree, Said, check_names, note_names, plan};
-use ethm_state::{BlockId, FixtureBackend, Network, RecordedHead, State, StatePoint, Store};
+use ethm_state::{
+    BlockId, CodeIdentity, DelegationRules, FixtureBackend, Network, RecordedHead, State,
+    StatePoint, Store,
+};
 use serde_json::json;
 
 const WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
 
-/// Both mappings of WETH start with an address, so every write of either
-/// agrees with the other's name. This layout calls the balances, in slot 3,
-/// allowances.
-#[test]
-fn a_wrong_name_that_every_write_agrees_with_is_found_and_loses_its_grade() {
+/// WETH as it was recorded, with the getters that were asked of it.
+fn weth() -> (State, Header, CodeIdentity, Vec<String>) {
     let recording = fixtures().join("chains/mainnet-legacy");
     let chain = Arc::new(FixtureBackend::open(&recording, Network::Mainnet).unwrap());
     let state = State::new(
@@ -29,14 +30,75 @@ fn a_wrong_name_that_every_write_agrees_with_is_found_and_loses_its_grade() {
         Store::new("/nowhere"),
     );
     let header = state.find(BlockId::Latest).unwrap();
-    let scratch = Scratch::new();
-    let tree = LocalTree::new(&scratch.0);
-    let rules = tree.rules().unwrap();
     let at = StatePoint::end(header.hash());
-    let identity = state.code_identity(WETH, at, &rules).unwrap();
+    let identity = state
+        .code_identity(WETH, at, &DelegationRules::default())
+        .unwrap();
     let calls = plan(&fs::read(recording.join("recording.json")).unwrap()).unwrap();
     let calls = calls.into_iter().find(|(contract, _)| *contract == WETH);
-    let calls = calls.unwrap().1;
+    (state, header, identity, calls.unwrap().1)
+}
+
+/// `balances` and `allowed` are words for other things too. The getter of a
+/// token is held against an entry only when it could be the same thing: slot 9
+/// is not what WETH returns, and only some of these say that it is.
+#[test]
+fn a_common_word_is_held_against_a_getter_only_when_the_types_fit() {
+    let (state, header, identity, calls) = weth();
+    let value = |kind: &str, bytes: &str| json!({ "encoding": "inplace", "decodeAs": kind, "label": kind, "numberOfBytes": bytes });
+    let mapping = |key: &str, value: &str| json!({ "encoding": "mapping", "label": "mapping", "numberOfBytes": "32", "key": key, "value": value });
+    let said = |label: &str, ty: &str| {
+        let file = json!({
+            "compiler": { "language": "Solidity", "version": "0.4.19" },
+            "context": { "codeHashes": [identity.code_hash] },
+            "storage": [{ "label": label, "slot": "9", "type": ty }],
+            "types": {
+                "address": value("address", "20"),
+                "bool": value("bool", "1"),
+                "uint256": value("uint", "32"),
+                "of_address": mapping("address", "uint256"),
+                "of_number": mapping("uint256", "uint256"),
+                "listed": mapping("address", "bool"),
+                "of_two": mapping("address", "of_address"),
+            },
+        });
+        let layout = Layout::parse(file.to_string().as_bytes()).unwrap();
+        let checks = check_names(&state, &header, &identity, &layout, &calls, "").unwrap();
+        let [check] = <[_; 1]>::try_from(checks).unwrap();
+        check.said
+    };
+    for (label, ty) in [
+        ("balances", "of_address"),
+        ("allowed", "of_two"),
+        ("_allowances", "of_two"),
+        // The getter's own name is no guess, whatever the type.
+        ("balanceOf", "of_number"),
+        ("_allowance", "listed"),
+    ] {
+        let said = said(label, ty);
+        assert!(matches!(said, Said::Differs(_)), "{label} {ty}: {said:?}");
+    }
+    for (label, ty) in [
+        // What each pool holds, what each user has of each token, and who may
+        // do something.
+        ("balances", "of_number"),
+        ("balances", "of_two"),
+        ("allowed", "listed"),
+        ("balances", "uint256"),
+    ] {
+        let said = said(label, ty);
+        assert!(matches!(said, Said::Nothing(_)), "{label} {ty}: {said:?}");
+    }
+}
+
+/// Both mappings of WETH start with an address, so every write of either
+/// agrees with the other's name. This layout calls the balances, in slot 3,
+/// allowances.
+#[test]
+fn a_wrong_name_that_every_write_agrees_with_is_found_and_loses_its_grade() {
+    let (state, header, identity, calls) = weth();
+    let scratch = Scratch::new();
+    let tree = LocalTree::new(&scratch.0);
 
     let value = |label: &str, kind: &str, bytes: &str| json!({ "encoding": "inplace", "decodeAs": kind, "label": label, "numberOfBytes": bytes });
     let file = json!({

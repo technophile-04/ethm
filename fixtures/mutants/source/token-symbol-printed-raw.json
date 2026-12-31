@@ -1,0 +1,9 @@
+{
+  "about": "A token's symbol is printed as the token gave it.",
+  "file": "crates/ethm-cli/src/told.rs",
+  "find": "        (_, symbol) => quoted(symbol),\n",
+  "replace": "        (_, symbol) => symbol.to_owned(),\n",
+  "package": "ethm-cli",
+  "test": "told",
+  "caught_by": "a_hostile_symbol_is_only_text"
+}

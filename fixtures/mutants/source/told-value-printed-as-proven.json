@@ -1,0 +1,9 @@
+{
+  "about": "An answer that a node gave says that a header commits to it.",
+  "file": "crates/ethm-query/src/engine.rs",
+  "find": "Trust::of(self.rpc.node(), [ValueWord::Rpc], names)",
+  "replace": "Trust::of(self.rpc.node(), [ValueWord::Proven], names)",
+  "package": "ethm-query",
+  "test": "show",
+  "caught_by": "what_a_node_says_is_never_proven"
+}

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ethm_providers::in_parallel;
+use ethm_providers::{Labels, in_parallel};
 use ethm_registry::{Getters, Pinned, Registry};
 use ethm_state::{Chain, Endpoints, OpenError};
 
@@ -26,6 +26,7 @@ use crate::{
         SessionLine, Status,
     },
     session::{Note, Session, check_name, usage},
+    told::Told,
     wire::{MAX_REPLY, MAX_REQUEST, Wire},
 };
 
@@ -48,7 +49,7 @@ const MAX_LINES: usize = 128;
 /// Sessions in memory. One that is not in use is read from its file again.
 const MAX_SESSIONS: usize = 64;
 /// Chains in memory, each with its own endpoints, and registries.
-const MAX_STATES: usize = 8;
+pub(crate) const MAX_STATES: usize = 8;
 
 /// Why a daemon did not run.
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +84,7 @@ pub fn serve(home: Home, build: &str) -> Result<(), ServeError> {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
 
     let server = Arc::new(Server {
+        told: Told::new(home.clone()),
         home,
         build: build.into(),
         started: Instant::now(),
@@ -166,6 +168,7 @@ struct Server {
     sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
     chains: Mutex<BTreeMap<Source, Arc<OpenChain>>>,
     registries: Mutex<BTreeMap<RegistryAt, Arc<Registry>>>,
+    told: Told,
 }
 
 /// Where a user reads a chain. Everyone who reads it there shares what was
@@ -185,7 +188,7 @@ fn pinned(registry: Option<&Registry>) -> Result<(Option<Arc<Pinned>>, Option<St
     }
 }
 
-fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -314,11 +317,22 @@ impl Server {
                 let chain = self.chain(&read)?;
                 let registry = self.registry(&read)?;
                 let registry = pinned(registry.as_deref())?;
-                let (reply, notes) = answered(&chain, &session, &read, registry)?;
+                let own = self.home.labels(read.chain.into());
+                let labels = Labels::open(read.chain.chain_id(), Some(&own), None)
+                    .map_err(|error| usage(error.to_string()))?;
+                let (reply, notes) = answered(&chain, &session, &read, &labels, registry)?;
                 let reply = encode(&reply)?;
                 held(&session).keep(notes, &self.home.session(&read.session))?;
                 Ok(reply)
             }
+            Request::Ask(query) => {
+                let session = self.session(&query.session)?;
+                let answer = self.told.answer(&query, &session)?;
+                // What was used is not the first to expire.
+                held(&session).save(&self.home.session(&query.session))?;
+                encode(&Reply::Told(Box::new(answer)))
+            }
+            Request::ChainOf(node) => encode(&Reply::ChainOf(self.told.chain_of(&node)?)),
             Request::Mint {
                 session: name,
                 chain,
@@ -442,6 +456,7 @@ impl Server {
             idle_ms: self.life().limit.as_millis() as u64,
             sessions,
             chains,
+            nodes: self.told.nodes(),
             registries,
         }
     }
@@ -477,9 +492,10 @@ fn answered(
     chain: &OpenChain,
     session: &Mutex<Session>,
     read: &Read,
+    labels: &Labels,
     (registry, no_registry): (Option<Arc<Pinned>>, Option<String>),
 ) -> Result<(Reply, Vec<Note>), Failed> {
-    let reader = Reader::new(chain, session, read, registry, no_registry)?;
+    let reader = Reader::new(chain, session, read, labels, registry, no_registry)?;
     let Answered {
         answer,
         problem,
@@ -598,11 +614,11 @@ mod tests {
             thread: thread::current().id(),
         });
         let state = over(chain, trust);
-        let (session, read) = (Mutex::default(), tail());
+        let (session, read, labels) = (Mutex::default(), tail(), Labels::default());
         thread::scope(|scope| {
             let troubled = scope.spawn(|| {
                 let told = |_: &i32| {
-                    let answer = answered(&state, &session, &read, (None, None));
+                    let answer = answered(&state, &session, &read, &labels, (None, None));
                     matches!(
                         answer.unwrap().0,
                         Reply::Answer {
@@ -630,12 +646,12 @@ mod tests {
             most: AtomicUsize::new(usize::MAX),
         });
         let state = over(chain, trust.clone());
-        let (session, read) = (Mutex::default(), tail());
+        let (session, read, labels) = (Mutex::default(), tail(), Labels::default());
         // The second time everything is known, so each time after it asks
         // for the head as often.
         let asks = || {
             let before = trust.asked.load(Ordering::Relaxed);
-            Reader::new(&state, &session, &read, None, None)?.answer()?;
+            Reader::new(&state, &session, &read, &labels, None, None)?.answer()?;
             Ok::<_, Failed>(trust.asked.load(Ordering::Relaxed) - before)
         };
         asks().unwrap();
@@ -643,9 +659,9 @@ mod tests {
 
         let so_far = trust.asked.load(Ordering::Relaxed);
         trust.most.store(so_far + takes, Ordering::Relaxed);
-        let (reply, _) = answered(&state, &session, &read, (None, None)).unwrap();
+        let (reply, _) = answered(&state, &session, &read, &labels, (None, None)).unwrap();
         assert!(matches!(reply, Reply::Answer { problem: None, .. }));
         // The next one does need the head.
-        assert!(answered(&state, &session, &read, (None, None)).is_err());
+        assert!(answered(&state, &session, &read, &labels, (None, None)).is_err());
     }
 }

@@ -1,6 +1,6 @@
 # ethm
 
-A Rust workspace that reads live Ethereum state as named, graded **Facts**: the `ethm` binary, the libraries behind it and a WASM module for wallets. It reads live and recorded chains through a background daemon. The `ethm-registry` binary makes the shared layouts and archives blocks.
+A Rust workspace that says what a node says of Ethereum state, or proves it as named, graded **Facts**: the `ethm` binary, the libraries behind it and a WASM module for wallets. A background daemon reads live and recorded chains. The `ethm-registry` binary makes the shared layouts and archives blocks.
 
 ## Commands
 
@@ -32,20 +32,20 @@ ETHM_UPDATE_SNAPSHOTS=1 cargo test -p ethm-cli --test diff --test chain
 ETHM_UPDATE_EXAMPLES=1 cargo test -p ethm-cli --test skills
 ```
 
-Record a live block as a fixture, written only if it passes its checks:
+Record a live block, written only if it passes its checks:
 
 ```sh
 cargo xtask record --chain hoodi --rpc <url> --block <number>
 ```
 
-Record a stretch of a chain from its `recording.json` (3 minutes), and what live providers answer (`--check` writes nothing):
+Record a stretch of a chain (3 minutes), and what live providers answer (`--check` writes nothing):
 
 ```sh
 cargo xtask record-chain hoodi-upgrade
 cargo xtask record-rpc [--check] [<name>]
 ```
 
-Measure the key search on blocks outside the repo. The `stream hashes` line must stay the same:
+Measure the key search on blocks elsewhere. The `stream hashes` line must stay the same:
 
 ```sh
 cargo xtask bench --blocks <dir> [--codes <file>]
@@ -62,6 +62,7 @@ cargo xtask bench-state
 ```text
 ethm-cli        the `ethm` binary: arguments, text, JSON, skills, MCP
 ethm-daemon     sessions, handles, baselines, head and reorg feed
+ethm-query      what `show` and `call` answer, as a node tells it
 ethm-registry   layouts, evidence, recipes, hints, archive, gate; `ethm-registry` binary
 ethm-views      local revm, Read Sets, why, the getter probe
 ethm-state      backends, trusted headers, slot journal, code identity
@@ -96,7 +97,8 @@ A crate depends only on crates below it, and `ethm-providers` on no kernel crate
 - Only a Telling Write counts toward `tested`. The rule is in `ethm-eip8317/src/envelope.rs`; `gate` adds what a file may not be.
 - The jobs of `ethm-registry` are behind its feature `ops`, and `ethm` never links them.
 - A View that is skipped over a block gives what a run there gives (P8), and the steps of its change join up (P9). Anything a run can read goes into its Read Set.
-- Only `Rpc` asks a node what is told. A question about state names one block hash.
+- Only `Rpc` asks a node what is told, and all of an answer is of one block. A told value never says `proven`.
+- A number is scaled only by a Unit Rule or `--unit`. A symbol never resolves a target.
 - The daemon returns typed data and never text. A session's answers do not depend on other sessions.
 
 ## Things the config won't tell you
@@ -107,7 +109,6 @@ A crate depends only on crates below it, and `ethm-providers` on no kernel crate
 - **`fixtures/contracts/getters.sol` has functions that only look like getters.** The command in it makes `getters.hex`. A new way to fool the probe goes there.
 - **Mainnet headers have no Change List commitment until the fork.** `verify::change_list` returns `NotCommitted` for them, and `ChangeList::unverified` is the labelled way in.
 - **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, what to corrupt in it and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them. When you add a check to `verify`, add a mutant that only that check catches. The subdirectories hold those of other tests. In `source` are changes to the code itself, which `cargo xtask guardrails` makes in a copy of the workspace.
-- **Guardrails are tested too.** Before adding a dependency rule to `xtask/src/guardrails.rs`, add a small graph that breaks it.
+- **Guardrails are tested too.** Before a dependency rule in `guardrails.rs`, add a graph that breaks it.
 - **A test daemon needs a home of its own.** `ETHM_HOME` with a short path: a socket path has at most 103 bytes. `tests/common` in `ethm-cli` makes one and stops the daemon after. A rebuilt binary replaces it.
-- **A recording answers only what was asked when it was made.** Exit 5 on `fixture:` means a question is missing in `recording.json`. The new recording must answer every question before it replaces the old one.
-- **The toolchain is pinned in `rust-toolchain.toml`,** with both cross targets, so `rustup` installs what CI uses.
+- **A recording answers only what was asked when it was made.** Exit 5 on `fixture:` means that a question is missing. The new recording must answer every question before it replaces the old one.

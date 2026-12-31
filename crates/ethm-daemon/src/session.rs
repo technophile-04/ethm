@@ -13,9 +13,10 @@ use std::{
     path::Path,
 };
 
-use alloy_primitives::{B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::ValueGrade;
-use ethm_state::{Chain, StatePoint, write_private};
+use ethm_providers::ChainId;
+use ethm_state::{StatePoint, write_private};
 use ethm_views::{Outcome, ReadSet, ViewEval};
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +32,7 @@ const MAX_PLACES: usize = 1_000;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Held {
     #[serde(rename = "network")]
-    chain: Chain,
+    chain: ChainId,
     thing: Thing,
     /// The session's clock when it was last printed or used.
     used: u64,
@@ -45,17 +46,17 @@ struct Table {
     held: BTreeMap<u32, Held>,
     /// The number of each thing, made again when the session is read.
     #[serde(skip)]
-    numbers: HashMap<(Chain, B256), u32>,
+    numbers: HashMap<(ChainId, B256), u32>,
 }
 
 /// What a thing is, whatever is known about it. A write keeps its handle and
 /// its baseline when a layout gives it a name, and a View when the types it
 /// returns become known.
-pub(crate) fn key(chain: Chain, thing: &Thing) -> B256 {
+pub(crate) fn key(chain: ChainId, thing: &Thing) -> B256 {
     match thing {
         Thing::Account(account) => account.into_word(),
         Thing::Transaction(hash) => *hash,
-        Thing::View(view) => view.spec.id(chain.chain_id()),
+        Thing::View(view) => view.call.spec.id(chain.0),
         Thing::Write(fact) => alloy_primitives::keccak256(
             [
                 fact.at.block_hash.as_slice(),
@@ -81,7 +82,7 @@ impl Table {
             .collect();
     }
 
-    fn give(&mut self, chain: Chain, thing: Thing, now: u64) -> u32 {
+    fn give(&mut self, chain: ChainId, thing: Thing, now: u64) -> u32 {
         let key = (chain, key(chain, &thing));
         let mut held = Held {
             chain,
@@ -90,12 +91,18 @@ impl Table {
         };
         if let Some(number) = self.numbers.get(&key) {
             // A call written without its return types is the same View, and
-            // says nothing against those that are known.
+            // says nothing against those that are known. The word for who named
+            // them stays with them.
             if let Thing::View(view) = &mut held.thing
-                && view.function.outputs.is_empty()
                 && let Some(Thing::View(known)) = self.held.get(number).map(|held| &held.thing)
             {
-                view.function.outputs = known.function.outputs.clone();
+                let outputs = &mut view.call.function.outputs;
+                if outputs.is_empty() {
+                    outputs.clone_from(&known.call.function.outputs);
+                    view.names = known.names;
+                } else if view.names.is_none() && *outputs == known.call.function.outputs {
+                    view.names = known.names;
+                }
             }
             self.held.insert(*number, held);
             return *number;
@@ -332,7 +339,7 @@ impl Session {
     }
 
     /// Gives each thing its handle: the one it has, or the next number.
-    pub(crate) fn mint(&mut self, chain: Chain, things: Vec<Thing>) -> Vec<String> {
+    pub(crate) fn mint(&mut self, chain: ChainId, things: Vec<Thing>) -> Vec<String> {
         self.changed |= !things.is_empty();
         self.clock += 1;
         let now = self.clock;
@@ -351,10 +358,10 @@ impl Session {
 
     /// What a handle names. Whether its block still stands is the caller's
     /// question.
-    pub(crate) fn resolve(&mut self, handle: &str, chain: Chain) -> Result<Thing, Failed> {
+    pub(crate) fn resolve(&mut self, handle: &str, chain: ChainId) -> Result<Thing, Failed> {
         let unknown = || {
             usage(format!(
-                "no handle {handle} in this session: show, tail, diff and why print the ones there are"
+                "no handle {handle} in this session: show, call, tail, diff and why print the ones there are"
             ))
         };
         let name = handle.strip_prefix('@').ok_or_else(unknown)?;
@@ -391,6 +398,18 @@ impl Session {
         Ok(held.thing.clone())
     }
 
+    /// The accounts on a chain that have a handle.
+    pub(crate) fn accounts(&self, chain: ChainId) -> Vec<Address> {
+        let held = self.accounts.held.values();
+        let on_chain = held.filter(|held| held.chain == chain);
+        on_chain
+            .filter_map(|held| match held.thing {
+                Thing::Account(account) => Some(account),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn cursor(&self, tail: &str) -> Option<Cursor> {
         self.places.cursors.get(tail).copied()
     }
@@ -413,9 +432,12 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::Address;
+    use ethm_providers::NameOrigin;
 
     use super::*;
+
+    const HOODI: ChainId = ChainId(560_048);
+    const SEPOLIA: ChainId = ChainId(11_155_111);
 
     fn account(number: u64) -> Thing {
         Thing::Account(Address::from_word(U256::from(number).into()))
@@ -424,19 +446,19 @@ mod tests {
     #[test]
     fn a_thing_keeps_its_handle_and_a_number_is_never_used_again() {
         let mut session = Session::default();
-        let first = session.mint(Chain::Hoodi, (0..3).map(account).collect());
+        let first = session.mint(HOODI, (0..3).map(account).collect());
         assert_eq!(first, ["@c1", "@c2", "@c3"]);
         assert_eq!(
-            session.mint(Chain::Hoodi, vec![account(1), account(9)]),
+            session.mint(HOODI, vec![account(1), account(9)]),
             ["@c2", "@c4"]
         );
         // The same address on another chain is another account.
-        assert_eq!(session.mint(Chain::Sepolia, vec![account(1)]), ["@c5"]);
-        assert_eq!(session.resolve("@c2", Chain::Hoodi).unwrap(), account(1));
-        let other = session.resolve("@c5", Chain::Hoodi).unwrap_err();
+        assert_eq!(session.mint(SEPOLIA, vec![account(1)]), ["@c5"]);
+        assert_eq!(session.resolve("@c2", HOODI).unwrap(), account(1));
+        let other = session.resolve("@c5", HOODI).unwrap_err();
         assert_eq!(other.kind, FailedKind::Usage);
         for unknown in ["@c0", "@c6", "@tx1", "@v1", "@x1", "@c", "c1", "@c1x", "@"] {
-            let error = session.resolve(unknown, Chain::Hoodi).unwrap_err();
+            let error = session.resolve(unknown, HOODI).unwrap_err();
             assert_eq!(error.kind, FailedKind::Usage, "{unknown}");
         }
     }
@@ -445,17 +467,17 @@ mod tests {
     fn the_handle_unused_for_longest_expires_and_says_so() {
         let mut session = Session::default();
         let all = MAX_HANDLES as u64;
-        session.mint(Chain::Hoodi, (0..all).map(account).collect());
+        session.mint(HOODI, (0..all).map(account).collect());
         // The first one was just used, so the second one goes.
-        session.resolve("@c1", Chain::Hoodi).unwrap();
-        let next = session.mint(Chain::Hoodi, vec![account(all)]);
+        session.resolve("@c1", HOODI).unwrap();
+        let next = session.mint(HOODI, vec![account(all)]);
         assert_eq!(next, [format!("@c{}", all + 1)]);
-        assert!(session.resolve("@c1", Chain::Hoodi).is_ok());
-        let gone = session.resolve("@c2", Chain::Hoodi).unwrap_err();
+        assert!(session.resolve("@c1", HOODI).is_ok());
+        let gone = session.resolve("@c2", HOODI).unwrap_err();
         assert_eq!(gone.kind, FailedKind::RefExpired);
         // Printed again, it is a new handle.
         assert_eq!(
-            session.mint(Chain::Hoodi, vec![account(1)]),
+            session.mint(HOODI, vec![account(1)]),
             [format!("@c{}", all + 2)]
         );
         assert_eq!(session.handles(), MAX_HANDLES);
@@ -468,18 +490,28 @@ mod tests {
         let view = |signature: &str| {
             let function = ethm_views::function(signature, 0, None).unwrap();
             let call = ethm_views::ViewCall::new(Address::ZERO, function, &[]).unwrap();
-            Thing::View(Box::new(call))
+            Thing::View(Box::new(call.into()))
         };
         let (typed, bare) = (view("supply()(uint256)"), view("supply()"));
         let mut session = Session::default();
         let mut mint = |thing: &Thing| {
-            let handle = session.mint(Chain::Hoodi, vec![thing.clone()]);
+            let handle = session.mint(HOODI, vec![thing.clone()]);
             assert_eq!(handle, ["@v1"]);
-            session.resolve("@v1", Chain::Hoodi).unwrap()
+            session.resolve("@v1", HOODI).unwrap()
         };
         assert_eq!(mint(&bare), bare);
         assert_eq!(mint(&typed), typed);
         assert_eq!(mint(&bare), typed);
+        // Who named what it returns is said for as long as the names are kept.
+        let Thing::View(mut named) = view("supply()(uint256 whole)") else {
+            unreachable!("it is a View");
+        };
+        named.names = Some(NameOrigin::GivenAbi);
+        let named = Thing::View(named);
+        assert_eq!(mint(&named), named);
+        assert_eq!(mint(&bare), named);
+        assert_eq!(mint(&view("supply()(uint256 whole)")), named);
+        assert_eq!(mint(&typed), typed);
         // Other types do replace them.
         let other = view("supply()(address)");
         assert_eq!(mint(&other), other);
@@ -508,7 +540,7 @@ mod tests {
         let dir = scratch("unreadable");
         let file = dir.join("default.json");
         let mut session = Session::open(&file).unwrap();
-        session.mint(Chain::Hoodi, vec![account(1)]);
+        session.mint(HOODI, vec![account(1)]);
         session.save(&file).unwrap();
         let whole = fs::read(&file).unwrap();
 
@@ -520,7 +552,7 @@ mod tests {
         }
         fs::write(&file, &whole).unwrap();
         let mut again = Session::open(&file).unwrap();
-        assert_eq!(again.mint(Chain::Hoodi, vec![account(2)]), ["@c2"]);
+        assert_eq!(again.mint(HOODI, vec![account(2)]), ["@c2"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -529,7 +561,7 @@ mod tests {
     #[test]
     fn a_chain_is_a_network_in_a_session_file() {
         let mut session = Session::default();
-        session.mint(Chain::Hoodi, vec![account(1)]);
+        session.mint(HOODI, vec![account(1)]);
         let file = serde_json::to_value(&session).unwrap();
         assert_eq!(file["accounts"]["held"]["1"]["network"], "hoodi");
         assert!(file["accounts"]["held"]["1"].get("chain").is_none());
@@ -541,7 +573,7 @@ mod tests {
         let dir = scratch("private");
         let file = dir.join("sessions/default.json");
         let mut session = Session::default();
-        session.mint(Chain::Hoodi, vec![account(1)]);
+        session.mint(HOODI, vec![account(1)]);
         session.save(&file).unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&file), 0o600);
@@ -550,7 +582,7 @@ mod tests {
         // A directory of sessions that leads somewhere else is not used.
         let linked = dir.join("linked");
         symlink(file.parent().unwrap(), &linked).unwrap();
-        session.mint(Chain::Hoodi, vec![account(2)]);
+        session.mint(HOODI, vec![account(2)]);
         let error = session.save(&linked.join("other.json")).unwrap_err();
         assert_eq!(error.kind, FailedKind::Session);
         fs::remove_dir_all(dir).unwrap();

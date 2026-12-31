@@ -1,0 +1,4 @@
+$ ethm call USDC transfer(address,uint256)(bool) 0x00000000000000000000000000000000deadbeef 1 --from PoolManager
+mainnet USDC 0xa0b8…eb48 @c6 at block 26,750,029 · rpc
+transfer(0x0000…beef, 1) from 0x0000…8a90 @c3
+  true

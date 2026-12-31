@@ -1,8 +1,11 @@
-$ ethm show 0x79a6e25e15181f8593b6f0c77e63665429d39312
+$ ethm inspect 0x79a6e25e15181f8593b6f0c77e63665429d39312
 hoodi 0x79a6…9312 @c1 ERC20Token at block 4,320,596 · checked · not final
 code    0x17a2…bb92
 source  ERC20Token · exact match · 0.8.30+commit.73712a01
 layout  0xccba…3aa9 · the compiler's own for this code
+account     0x79a6e25e15181f8593b6f0c77e63665429d39312
+code        0x17a2f4fcc7d7ff733aa514a5667f6793871426ce95eed36efec241cbba30bb92
+layout      0xccbafcc6b8bbdf34277256f17cb9a9119e9663a64137c2f471e498a0aae03aa9
 token   calls itself "mbSOL" · 9 decimals  view chain
 recent  last 4 blocks: 5 writes · named 5 (100%) located 0 (0%) dark 0 (0%)
 values

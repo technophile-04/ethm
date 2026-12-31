@@ -23,7 +23,7 @@ fn block_number(number: u64) -> String {
 }
 
 /// One value a function returned or was given.
-fn value(value: &Value) -> String {
+pub(crate) fn value(value: &Value) -> String {
     match value {
         Value::Uint(number) => words::number(*number),
         Value::Int(number) => typed(&number.into_raw().to_be_bytes::<32>(), ValueKind::Int, 256),
@@ -38,6 +38,10 @@ fn value(value: &Value) -> String {
                 shown.push(format!("… {} in all", all.len()));
             }
             format!("[{}]", shown.join(", "))
+        }
+        Value::Tuple(fields) => {
+            let fields: Vec<Value> = fields.iter().map(|it| it.value.clone()).collect();
+            self::value(&Value::List(fields))
         }
     }
 }
@@ -269,7 +273,7 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Li
         label(&call.function.name),
         args.join(", ")
     ))
-    .handle(Thing::View(Box::new(call.clone())))
+    .handle(Thing::View(Box::new(call.clone().into())))
     .text("  ")
     .styled(Style::Strong, answer)
     .text("  ")
@@ -394,7 +398,7 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Li
 /// What gets a handle in a JSON answer about a View.
 pub(crate) fn things(found: &Viewed) -> Vec<Thing> {
     let mut things = vec![
-        Thing::View(Box::new(found.call.clone())),
+        Thing::View(Box::new(found.call.clone().into())),
         Thing::Account(found.call.spec.target),
     ];
     let mut add = |thing: Thing| {

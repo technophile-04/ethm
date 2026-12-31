@@ -1,8 +1,13 @@
-$ ethm show 0x23b2c62946350f4246f9f9d027e071f0264fd113
+$ ethm inspect 0x23b2c62946350f4246f9f9d027e071f0264fd113
 mainnet 0x23b2…d113 @c4 at block 26,748,013 · state checked, writes UNVERIFIED: this pre-fork header commits to no Change List
 code    erc1967 → 0xb11b…4165 @c5  0xfe13…cd23 · proxy 0xfa8c…7998
 source  AnchorStateRegistry · partial match, so its names may be another version's · 0.8.15+commit.e14f2714
 layout  0x192f…9239 · from a partial match, so no name has a grade
+account     0x23b2c62946350f4246f9f9d027e071f0264fd113
+code        0xfa8c9db6c6cab7108dea276f4cd09d575674eb0852c0fa3187e59e98ef977998
+runs        0xb11be60743211fde36786e4a27f07fab11f94165, found by erc1967
+its code    0xfe130c791310634429165abb7d15282e0e676166a0b58e29dc9d8e152335cd23
+layout      0x192fd77f0eb003ead503f33eaa9da5297db0201899ae703f480bac7350469239
 version 5.1.0  view chain
 recent  last 1 block: no writes
 values

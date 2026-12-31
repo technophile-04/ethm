@@ -1,4 +1,4 @@
-$ ethm show latest
+$ ethm show latest --writes
 mainnet block 26,748,013 · 161 writes · named 0 (0%) located 136 (84%) dark 25 (16%) · state checked, writes UNVERIFIED: this pre-fork header commits to no Change List
 !! 70 Transfer logs without matching storage writes across 3 contracts
 tx 61 @tx1  0xcf2e…c751 @c6  code changed

@@ -1,5 +1,7 @@
 # Grades: what each word proves
 
+The proven commands print grades: `inspect`, `tail`, `diff`, `why`, and `show --writes`. `show` and `call` alone print what a node said, and their first line says `rpc`.
+
 A grade is one claim about one line. Claims are listed side by side and never added up to a score, for a reader may need one and not another.
 
 | Word | The claim | What it does not say |
@@ -24,7 +26,7 @@ A contract you ask about gets names from its verified source. A whole block, or 
 - `note  head: …`: no newer head could be trusted, and why. A head that was served and fails its check is no note: that is exit 4.
 
 ```console
-$ ethm show 4317229 --beacon none --max-chars 400
+$ ethm show 4317229 --writes --beacon none --max-chars 400
 hoodi block 4,317,229 · 6 writes · named 0 (0%) located 3 (50%) dark 3 (50%) · UNVERIFIED: nothing vouches for this header, so no value has the chain grade · not final
 logs  1 Upgraded matched their writes
 … not shown: 3 located, 3 dark in 2 contracts · add --all to list them
@@ -32,7 +34,7 @@ logs  1 Upgraded matched their writes
 
 ## Make a script fail on what it cannot accept
 
-`--strict` exits 3 when the scope has a dark write, `--strict=unnamed` when any write has no proven name, `--strict=unverified` when a value has no `chain`, or when a block with no writes at all is not `checked`. The answer is printed all the same.
+`--strict` exits 3 when a value is not proven: it has no `chain`, or a node alone said it. `--strict=dark` does so when the scope has a dark write, and `--strict=unnamed` when any write has no proven name. The answer is printed all the same.
 
 ```console
 $ ethm tail 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --from 4317229 --strict=unnamed
@@ -66,7 +68,7 @@ block 4,317,229 · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
 `inspect` prints them, so that you can compute them again. Here a mapping's key is in the calldata, and the slot is its hash:
 
 ```console
-$ ethm show 0x07a7e371178afbdd6ad7af680ab388a7602e0485b65537326dc59f8aeffd201a
+$ ethm show 0x07a7e371178afbdd6ad7af680ab388a7602e0485b65537326dc59f8aeffd201a --writes
 hoodi block 4,317,229 tx 40 @tx3 · 2 writes · named 2 (100%) located 0 (0%) dark 0 (0%) · checked · not final
 0x22a1…df1c @c4  EEZ  2 writes
   @w4  tx 40  verificationByRollup[1].lastVerifiedBlock  4,317,222 → 4,317,229  chain hash build

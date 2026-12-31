@@ -718,7 +718,7 @@ fn tail_block(
     }
     if block.failed_checks > 0 {
         let line = format!(
-            "!! {} not matched by writes · ethm show {}",
+            "!! {} not matched by writes · ethm show {} --writes",
             plural(u64::from(block.failed_checks), "standard event"),
             block.block.number
         );

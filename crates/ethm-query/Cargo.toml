@@ -1,0 +1,23 @@
+[package]
+name = "ethm-query"
+description = "What each question is answered with: targets, decoding, amounts and where it all came from"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-json-abi = { workspace = true, features = ["std"] }
+alloy-primitives = { workspace = true, features = ["std", "serde"] }
+alloy-sol-types = { workspace = true, features = ["std"] }
+ethm-providers.workspace = true
+ethm-state.workspace = true
+ethm-views.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

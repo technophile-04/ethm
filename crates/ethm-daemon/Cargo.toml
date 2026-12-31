@@ -13,6 +13,7 @@ alloy-primitives = { workspace = true, features = ["std", "serde"] }
 ethm-core.workspace = true
 ethm-eip8317.workspace = true
 ethm-providers.workspace = true
+ethm-query.workspace = true
 ethm-registry.workspace = true
 ethm-state.workspace = true
 ethm-views.workspace = true

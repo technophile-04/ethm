@@ -17,6 +17,7 @@ use ethm_daemon::{
     SourcePart, Standing, Status, Tail, TailBlock, Thing, Upgrade, Viewed, Written,
 };
 use ethm_eip8317::{Contradiction, SlotPath, ValueKind};
+use ethm_providers::ChainId;
 use ethm_state::{Chain, CodeIdentity, Delegate};
 use ethm_views::{Cause, EnvReads, Outcome, Output, ViewCall};
 use serde_json::{Value, json};
@@ -93,7 +94,7 @@ pub(crate) fn named<'a>(
 
 /// Puts the handles of an answer in it: each with what it names.
 pub(crate) fn with_refs(
-    chain: Chain,
+    chain: ChainId,
     mut answer: Value,
     things: &[Thing],
     handles: &[String],
@@ -103,7 +104,7 @@ pub(crate) fn with_refs(
             Thing::Account(account) => json!(account),
             Thing::Transaction(hash) => json!(hash),
             Thing::Write(fact) => json!(fact.id()),
-            Thing::View(view) => json!(view.spec.id(chain.chain_id())),
+            Thing::View(view) => json!(view.call.spec.id(chain.0)),
         };
     }
     answer
@@ -502,20 +503,6 @@ pub(crate) fn inspected(chain: Chain, found: &Inspected, refusal: Option<&Failur
                 "contradictions": contradictions(wrong),
             }),
         ),
-        Inspected::Account {
-            block: at,
-            identity: runs,
-            source,
-            layout,
-        } => (
-            *at,
-            json!({
-                "block": block(*at),
-                "code": identity(runs),
-                "source": source.as_ref().map(source_line),
-                "layout": layout,
-            }),
-        ),
         Inspected::Transaction {
             block: at,
             hash,
@@ -568,6 +555,10 @@ fn view_value(value: &ethm_views::Value) -> Value {
         V::Bytes(value) => json!({ "bytes": value }),
         V::String(value) => json!({ "string": untrusted(value) }),
         V::List(values) => json!({ "list": values.iter().map(view_value).collect::<Vec<_>>() }),
+        V::Tuple(fields) => {
+            let values = fields.iter().map(|field| view_value(&field.value));
+            json!({ "list": values.collect::<Vec<_>>() })
+        }
     }
 }
 
@@ -824,6 +815,7 @@ mod tests {
         let of = |problem: Option<String>, error: &str| -> Status {
             serde_json::from_value(json!({
                 "protocol": 1, "build": "b", "pid": 1, "uptime": 1, "idle_ms": 0, "sessions": [],
+                "nodes": [],
                 "networks": [{
                     "network": Chain::Hoodi, "backend": "node", "head": { "Err": error },
                     "trust": ethm_state::HeadTrust::Unchecked, "problem": problem, "store": 0,

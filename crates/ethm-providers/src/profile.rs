@@ -1,14 +1,20 @@
 //! A chain as data: whom to ask about it, and what holds there.
 
-use std::{borrow::Cow, fmt, sync::Arc};
+use std::{borrow::Cow, fmt, path::Path, str::FromStr, sync::Arc};
+
+use serde::{Deserialize, Serialize};
 
 use crate::{
     cache::ToldCache,
     chain_rpc::{ChainRpc, LiveRpc},
     endpoint::public_name,
     failure::RpcFailure,
+    replay::{RecordingError, ReplayRpc},
     rpc::Rpc,
 };
+
+/// How the URL of a recording starts.
+const FIXTURE: &str = "fixture:";
 
 /// A chain. Its id is what it is known by, and the rest may be unknown.
 ///
@@ -27,6 +33,8 @@ pub struct ChainProfile {
     pub fork_time: Option<u64>,
     /// How its transactions run.
     pub rules: EvmRules,
+    /// What its own coin is called. None when nobody said.
+    pub coin: Option<&'static str>,
 }
 
 /// Whose rules the transactions of a chain run by.
@@ -51,6 +59,7 @@ pub static MAINNET: ChainProfile = ChainProfile {
     // Gloas at epoch 505,600: 26 January 2027, 14:40:23 UTC.
     fork_time: Some(1_800_974_423),
     rules: EvmRules::Ethereum,
+    coin: Some("ETH"),
 };
 
 /// The Sepolia testnet.
@@ -62,6 +71,7 @@ pub static SEPOLIA: ChainProfile = ChainProfile {
     // The first header with a commitment is block 11,856,337.
     fork_time: Some(1_791_294_816),
     rules: EvmRules::Ethereum,
+    coin: Some("ETH"),
 };
 
 /// The Hoodi testnet.
@@ -73,6 +83,7 @@ pub static HOODI: ChainProfile = ChainProfile {
     // The first header with a commitment is block 4,219,717.
     fork_time: Some(1_797_361_944),
     rules: EvmRules::Ethereum,
+    coin: Some("ETH"),
 };
 
 /// A chain that another one settles. It has no beacon chain of its own.
@@ -89,6 +100,7 @@ const fn settled(
         beacon_url: None,
         fork_time: None,
         rules,
+        coin: Some("ETH"),
     }
 }
 
@@ -118,6 +130,7 @@ static LOCAL: ChainProfile = ChainProfile {
     beacon_url: None,
     fork_time: None,
     rules: EvmRules::Ethereum,
+    coin: Some("ETH"),
 };
 
 impl ChainProfile {
@@ -140,15 +153,67 @@ impl ChainProfile {
             beacon_url: None,
             fork_time: None,
             rules: EvmRules::Unknown,
+            coin: None,
         })
+    }
+}
+
+/// A chain by its id. It is written and read by its name, so a file that has
+/// the name of a chain has it still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct ChainId(pub u64);
+
+impl ChainId {
+    /// Its profile.
+    pub fn profile(self) -> ChainProfile {
+        ChainProfile::of(self.0)
+    }
+}
+
+impl fmt::Display for ChainId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.profile().name)
+    }
+}
+
+impl From<ChainId> for String {
+    fn from(chain: ChainId) -> Self {
+        chain.to_string()
+    }
+}
+
+impl TryFrom<String> for ChainId {
+    type Error = ChainError;
+
+    fn try_from(name: String) -> Result<Self, ChainError> {
+        name.parse()
+    }
+}
+
+/// Reads the name of a profile, a chain id, or the name of a chain that has
+/// only an id.
+impl FromStr for ChainId {
+    type Err = ChainError;
+
+    fn from_str(name: &str) -> Result<Self, ChainError> {
+        if let Ok(chain_id) = name.strip_prefix("chain-").unwrap_or(name).parse() {
+            return Ok(Self(chain_id));
+        }
+        let known = ChainProfile::built_in();
+        let known = known.into_iter().find(|it| it.name == name);
+        known
+            .map(|it| Self(it.chain_id))
+            .ok_or_else(|| ChainError::Unknown(name.into()))
     }
 }
 
 /// Which node to ask, and which chain it has to be on.
 ///
 /// `--rpc` goes before `ETHM_RPC_<CHAIN>`, that one before `ETH_RPC_URL`, and
-/// a profile's own node comes last.
-#[derive(Clone, PartialEq, Eq)]
+/// a profile's own node comes last. In place of a URL there can be
+/// `fixture:<file>`, a [`Recording`](crate::Recording) that answers for a node.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NodeChoice {
     url: String,
     chain: Expected,
@@ -164,12 +229,12 @@ impl fmt::Debug for NodeChoice {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Expected {
     /// The node is this chain's own, so it is not asked.
-    Known(ChainProfile),
+    Known(ChainId),
     /// Somebody named the node and the chain.
-    Named(ChainProfile),
+    Named(ChainId),
     /// Whichever it says.
     Any,
 }
@@ -188,6 +253,9 @@ pub enum ChainError {
     /// A URL that is none. It is not printed: the rest of it may be a key.
     #[error("a node is an http:// or https:// URL")]
     Url,
+    /// A recording that cannot be read.
+    #[error(transparent)]
+    Recording(#[from] Arc<RecordingError>),
     /// A node on another chain than was asked for.
     #[error("{node} is on chain {found}, and {expected} is chain {expected_id}")]
     Other {
@@ -210,12 +278,12 @@ impl NodeChoice {
     /// `variable` gives for the name of an environment variable. No other
     /// variable is ever asked for: a built-in provider has no key.
     pub fn new(
-        chain: Option<&str>,
+        chain: Option<ChainId>,
         rpc: Option<&str>,
         variable: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ChainError> {
-        let named = chain.map(named).transpose()?;
-        let profile = named.clone().unwrap_or_else(|| MAINNET.clone());
+        let local = ChainId(LOCAL.chain_id);
+        let profile = chain.map_or_else(|| MAINNET.clone(), ChainId::profile);
         let own = format!(
             "ETHM_RPC_{}",
             profile.name.to_ascii_uppercase().replace('-', "_")
@@ -225,35 +293,28 @@ impl NodeChoice {
             .map(str::to_owned)
             .or_else(|| given(&own))
             .or_else(|| given("ETH_RPC_URL"));
-        let is_url = |url: &str| url.starts_with("http://") || url.starts_with("https://");
-        match (url, named) {
-            (Some(url), _) if !is_url(&url) => Err(ChainError::Url),
+        let is_url = |url: &str| {
+            let starts = ["http://", "https://", FIXTURE];
+            starts.iter().any(|start| url.starts_with(start))
+        };
+        let (url, chain) = match (url, chain) {
+            (Some(url), _) if !is_url(&url) => return Err(ChainError::Url),
             // Any chain can be forked to this machine.
-            (Some(url), Some(named)) if named == LOCAL => Ok(Self {
-                url,
-                chain: Expected::Any,
-            }),
-            (Some(url), Some(named)) => Ok(Self {
-                url,
-                chain: Expected::Named(named),
-            }),
-            (Some(url), None) => Ok(Self {
-                url,
-                chain: Expected::Any,
-            }),
+            (Some(url), Some(chain)) if chain != local => (url, Expected::Named(chain)),
+            (Some(url), _) => (url, Expected::Any),
             (None, _) => {
                 let url = profile
                     .rpc_url
                     .ok_or(ChainError::NoNode(profile.chain_id))?;
-                Ok(Self {
-                    url: url.into(),
-                    chain: match profile == LOCAL {
-                        true => Expected::Any,
-                        false => Expected::Known(profile),
-                    },
-                })
+                let known = ChainId(profile.chain_id);
+                let chain = match known == local {
+                    true => Expected::Any,
+                    false => Expected::Known(known),
+                };
+                (url.into(), chain)
             }
-        }
+        };
+        Ok(Self { url, chain })
     }
 
     /// The node's URL, which can have a key in it.
@@ -263,7 +324,19 @@ impl NodeChoice {
 
     /// Opens the node, and asks it for its chain when nothing else says.
     pub fn open(&self, cache: Option<ToldCache>) -> Result<(ChainProfile, Rpc), ChainError> {
-        self.open_over(Arc::new(LiveRpc::new(&self.url)), cache)
+        match self.recording()? {
+            Some(recording) => self.open_over(recording, None),
+            None => self.open_over(Arc::new(LiveRpc::new(&self.url)), cache),
+        }
+    }
+
+    /// The recording it names, when it names one.
+    pub fn recording(&self) -> Result<Option<Arc<ReplayRpc>>, ChainError> {
+        let Some(file) = self.url.strip_prefix(FIXTURE) else {
+            return Ok(None);
+        };
+        let replay = ReplayRpc::open(Path::new(file)).map_err(Arc::new)?;
+        Ok(Some(Arc::new(replay)))
     }
 
     /// The same with another way to reach the node.
@@ -273,34 +346,22 @@ impl NodeChoice {
         cache: Option<ToldCache>,
     ) -> Result<(ChainProfile, Rpc), ChainError> {
         let rpc = Rpc::new(node, cache);
-        let profile = match &self.chain {
-            Expected::Known(profile) => profile.clone(),
-            Expected::Any => ChainProfile::of(rpc.chain_id()?),
+        let chain = match self.chain {
+            Expected::Known(chain) => chain,
+            Expected::Any => ChainId(rpc.chain_id()?),
             Expected::Named(expected) => {
                 let found = rpc.chain_id()?;
-                if found != expected.chain_id {
+                if found != expected.0 {
                     return Err(ChainError::Other {
                         node: rpc.node(),
                         found,
-                        expected: expected.name.clone().into(),
-                        expected_id: expected.chain_id,
+                        expected: expected.to_string(),
+                        expected_id: expected.0,
                     });
                 }
-                expected.clone()
+                expected
             }
         };
-        Ok((profile, rpc))
+        Ok((chain.profile(), rpc))
     }
-}
-
-/// The chain of a name or an id.
-fn named(chain: &str) -> Result<ChainProfile, ChainError> {
-    if let Ok(chain_id) = chain.parse() {
-        return Ok(ChainProfile::of(chain_id));
-    }
-    let known = ChainProfile::built_in();
-    let known = known.into_iter().find(|it| it.name == chain);
-    known
-        .cloned()
-        .ok_or_else(|| ChainError::Unknown(chain.into()))
 }

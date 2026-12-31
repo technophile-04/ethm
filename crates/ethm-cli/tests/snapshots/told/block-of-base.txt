@@ -1,0 +1,7 @@
+$ ethm show latest
+base block 77,633,271 · rpc · not final
+hash     0x99b5…f8d5 · parent 0x20da…b05b
+txs      22, 2 reverted · gas 3.6M of 40.0M (9%) · base fee 0.005 gwei
+moved    0 ETH sent by 0 transactions · 219 token transfers of 13 tokens
+busiest  0x394a…eb7d @c1 200 events · 0x4857…c60b @c2 8 events · 0x4337…f108 @c3 5 events · 31 more
+next     ethm show @c1

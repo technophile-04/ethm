@@ -71,7 +71,7 @@ impl Rpc {
             for (part, said) in asked.into_iter().zip(said) {
                 let failed = match said {
                     Ok(said) => {
-                        found.insert(part.from, self.read(METHOD, &said, "those logs")?);
+                        found.insert(part.from, self.read_as(METHOD, &said, "those logs")?);
                         continue;
                     }
                     Err(error) => self.failed(METHOD, &error),

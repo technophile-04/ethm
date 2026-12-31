@@ -352,10 +352,6 @@ pub(crate) fn inspect_refusal(found: &Inspected, policy: Option<Strict>) -> Opti
             }
             contradictions
         }
-        Inspected::Account { block, .. } => {
-            tally.state(*block, 0);
-            &Vec::new()
-        }
     };
     tally.contradictions(Span::Range(&[]), wrong.iter().map(|(_, found)| found));
     tally.refusal(policy)

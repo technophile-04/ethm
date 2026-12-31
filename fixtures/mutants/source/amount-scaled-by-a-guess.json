@@ -1,0 +1,9 @@
+{
+  "about": "A function that no Unit Rule speaks of is read as an amount of the contract it is asked of.",
+  "file": "crates/ethm-query/src/units.rs",
+  "find": "        self.functions.get(&selector.0)\n",
+  "replace": "        let guess = || self.functions.get(&[0x70, 0xa0, 0x82, 0x31]);\n        self.functions.get(&selector.0).or_else(guess)\n",
+  "package": "ethm-query",
+  "test": "call",
+  "caught_by": "a_whole_signature_needs_no_abi_first"
+}

@@ -20,7 +20,7 @@ pub(crate) struct Topic {
 pub(crate) const TOPICS: [Topic; 6] = [
     Topic {
         name: "core",
-        about: "the loop: show, tail, diff, why, inspect, and what to check before trusting a slot",
+        about: "the loop: show and call, then inspect, tail, diff and why, and what to check before trusting a slot",
         text: include_str!("../skills/core.md"),
     },
     Topic {

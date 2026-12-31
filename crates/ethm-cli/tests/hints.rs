@@ -56,7 +56,7 @@ fn a_registry_places_what_a_live_block_does_not_show() {
     let registry = registry(&user);
     let number = BLOCK.to_string();
     for (verb, line) in [
-        ("show", vec!["show", &number]),
+        ("show", vec!["show", &number, "--writes"]),
         ("tail", vec!["tail", "--from", &number, "--block", &number]),
     ] {
         let bare = user.text(&line);
@@ -91,7 +91,7 @@ fn a_registry_places_the_writes_of_one_contract_as_those_of_the_block() {
         });
         facts
     };
-    let whole = of(&["show", &number]);
+    let whole = of(&["show", &number, "--writes"]);
     let is_supplied = |fact: &&Value| fact["grades"]["key_origin"] == "supplied";
     assert!(whole.iter().filter(is_supplied).count() > 0, "{whole:?}");
     let one = ["tail", LISTED, "--from", &number, "--block", &number];

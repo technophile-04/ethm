@@ -10,6 +10,10 @@
 //! CLI says which things it printed, with [`Client::mint`], and gets their
 //! handles.
 //!
+//! There are two paths, and they share nothing but the sessions. [`Request::Read`]
+//! is answered from checked state, and [`Request::Ask`] by what a node says,
+//! see ADR 0014.
+//!
 //! No request in one session changes the answer to a request in another.
 //! What sessions share is checked chain data, which is the same for all. It
 //! can only add: what one session fetched is still there for another when the
@@ -24,16 +28,17 @@ mod home;
 mod protocol;
 mod server;
 mod session;
+mod told;
 mod wire;
 
 pub use client::{Build, Client, ConnectError};
 pub use home::Home;
 pub use protocol::{
     Answer, Asked, Baseline, BlockLine, Card, ChainLine, Changes, Cursor, Failed, FailedKind,
-    GivenLayout, Inspected, LayoutLine, LiveValue, LogCheck, Moved, Names, PROTOCOL, RangeDiff,
-    Read, RegistryAt, RegistryLine, Reorg, Reply, Request, Seen, Sent, SessionLine, Shown, Since,
-    SlotCheck, SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, Status,
-    TAIL, Tail, TailBlock, Target, Thing, Token, Upgrade, ValuePlace, Verb, Version, Viewed, Why,
-    Written,
+    GivenFile, GivenLayout, Inspected, LayoutLine, LiveValue, LogCheck, Moved, Names, NodeLine,
+    PROTOCOL, Query, Question, RangeDiff, Read, RegistryAt, RegistryLine, Reorg, Reply, Request,
+    Seen, Sent, SessionLine, Shown, Since, SlotCheck, SlotVerdict, SourceAnswer, SourceLine,
+    SourcePart, SourceWant, Standing, Status, TAIL, Tail, TailBlock, Target, Thing, Token, Upgrade,
+    ValuePlace, Verb, Version, Viewed, Why, Written,
 };
 pub use server::{ServeError, serve};

@@ -1,0 +1,7 @@
+$ ethm show latest
+hoodi block 4,324,460 · rpc · not final
+hash     0x10b9…de5b · parent 0x1b05…21f0
+txs      16 · gas 283,570 of 200.0M (0%) · base fee 1.060058 gwei
+moved    0.000000005 ETH sent by 5 transactions · 5 token transfers of 1 token
+busiest  0xffff…fffe @c1 5 events
+next     ethm show 4324460 --writes · ethm show @c1

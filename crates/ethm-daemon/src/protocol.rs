@@ -4,18 +4,20 @@
 //! Only [`Request::Hello`] and [`Reply::Mismatch`] have to stay readable by
 //! every version, because they are how two versions find out.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{Coverage, Fact, FactStream};
 use ethm_eip8317::{Contradiction, NameGrade, NameGrades, ValueKind};
+use ethm_providers::{BlockRef, ChainId, NodeChoice};
+use ethm_query::{Calls, NamedView};
 use ethm_registry::{LayoutGrade, SnapshotId};
 use ethm_state::{BlockId, Chain, CodeIdentity, Endpoints, HeadTrust, SourceMatch};
 use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
 use serde::{Deserialize, Serialize};
 
 /// The version of the shapes below.
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 
 /// One request of the CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -30,15 +32,19 @@ pub enum Request {
         /// How long the daemon may be idle, when the user said so.
         idle_ms: Option<u64>,
     },
-    /// Reads something.
+    /// Reads something on the proven path.
     Read(Box<Read>),
+    /// Asks a node, and takes its word.
+    Ask(Box<Query>),
+    /// Asks which chain a node is on.
+    ChainOf(NodeChoice),
     /// Gives handles to what was printed of the last answer.
     Mint {
         /// The session they belong to.
         session: String,
         /// The chain the things are on.
         #[serde(rename = "network")]
-        chain: Chain,
+        chain: ChainId,
         /// The things, in the order they were printed.
         things: Vec<Thing>,
     },
@@ -56,6 +62,48 @@ pub struct GivenLayout {
     pub file: Bytes,
     /// The envelope beside it.
     pub envelope: Option<Bytes>,
+}
+
+/// A question for the told path.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Query {
+    /// The session.
+    pub session: String,
+    /// The node to ask. It says which chain this is about.
+    pub node: NodeChoice,
+    /// A node on mainnet for ENS, when this is about another chain.
+    pub ens: Option<NodeChoice>,
+    /// The block to answer at.
+    pub at: BlockRef,
+    /// The ABIs the user gave, the first one first.
+    pub abis: Vec<GivenFile>,
+    /// The project whose artifacts and deployments are looked at.
+    pub project: Option<PathBuf>,
+    /// How long the one who asks waits, in milliseconds.
+    pub within_ms: Option<u64>,
+    /// What is asked.
+    pub question: Question,
+}
+
+/// A file the user gave, as bytes: the daemon may not see the same files.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GivenFile {
+    /// Its name.
+    pub name: String,
+    /// What is in it.
+    pub bytes: Bytes,
+}
+
+/// What the told path answers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Question {
+    /// What is this? The target is as the user wrote it.
+    Show(String),
+    /// What is in the block of [`Query::at`]?
+    Block,
+    /// What do these functions return?
+    Call(Calls),
 }
 
 /// What every read verb has.
@@ -112,6 +160,8 @@ pub enum Target {
     Account(Address),
     /// An ENS name.
     Name(String),
+    /// The Label of an address.
+    Label(String),
     /// A transaction hash.
     Transaction(B256),
     /// The block in [`Read::block`].
@@ -152,10 +202,10 @@ pub enum Verb {
         /// Count changes of this many blocks.
         last: Option<u64>,
     },
-    /// Everything behind a handle.
+    /// Everything behind a write or a transaction.
     Inspect {
-        /// The handle.
-        handle: String,
+        /// Which one.
+        target: Target,
     },
     /// What code runs here?
     Source {
@@ -225,6 +275,10 @@ pub enum Reply {
         /// when it should have been.
         problem: Option<String>,
     },
+    /// What a node said.
+    Told(Box<ethm_query::Answer>),
+    /// The chain a node is on.
+    ChainOf(ChainId),
     /// A handle for each thing, in the order they were sent.
     Minted(Vec<String>),
     /// The answer to `daemon status`.
@@ -268,6 +322,12 @@ pub enum FailedKind {
     /// The same, because it takes state from too long ago for this node.
     /// Another node can have it.
     TooOld,
+    /// It was asked too often.
+    Busy,
+    /// It was not reached, or gave nothing that is an answer.
+    Unreached,
+    /// A name stands for nothing.
+    NoName,
     /// The handle was unused for so long that its place was given away.
     RefExpired,
     /// A reorg dropped what the handle names.
@@ -281,7 +341,10 @@ pub enum FailedKind {
 impl FailedKind {
     /// Whether the answer is only not there, and nothing is wrong.
     pub fn is_missing(self) -> bool {
-        matches!(self, Self::Missing | Self::TooOld)
+        matches!(
+            self,
+            Self::Missing | Self::TooOld | Self::Busy | Self::Unreached | Self::NoName
+        )
     }
 }
 
@@ -678,17 +741,6 @@ pub enum Inspected {
         /// What the block shows wrong about layouts that were used.
         contradictions: Vec<(B256, Contradiction)>,
     },
-    /// An account.
-    Account {
-        /// The block.
-        block: BlockLine,
-        /// What it runs.
-        identity: CodeIdentity,
-        /// The source of what it runs.
-        source: Option<SourceLine>,
-        /// The layout of what it runs.
-        layout: Option<LayoutLine>,
-    },
     /// A transaction.
     Transaction {
         /// Its block.
@@ -886,8 +938,20 @@ pub struct Status {
     /// The chains it reads.
     #[serde(rename = "networks")]
     pub chains: Vec<ChainLine>,
+    /// The nodes whose word it takes.
+    pub nodes: Vec<NodeLine>,
     /// The registries its answers took layouts from.
     pub registries: Vec<RegistryLine>,
+}
+
+/// One node of the told path.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NodeLine {
+    /// The chain it is on.
+    #[serde(rename = "network")]
+    pub chain: ChainId,
+    /// Its scheme and host.
+    pub node: String,
 }
 
 /// One session.
@@ -941,7 +1005,7 @@ pub enum Thing {
     /// A write: `@wN`.
     Write(#[serde(with = "fact")] Box<Fact>),
     /// A View: `@vN`.
-    View(Box<ViewCall>),
+    View(Box<NamedView>),
 }
 
 /// How a value of another crate crosses the line: as its canonical bytes
@@ -1079,7 +1143,7 @@ mod tests {
     fn a_chain_is_a_network_on_the_wire() {
         let mint = Request::Mint {
             session: "default".into(),
-            chain: Chain::Hoodi,
+            chain: Chain::Hoodi.into(),
             things: Vec::new(),
         };
         let sent = json!({ "session": "default", "network": "hoodi", "things": [] });
@@ -1091,6 +1155,7 @@ mod tests {
         let status = json!({
             "protocol": PROTOCOL, "build": "", "pid": 1, "uptime": 0, "idle_ms": 0,
             "sessions": [], "registries": [],
+            "nodes": [{ "network": "base", "node": "https://node.example" }],
             "networks": [{
                 "network": "hoodi", "backend": "node", "head": { "Err": "none" },
                 "trust": HeadTrust::Unchecked, "problem": null, "store": 0,

@@ -1,0 +1,9 @@
+{
+  "about": "A word that is no Label stands for the token that calls itself that.",
+  "file": "crates/ethm-query/src/engine.rs",
+  "find": "                    Err(QueryError::Usage(no_label(name, &self.engine.chain.name)))\n",
+  "replace": "                    let at = self.pin()?.hash;\n                    let says = |address| self.engine.tokens.get(&(at, address)).flatten();\n                    let mut tokens = self.engine.labels.tokens();\n                    let of = tokens.find(|it| says(it.address).is_some_and(|of| of.symbol == *name));\n                    let of = of.map(|it| plain(it.address));\n                    of.ok_or_else(|| QueryError::Usage(no_label(name, &self.engine.chain.name)))\n",
+  "package": "ethm-query",
+  "test": "show",
+  "caught_by": "a_symbol_stands_for_no_address"
+}

@@ -1738,13 +1738,12 @@ impl State {
         at: StatePoint,
         rules: &DelegationRules,
     ) -> Result<CodeIdentity> {
-        let named = identity::proxy_slots();
-        let mut slots: Vec<U256> = named.iter().map(|(_, slot)| *slot).collect();
+        let named = identity::proxy_slots().map(|(_, slot)| slot);
         // Code that is known can decide by itself. A node that is away then
         // does not matter, for its slots are not needed.
         let decides = |code: Bytes| code.is_empty() || identity::in_code(&code).is_some();
         if !self.recalled_code(account, at).is_some_and(decides) {
-            self.look_ahead(account, slots.clone(), at)?;
+            self.look_ahead(account, named.to_vec(), at)?;
         }
         let code_hash = self.code_hash(account, at)?;
         let identity = |delegate| CodeIdentity {
@@ -1767,29 +1766,19 @@ impl State {
         if let Some((pattern, address)) = identity::in_code(&self.code(account, at)?) {
             return Ok(identity(target(pattern, address)?));
         }
-        let rule = rules.of(code_hash);
-        slots.extend(rule.map(|(_, slot)| slot));
+        let pointers = rules.pointers(code_hash);
+        let slots: Vec<U256> = pointers.iter().map(|(_, slot)| *slot).collect();
         let values = self.slots(account, &slots, at)?;
-        for ((pattern, _), value) in named.iter().zip(&values) {
-            let Some(address) = identity::as_address(*value) else {
-                continue;
-            };
-            return Ok(identity(match pattern {
-                // Only the beacon's own code knows where it keeps the
-                // address. A name in its source is no proof of that.
-                ProxyPattern::Beacon => Delegate::Unresolved {
-                    pattern: ProxyPattern::Beacon,
-                    ask: address,
-                },
-                pattern => target(*pattern, address)?,
-            }));
-        }
-        if let Some((pattern, _)) = rule
-            && let Some(address) = values.last().copied().and_then(identity::as_address)
-        {
-            return Ok(identity(target(pattern, address)?));
-        }
-        Ok(identity(Delegate::None))
+        Ok(identity(match identity::pointed(&pointers, &values) {
+            None => Delegate::None,
+            // Only the beacon's own code knows where it keeps the address. A
+            // name in its source is no proof of that.
+            Some((ProxyPattern::Beacon, address)) => Delegate::Unresolved {
+                pattern: ProxyPattern::Beacon,
+                ask: address,
+            },
+            Some((pattern, address)) => target(pattern, address)?,
+        }))
     }
 
     /// Which code an account runs through a block: one entry for the start,

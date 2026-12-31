@@ -16,7 +16,7 @@ use super::Fault;
 use crate::{
     args::{Cli, Command, Globals, Reading, ToolSet},
     ask::{self, Ask, Kept},
-    bounded::bounded,
+    bounded::{bounded, without_lost},
     failure::Failure,
     json as object, skills, words,
 };
@@ -25,6 +25,9 @@ use crate::{
 const STEPS: usize = 8;
 /// The room for the text of a whole batch, in answers.
 const BATCH_ANSWERS: usize = 4;
+/// The room for the text of one `inspect`, in answers. Its command has no
+/// cap, and a host has to know how much can come.
+const INSPECT_ANSWERS: usize = 4;
 /// The room of the object beside a text, in characters for each character
 /// the text may have. It holds the facts the text shows, and it is what a
 /// host may put before its model too.
@@ -71,10 +74,12 @@ const fn option(name: &'static str, kind: Kind, about: &'static str) -> Arg {
 }
 
 const NETWORK: Arg = option("network", Kind::OneOf(&["mainnet", "sepolia", "hoodi"]), "");
+/// For what a node tells of any chain.
+const CHAIN: Arg = option("network", Kind::Text, "mainnet, base or a chain id");
 const SESSION: Arg = option("session", Kind::Text, "");
-const BLOCK: Arg = option("block", Kind::Text, "number, latest, finalized or hash");
+const BLOCK: Arg = option("block", Kind::Text, "number, hash, latest or finalized");
 const ALL: Arg = option("all", Kind::Switch, "");
-const DELTA: Arg = option("delta", Kind::Switch, "only what is new since the last one");
+const DELTA: Arg = option("delta", Kind::Switch, "only what is new");
 const STRICT: Arg = option(
     "strict",
     Kind::OneOf(&["dark", "unnamed", "unverified"]),
@@ -89,44 +94,56 @@ struct Tool {
     args: &'static [Arg],
     /// How many of the first arguments have to be there.
     needs: usize,
-    /// What every answer has in `data`.
+    /// What every answer has in `data`. One of `show` depends on what the
+    /// target is.
     data: &'static [&'static str],
-    /// Whether the same call says the same again. `tail` goes on from where
-    /// it was, and so does `why` with a View.
-    is_repeatable: bool,
 }
 
-const CORE: [Tool; 6] = [
+const CORE: [Tool; 7] = [
     Tool {
         command: "show",
-        title: "Show a contract, transaction or block",
-        about: "What is this? Code, verified source, named storage values and recent writes of a contract, or the writes of a transaction or block.",
+        title: "Show an address, transaction or block",
+        about: "What is this? As a node tells it; with writes, the proven writes of a transaction or block.",
         args: &[
             placed(
                 "target",
                 Kind::Text,
-                "address, ENS name, tx hash, block or @handle",
+                "address, ENS name, label, tx, block or @handle",
             ),
-            option(
-                "check_slot",
-                Kind::Texts,
-                "SLOT=NAME: fail if the deployed layout differs",
-            ),
-            DELTA,
-            NETWORK,
+            option("writes", Kind::Switch, ""),
+            option("check_slot", Kind::Texts, "SLOT=NAME: fail if it differs"),
+            CHAIN,
             SESSION,
             BLOCK,
             STRICT,
             ALL,
         ],
         needs: 1,
-        data: &["block"],
-        is_repeatable: true,
+        data: &[],
+    },
+    Tool {
+        command: "call",
+        title: "Call a read function",
+        about: "Decoded outputs, or why it reverted.",
+        args: &[
+            placed("target", Kind::Text, "contract, label or @v1"),
+            placed("function", Kind::Text, "name, or name(types)(returns)"),
+            placed("args", Kind::Texts, "10ether, [1,2], USDC"),
+            option("from", Kind::Text, ""),
+            option("unit", Kind::Texts, "OUTPUT=TOKEN"),
+            CHAIN,
+            SESSION,
+            BLOCK,
+            STRICT,
+            ALL,
+        ],
+        needs: 1,
+        data: &["calls"],
     },
     Tool {
         command: "diff",
-        title: "Diff a contract between blocks",
-        about: "What did this contract's storage change between two blocks? Give a range or last.",
+        title: "Diff a contract",
+        about: "What changed in a contract between two blocks? Give range or last.",
         args: &[
             placed("target", Kind::Text, "contract or @handle"),
             placed("range", Kind::Text, "AFTER..TO"),
@@ -139,19 +156,14 @@ const CORE: [Tool; 6] = [
         ],
         needs: 1,
         data: &["account", "after", "to", "facts"],
-        is_repeatable: true,
     },
     Tool {
         command: "why",
-        title: "Explain why a value moved",
-        about: "Runs a contract's own view function locally and lists the writes that moved its answer; with a write's handle, the transaction behind it.",
+        title: "Explain a value",
+        about: "Runs a view function locally and lists the writes that moved its answer; with a write's handle, the transaction behind it.",
         args: &[
             placed("target", Kind::Text, "contract, @v1 or @w1"),
-            placed(
-                "function",
-                Kind::Text,
-                "balanceOf(address)(uint256), or its name",
-            ),
+            placed("function", Kind::Text, "name, or name(types)(returns)"),
             placed("args", Kind::Texts, ""),
             NETWORK,
             SESSION,
@@ -161,27 +173,27 @@ const CORE: [Tool; 6] = [
         ],
         needs: 1,
         data: &["block"],
-        is_repeatable: false,
     },
     Tool {
         command: "inspect",
-        title: "Inspect the evidence of a handle",
-        about: "Everything behind a handle: whole hashes and the proof of a slot, step by step.",
+        title: "Inspect proven evidence",
+        about: "The proven values of a contract, or all behind a handle: whole hashes and proofs.",
         args: &[
-            placed("handle", Kind::Text, "such as @w1"),
+            placed("target", Kind::Text, "contract, tx hash or @handle"),
+            DELTA,
             NETWORK,
             SESSION,
+            BLOCK,
             STRICT,
             ALL,
         ],
         needs: 1,
         data: &["block"],
-        is_repeatable: true,
     },
     Tool {
         command: "source",
         title: "Read verified source",
-        about: "Verified files of the code a contract runs; with file, abi or layout, that part.",
+        about: "Verified files of the code a contract runs, or a part.",
         args: &[
             placed("contract", Kind::Text, "contract or @handle"),
             option("file", Kind::Text, "path or its end"),
@@ -196,12 +208,11 @@ const CORE: [Tool; 6] = [
         ],
         needs: 1,
         data: &["block", "code", "untrusted"],
-        is_repeatable: true,
     },
     Tool {
         command: "tail",
         title: "Tail new writes",
-        about: "What happened since this session's last tail? Returns at once.",
+        about: "What happened since this session's last tail?",
         args: &[
             placed("contracts", Kind::Texts, "all writes if empty"),
             option("from", Kind::Count, "first block"),
@@ -214,7 +225,6 @@ const CORE: [Tool; 6] = [
         ],
         needs: 0,
         data: &["head", "blocks"],
-        is_repeatable: false,
     },
 ];
 
@@ -222,13 +232,14 @@ const BATCH: &str = "ethm_batch";
 const STATUS: &str = "ethm_status";
 const SKILL: &str = "ethm_skill";
 
-fn annotations(is_repeatable: bool, asks_a_chain: bool) -> Value {
-    json!({
-        "readOnlyHint": true,
-        "destructiveHint": false,
-        "idempotentHint": is_repeatable,
-        "openWorldHint": asks_a_chain,
-    })
+/// The hints that a host would not take for granted. Those about what a tool
+/// destroys are for tools that write, and any tool may ask others unless it
+/// says that it does not.
+fn annotations(asks_a_chain: bool) -> Value {
+    match asks_a_chain {
+        true => json!({ "readOnlyHint": true }),
+        false => json!({ "readOnlyHint": true, "openWorldHint": false }),
+    }
 }
 
 impl Arg {
@@ -312,6 +323,10 @@ impl Tool {
         if !needed.is_empty() {
             input["required"] = required(&needed);
         }
+        let mut data = json!({});
+        if !self.data.is_empty() {
+            data["required"] = required(self.data);
+        }
         json!({
             "name": self.name(),
             "title": self.title,
@@ -319,13 +334,10 @@ impl Tool {
             "inputSchema": input,
             "outputSchema": {
                 "type": "object",
-                "properties": {
-                    "data": { "type": "object", "required": self.data },
-                    "refs": { "type": "object" },
-                },
-                "required": ["network", "trust", "data", "refs", "truncated"],
+                "properties": { "data": data },
+                "required": ["trust", "data", "refs"],
             },
-            "annotations": annotations(self.is_repeatable, true),
+            "annotations": annotations(true),
         })
     }
 
@@ -391,15 +403,59 @@ impl Tool {
 
 type Question = (Reading, Globals);
 
-fn answer((reading, globals): Question) -> (Kept, Result<(), Failure>) {
+fn answer((reading, mut globals): Question) -> (Kept, Result<(), Failure>) {
+    let room = globals.most_chars() * OBJECT;
+    if matches!(reading, Reading::Inspect { .. }) && !globals.all {
+        let whole = globals.usual_chars * INSPECT_ANSWERS;
+        globals.max_chars.get_or_insert(whole);
+    }
     let (mut kept, ended) = Ask::keep(&globals, reading);
     if ended.is_ok() {
         kept.object = object::neutral(kept.object);
         if !globals.all {
-            kept.object = bounded(kept.object, globals.most_chars() * OBJECT);
+            let cut = bounded(kept.object.clone(), room, &kept.text);
+            kept.text = without_lost(&kept.text, &kept.object, &cut);
+            kept.object = cut;
         }
     }
+    if !globals.all {
+        // What is wrong with an answer is said in the same room.
+        let most = globals.most_chars();
+        let taken = ended.as_ref().err().map(|it| wrong(it.clone(), most));
+        let taken = taken.map_or(0, |it| it.chars().count());
+        kept.text = fitted(&kept.text, most.saturating_sub(taken));
+    }
     (kept, ended)
+}
+
+/// The first lines of an answer that take no more than `room` characters, with
+/// a word for the rest. The very first line says how far to trust the others,
+/// so what there is of it is there.
+fn fitted(text: &str, room: usize) -> String {
+    const REST: &str = "… not shown: the rest of the answer\n";
+    const CUT: &str = "…\n";
+    let count = |text: &str| text.chars().count();
+    if count(text) <= room {
+        return text.into();
+    }
+    let lines = first_of(text.split_inclusive('\n'), room.saturating_sub(count(REST)));
+    if !lines.is_empty() {
+        return lines + REST;
+    }
+    if room < count(CUT) {
+        return String::new();
+    }
+    first_of(text.split_inclusive([' ', '\n']), room - count(CUT)) + CUT
+}
+
+/// The first pieces of a text, as far as `left` characters go.
+fn first_of<'a>(pieces: impl Iterator<Item = &'a str>, mut left: usize) -> String {
+    let fits = |piece: &&str| {
+        let rest = left.checked_sub(piece.chars().count());
+        left = rest.unwrap_or(0);
+        rest.is_some()
+    };
+    pieces.take_while(fits).collect()
 }
 
 /// No answer, and why.
@@ -462,7 +518,7 @@ pub(super) fn list(set: ToolSet) -> Vec<Value> {
             },
             "required": ["steps"],
         },
-        "annotations": annotations(false, true),
+        "annotations": annotations(true),
     }));
     tools.push(json!({
         "name": STATUS,
@@ -479,7 +535,7 @@ pub(super) fn list(set: ToolSet) -> Vec<Value> {
             "required": ["data"],
         },
         // It asks each node in use for its head.
-        "annotations": annotations(true, true),
+        "annotations": annotations(true),
     }));
     tools.push(json!({
         "name": SKILL,
@@ -491,7 +547,7 @@ pub(super) fn list(set: ToolSet) -> Vec<Value> {
             "required": ["topic"],
             "additionalProperties": false,
         },
-        "annotations": annotations(true, false),
+        "annotations": annotations(false),
     }));
     tools
 }
@@ -559,7 +615,7 @@ pub(super) fn call(set: ToolSet, globals: &Globals, params: &Value) -> Result<Va
         // A program gets no object it could take for an answer. The text
         // says what a terminal would show: the answer when there is one, then
         // what is wrong with it.
-        Err(failure) => said(&refused(&kept.text, failure), true),
+        Err(failure) => said(&(kept.text + &wrong(failure, globals.most_chars())), true),
     };
     // Beside the answer and not in it: that is what the command prints. An
     // answer that a policy failed made handles too.
@@ -590,14 +646,12 @@ fn said(text: &str, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
 }
 
-fn refused(answer: &str, failure: Failure) -> String {
+/// What is wrong, in at most `most` characters where its code fits in that.
+fn wrong(failure: Failure, most: usize) -> String {
     let failure = failure.for_tool();
-    format!(
-        "{answer}{}\nexit: {} {}\n",
-        failure.text(),
-        failure.exit,
-        failure.code
-    )
+    let code = format!("exit: {} {}\n", failure.exit, failure.code);
+    let text = failure.text() + "\n";
+    fitted(&text, most.saturating_sub(code.chars().count())) + &code
 }
 
 /// Refuses an argument that is not one of these.
@@ -619,7 +673,7 @@ fn skill(given: &Map<String, Value>) -> Value {
     });
     match text {
         Ok(text) => said(&text, false),
-        Err(failure) => said(&refused("", failure), true),
+        Err(failure) => said(&wrong(failure, crate::text::MAX_CHARS), true),
     }
 }
 
@@ -659,7 +713,8 @@ fn steps(given: &Map<String, Value>, server: &Globals) -> Result<Vec<Step>, Fail
         .filter(|steps| (1..=STEPS).contains(&steps.len()))
         .ok_or_else(wrong)?;
     let count = steps.len();
-    let server = server.with_chars(|most| most.min(most * BATCH_ANSWERS / count));
+    let mut server = server.with_chars(|most| most.min(most * BATCH_ANSWERS / count));
+    server.max_chars = Some(server.most_chars());
     steps
         .iter()
         .map(|step| {

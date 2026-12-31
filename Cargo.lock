@@ -2093,6 +2093,8 @@ dependencies = [
  "ethm-core",
  "ethm-daemon",
  "ethm-eip8317",
+ "ethm-providers",
+ "ethm-query",
  "ethm-registry",
  "ethm-state",
  "ethm-views",
@@ -2126,6 +2128,7 @@ dependencies = [
  "ethm-core",
  "ethm-eip8317",
  "ethm-providers",
+ "ethm-query",
  "ethm-registry",
  "ethm-state",
  "ethm-views",
@@ -2155,6 +2158,21 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.27",
  "ureq",
+]
+
+[[package]]
+name = "ethm-query"
+version = "0.0.0"
+dependencies = [
+ "alloy-json-abi",
+ "alloy-primitives",
+ "alloy-sol-types",
+ "ethm-providers",
+ "ethm-state",
+ "ethm-views",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -5463,6 +5481,7 @@ dependencies = [
  "ethm-core",
  "ethm-eip8317",
  "ethm-providers",
+ "ethm-query",
  "ethm-registry",
  "ethm-state",
  "ethm-views",

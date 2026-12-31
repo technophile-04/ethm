@@ -71,7 +71,7 @@ pub struct Fetched {
 }
 
 /// A recording cannot be read.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the recording {file} cannot be read: {problem}")]
 pub struct RecordingError {
     file: String,
@@ -102,6 +102,11 @@ impl ReplayRpc {
             file: file.display().to_string(),
             problem,
         };
+        if file.is_dir() {
+            return Err(failed(
+                "it is a recorded chain, and only what is proven is read from one".into(),
+            ));
+        }
         let bytes = fs::read(file).map_err(|error| failed(error.to_string()))?;
         let recording =
             serde_json::from_slice(&bytes).map_err(|error| failed(error.to_string()))?;
@@ -118,6 +123,10 @@ impl ReplayRpc {
         let asked = self.asked.lock();
         asked.unwrap_or_else(PoisonError::into_inner).clone()
     }
+}
+
+fn json(value: &impl Serialize) -> Box<RawValue> {
+    to_raw_value(value).expect("it is JSON")
 }
 
 impl ChainRpc for ReplayRpc {
@@ -140,17 +149,19 @@ impl ChainRpc for ReplayRpc {
                 .recording
                 .exchanges
                 .iter()
-                .find(|it| it.method == call.method && it.params == call.params)
-                .ok_or_else(|| {
-                    RpcError::Silent(format!(
-                        "the recording has no answer to {} {}",
-                        call.method, call.params
-                    ))
-                })?;
-            match (&known.result, &known.error) {
-                (_, Some(error)) => Err(error.clone()),
-                (Some(result), None) => Ok(result.clone()),
-                (None, None) => Ok(to_raw_value(&()).expect("null is JSON")),
+                .find(|it| it.method == call.method && it.params == call.params);
+            match known.map(|it| (&it.result, &it.error)) {
+                Some((_, Some(error))) => Err(error.clone()),
+                Some((Some(result), None)) => Ok(result.clone()),
+                Some((None, None)) => Ok(json(&())),
+                // It was asked before the recording began, and is kept with it.
+                None if call.method == "eth_chainId" => {
+                    Ok(json(&format!("{:#x}", self.recording.chain_id)))
+                }
+                None => Err(RpcError::Silent(format!(
+                    "the recording has no answer to {} {}",
+                    call.method, call.params
+                ))),
             }
         };
         calls.iter().map(answer).collect()

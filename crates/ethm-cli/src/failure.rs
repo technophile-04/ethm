@@ -9,6 +9,7 @@ use ethm_state::Chain;
 use crate::words;
 
 /// A failure, with the exit code that says which kind.
+#[derive(Clone)]
 pub(crate) struct Failure {
     pub(crate) exit: u8,
     pub(crate) code: &'static str,
@@ -108,6 +109,39 @@ impl Failure {
         self.exit == 4
     }
 
+    /// Some calls of a batch have no answer, and the others are printed.
+    pub(crate) fn of_batch(is_usage: bool, message: &str) -> Self {
+        match is_usage {
+            true => Self::usage(message.into()),
+            false => Self::new(
+                5,
+                "not_available",
+                message,
+                "the other answers stand; ask again, or name another node with --rpc",
+            ),
+        }
+    }
+
+    /// The time that was given ran out.
+    pub(crate) fn late(within: std::time::Duration) -> Self {
+        Self::new(
+            5,
+            "timeout",
+            &format!("there was no answer in {within:?}"),
+            "ask again: what was found out since is kept; or give it longer with --timeout, or another node with --rpc",
+        )
+    }
+
+    /// The chain has no header that this program can check.
+    pub(crate) fn no_proof(chain: ethm_providers::ChainId) -> Self {
+        Self::new(
+            5,
+            "not_available",
+            &format!("no header of {chain} is trusted here"),
+            "`ethm show` and `ethm call` say what a node says",
+        )
+    }
+
     pub(crate) fn no_topic(message: String) -> Self {
         Self::new(5, "not_available", &message, "ethm skills list")
     }
@@ -137,6 +171,21 @@ impl From<Failed> for Failure {
                 5,
                 "not_available",
                 "old state takes a node that keeps all of it: --rpc <archive-node>",
+            ),
+            FailedKind::Busy => (
+                5,
+                "rate_limited",
+                "wait a moment, or name a node of your own with --rpc <url>",
+            ),
+            FailedKind::Unreached => (
+                5,
+                "unreachable",
+                "try again, or name another node with --rpc <url>",
+            ),
+            FailedKind::NoName => (
+                5,
+                "no_address",
+                "check how the name is written, or give the address",
             ),
             FailedKind::RefExpired => (
                 6,

@@ -2,6 +2,8 @@
 //!
 //! This crate owns:
 //!
+//! - how the arguments of a call are read and its values decoded
+//!   ([`ViewCall`], [`decoded`]);
 //! - how a View is run, and what it read ([`eval`], [`ReadSet`]);
 //! - whether a block can have moved it ([`staleness`], [`follow`]);
 //! - what did move it, step by step ([`advance`]);
@@ -14,6 +16,7 @@
 //! those writes was doing.
 #![forbid(unsafe_code)]
 
+mod argument;
 mod call;
 mod env;
 mod getter;
@@ -24,8 +27,9 @@ mod run;
 mod trial;
 mod why;
 
-pub use alloy_json_abi::{Function, JsonAbi, StateMutability};
-pub use call::{CallError, Output, Value, ViewCall, called, function};
+pub use alloy_json_abi::{Function, JsonAbi, Param, StateMutability};
+pub use argument::{Names, split};
+pub use call::{CallError, Output, Value, ViewCall, called, decoded, function};
 pub use env::BlockEnv;
 pub use getter::{GetterProbe, GetterSlot, NotGetter, probe_getter};
 pub use layout::{LeftOut, ProbeError, ProbedLayout, probe_layout};

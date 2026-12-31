@@ -1,0 +1,22 @@
+{
+  "units": 1,
+  "functions": [
+    {"about": "ERC-20", "signature": "balanceOf(address)", "amounts": {"0": "self"}},
+    {"about": "ERC-20", "signature": "totalSupply()", "amounts": {"0": "self"}},
+    {"about": "ERC-20", "signature": "allowance(address,address)", "amounts": {"0": "self"}},
+    {"about": "Uniswap v2 pair", "signature": "getReserves()", "amounts": {"0": "token0()", "1": "token1()"}},
+    {"about": "Uniswap v3 pool", "signature": "slot0()", "price": {"0": ["token0()", "token1()"]}},
+    {"about": "Uniswap v4 StateView", "signature": "getSlot0(bytes32)", "price": {"0": ["currency0 of pool", "currency1 of pool"]}}
+  ],
+  "events": [
+    {"about": "ERC-20", "signature": "Transfer(address indexed from, address indexed to, uint256 value)", "amounts": {"2": "self"}},
+    {"about": "ERC-20", "signature": "Approval(address indexed owner, address indexed spender, uint256 value)", "amounts": {"2": "self"}},
+    {"about": "ERC-721", "signature": "Transfer(address indexed from, address indexed to, uint256 indexed tokenId)"},
+    {"about": "ERC-721", "signature": "Approval(address indexed owner, address indexed approved, uint256 indexed tokenId)"},
+    {"about": "WETH9. Others use the signature for deposits of something else", "signature": "Deposit(address indexed dst, uint256 wad)", "only": "WETH", "amounts": {"1": "self"}},
+    {"about": "WETH9", "signature": "Withdrawal(address indexed src, uint256 wad)", "only": "WETH", "amounts": {"1": "self"}},
+    {"about": "Uniswap v2 pair", "signature": "Swap(address indexed sender, uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out, address indexed to)", "amounts": {"1": "token0()", "2": "token1()", "3": "token0()", "4": "token1()"}},
+    {"about": "Uniswap v3 pool", "signature": "Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)", "amounts": {"2": "token0()", "3": "token1()"}, "price": {"4": ["token0()", "token1()"]}},
+    {"about": "Uniswap v4 PoolManager", "signature": "Swap(bytes32 indexed id, address indexed sender, int128 amount0, int128 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint24 fee)", "amounts": {"2": "currency0 of pool", "3": "currency1 of pool"}, "price": {"4": ["currency0 of pool", "currency1 of pool"]}}
+  ]
+}

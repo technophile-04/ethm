@@ -8,6 +8,7 @@ use std::sync::Arc;
 use common::{Scratch, replay};
 use ethm_providers::{
     AbiLookup, BlockRef, Code, NameOrigin, ReplayRpc, Rpc, Sourcify, ToldCache, UNIVERSAL_RESOLVER,
+    Wanted,
 };
 
 /// Asks for a block and its receipts as two commands do, and gives how often
@@ -73,12 +74,12 @@ fn what_is_known_of_code_is_kept_by_its_hash() {
     let code = Code::new(code);
     let lookup = |sourcify| {
         AbiLookup::new(
-            None,
+            Vec::new(),
             None,
             vec![Box::new(sourcify)],
             Some(ToldCache::new(&home.0)),
         )
-        .contract(1, UNIVERSAL_RESOLVER, &code)
+        .contract(1, UNIVERSAL_RESOLVER, &code, &Wanted::default())
     };
     let first = lookup(Sourcify::over(web.clone()));
     assert_eq!(first.found.as_ref().unwrap().origin, NameOrigin::Exact);
@@ -108,7 +109,7 @@ fn what_is_known_while_a_repository_is_silent_is_not_kept() {
     let mut silent = web.recording().clone();
     silent.fetched.clear();
     let looked = AbiLookup::new(
-        None,
+        Vec::new(),
         None,
         vec![
             Box::new(Sourcify::over(Arc::new(ReplayRpc::new(silent)))),
@@ -116,7 +117,7 @@ fn what_is_known_while_a_repository_is_silent_is_not_kept() {
         ],
         Some(ToldCache::new(&home.0)),
     )
-    .contract(1, UNIVERSAL_RESOLVER, &Code::new(code));
+    .contract(1, UNIVERSAL_RESOLVER, &Code::new(code), &Wanted::default());
     assert!(looked.found.is_some());
     assert_eq!(looked.silent.len(), 1);
     assert_eq!(home.files(), Vec::<String>::new());
@@ -138,16 +139,14 @@ fn a_partial_match_that_was_kept_gives_way_to_an_exact_one() {
         fetched.answer = fetched.answer.replace(said, r#""runtimeMatch":"match""#);
     }
     down.fetched.clear();
-    let lookup = |recording| {
-        let sourcify = Sourcify::over(Arc::new(ReplayRpc::new(recording)));
-        let cache = Some(ToldCache::new(&home.0));
-        let looked = AbiLookup::new(None, None, vec![Box::new(sourcify)], cache).contract(
-            1,
-            UNIVERSAL_RESOLVER,
-            &code,
-        );
-        (looked.found.unwrap().origin, looked.silent.len())
-    };
+    let lookup =
+        |recording| {
+            let sourcify = Sourcify::over(Arc::new(ReplayRpc::new(recording)));
+            let cache = Some(ToldCache::new(&home.0));
+            let looked = AbiLookup::new(Vec::new(), None, vec![Box::new(sourcify)], cache)
+                .contract(1, UNIVERSAL_RESOLVER, &code, &Wanted::default());
+            (looked.found.unwrap().origin, looked.silent.len())
+        };
     assert_eq!(lookup(partial), (NameOrigin::PartialAbi, 0));
     // It is still there when nobody answers.
     assert_eq!(lookup(down.clone()), (NameOrigin::PartialAbi, 1));

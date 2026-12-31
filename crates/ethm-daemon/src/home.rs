@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ethm_providers::ChainId;
 use ethm_state::{Chain, private_dir};
 
 /// The most bytes a Unix socket path may have on every system this runs on:
@@ -20,6 +21,8 @@ pub struct Home {
     cache: PathBuf,
     /// Sessions, which cannot.
     state: PathBuf,
+    /// What the user wrote. Nothing here is made or changed.
+    config: PathBuf,
 }
 
 impl Home {
@@ -45,6 +48,9 @@ impl Home {
             state: dir("XDG_STATE_HOME")
                 .unwrap_or_else(|| user.join(".local/state"))
                 .join("ethm"),
+            config: dir("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| user.join(".config"))
+                .join("ethm"),
             cache,
         })
     }
@@ -55,6 +61,7 @@ impl Home {
             runtime: home.join("run"),
             cache: home.join("cache"),
             state: home.join("state"),
+            config: home.to_path_buf(),
         }
     }
 
@@ -84,6 +91,17 @@ impl Home {
     /// Where the files of registries on the web are kept, by hash.
     pub fn registry(&self) -> PathBuf {
         self.cache.join("registry")
+    }
+
+    /// Where what was told is kept, apart from everything that is checked
+    /// before it is used.
+    pub(crate) fn told(&self) -> PathBuf {
+        self.cache.join("told")
+    }
+
+    /// The user's own Labels for a chain.
+    pub(crate) fn labels(&self, chain: ChainId) -> PathBuf {
+        self.config.join("labels").join(format!("{chain}.json"))
     }
 
     /// Held by a client while it starts a daemon.

@@ -1,0 +1,290 @@
+//! The cards of the told path: what `show` and `call` print of an answer that
+//! a node gave.
+//!
+//! The first line says where the values and the names came from, and nothing
+//! below it repeats that. A symbol, a revert reason and a name out of a
+//! signature database are text that anybody could have chosen, so they are
+//! quoted. An amount is cut to a few places here, and `--json` has all of it.
+
+mod card;
+mod json;
+
+use alloy_primitives::{Address, U256};
+use ethm_daemon::Thing;
+use ethm_providers::{ChainId, NameOrigin};
+use ethm_query::{Amount, Answer, Data, Money, Party, Price, Reading, Returned, Shown, Token};
+use ethm_views::Value;
+
+use crate::{
+    failure::Failure,
+    line::{self, Line},
+    text::scaled,
+    why,
+    words::{self, grouped, label, quoted},
+};
+
+pub(crate) use card::{card, next};
+pub(crate) use json::answer as object;
+
+/// The most digits after the point of an amount that is one or more, and the
+/// most digits that count of a smaller one.
+const PLACES: usize = 6;
+
+/// What `--strict` says of an answer that a node gave.
+pub(crate) fn refusal(answer: &Answer) -> Option<Failure> {
+    let word = answer.trust.values.word();
+    (!answer.trust.is_strict()).then(|| {
+        Failure::strict(format!(
+            "the values are {word}: a node said so, and no trusted header was held against it"
+        ))
+    })
+}
+
+/// The exit code's failure of a batch in which some calls have no answer. A
+/// call that is wrong goes before one that the node did not answer.
+pub(crate) fn unanswered(answer: &Answer) -> Option<Failure> {
+    let Data::Calls { calls, .. } = &answer.data else {
+        return None;
+    };
+    let failed: Vec<_> = calls
+        .iter()
+        .filter_map(|it| match &it.returned {
+            Returned::Failed(wrong) => Some(wrong),
+            _ => None,
+        })
+        .collect();
+    let first = failed.iter().find(|it| it.is_usage).or(failed.first())?;
+    Some(Failure::of_batch(
+        first.is_usage,
+        &format!(
+            "{} of {} calls have no answer, the first: {}",
+            failed.len(),
+            calls.len(),
+            first.problem
+        ),
+    ))
+}
+
+/// What gets a handle in the object of an answer: what does on its whole card.
+pub(crate) fn things(answer: &Answer) -> Vec<Thing> {
+    line::things(&card(answer, None, None))
+}
+
+/// The chain's own coin. On a chain that nobody described it can be any.
+fn coin(chain: ChainId) -> &'static str {
+    chain.profile().coin.unwrap_or("native")
+}
+
+/// An amount to read. Digits are left off and never rounded, so it does not
+/// say more than there is.
+fn amount(raw: U256, decimals: u8) -> String {
+    let whole = scaled(raw, decimals);
+    let Some((units, part)) = whole.split_once('.') else {
+        return whole;
+    };
+    let zeros = part.len() - part.trim_start_matches('0').len();
+    let most = match units {
+        "0" => zeros + PLACES,
+        _ => PLACES,
+    };
+    let part = &part[..part.len().min(most)];
+    match part.trim_end_matches('0') {
+        "" => units.into(),
+        part => format!("{units}.{part}"),
+    }
+}
+
+fn symbol(chain: ChainId, token: &Token) -> String {
+    match (token.is_native(), token.symbol.as_str()) {
+        (true, _) => coin(chain).into(),
+        (_, "") => words::address(token.address),
+        (_, symbol) => quoted(symbol),
+    }
+}
+
+fn native(chain: ChainId, wei: U256) -> String {
+    format!("{} {}", amount(wei, 18), coin(chain))
+}
+
+fn of_token(chain: ChainId, it: &Amount) -> String {
+    let sign = if it.negative { "-" } else { "" };
+    format!(
+        "{sign}{} {}",
+        amount(it.raw, it.token.decimals),
+        symbol(chain, &it.token)
+    )
+}
+
+fn price(chain: ChainId, it: &Price) -> String {
+    let (units, part) = it.value.split_once('.').unwrap_or((&it.value, ""));
+    let part = &part[..part.len().min(PLACES)];
+    let value = match part {
+        "" => grouped(units),
+        part => format!("{}.{part}", grouped(units)),
+    };
+    format!(
+        "{value} {} per {}",
+        symbol(chain, &it.of),
+        symbol(chain, &it.per)
+    )
+}
+
+/// A name by whom it comes from: what a database gives is quoted, since
+/// anybody can put a signature in one.
+fn named(text: &str, origin: Option<NameOrigin>) -> String {
+    match origin {
+        Some(NameOrigin::FourByte) => quoted(text),
+        _ => label(text),
+    }
+}
+
+/// An account with its name in front, and its handle.
+fn party(chain: ChainId, line: Line, it: &Party) -> Line {
+    let line = match &it.name {
+        Some(name) => line.text(format!("{} ", named(&name.text, Some(name.origin)))),
+        None => line,
+    };
+    line.account(chain, it.address, true)
+}
+
+/// What an account gained or lost.
+fn money(chain: ChainId, line: Line, it: &Money, signs: bool) -> Line {
+    let sign = |negative: bool| match (negative, signs) {
+        (true, _) => "-",
+        (false, true) => "+",
+        (false, false) => "",
+    };
+    match it {
+        Money::Amount(it) => {
+            let plus = if it.negative { "" } else { sign(false) };
+            line.text(format!("{plus}{}", of_token(chain, it)))
+        }
+        Money::Raw {
+            token,
+            raw,
+            negative,
+        } => {
+            let count = grouped(&raw.to_string());
+            let line = line.text(format!("{}{count} units of ", sign(*negative)));
+            party(chain, line, token)
+        }
+        Money::Item {
+            token,
+            id,
+            negative,
+        } => {
+            let line = line.text(format!("{}#{} of ", sign(*negative), words::number(*id)));
+            party(chain, line, token)
+        }
+    }
+}
+
+/// How much of a value is printed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// Its ends, for a line that has other things in it.
+    Ends,
+    /// All of it, unless it is long.
+    Whole,
+}
+
+/// The longest bytes that are printed whole.
+const WHOLE_BYTES: usize = 32;
+
+fn value(chain: ChainId, line: Line, it: &Shown, room: Room) -> Line {
+    match (&it.reading, &it.value) {
+        (Some(Reading::Amount(amount)), _) => line.text(of_token(chain, amount)),
+        (Some(Reading::Price(of)), raw) => {
+            line.text(format!("{} = {}", plain(raw, room), price(chain, of)))
+        }
+        (reading, Value::Address(account)) => {
+            let line = match reading {
+                Some(Reading::Label(name)) => line.text(format!("{} ", label(name))),
+                _ => line,
+            };
+            address(chain, line, *account, room)
+        }
+        (_, value) => line.text(plain(value, room)),
+    }
+}
+
+fn address(chain: ChainId, line: Line, account: Address, room: Room) -> Line {
+    match (account.is_zero(), room) {
+        // It stands for nobody, so there is nothing to ask about it.
+        (true, _) => line.text("0x0"),
+        (_, Room::Ends) => line.account(chain, account, true),
+        (_, Room::Whole) => line
+            .text(account.to_string())
+            .handle(Thing::Account(account)),
+    }
+}
+
+fn plain(value: &Value, room: Room) -> String {
+    match value {
+        Value::Uint(number) if room == Room::Whole => grouped(&number.to_string()),
+        Value::Bytes(bytes) if bytes.len() > WHOLE_BYTES => {
+            format!("{} ({} bytes)", words::raw(bytes), bytes.len())
+        }
+        Value::Bytes(bytes) if room == Room::Whole => bytes.to_string(),
+        Value::Tuple(fields) => {
+            let field = |it: &ethm_views::Output| match it.name.as_str() {
+                "" => plain(&it.value, room),
+                name => format!("{} {}", label(name), plain(&it.value, room)),
+            };
+            let fields: Vec<String> = fields.iter().map(field).collect();
+            format!("({})", fields.join(", "))
+        }
+        value => why::value(value),
+    }
+}
+
+/// Values with the names an ABI gives them.
+fn values(chain: ChainId, line: Line, all: &[Shown], between: &str) -> Line {
+    let mut line = line;
+    for (at, it) in all.iter().enumerate() {
+        if at > 0 {
+            line = line.text(between);
+        }
+        if !it.name.is_empty() {
+            line = line.text(format!("{} ", label(&it.name)));
+        }
+        line = value(chain, line, it, Room::Ends);
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Digits are cut and never rounded: nobody has more than it says.
+    #[test]
+    fn an_amount_is_cut_and_never_says_more() {
+        let of = |raw: u128, decimals| amount(U256::from(raw), decimals);
+        assert_eq!(of(1_284_199_999_999_999_999, 18), "1.284199");
+        assert_eq!(of(81_234_567_890_123, 18), "0.0000812345");
+        assert_eq!(of(2_310_550_000, 6), "2,310.55");
+        assert_eq!(of(1_000_000_000_000_000_001, 18), "1");
+        assert_eq!(of(0, 18), "0");
+    }
+
+    /// A token can call itself `ETH`, or write a line of its own.
+    #[test]
+    fn a_symbol_is_quoted_and_the_coin_is_not() {
+        let mainnet = ChainId(1);
+        let token = |symbol: &str| Token {
+            address: Address::repeat_byte(7),
+            decimals: 0,
+            symbol: symbol.into(),
+        };
+        assert_eq!(symbol(mainnet, &token("ETH")), "\"ETH\"");
+        assert_eq!(symbol(mainnet, &token("a\nb")), "\"a\\u{a}b\"");
+        assert_eq!(symbol(mainnet, &token("")), "0x0707…0707");
+        let coin = Token {
+            address: Address::ZERO,
+            ..token("whatever")
+        };
+        assert_eq!(symbol(mainnet, &coin), "ETH");
+        assert_eq!(symbol(ChainId(999), &coin), "native");
+    }
+}

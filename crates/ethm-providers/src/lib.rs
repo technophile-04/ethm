@@ -45,8 +45,8 @@ mod served;
 mod web;
 
 pub use abi::{
-    AbiLookup, AbiProvider, Code, Described, GivenAbi, GivenAbiError, LocalArtifacts, Looked,
-    NameOrigin, Selector, Sourcify,
+    AbiLookup, AbiProvider, Code, Described, FunctionName, GivenAbi, GivenAbiError, LocalArtifacts,
+    Looked, NameOrigin, Selector, Sourcify, Wanted,
 };
 pub use answers::{Block, BlockRange, BlockRef, Log, Pinned, Receipt, Transaction};
 pub use cache::ToldCache;
@@ -61,11 +61,13 @@ pub use names::{
 };
 pub use parallel::in_parallel;
 pub use private::{is_own_dir, private_dir, write_private};
-pub use profile::{ChainError, ChainProfile, EvmRules, HOODI, MAINNET, NodeChoice, SEPOLIA};
+pub use profile::{
+    ChainError, ChainId, ChainProfile, EvmRules, HOODI, MAINNET, NodeChoice, SEPOLIA,
+};
 pub use replay::{Exchange, Fetched, Recording, RecordingError, ReplayRpc};
 pub use rpc::{
-    AccessList, Called, ContractCall, ETH, LogFilter, MULTICALL3, Rpc, Simulated, SimulatedLog,
-    Unsent,
+    AccessList, AccountState, Called, ContractCall, ETH, Head, Hints, LogFilter, MULTICALL3, Rpc,
+    SentTransaction, Simulated, SimulatedLog, StateAnswer, StateQuery, Unsent, WholeBlock,
 };
 pub use web::{Fetch, FetchFrom, LiveWeb, Web};
 

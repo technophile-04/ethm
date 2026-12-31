@@ -5,7 +5,7 @@ mod common;
 use std::{cell::RefCell, sync::Arc};
 
 use common::replay;
-use ethm_providers::{ChainError, ChainProfile, EvmRules, NodeChoice, ReplayRpc};
+use ethm_providers::{ChainError, ChainId, ChainProfile, EvmRules, NodeChoice, ReplayRpc};
 
 fn none(_: &str) -> Option<String> {
     None
@@ -33,7 +33,7 @@ fn a_chain_that_is_named_has_a_node() {
         ("hoodi", 560_048, EvmRules::Ethereum),
     ] {
         for chain in [name.to_owned(), chain_id.to_string()] {
-            let choice = NodeChoice::new(Some(&chain), None, none).unwrap();
+            let choice = NodeChoice::new(Some(chain.parse().unwrap()), None, none).unwrap();
             // A chain's own node is not asked which chain it is on.
             let (profile, _) = choice.open(None).unwrap();
             assert_eq!((&*profile.name, profile.chain_id), (name, chain_id));
@@ -42,11 +42,11 @@ fn a_chain_that_is_named_has_a_node() {
         }
     }
     assert_eq!(
-        NodeChoice::new(Some("polygon"), None, none),
+        "polygon".parse::<ChainId>(),
         Err(ChainError::Unknown("polygon".into()))
     );
     assert_eq!(
-        NodeChoice::new(Some("137"), None, none),
+        NodeChoice::new(Some(ChainId(137)), None, none),
         Err(ChainError::NoNode(137))
     );
 }
@@ -61,7 +61,7 @@ fn a_node_that_is_named_says_which_chain_it_is_on() {
     assert_eq!((&*profile.name, profile.rpc_url), ("chain-137", None));
     assert_eq!(profile.rules, EvmRules::Unknown);
     // A chain that is named too has to be that one.
-    let choice = NodeChoice::new(Some("base"), Some("https://node.example"), none).unwrap();
+    let choice = NodeChoice::new(Some(ChainId(8453)), Some("https://node.example"), none).unwrap();
     let refused = choice.open_over(node_on(1), None).err().unwrap();
     assert!(
         refused
@@ -75,7 +75,7 @@ fn a_node_that_is_named_says_which_chain_it_is_on() {
 /// Anvil can fork any chain, and is then on that one.
 #[test]
 fn a_local_node_is_on_the_chain_it_says() {
-    let choice = NodeChoice::new(Some("local"), None, none).unwrap();
+    let choice = NodeChoice::new(Some(ChainId(31337)), None, none).unwrap();
     assert_eq!(choice.url(), "http://127.0.0.1:8545");
     for (chain_id, name) in [(31337, "local"), (1, "mainnet")] {
         let (profile, _) = choice.open_over(node_on(chain_id), None).unwrap();
@@ -94,7 +94,7 @@ fn a_variable_names_a_node_when_no_flag_does() {
             let set = set.iter().find(|(it, _)| *it == name);
             set.map(|(_, url)| (*url).to_owned())
         };
-        let choice = NodeChoice::new(Some("base"), rpc, variable).unwrap();
+        let choice = NodeChoice::new(Some(ChainId(8453)), rpc, variable).unwrap();
         choice.url().to_owned()
     };
     let own = ("ETHM_RPC_BASE", "https://own.example");
@@ -125,4 +125,30 @@ fn a_choice_is_printed_without_its_key() {
         !printed.contains("SECRET") && !printed.contains("pa55"),
         "{printed}"
     );
+}
+
+/// What has the name of a chain in a file finds that chain again, also one
+/// that has only an id.
+#[test]
+fn a_chain_is_written_by_its_name() {
+    for (chain, name) in [(1, "mainnet"), (560_048, "hoodi"), (137, "chain-137")] {
+        let written = serde_json::to_value(ChainId(chain)).unwrap();
+        assert_eq!(written, name);
+        assert_eq!(
+            serde_json::from_value::<ChainId>(written).unwrap(),
+            ChainId(chain)
+        );
+    }
+    assert_eq!("8453".parse(), Ok(ChainId(8453)));
+}
+
+/// A recording is chosen like a node, and says which chain it is of.
+#[test]
+fn a_recording_answers_for_a_node() {
+    let file = common::fixtures().join("rpc/local-calls.json");
+    let url = format!("fixture:{}", file.display());
+    let choice = NodeChoice::new(None, Some(&url), none).unwrap();
+    assert!(choice.recording().unwrap().is_some());
+    let gone = NodeChoice::new(None, Some("fixture:/nowhere.json"), none).unwrap();
+    assert!(matches!(gone.open(None), Err(ChainError::Recording(_))));
 }

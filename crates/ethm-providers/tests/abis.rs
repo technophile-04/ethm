@@ -8,8 +8,8 @@ use std::{fs, path::Path, sync::Arc};
 use alloy_primitives::{Address, Bytes, address, hex};
 use common::{Scratch, fixtures, replay};
 use ethm_providers::{
-    AbiLookup, AbiProvider, Code, GivenAbi, LocalArtifacts, NameOrigin, ReplayRpc, Rpc, Selector,
-    Sourcify, UNIVERSAL_RESOLVER,
+    AbiLookup, AbiProvider, Code, FunctionName, GivenAbi, LocalArtifacts, NameOrigin, ReplayRpc,
+    Rpc, Selector, Sourcify, UNIVERSAL_RESOLVER, Wanted,
 };
 
 fn running(file: &str) -> Code {
@@ -30,7 +30,6 @@ fn a_match_without_the_metadata_is_used_and_called_partial() {
     let found = sourcify.contract(1, questions::POOL_MANAGER, &code);
     let found = found.unwrap().unwrap();
     assert_eq!(found.origin, NameOrigin::PartialAbi);
-    assert_eq!(found.origin.word(), Some("partial abi"));
     assert_eq!(found.name, "PoolManager");
     assert_eq!(found.compiler, "solc 0.8.26+commit.8a97fa7a");
     assert!(found.abi.function("swap").is_some());
@@ -44,7 +43,6 @@ fn a_match_with_the_metadata_needs_no_word() {
     let found = sourcify.contract(1, UNIVERSAL_RESOLVER, &code);
     let found = found.unwrap().unwrap();
     assert_eq!(found.origin, NameOrigin::Exact);
-    assert_eq!(found.origin.word(), None);
 }
 
 /// An address can hold other code by now, and on a fork somebody else's.
@@ -174,15 +172,20 @@ fn the_first_that_knows_the_code_gives_the_names() {
     let vault = running("vault.hex");
     let file = fixtures().join("artifacts/foundry/out/Vault.sol/Vault.json");
     let lookup = |given: bool, artifacts: bool| {
+        let given = given.then(|| GivenAbi::open(&file).unwrap());
         AbiLookup::new(
-            given.then(|| GivenAbi::open(&file).unwrap()),
+            given.into_iter().collect(),
             artifacts.then(|| local("foundry")),
             vec![Box::new(Sourcify::over(web.clone()))],
             None,
         )
     };
     let origin = |lookup: AbiLookup, code: &Code| {
-        let looked = lookup.contract(1, UNIVERSAL_RESOLVER, code);
+        let target = Wanted {
+            is_target: true,
+            ..Wanted::default()
+        };
+        let looked = lookup.contract(1, UNIVERSAL_RESOLVER, code, &target);
         assert_eq!(looked.silent, []);
         looked.found.map(|found| found.origin)
     };
@@ -213,8 +216,8 @@ fn an_exact_match_goes_before_a_partial_one() {
     };
     let both = vec![sourcify(partial.clone()), sourcify(web.recording().clone())];
     let of = |repositories| {
-        let lookup = AbiLookup::new(None, None, repositories, None);
-        let looked = lookup.contract(1, UNIVERSAL_RESOLVER, &code);
+        let lookup = AbiLookup::new(Vec::new(), None, repositories, None);
+        let looked = lookup.contract(1, UNIVERSAL_RESOLVER, &code, &Wanted::default());
         looked.found.unwrap().origin
     };
     assert_eq!(of(both), NameOrigin::Exact);
@@ -228,11 +231,17 @@ fn a_silent_repository_is_named_and_skipped() {
     let mut recording = web.recording().clone();
     recording.fetched.clear();
     let down = Sourcify::over(Arc::new(ReplayRpc::new(recording)));
-    let lookup = AbiLookup::new(None, Some(local("foundry")), vec![Box::new(down)], None);
-    let looked = lookup.contract(1, Address::ZERO, &running("vault.hex"));
+    let lookup = AbiLookup::new(
+        Vec::new(),
+        Some(local("foundry")),
+        vec![Box::new(down)],
+        None,
+    );
+    let any = Wanted::default();
+    let looked = lookup.contract(1, Address::ZERO, &running("vault.hex"), &any);
     assert_eq!(looked.found.unwrap().name, "Vault");
     let other = Code::new(Bytes::from_static(b"\x00"));
-    let looked = lookup.contract(1, Address::ZERO, &other);
+    let looked = lookup.contract(1, Address::ZERO, &other, &any);
     assert_eq!((looked.found, looked.silent.len()), (None, 1));
     let looked = lookup.signatures(&[Selector::Function(hex!("34fcd5be").into())]);
     assert_eq!((looked.found.len(), looked.silent.len()), (0, 1));
@@ -246,13 +255,61 @@ fn a_file_that_is_given_can_be_a_list_or_an_artifact() {
     let list = scratch.0.join("abi.json");
     fs::write(&list, built["abi"].to_string()).unwrap();
     for file in [&artifact, &list] {
-        let given = GivenAbi::open(file).unwrap();
-        let found = given.contract(1, Address::ZERO, &Code::new(Bytes::new()));
-        assert!(found.unwrap().unwrap().abi.error("NotKeeper").is_some());
+        let given = vec![GivenAbi::open(file).unwrap()];
+        let lookup = AbiLookup::new(given, None, Vec::new(), None);
+        let target = Wanted {
+            is_target: true,
+            ..Wanted::default()
+        };
+        let looked = lookup.contract(1, Address::ZERO, &Code::new(Bytes::new()), &target);
+        assert!(looked.found.unwrap().abi.error("NotKeeper").is_some());
     }
     let refused = GivenAbi::open(&fixtures().join("artifacts/vault.hex")).unwrap_err();
     assert!(refused.to_string().contains("neither an ABI"), "{refused}");
     assert!(GivenAbi::open(Path::new("nowhere.json")).is_err());
+}
+
+/// Two files for two contracts of one question. Each names only the contract
+/// it is about, and a contract that somebody else describes keeps that name.
+#[test]
+fn a_given_file_names_only_the_contract_it_is_about() {
+    let scratch = Scratch::new("scoped");
+    let vault = fixtures().join("artifacts/foundry/out/Vault.sol/Vault.json");
+    let list = scratch.0.join("abi.json");
+    let ask =
+        r#"[{"type":"function","name":"ask","stateMutability":"view","inputs":[],"outputs":[]}]"#;
+    fs::write(&list, ask).unwrap();
+    let (_, exact, web) = recorded(UNIVERSAL_RESOLVER);
+    let given = [&list, &vault].map(|file| GivenAbi::open(file).unwrap());
+    let sourcify = Box::new(Sourcify::over(web));
+    let lookup = AbiLookup::new(given.into(), None, vec![sourcify], None);
+    let named = |code: &Code, function: &str| {
+        let wanted = Wanted {
+            functions: vec![FunctionName::Name(function.into())],
+            is_target: false,
+        };
+        let looked = lookup.contract(1, UNIVERSAL_RESOLVER, code, &wanted);
+        let found = looked.found?;
+        Some((found.origin, found.abi.function("ask").is_some()))
+    };
+    // The second file has the very code.
+    let by_code = named(&running("vault.hex"), "ask");
+    assert_eq!(by_code, Some((NameOrigin::GivenAbi, false)));
+    // Nobody describes this code, and the first file has its function.
+    let nobody = Code::new(Bytes::from_static(b"\x00"));
+    assert_eq!(named(&nobody, "ask"), Some((NameOrigin::GivenAbi, true)));
+    assert_eq!(named(&nobody, "other"), None);
+    assert_eq!(
+        named(&exact, "implementation"),
+        Some((NameOrigin::Exact, false))
+    );
+    // It is the one contract that the user named, so they said what it is.
+    let target = Wanted {
+        is_target: true,
+        ..Wanted::default()
+    };
+    let looked = lookup.contract(1, UNIVERSAL_RESOLVER, &exact, &target);
+    assert_eq!(looked.found.unwrap().origin, NameOrigin::GivenAbi);
 }
 
 /// A library has its own address in its code, so that nobody calls it but by

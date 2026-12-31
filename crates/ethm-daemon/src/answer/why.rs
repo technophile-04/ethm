@@ -105,7 +105,7 @@ impl Reader<'_> {
                     "{handle} is a contract, and `why` also takes one of its functions, such as `ethm why {handle} 'totalSupply()(uint256)'`"
                 ))),
                 _ => Err(usage(format!(
-                    "{handle} is a transaction: `why` takes one of its writes, and `ethm show {handle}` lists them"
+                    "{handle} is a transaction: `why` takes one of its writes, and `ethm show {handle} --writes` lists them"
                 ))),
             },
         }
@@ -134,7 +134,7 @@ impl Reader<'_> {
                 if !arg.starts_with('@') {
                     return Ok(arg.clone());
                 }
-                match self.session().resolve(arg, self.read.chain)? {
+                match self.session().resolve(arg, self.read.chain.into())? {
                     Thing::Account(account) => Ok(account.to_string()),
                     _ => Err(usage(format!("{arg} is no address, so it is no argument"))),
                 }
@@ -151,8 +151,8 @@ impl Reader<'_> {
     /// this session last saw it, and otherwise in the block asked about.
     fn viewed(&self, call: ViewCall, resumes: bool) -> Result<Viewed> {
         let to = self.state.find(self.read.block)?;
-        let view = Thing::View(Box::new(call.clone()));
-        let of = format!("{} {}", self.read.chain, key(self.read.chain, &view));
+        let view = Thing::View(Box::new(call.clone().into()));
+        let of = format!("{} {}", self.read.chain, key(self.read.chain.into(), &view));
         let seen = self.session().watched(&of).cloned();
         let mut reorg = None;
         let mut start: Option<(Header, Option<ViewEval>)> = None;

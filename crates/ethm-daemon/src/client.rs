@@ -5,11 +5,12 @@ use std::{
     os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-use ethm_state::Chain;
+use ethm_providers::ChainId;
 
 use crate::{
     home::Home,
@@ -24,6 +25,8 @@ const GREETING: Duration = Duration::from_secs(10);
 /// How long an answer may take, on top of the time a request asks to wait. A
 /// long `diff` on a slow node takes minutes.
 const ANSWER: Duration = Duration::from_secs(10 * 60);
+/// How long the daemon may take for what it only looks up or writes down.
+const AT_ONCE: Duration = Duration::from_secs(10);
 /// How often to try a daemon that is starting.
 const AGAIN: Duration = Duration::from_millis(3);
 
@@ -73,8 +76,47 @@ pub enum ConnectError {
     #[error("the daemon gave no answer in {} seconds", .0.as_secs())]
     Late(Duration),
     /// The request does not fit in a message.
-    #[error("the request is {0} bytes, and {MAX_REQUEST} is the most: give fewer layout files")]
+    #[error(
+        "the request is {0} bytes, and {MAX_REQUEST} is the most: give fewer files, or smaller ones"
+    )]
     TooLong(usize),
+}
+
+/// The time that something may take, with all of its steps.
+#[derive(Clone, Copy, Debug)]
+struct Within {
+    since: Instant,
+    until: Instant,
+}
+
+impl Within {
+    /// From now on, and never longer than `last`.
+    fn new(time: Duration, last: Option<Instant>) -> Self {
+        let since = Instant::now();
+        let until = since + time;
+        Self {
+            since,
+            until: last.map_or(until, |last| until.min(last)),
+        }
+    }
+
+    /// A step of it that has its own limit too.
+    fn step(self, time: Duration) -> Self {
+        Self::new(time, Some(self.until))
+    }
+
+    /// The time that is left, or an error when there is none.
+    fn left(self) -> Result<Duration, ConnectError> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        match left.is_zero() {
+            true => Err(self.late()),
+            false => Ok(left),
+        }
+    }
+
+    fn late(self) -> ConnectError {
+        ConnectError::Late(self.since.elapsed())
+    }
 }
 
 /// A line to a running daemon of this build.
@@ -84,36 +126,58 @@ pub struct Client {
     home: Home,
     build: Build,
     idle: Option<Duration>,
+    /// When the one who asks stops waiting, whatever is asked.
+    until: Option<Instant>,
 }
 
 impl Client {
     /// Connects, and starts a daemon first when none of this build runs.
-    /// `idle` changes how long the daemon may be idle before it stops.
-    pub fn connect(home: Home, build: Build, idle: Option<Duration>) -> Result<Self, ConnectError> {
+    /// `idle` changes how long the daemon may be idle before it stops. Neither
+    /// this nor anything that is asked later goes on after `until`.
+    pub fn connect(
+        home: Home,
+        build: Build,
+        idle: Option<Duration>,
+        until: Option<Instant>,
+    ) -> Result<Self, ConnectError> {
         home.prepare()?;
-        let line = open(&home, &build, idle)?;
+        let line = open(&home, &build, idle, Within::new(ANSWER, until))?;
         Ok(Self {
             line,
             home,
             build,
             idle,
+            until,
         })
     }
 
     /// Connects only when a daemon of this build runs. One of another build
     /// stops when it is asked.
     pub fn running(home: Home, build: Build) -> Result<Option<Self>, ConnectError> {
-        Ok(greet(&home, &build, None)?.map(|line| Self {
+        let line = greet(&home, &build, None, Within::new(GREETING, None))?;
+        Ok(line.map(|line| Self {
             line,
             home,
             build,
             idle: None,
+            until: None,
         }))
     }
 
     /// Sends a request and waits for its reply. A daemon that stopped just
     /// before is started again.
     pub fn ask(&mut self, request: &Request) -> Result<Reply, ConnectError> {
+        self.ask_within(request, None)
+    }
+
+    /// The same, for one who waits only so long, also for a daemon that has to
+    /// be started again. The daemon goes on after it, and what it finds is
+    /// there for the next request.
+    pub fn ask_within(
+        &mut self,
+        request: &Request,
+        within: Option<Duration>,
+    ) -> Result<Reply, ConnectError> {
         let waits = match request {
             Request::Read(read) => match read.verb {
                 Verb::Tail { wait_ms, .. } => Duration::from_millis(wait_ms),
@@ -121,19 +185,20 @@ impl Client {
             },
             _ => Duration::ZERO,
         };
-        let time = ANSWER.saturating_add(waits);
-        if let Some(reply) = exchange(&mut self.line, request, time)? {
+        let time = within.unwrap_or(ANSWER.saturating_add(waits));
+        let within = Within::new(time, self.until);
+        if let Some(reply) = exchange(&mut self.line, request, within)? {
             return Ok(reply);
         }
-        self.line = open(&self.home, &self.build, self.idle)?;
-        exchange(&mut self.line, request, time)?.ok_or(ConnectError::Ended)
+        self.line = open(&self.home, &self.build, self.idle, within)?;
+        exchange(&mut self.line, request, within)?.ok_or(ConnectError::Ended)
     }
 
     /// Asks for the handles of things that were printed.
     pub fn mint(
         &mut self,
         session: &str,
-        chain: Chain,
+        chain: ChainId,
         things: Vec<Thing>,
     ) -> Result<Vec<String>, ConnectError> {
         if things.is_empty() {
@@ -145,7 +210,7 @@ impl Client {
             chain,
             things,
         };
-        match self.ask(&request)? {
+        match self.ask_within(&request, Some(AT_ONCE))? {
             Reply::Minted(handles) if handles.len() == count => Ok(handles),
             _ => Err(ConnectError::Ended),
         }
@@ -156,17 +221,16 @@ impl Client {
 fn exchange(
     line: &mut Wire,
     request: &Request,
-    time: Duration,
+    within: Within,
 ) -> Result<Option<Reply>, ConnectError> {
     let mut bytes = serde_json::to_vec(request).map_err(io::Error::from)?;
     if bytes.len() > MAX_REQUEST {
         return Err(ConnectError::TooLong(bytes.len()));
     }
     bytes.push(b'\n');
-    let done = line
-        .write(&bytes, time)
-        .and_then(|()| line.read(MAX_REPLY, time));
-    match done {
+    let sent = line.write(&bytes, within.left()?);
+    let left = within.left()?;
+    match sent.and_then(|()| line.read(MAX_REPLY, left)) {
         Ok(None) => Ok(None),
         Ok(Some(reply)) => Ok(Some(
             serde_json::from_slice(&reply).map_err(io::Error::from)?,
@@ -175,15 +239,21 @@ fn exchange(
             io::ErrorKind::BrokenPipe
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::NotConnected => Ok(None),
-            io::ErrorKind::TimedOut => Err(ConnectError::Late(time)),
+            io::ErrorKind::TimedOut => Err(within.late()),
             _ => Err(error.into()),
         },
     }
 }
 
 /// A line to a daemon of this build, when one answers.
-fn greet(home: &Home, build: &Build, idle: Option<Duration>) -> Result<Option<Wire>, ConnectError> {
-    let stream = match UnixStream::connect(home.socket()) {
+fn greet(
+    home: &Home,
+    build: &Build,
+    idle: Option<Duration>,
+    within: Within,
+) -> Result<Option<Wire>, ConnectError> {
+    let within = within.step(GREETING);
+    let stream = match connected(home, within)? {
         Ok(stream) => stream,
         Err(error)
             if matches!(
@@ -201,31 +271,55 @@ fn greet(home: &Home, build: &Build, idle: Option<Duration>) -> Result<Option<Wi
         build: build.id.clone(),
         idle_ms: idle.map(|idle| idle.as_millis() as u64),
     };
-    Ok(match exchange(&mut line, &hello, GREETING)? {
+    Ok(match exchange(&mut line, &hello, within)? {
         Some(Reply::Welcome) => Some(line),
         _ => None,
     })
 }
 
-fn open(home: &Home, build: &Build, idle: Option<Duration>) -> Result<Wire, ConnectError> {
-    if let Some(line) = greet(home, build, idle)? {
+/// Connects to the socket. A daemon with too many waiting before its door
+/// holds up the call itself, and that has no limit of its own.
+fn connected(home: &Home, within: Within) -> Result<io::Result<UnixStream>, ConnectError> {
+    let (send, connected) = mpsc::channel();
+    let socket = home.socket();
+    thread::spawn(move || send.send(UnixStream::connect(socket)));
+    connected
+        .recv_timeout(within.left()?)
+        .map_err(|_| within.late())
+}
+
+fn open(
+    home: &Home,
+    build: &Build,
+    idle: Option<Duration>,
+    within: Within,
+) -> Result<Wire, ConnectError> {
+    if let Some(line) = greet(home, build, idle, within)? {
         return Ok(line);
     }
     // One client starts a daemon, and the others find it when they get the
     // lock.
     let lock = fs::File::create(home.start_lock())?;
-    lock.lock()?;
-    if let Some(line) = greet(home, build, idle)? {
+    while let Err(error) = lock.try_lock() {
+        match error {
+            fs::TryLockError::WouldBlock => thread::sleep(AGAIN.min(within.left()?)),
+            fs::TryLockError::Error(error) => return Err(error.into()),
+        }
+    }
+    if let Some(line) = greet(home, build, idle, within)? {
         return Ok(line);
     }
     let mut daemon = start(home, build)?;
-    let until = Instant::now() + START;
+    let starting = within.step(START);
     loop {
-        if let Some(line) = greet(home, build, idle)? {
+        if let Some(line) = greet(home, build, idle, within)? {
             return Ok(line);
         }
         let ended = daemon.try_wait()?.is_some();
-        if ended || Instant::now() > until {
+        if !ended {
+            within.left()?;
+        }
+        if ended || starting.left().is_err() {
             let log = fs::read_to_string(home.log()).unwrap_or_default();
             let last = log.lines().last().unwrap_or("it said nothing").to_owned();
             return Err(ConnectError::NotStarted(last));

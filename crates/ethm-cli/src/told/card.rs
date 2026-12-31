@@ -1,0 +1,859 @@
+//! One card for each kind of answer.
+
+use std::collections::BTreeMap;
+
+use ethm_daemon::Thing;
+use ethm_providers::{ChainId, NameOrigin};
+use ethm_query::{
+    Answer, At, BlockCard, Called, CodeCard, ContractCard, Data, DecodedError, DecodedEvent,
+    EnsCard, NamedView, Primary, Returned, Shown, TransactionCard, WalletCard, panic_words,
+};
+use ethm_state::Chain;
+use ethm_views::{Output, Value, ViewCall};
+
+use super::{Room, amount, money, named, native, party, value, values};
+use crate::{
+    cards::label_of_name,
+    line::{self, Line, Page, Style},
+    text::{RERUN, plural, short},
+    why,
+    words::{escaped, grouped, label, quoted, raw},
+};
+
+/// The most characters of one note.
+const NOTE: usize = 160;
+/// The most characters of the arguments of one call among others.
+const ARGUMENTS: usize = 60;
+/// The widest name of an output that the others are lined up with.
+const NAMES: usize = 28;
+/// The most kinds of events that are counted by name.
+const KINDS: usize = 6;
+/// What is left free for the line that says what was left out.
+const LAST: usize = 60;
+/// The shortest that a line is cut to when a card has too little room.
+const SHORTEST: usize = 40;
+
+/// An answer as lines. `ago` is how long ago its block was, when that means
+/// something.
+pub(crate) fn card(answer: &Answer, ago: Option<u64>, cap: Option<usize>) -> Vec<Line> {
+    let mut card = Card {
+        chain: answer.chain,
+        page: Page::new(cap),
+        cap,
+        rows: Vec::new(),
+        what: "line",
+        left_out: None,
+    };
+    match &answer.data {
+        Data::Contract(it) => card.contract(answer, it),
+        Data::Wallet(it) => card.wallet(answer, it),
+        Data::Block(it) => card.block(answer, it, ago),
+        Data::Transaction(it) => card.transaction(answer, it),
+        Data::Calls { calls, round_trips } => card.calls(answer, calls, *round_trips),
+    }
+    card.end(answer)
+}
+
+/// The View of a call. One that somebody else makes is none.
+fn view_of(call: &Called) -> Option<Thing> {
+    let view = call.view.clone().filter(|_| call.from.is_none())?;
+    Some(Thing::View(Box::new(NamedView {
+        call: view,
+        names: call.names,
+    })))
+}
+
+/// The commands that go on from an answer. Only those that work on its chain
+/// are named, and only those about `things`: the rest has no handle.
+pub(crate) fn next(answer: &Answer, things: &[Thing]) -> Vec<Line> {
+    let has = |thing: &Thing| things.contains(thing);
+    let is_provable = Chain::of(answer.chain).is_some();
+    let of = |before: &str, thing: &Thing, after: &str| {
+        Line::from(before).again(thing.clone()).text(after)
+    };
+    match &answer.data {
+        Data::Contract(it) if is_provable && has(&Thing::Account(it.account.address)) => {
+            let account = Thing::Account(it.account.address);
+            vec![
+                of("ethm inspect ", &account, ""),
+                of("ethm source ", &account, ""),
+            ]
+        }
+        Data::Contract(_) | Data::Wallet(_) => Vec::new(),
+        Data::Block(it) => {
+            let number = answer.at.filter(|_| is_provable).map(|at| at.number);
+            let writes = number.map(|it| Line::from(format!("ethm show {it} --writes")));
+            let busiest = it.outcome.iter().flat_map(|it| &it.busiest).next();
+            let busiest = busiest.map(|(it, _)| Thing::Account(it.address));
+            let busiest = busiest.filter(has).map(|it| of("ethm show ", &it, ""));
+            writes.into_iter().chain(busiest).collect()
+        }
+        Data::Transaction(it)
+            if is_provable && answer.at.is_some() && has(&Thing::Transaction(it.hash)) =>
+        {
+            let hash = Thing::Transaction(it.hash);
+            vec![
+                of("ethm show ", &hash, " --writes"),
+                of("ethm inspect ", &hash, ""),
+            ]
+        }
+        Data::Transaction(_) => Vec::new(),
+        Data::Calls { calls, .. } => {
+            let Some(view) = calls.iter().filter_map(view_of).find(has) else {
+                return Vec::new();
+            };
+            let why = is_provable.then(|| of("ethm why ", &view, ""));
+            why.into_iter()
+                .chain([of("ethm call ", &view, "")])
+                .collect()
+        }
+    }
+}
+
+struct Card {
+    chain: ChainId,
+    page: Page,
+    /// The most characters of all of it.
+    cap: Option<usize>,
+    /// Lines that are printed as far as there is room.
+    rows: Vec<Line>,
+    /// What one of them is.
+    what: &'static str,
+    /// What a line of its own left out.
+    left_out: Option<Line>,
+}
+
+fn title(name: &str) -> Line {
+    Line::from(format!("{name:<9}"))
+}
+
+fn place(at: Option<At>) -> String {
+    match at {
+        Some(at) => format!(" at block {}", grouped(&at.number.to_string())),
+        None => String::new(),
+    }
+}
+
+/// The two words of the Trust Badge.
+fn badge(line: Line, answer: &Answer) -> Line {
+    let line = line.text(format!(" · {}", answer.trust.values.word()));
+    match answer.trust.names {
+        Some(word) => line.text(format!(" · {}", word.word())),
+        None => line,
+    }
+}
+
+fn is_final(line: Line, at: Option<At>) -> Line {
+    match at.and_then(|at| at.is_final) {
+        Some(true) => line.text(" · final"),
+        Some(false) => line.text(" · not final"),
+        None => line,
+    }
+}
+
+fn size(bytes: usize) -> String {
+    #[allow(clippy::cast_precision_loss, reason = "code is some kilobytes")]
+    let kilobytes = bytes as f64 / 1024.0;
+    format!("{kilobytes:.1} KB")
+}
+
+fn code(it: &CodeCard) -> String {
+    format!("{} · {}", short(it.hash), size(it.size))
+}
+
+fn gas(gas: u64) -> String {
+    match gas {
+        0..1_000_000 => grouped(&gas.to_string()),
+        _ => format!(
+            "{}.{}M",
+            grouped(&(gas / 1_000_000).to_string()),
+            gas / 100_000 % 10
+        ),
+    }
+}
+
+fn duration(seconds: u64) -> String {
+    match seconds {
+        0..120 => format!("{seconds} s"),
+        120..7_200 => format!("{} min", seconds / 60),
+        7_200..172_800 => format!("{} h", seconds / 3_600),
+        _ => format!("{} days", grouped(&(seconds / 86_400).to_string())),
+    }
+}
+
+/// Cuts the longest of these lines until all of them take no more than `most`
+/// characters, or each is as short as a line can be. Whether any was cut.
+fn fit(lines: &mut [Line], most: usize) -> bool {
+    let mut is_cut = false;
+    loop {
+        let all: usize = lines.iter().map(|it| it.width() + 1).sum();
+        let longest = lines.iter_mut().max_by_key(|it| it.width());
+        let Some(longest) = longest.filter(|it| all > most && it.width() > SHORTEST) else {
+            return is_cut;
+        };
+        let without = longest.width().saturating_sub(all - most);
+        *longest = std::mem::take(longest).cut(without.max(longest.width() / 2).max(SHORTEST));
+        is_cut = true;
+    }
+}
+
+impl Card {
+    fn header(&self) -> Line {
+        Line::new()
+            .styled(Style::Strong, self.chain.to_string())
+            .text(" ")
+    }
+
+    /// Adds what fits, what does not, what is missing and what to do next.
+    fn end(mut self, answer: &Answer) -> Vec<Line> {
+        let widths = |lines: &[Line]| lines.iter().map(|it| it.width() + 1).sum::<usize>();
+        let next = |lines: &[Line]| {
+            let next = next(answer, &line::things(lines)).into_iter();
+            let next = next.reduce(|line, more| line.text(" · ").then(more));
+            next.map(|it| title("next").then(it))
+        };
+        let notes = answer.trust.notes.iter().map(|note| {
+            let note: String = escaped(note).chars().take(NOTE).collect();
+            title("note").styled(Style::Faint, note)
+        });
+        let mut notes: Vec<Line> = notes.collect();
+        let last: Vec<Line> = self.left_out.take().into_iter().collect();
+        let mut lines = self.page.lines;
+
+        let whole = [&lines[..], &self.rows[..]].concat();
+        let after = widths(&last) + widths(next(&whole).as_slice());
+        let all = widths(&whole) + widths(&notes) + after;
+        let mut cut = 0;
+        let mut is_cut = false;
+        let mut has_next = true;
+        // How many lines went that a card always has where there is room.
+        let mut gone = 0;
+        if let Some(cap) = self.cap.filter(|cap| all > *cap) {
+            // What a card always has goes before its rows, and is cut only
+            // where it takes all the room there is. The first line is whole
+            // in any room: it says how far to trust the rest.
+            let mut room = cap.saturating_sub(after + LAST);
+            // In a small room the next commands go first, then the last lines,
+            // then the notes: each line has some characters or is not there.
+            let least = |lines: &[Line], notes: &[Line]| {
+                let rest = lines.iter().skip(1).chain(notes);
+                let rest = rest.map(|it| it.width().min(SHORTEST) + 1);
+                widths(&lines[..lines.len().min(1)]) + rest.sum::<usize>()
+            };
+            if least(&lines, &notes) > room {
+                has_next = false;
+                room = cap.saturating_sub(widths(&last) + LAST);
+            }
+            while least(&lines, &notes) > room {
+                if lines.len() > 1 {
+                    lines.pop();
+                } else if notes.pop().is_none() {
+                    break;
+                }
+                gone += 1;
+            }
+            let count = lines.len();
+            lines.append(&mut notes);
+            if let Some((first, rest)) = lines.split_first_mut() {
+                is_cut = fit(rest, room.saturating_sub(first.width() + 1));
+            }
+            notes = lines.split_off(count);
+            let mut page = Page::new(Some(room.saturating_sub(widths(&lines) + widths(&notes))));
+            for row in self.rows {
+                // One that comes after a row that was cut would look like the
+                // next one.
+                if cut + gone > 0 || !page.offer(vec![row]) {
+                    cut += 1;
+                }
+            }
+            lines.append(&mut page.lines);
+        } else {
+            lines.append(&mut self.rows);
+        }
+        let next = next(&lines).filter(|_| has_next);
+        let mut page = Page::new(None);
+        for line in lines.into_iter().chain(notes).chain(next).chain(last) {
+            page.push(line);
+        }
+        let left_out = match (gone, cut, is_cut) {
+            (0, 0, false) => None,
+            (0, 0, true) => Some("the ends of some lines".into()),
+            (0, cut, _) => Some(plural(cut, self.what)),
+            (gone, cut, _) => Some(plural(gone + cut, "line")),
+        };
+        if let Some(what) = left_out {
+            page.push(Line::new().styled(Style::Faint, format!("… not shown: {what} · {RERUN}")));
+        }
+        page.lines
+    }
+
+    // --- A contract ---
+
+    fn contract(&mut self, answer: &Answer, it: &ContractCard) {
+        let chain = self.chain;
+        let header = match &it.ens_name {
+            Some(name) => self
+                .header()
+                .text(format!("{} ", label_of_name(name)))
+                .account(chain, it.account.address, true),
+            None => party(chain, self.header(), &it.account),
+        };
+        self.page.push(badge(header.text(place(answer.at)), answer));
+        let line = title("code");
+        self.page.push(match &it.proxy {
+            None => line.text(format!("its own · {} · no proxy", code(&it.code))),
+            Some(proxy) => {
+                let line = line.text(format!("{} proxy → ", proxy.pattern.name()));
+                match (&proxy.implementation, &proxy.beacon) {
+                    (Some(to), _) => party(chain, line, to).text(match &proxy.code {
+                        Some(behind) => format!(" · {}", code(behind)),
+                        None => " · no code there".into(),
+                    }),
+                    (None, Some(beacon)) => {
+                        let line = party(chain, line.text("unresolved: the beacon "), beacon);
+                        line.text(" names no code")
+                    }
+                    (None, None) => line.text("unresolved"),
+                }
+            }
+        });
+        self.page.push(match &it.source {
+            Some(source) => {
+                let mut parts = vec![label(&source.name), source_words(source.origin).into()];
+                if !source.compiler.is_empty() {
+                    parts.push(compiler(&source.compiler));
+                }
+                if source.files > 0 {
+                    parts.push(plural(source.files as u64, "file"));
+                }
+                title("source").text(parts.join(" · "))
+            }
+            None => title("source").text("none: nobody has the source of this code"),
+        });
+        self.page
+            .push(title("holds").text(native(chain, it.balance)));
+        for (at, read) in it.reads.iter().enumerate() {
+            let line = title(if at == 0 { "reads" } else { "" });
+            let line = line.text(format!("{}() ", label(&read.function)));
+            self.rows.push(values(chain, line, &read.outputs, " · "));
+        }
+        self.what = "read";
+        if it.readable > it.reads.len() && self.cap.is_none() {
+            self.rows.push(title("").text(format!(
+                "{} of {} functions without arguments answered",
+                it.reads.len(),
+                it.readable
+            )));
+        }
+    }
+
+    // --- A wallet ---
+
+    fn wallet(&mut self, answer: &Answer, it: &WalletCard) {
+        let chain = self.chain;
+        // A name that the user wrote is theirs. One that the chain gave for
+        // the address can be any text.
+        let is_told = it.ens.as_ref().is_some_and(|it| it.resolver.is_none());
+        let written = if is_told { quoted } else { label_of_name };
+        let header = match &it.ens_name {
+            Some(name) => self.header().text(format!("{} ", written(name))).account(
+                chain,
+                it.account.address,
+                true,
+            ),
+            None => party(chain, self.header(), &it.account),
+        };
+        self.page.push(badge(header.text(place(answer.at)), answer));
+        if let Some(ens) = &it.ens {
+            self.page.push(self.ens(ens, it.ens_name.is_some()));
+        }
+        let line = title("account").text(format!("nonce {}", grouped(&it.nonce.to_string())));
+        self.page.push(match &it.delegate {
+            Some(to) => {
+                let line = line.text(" · delegates to ");
+                party(chain, line, to).text(" (EIP-7702)")
+            }
+            None => line.text(" · no code"),
+        });
+        let mut holds = title("holds").text(native(chain, it.balance));
+        let mut left_out = 0;
+        for token in &it.tokens {
+            let more = money(chain, holds.clone().text(" · "), token, false);
+            // A line of a terminal, and the rest with `--all`.
+            if self.cap.is_some() && more.width() > 120 {
+                left_out += 1;
+            } else {
+                holds = more;
+            }
+        }
+        if left_out > 0 {
+            holds = holds.text(format!(" · {left_out} more"));
+        }
+        self.page.push(holds);
+        if it.checked > 0 {
+            let silent = match it.silent {
+                0 => String::new(),
+                silent => format!(" · {silent} gave no answer"),
+            };
+            self.page.push(title("tokens").text(format!(
+                "{} were checked, and no other{silent}",
+                plural(it.checked as u64, "known token")
+            )));
+        }
+        if left_out > 0 {
+            let cut = plural(left_out, "token");
+            self.left_out =
+                Some(Line::new().styled(Style::Faint, format!("… not shown: {cut} · {RERUN}")));
+        }
+    }
+
+    fn ens(&self, it: &EnsCard, has_name: bool) -> Line {
+        let line = title("name");
+        let line = match it.resolver {
+            Some(resolver) => line
+                .text("resolver ")
+                .account(self.chain, resolver, true)
+                .text(" · "),
+            None => line,
+        };
+        let line = match &it.gateways[..] {
+            [] => line,
+            hosts => {
+                let hosts: Vec<String> = hosts.iter().map(|it| quoted(it)).collect();
+                line.text(format!("asked {} · ", hosts.join(", ")))
+            }
+        };
+        line.text(match (&it.primary, has_name && it.resolver.is_some()) {
+            (Primary::Same, true) => "primary name matches".into(),
+            (Primary::Same, false) => "its primary name".into(),
+            (Primary::Other(name), _) => format!("its primary name is {}", quoted(name)),
+            (Primary::NotSet, _) => "no primary name set".into(),
+            (Primary::Unknown, _) => "its primary name got no answer".into(),
+        })
+    }
+
+    // --- A block ---
+
+    fn block(&mut self, answer: &Answer, it: &BlockCard, ago: Option<u64>) {
+        let chain = self.chain;
+        let number = answer.at.map(|at| at.number).unwrap_or_default();
+        let hash = answer.at.map(|at| at.hash).unwrap_or_default();
+        let mut header = self
+            .header()
+            .text(format!("block {}", grouped(&number.to_string())));
+        if let Some(ago) = ago {
+            header = header.text(format!(" · {} ago", duration(ago)));
+        }
+        self.page.push(is_final(badge(header, answer), answer.at));
+        self.page.push(title("hash").text(format!(
+            "{} · parent {}",
+            short(hash),
+            short(it.parent)
+        )));
+        let used = it.gas_used.saturating_mul(100) / it.gas_limit.max(1);
+        let mut txs = grouped(&it.transactions.to_string());
+        let outcome = it.outcome.as_ref();
+        let sent = outcome.and_then(|it| it.sent.as_ref());
+        if let Some(reverted) = sent.map(|it| it.reverted).filter(|it| *it > 0) {
+            txs += &format!(", {} reverted", grouped(&reverted.to_string()));
+        }
+        txs += &format!(
+            " · gas {} of {} ({used}%)",
+            gas(it.gas_used),
+            gas(it.gas_limit)
+        );
+        if let Some(fee) = it.base_fee {
+            txs += &format!(" · base fee {} gwei", amount(fee, 9));
+        }
+        self.page.push(title("txs").text(txs));
+        // Only receipts say what came of the transactions.
+        let Some(outcome) = outcome else { return };
+        if let Some(sent) = sent {
+            self.page.push(title("moved").text(format!(
+                "{} sent by {} · {} of {}",
+                native(chain, sent.sum),
+                plural(sent.senders as u64, "transaction"),
+                plural(sent.token_transfers as u64, "token transfer"),
+                plural(sent.tokens as u64, "token")
+            )));
+        }
+        let mut busiest = title("busiest");
+        for (at, (contract, events)) in outcome.busiest.iter().enumerate() {
+            if at > 0 {
+                busiest = busiest.text(" · ");
+            }
+            busiest = party(chain, busiest, contract);
+            busiest = busiest.text(format!(" {}", plural(*events as u64, "event")));
+        }
+        if !outcome.busiest.is_empty() {
+            let more = outcome.emitters.saturating_sub(outcome.busiest.len());
+            if more > 0 {
+                busiest = busiest.text(format!(" · {} more", grouped(&more.to_string())));
+            }
+            self.page.push(busiest);
+        }
+    }
+
+    // --- A transaction ---
+
+    fn transaction(&mut self, answer: &Answer, it: &TransactionCard) {
+        let chain = self.chain;
+        let mut header =
+            self.header()
+                .transaction(chain, format!("tx {}", short(it.hash)), it.hash);
+        header = match (answer.at, it.index) {
+            (Some(at), Some(index)) => header.text(format!(
+                " · block {} index {index}",
+                grouped(&at.number.to_string())
+            )),
+            _ => header.text(" · in no block yet"),
+        };
+        header = match it.succeeded {
+            Some(true) => header.text(" · succeeded"),
+            Some(false) => header.styled(Style::Bad, " · reverted"),
+            None if answer.at.is_some() => header.text(" · nobody says whether it succeeded"),
+            None => header,
+        };
+        self.page.push(is_final(badge(header, answer), answer.at));
+        let mut from = party(chain, title("from"), &it.from).text(" → ");
+        from = match (&it.to, &it.created) {
+            (Some(to), _) => party(chain, from, to),
+            (None, Some(made)) => party(chain, from.text("new contract "), made),
+            (None, None) => from.text("a new contract"),
+        };
+        if !it.value.is_zero() {
+            from = from.text(format!(" · sends {}", native(chain, it.value)));
+        }
+        self.page.push(from);
+        if let Some(call) = &it.call {
+            let line = title("call");
+            self.page.push(match &call.function {
+                None => line.text(format!(
+                    "{} · nobody knows this function",
+                    raw(&call.data[..call.data.len().min(4)])
+                )),
+                Some(function) => {
+                    let line = line.text(named(&function.name, Some(function.origin)));
+                    match &function.arguments {
+                        Some(all) => {
+                            let line = values(chain, line.text("("), all, ", ").text(")");
+                            // A call with much in it would take the card.
+                            match self.cap.is_some() && line.width() > 300 {
+                                true => title("call").text(format!(
+                                    "{}(…) with {} · {RERUN}",
+                                    named(&function.name, Some(function.origin)),
+                                    plural(all.len() as u64, "argument")
+                                )),
+                                false => line,
+                            }
+                        }
+                        None => line.text("(…), and its arguments are not of these types"),
+                    }
+                }
+            });
+        }
+        let mut paid = Vec::new();
+        if let Some(wei) = it.paid {
+            paid.push(native(chain, wei));
+        }
+        let limit = grouped(&it.gas_limit.to_string());
+        paid.push(match it.gas_used {
+            Some(used) => format!("gas {} of {limit}", grouped(&used.to_string())),
+            None => format!("gas up to {limit}"),
+        });
+        self.page.push(title("paid").text(paid.join(" · ")));
+        if !it.events.is_empty() {
+            self.page.push(title("events").text(counted(&it.events)));
+        }
+        for (at, moved) in it.moved.iter().enumerate() {
+            let line = title(if at == 0 { "moved" } else { "" });
+            let mut line = party(chain, line, &moved.account).text("  ");
+            for (at, sum) in moved.net.iter().enumerate() {
+                if at > 0 {
+                    line = line.text("  ");
+                }
+                line = money(chain, line, sum, true);
+            }
+            self.rows.push(line);
+        }
+        self.what = "account";
+        if self.cap.is_none() {
+            self.rows
+                .extend(it.events.iter().map(|it| event(chain, it)));
+        }
+    }
+
+    // --- Calls ---
+
+    fn calls(&mut self, answer: &Answer, calls: &[Called], round_trips: Option<usize>) {
+        if let [one] = calls {
+            return self.one_call(answer, one);
+        }
+        let header = self.header().text(format!(
+            "{}{}",
+            plural(calls.len() as u64, "call"),
+            place(answer.at)
+        ));
+        let mut header = badge(header, answer);
+        if let Some(trips) = round_trips {
+            header = header.text(format!(" · {}", plural(trips as u64, "round trip")));
+        }
+        self.page.push(header);
+        let told_apart = told_apart(calls);
+        for (at, (call, arguments)) in calls.iter().zip(told_apart).enumerate() {
+            let line = match view_of(call) {
+                Some(view) => Line::new().handle(view).text(" "),
+                None => Line::from(format!("#{} ", at + 1)),
+            };
+            let line = match &call.contract {
+                // A name says nothing of which contract that is, so the
+                // address stands beside it.
+                Some(it) => {
+                    let line = match &it.name {
+                        Some(name) => {
+                            line.text(format!("{} ", named(&name.text, Some(name.origin))))
+                        }
+                        None => line,
+                    };
+                    line.account(self.chain, it.address, false).text(" ")
+                }
+                None => line,
+            };
+            let line = match &call.view {
+                Some(view) => line.text(format!("{}({arguments})  ", label(&view.function.name))),
+                None => line,
+            };
+            self.rows.push(self.returned(line, &call.returned));
+        }
+        self.what = "call";
+    }
+
+    fn one_call(&mut self, answer: &Answer, call: &Called) {
+        let chain = self.chain;
+        let header = match &call.contract {
+            Some(it) => party(chain, self.header(), it),
+            None => self.header(),
+        };
+        self.page.push(badge(header.text(place(answer.at)), answer));
+        if let Some(view) = &call.view {
+            let args = view.args().unwrap_or_default();
+            let args: Vec<String> = args.iter().map(argument).collect();
+            let mut line = Line::from(format!(
+                "{}({})",
+                label(&view.function.name),
+                args.join(", ")
+            ));
+            line = match (view_of(call), call.from) {
+                (Some(view), _) => line.handle(view),
+                (None, Some(from)) => line.text(" from ").account(chain, from, true),
+                (None, None) => line,
+            };
+            self.page.push(line);
+        }
+        match &call.returned {
+            Returned::Values(all) => {
+                self.what = "output";
+                let name = |at: usize, it: &Shown| match (it.name.as_str(), all.len()) {
+                    ("", 1) => String::new(),
+                    ("", _) => format!("{at}  "),
+                    (name, _) => format!("{}  ", label(name)),
+                };
+                let names: Vec<String> = all
+                    .iter()
+                    .enumerate()
+                    .map(|(at, it)| name(at, it))
+                    .collect();
+                let widths = names.iter().map(|it| it.chars().count());
+                let widest = widths.filter(|it| *it <= NAMES).max().unwrap_or_default();
+                for (name, it) in names.iter().zip(all) {
+                    let line = Line::from(format!("  {name:<widest$}"));
+                    self.rows.push(value(chain, line, it, Room::Whole));
+                }
+            }
+            returned => {
+                let line = self.returned(Line::from("  "), returned);
+                self.page.push(line);
+            }
+        }
+    }
+
+    fn returned(&self, line: Line, returned: &Returned) -> Line {
+        match returned {
+            Returned::Values(all) => values(self.chain, line, all, " · "),
+            Returned::Bytes(bytes) if bytes.is_empty() => line.text("returned nothing"),
+            Returned::Bytes(bytes) => line.text(format!(
+                "returned {} ({}), and no types say what that is",
+                raw(bytes),
+                plural(bytes.len() as u64, "byte")
+            )),
+            Returned::Reverted { data, error } => {
+                let line = line.styled(Style::Warn, "reverted ");
+                match error {
+                    Some(error) => self.error(line, error),
+                    None if data.is_empty() => line.text("with no reason"),
+                    None => line.text(format!("with {}", raw(data))),
+                }
+            }
+            Returned::Failed(wrong) => {
+                let problem: String = escaped(&wrong.problem).chars().take(NOTE).collect();
+                line.styled(Style::Bad, "no answer: ").text(problem)
+            }
+        }
+    }
+
+    fn error(&self, line: Line, error: &DecodedError) -> Line {
+        match (error.name.as_str(), &error.arguments[..], error.origin) {
+            ("Error", [reason], None) => match &reason.value {
+                Value::String(text) => line.text(quoted(text)),
+                _ => line,
+            },
+            ("Panic", [code], None) => match &code.value {
+                Value::Uint(code) => line.text(match panic_words(*code) {
+                    Some(words) => format!("Panic({code:#x}): {words}"),
+                    None => format!("Panic({code:#x})"),
+                }),
+                _ => line,
+            },
+            (name, all, origin) => {
+                let line = line.text(format!("{}(", named(name, origin)));
+                values(self.chain, line, all, ", ").text(")")
+            }
+        }
+    }
+}
+
+fn source_words(origin: NameOrigin) -> &'static str {
+    match origin {
+        NameOrigin::Exact => "exact match",
+        NameOrigin::PartialAbi => "partial match",
+        NameOrigin::LocalAbi => "built on this machine",
+        NameOrigin::GivenAbi => "given with --abi",
+        NameOrigin::FourByte => "from a signature database",
+        NameOrigin::Label => "from a label",
+    }
+}
+
+/// A repository says which compiler it was, as text. Only a version is printed
+/// without quotes, and the commit after it is left out.
+fn compiler(text: &str) -> String {
+    let version = text.strip_prefix("solc ").unwrap_or(text);
+    let version = version.split('+').next().unwrap_or(version);
+    let is_version = !version.is_empty()
+        && version.len() <= 12
+        && version.chars().all(|it| it.is_ascii_digit() || it == '.');
+    match is_version {
+        true => format!("solc {version}"),
+        false => format!("compiler {}", label_of_name(text)),
+    }
+}
+
+/// How many events there are of each name, the most frequent first.
+fn counted(events: &[DecodedEvent]) -> String {
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unknown = 0;
+    for it in events {
+        match &it.name {
+            Some(name) => *kinds.entry(named(name, it.origin)).or_default() += 1,
+            None => unknown += 1,
+        }
+    }
+    let mut kinds: Vec<(String, usize)> = kinds.into_iter().collect();
+    kinds.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let more: usize = kinds.iter().skip(KINDS).map(|(_, count)| count).sum();
+    let mut parts: Vec<String> = kinds
+        .into_iter()
+        .take(KINDS)
+        .map(|(name, count)| format!("{count} {name}"))
+        .collect();
+    if more > 0 {
+        parts.push(format!("{more} of other kinds"));
+    }
+    if unknown > 0 {
+        parts.push(format!("{unknown} that nobody knows"));
+    }
+    parts.join(" · ")
+}
+
+fn event(chain: ChainId, it: &DecodedEvent) -> Line {
+    let line = Line::from(format!("  log {}  ", it.index));
+    let line = party(chain, line, &it.emitter).text("  ");
+    match (&it.name, &it.fields) {
+        (Some(name), Some(fields)) => {
+            let line = line.text(format!("{}(", named(name, it.origin)));
+            values(chain, line, fields, ", ").text(")")
+        }
+        (Some(name), None) => line.text(format!("{}(…)", named(name, it.origin))),
+        (None, _) => match it.topics.first() {
+            Some(topic) => line.text(format!("topic {}", short(*topic))),
+            None => line.text(format!("no topic, {} bytes", it.data.len())),
+        },
+    }
+}
+
+fn argument(it: &Output) -> String {
+    match it.name.as_str() {
+        "" => why::value(&it.value),
+        name => format!("{} {}", label(name), why::value(&it.value)),
+    }
+}
+
+/// The arguments of a call with the fields of its tuples among them.
+fn leaves(view: &ViewCall) -> Vec<String> {
+    fn add(it: &Output, all: &mut Vec<String>) {
+        match &it.value {
+            Value::Tuple(fields) => fields.iter().for_each(|it| add(it, all)),
+            _ => all.push(argument(it)),
+        }
+    }
+    let mut all = Vec::new();
+    for it in view.args().unwrap_or_default() {
+        add(&it, &mut all);
+    }
+    all
+}
+
+/// The arguments of each call. Of several calls of one function only those are
+/// given that are not the same in all of them.
+fn told_apart(calls: &[Called]) -> Vec<String> {
+    let signature = |it: &Called| {
+        let function = &it.view.as_ref()?.function;
+        Some((function.name.clone(), function.selector()))
+    };
+    let all: Vec<_> = calls
+        .iter()
+        .map(|it| {
+            (
+                signature(it),
+                it.view.as_ref().map(leaves).unwrap_or_default(),
+            )
+        })
+        .collect();
+    all.iter()
+        .map(|(function, mine)| {
+            let others: Vec<&Vec<String>> = all
+                .iter()
+                .filter(|it| it.0 == *function && it.1.len() == mine.len())
+                .map(|it| &it.1)
+                .collect();
+            let differs = |at: usize| others.iter().any(|it| it[at] != mine[at]);
+            let is_alone = others.len() == 1;
+            let mut shown = String::new();
+            let mut left_out = false;
+            for (at, it) in mine.iter().enumerate() {
+                if !is_alone && !differs(at) || shown.len() + it.len() > ARGUMENTS {
+                    left_out = true;
+                    continue;
+                }
+                if !shown.is_empty() {
+                    shown += ", ";
+                }
+                shown += it;
+            }
+            match (left_out, shown.as_str()) {
+                (true, "") => "…".into(),
+                (true, _) => format!("{shown}, …"),
+                _ => shown,
+            }
+        })
+        .collect()
+}

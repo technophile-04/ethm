@@ -49,7 +49,8 @@ const LIBRARY: [u8; 23] = {
 };
 const OWN_ADDRESS: std::ops::Range<usize> = 1..21;
 
-struct Artifact {
+#[derive(Debug)]
+pub(super) struct Artifact {
     name: String,
     abi: Box<RawValue>,
     code: Vec<u8>,
@@ -64,6 +65,7 @@ struct Artifact {
 type Value = Vec<Place>;
 
 /// An artifact with no word of its immutable values.
+#[derive(Debug)]
 struct Elsewhere {
     artifact: PathBuf,
     source: String,
@@ -149,7 +151,7 @@ enum Deployed {
 type Immutables = BTreeMap<String, Value>;
 type Links = BTreeMap<String, BTreeMap<String, Value>>;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 struct Place {
     start: usize,
     length: usize,
@@ -175,7 +177,17 @@ impl Artifact {
     /// What is in a file. None is for a file that is no artifact, and for a
     /// contract that has no code of its own.
     fn read(path: &Path) -> Option<Arc<Self>> {
-        let file: File = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let mut artifact = Self::parse(&fs::read(path).ok()?, &stem)?;
+        if let Some(elsewhere) = &mut artifact.elsewhere {
+            elsewhere.artifact = path.into();
+        }
+        Some(Arc::new(artifact))
+    }
+
+    /// The same from the bytes of a file. `stem` is its name when it has none.
+    pub(super) fn parse(bytes: &[u8], stem: &str) -> Option<Self> {
+        let file: File = serde_json::from_slice(bytes).ok()?;
         let (object, links, immutables) = match file.deployed_bytecode {
             Deployed::Hardhat(object) => (
                 object,
@@ -199,26 +211,22 @@ impl Artifact {
             digits.get_mut(place.start * 2..to)?.fill(b'0');
         }
         let code = hex::decode(digits).ok().filter(|code| !code.is_empty())?;
-        let stem = || {
-            path.file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-        };
-        Some(Arc::new(Self {
-            name: file.contract_name.or_else(stem)?,
+        Some(Self {
+            name: file.contract_name.unwrap_or_else(|| stem.into()),
             abi: file.abi,
             code,
             open,
             elsewhere: elsewhere.map(|source| Elsewhere {
-                artifact: path.into(),
+                artifact: PathBuf::new(),
                 source,
                 found: OnceLock::new(),
             }),
-        }))
+        })
     }
 
     /// Whether it is what runs at `address`, apart from the bytes only a
     /// deployment knows.
-    fn is_of(&self, address: Address, running: &[u8]) -> bool {
+    pub(super) fn is_of(&self, address: Address, running: &[u8]) -> bool {
         let mut running = running.to_vec();
         // The one value that can be held to something.
         if self.code.starts_with(&LIBRARY)

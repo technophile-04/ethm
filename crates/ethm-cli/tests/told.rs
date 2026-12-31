@@ -1,0 +1,603 @@
+//! `show` and `call` as the binary prints them, by what live nodes said once.
+//! `cargo xtask record-rpc` recorded the answers under `fixtures/rpc`.
+
+mod common;
+
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use common::{HOODI, PROXY, Ran, User, budget, root};
+use serde_json::{Value, json};
+
+const MAINNET: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-commands.json");
+const BASE: (&str, &str) = ("base", "fixtures/rpc/base-show.json");
+const HOODI_BLOCK: (&str, &str) = ("hoodi", "fixtures/rpc/hoodi-show.json");
+
+const POOL_MANAGER: &str = "0x000000000004444c5dc75cB358380D2e3dE08A90";
+/// Runs the code of another account, and has many tokens.
+const DELEGATED: &str = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
+const V3_POOL: &str = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640";
+const V2_PAIR: &str = "0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc";
+const V4_POOL: &str = "0x21c67e77068de97969ba93d4aab21826d33ca12bb9f565d8496e8fda8a82ca27";
+const SWAP: &str = "0xbc92464e9ee7bbbb60a60f02212681e045810eeb7f3b88397d082379bca2838f";
+const REVERTED: &str = "0x7e6f4a68858fda8f00e712caae57bf5a9960798e9d92e38feadf9894df0b81db";
+const NOBODY: &str = "0x00000000000000000000000000000000deadbeef";
+const QUOTES: &str = "fixtures/calls/quotes.txt";
+const ENDINGS: &str = "fixtures/calls/endings.txt";
+
+type Asked = (
+    &'static str,
+    (&'static str, &'static str),
+    &'static [&'static str],
+    i32,
+);
+
+/// Each command with its exit code. Those of one recording run in one session.
+///
+/// The wallet comes first, for the recording has its question from somebody
+/// who knew no token yet.
+const SNAPSHOTS: &[Asked] = &[
+    ("wallet", MAINNET, &["show", DELEGATED], 0),
+    ("contract", MAINNET, &["show", POOL_MANAGER], 0),
+    ("token", MAINNET, &["show", "USDC"], 0),
+    (
+        "beacon-proxy",
+        MAINNET,
+        &["show", "0x1acce0fAAAa064bCe5E460B7d4E844FdF9f5417f"],
+        0,
+    ),
+    ("transaction", MAINNET, &["show", SWAP], 0),
+    ("transaction-reverted", MAINNET, &["show", REVERTED], 0),
+    ("price-v3", MAINNET, &["call", V3_POOL, "slot0"], 0),
+    ("again", MAINNET, &["call", "@v1"], 0),
+    (
+        "reserves-v2",
+        MAINNET,
+        &["call", V2_PAIR, "getReserves()(uint112,uint112,uint32)"],
+        0,
+    ),
+    (
+        "price-v4",
+        MAINNET,
+        &["call", "UniswapV4StateView", "getSlot0", V4_POOL],
+        0,
+    ),
+    (
+        "balance",
+        MAINNET,
+        &["call", "USDC", "balanceOf(address)(uint256)", "PoolManager"],
+        0,
+    ),
+    (
+        "from",
+        MAINNET,
+        &[
+            "call",
+            "USDC",
+            "transfer(address,uint256)(bool)",
+            NOBODY,
+            "1",
+            "--from",
+            "PoolManager",
+        ],
+        0,
+    ),
+    (
+        "batch",
+        MAINNET,
+        &["call", "--batch", QUOTES, "--unit", "amountOut=USDC"],
+        0,
+    ),
+    ("batch-endings", MAINNET, &["call", "--batch", ENDINGS], 2),
+    (
+        "strict",
+        MAINNET,
+        &["call", V3_POOL, "slot0", "--strict"],
+        3,
+    ),
+    (
+        "verify",
+        MAINNET,
+        &["call", V3_POOL, "slot0", "--verify"],
+        0,
+    ),
+    ("no-such-function", MAINNET, &["call", V3_POOL, "slot9"], 2),
+    ("no-such-label", MAINNET, &["show", "nosuch"], 2),
+    ("block-of-base", BASE, &["show", "latest"], 0),
+    (
+        "block-of-base-strict",
+        BASE,
+        &["show", "latest", "--strict"],
+        3,
+    ),
+    ("block", HOODI_BLOCK, &["show", "latest"], 0),
+    ("block-final", HOODI_BLOCK, &["show", "finalized"], 0),
+];
+
+fn run_all(more: &[&str]) -> Vec<(&'static Asked, Ran)> {
+    let mut user: Option<(&str, User)> = None;
+    let mut all = Vec::new();
+    for asked @ (_, recording, line, _) in SNAPSHOTS {
+        if user.as_ref().is_none_or(|(known, _)| *known != recording.1) {
+            user = Some((recording.1, User::on(*recording)));
+        }
+        let user = &user.as_ref().unwrap().1;
+        all.push((asked, user.run(&[line, more].concat())));
+    }
+    all
+}
+
+fn snapshot(name: &str) -> PathBuf {
+    root()
+        .join("crates/ethm-cli/tests/snapshots/told")
+        .join(format!("{name}.txt"))
+}
+
+#[test]
+fn the_text_is_what_the_stored_snapshots_say() {
+    let update = std::env::var_os("ETHM_UPDATE_SNAPSHOTS").is_some();
+    let mut answers = Vec::new();
+    for ((name, _, line, code), ran) in run_all(&[]) {
+        assert_eq!(ran.code, *code, "{name}: {}", ran.shown());
+        let text = format!("$ ethm {}\n{}", line.join(" "), ran.shown());
+        if update {
+            fs::write(snapshot(name), &text).unwrap();
+        }
+        let stored = fs::read_to_string(snapshot(name))
+            .unwrap_or_else(|_| panic!("{name}: no snapshot, run with ETHM_UPDATE_SNAPSHOTS=1"));
+        assert_eq!(text, stored, "{name}");
+        answers.push((*name, ran.stdout));
+    }
+    answers.retain(|(_, text)| !text.is_empty());
+    let (tokens, broken) = budget(&answers);
+    println!("tokens of each answer: {tokens:?}");
+    assert_eq!(broken, Vec::<String>::new());
+    assert!(tokens.iter().all(|it| *it <= 400), "{tokens:?}");
+}
+
+/// A program finds the same members in every answer.
+#[test]
+fn every_answer_has_one_envelope() {
+    for ((name, recording, _, code), ran) in run_all(&["--json"]) {
+        assert_eq!((ran.code, ran.stderr.as_str()), (*code, ""), "{name}");
+        assert_eq!(ran.stdout.lines().count(), 1, "{name}");
+        let answer = ran.json();
+        assert_eq!(answer["ok"], json!(*code == 0), "{name}");
+        if *code != 0 {
+            assert!(answer["error"]["hint"].is_string(), "{name}: {answer}");
+        }
+        // A question that is wrong has no answer, and a batch that is wrong
+        // in one line has the others.
+        if answer.get("data").is_none() {
+            assert_eq!(*code, 2, "{name}");
+            continue;
+        }
+        assert_eq!(answer["chain"]["name"], recording.0, "{name}");
+        assert_eq!(answer["trust"]["values"], "rpc", "{name}");
+        for member in ["at", "verb", "refs", "next", "left_out"] {
+            assert!(answer.get(member).is_some(), "{name} has no {member}");
+        }
+        assert!(answer["at"]["block"].is_string(), "{name}");
+        amounts_are_whole(name, &answer["data"]);
+        for next in answer["next"].as_array().unwrap() {
+            let next = next.as_str().unwrap();
+            let handle = next.split(' ').find(|word| word.starts_with('@'));
+            if let Some(handle) = handle {
+                assert!(answer["refs"][handle].is_string(), "{name}: {next}");
+            }
+        }
+    }
+}
+
+/// An amount has all its digits twice, and its symbol is marked.
+fn amounts_are_whole(name: &str, value: &Value) {
+    match value {
+        Value::Array(all) => all.iter().for_each(|it| amounts_are_whole(name, it)),
+        Value::Object(all) => {
+            if let (Some(raw), Some(scaled)) = (all.get("raw"), all.get("scaled")) {
+                assert_eq!(all["untrusted"], true, "{name}");
+                let decimals = all["decimals"].as_u64().unwrap();
+                let (raw, scaled) = (raw.as_str().unwrap(), scaled.as_str().unwrap());
+                assert_eq!(moved(scaled, decimals as usize), raw, "{name}: {value}");
+            }
+            all.values().for_each(|it| amounts_are_whole(name, it));
+        }
+        // JSON has no number that holds 256 bits.
+        Value::Number(it) => assert!(it.as_u64().is_some_and(|it| it < 1 << 53), "{name}: {it}"),
+        _ => {}
+    }
+}
+
+/// A decimal with its point moved right by `decimals`, digit by digit.
+fn moved(scaled: &str, decimals: usize) -> String {
+    let (sign, scaled) = match scaled.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", scaled),
+    };
+    let (whole, part) = scaled.split_once('.').unwrap_or((scaled, ""));
+    assert!(part.len() <= decimals, "{scaled} has over {decimals}");
+    let digits = format!("{whole}{part:0<decimals$}");
+    let digits = digits.trim_start_matches('0');
+    format!("{sign}{}", if digits.is_empty() { "0" } else { digits })
+}
+
+/// One that is ten times too large has the same digits, so where the point is
+/// counts.
+#[test]
+fn an_amount_that_is_ten_times_too_large_is_seen() {
+    assert_eq!(moved("16391.617176", 6), "16391617176");
+    assert_eq!(moved("163916.17176", 6), "163916171760");
+    assert_eq!(moved("-0.0000015", 7), "-15");
+    assert_eq!(moved("10", 18), "10000000000000000000");
+    assert_eq!(moved("0", 6), "0");
+}
+
+/// `--strict` prints the answer and turns it down. Nothing a node alone said
+/// passes it, whatever word it is given.
+#[test]
+fn strict_turns_down_what_a_node_said() {
+    let user = User::on(MAINNET);
+    let line = ["call", "USDC", "decimals()(uint8)"];
+    let plain = user.text(&line);
+    for policy in [
+        "--strict",
+        "--strict=unverified",
+        "--strict=unnamed",
+        "--strict=dark",
+    ] {
+        let ran = user.run(&[&line[..], &[policy]].concat());
+        assert_eq!(ran.code, 3, "{policy}: {}", ran.shown());
+        let first = plain.lines().next().unwrap();
+        assert!(ran.stdout.starts_with(first), "{policy}: {}", ran.stdout);
+        assert!(ran.stderr.contains("rpc"), "{policy}: {}", ran.stderr);
+    }
+}
+
+/// A token can call itself anything. What it says stays inside quotes, on the
+/// line it is on, and never reaches a terminal as a command.
+#[test]
+fn a_hostile_symbol_is_only_text() {
+    // The token with the Label `SHIB` clears the screen, and then it starts a
+    // line of its own.
+    let text = fs::read_to_string(root().join(MAINNET.1)).unwrap();
+    for (put, shown) in [
+        ("1b5b324a", r#""\u{1b}[2J""#),
+        ("0a212120", r#""\u{a}!! ""#),
+    ] {
+        let changed = text.replace("53484942", put);
+        assert_ne!(changed, text);
+        let mut user = User::on(MAINNET);
+        let file = user.home.join("recording.json");
+        fs::write(&file, changed).unwrap();
+        user.rpc = format!("fixture:{}", file.display());
+        let card = user.text(&["show", DELEGATED, "--all"]);
+        assert!(card.contains(shown), "{card}");
+        assert!(!card.contains('\u{1b}'), "{card:?}");
+        assert!(!card.lines().any(|line| line.starts_with("!!")), "{card}");
+    }
+}
+
+#[test]
+fn a_batch_is_read_from_stdin_and_is_one_round_trip() {
+    let user = User::on(MAINNET);
+    let ask = || {
+        let mut child = user
+            .command(&["call", "--batch", "--unit", "amountOut=USDC", "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let quotes = fs::read(root().join(QUOTES)).unwrap();
+        child.stdin.take().unwrap().write_all(&quotes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    // The first one also looks at the code of the contract.
+    ask();
+    let answer = ask();
+    assert_eq!(answer["data"]["round_trips"], 2);
+    // What `cast call` gives for the first of them at that block.
+    let amount = &answer["data"]["calls"][0]["outputs"][0]["amount"];
+    assert_eq!(amount["raw"], "16391617176");
+    assert_eq!(amount["scaled"], "16391.617176");
+}
+
+/// Two sessions share what is known of a contract, and no handle.
+#[test]
+fn a_view_belongs_to_the_session_that_asked() {
+    let user = User::on(MAINNET);
+    let line = ["call", V3_POOL, "slot0"];
+    let first = user.text(&[&line[..], &["--session", "one"]].concat());
+    assert!(first.contains("slot0() @v1"), "{first}");
+    let again = user.text(&["call", "@v1", "--session", "one"]);
+    assert_eq!(again, first);
+    let other = user.run(&["call", "@v1", "--session", "two"]);
+    assert_eq!(other.code, 2, "{}", other.shown());
+}
+
+/// A recorded chain has what is proven, and nothing that a node says.
+#[test]
+fn a_recorded_chain_is_for_the_other_path() {
+    let user = User::on(HOODI);
+    let ran = user.run(&["show", "latest"]);
+    assert_eq!((ran.code, ran.stdout.as_str()), (2, ""), "{}", ran.stderr);
+    assert!(ran.stderr.contains("only what is proven"), "{}", ran.stderr);
+    user.text(&["show", "latest", "--writes"]);
+}
+
+/// The node is named by the environment as other tools do it, and what is
+/// named for `ethm` goes before that.
+#[test]
+fn a_node_can_be_named_as_other_tools_name_it() {
+    let user = User::on(BASE);
+    let ask = |variables: &[(&str, &str)], more: &[&str]| {
+        let mut command = user.command(&[&["show", "latest"], more].concat());
+        command
+            .env_remove("ETHM_RPC_BASE")
+            .env_remove("ETHM_NETWORK");
+        command.envs(variables.iter().copied());
+        let output = command.output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let base = format!("fixture:{}", BASE.1);
+    let hoodi = format!("fixture:{}", HOODI_BLOCK.1);
+    // Nobody names the chain: the node says which one it is on.
+    assert!(ask(&[("ETH_RPC_URL", &base)], &[]).starts_with("base block"));
+    assert!(ask(&[], &["--rpc-url", &hoodi]).starts_with("hoodi block"));
+    let both = [("ETH_RPC_URL", base.as_str())];
+    assert!(ask(&both, &["--rpc", &hoodi]).starts_with("hoodi block"));
+}
+
+// --- What is proven, and what a node says instead ---
+
+/// A proof that does not lead to its state root is no missing proof. The node
+/// that gave it is not asked for its word instead.
+#[test]
+fn a_proof_that_fails_is_never_answered_by_the_word_of_the_node() {
+    let (user, chain) = User::on_copy(HOODI);
+    for more in [&["--verify"][..], &["--strict"], &["--verify", "--json"]] {
+        assert_eq!(user.run(&[&["show", PROXY], more].concat()).code, 0);
+    }
+    user.run(&["daemon", "stop"]);
+    let mut changed = 0;
+    for entry in fs::read_dir(chain.join("proofs")).unwrap() {
+        let path = entry.unwrap().path();
+        let text = fs::read_to_string(&path).unwrap();
+        let other = text.replace("\"balance\":\"0x0\"", "\"balance\":\"0x1\"");
+        changed += usize::from(other != text);
+        fs::write(path, other).unwrap();
+    }
+    assert!(changed > 0);
+    for more in [&["--verify"][..], &["--strict"], &["--strict=dark"]] {
+        let ran = user.run(&[&["show", PROXY], more].concat());
+        assert_eq!((ran.code, ran.stdout.as_str()), (4, ""), "{}", ran.stderr);
+    }
+    let ran = user.run(&["show", PROXY, "--verify", "--json"]);
+    assert_eq!(ran.code, 4, "{}", ran.shown());
+    assert_eq!(ran.json()["error"]["code"], "check_failed");
+    assert!(ran.json().get("data").is_none(), "{}", ran.stdout);
+}
+
+/// Nobody names the chain. The recording has it, so nothing takes it for
+/// mainnet, and what no proof is for is answered and turned down.
+#[test]
+fn a_recording_says_which_chain_a_strict_question_is_on() {
+    for (recording, chain) in [(BASE, "base"), (HOODI_BLOCK, "hoodi")] {
+        let user = User::on(recording);
+        let rpc = format!("fixture:{}", recording.1);
+        let mut command = user.command(&["show", "latest", "--rpc", &rpc, "--strict", "--json"]);
+        command.env_remove("ETHM_NETWORK");
+        command.env_remove(format!("ETHM_RPC_{}", chain.to_uppercase()));
+        let output = command.output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{text}");
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(answer["chain"]["name"], chain);
+        assert_eq!(answer["data"]["kind"], "block");
+        assert_eq!(answer["error"]["code"], "strict");
+    }
+}
+
+// --- What the options do ---
+
+/// An output is named by its name or its place, however the ABI calls it.
+#[test]
+fn an_output_with_a_name_has_a_place_too() {
+    let user = User::on(MAINNET);
+    let line = [
+        "call",
+        "UniswapV3QuoterV2",
+        "quoteExactInputSingle",
+        "(WETH,USDC,10ether,500,0)",
+        "--json",
+    ];
+    for unit in ["amountOut=USDC", "0=USDC"] {
+        let ran = user.run(&[&line[..], &["--unit", unit]].concat());
+        assert_eq!(ran.code, 0, "{}", ran.shown());
+        let outputs = &ran.json()["data"]["calls"][0]["outputs"];
+        assert_eq!(outputs[0]["name"]["text"], "amountOut");
+        assert_eq!(outputs[0]["amount"]["scaled"], "16391.617176", "{unit}");
+        assert!(outputs[1].get("amount").is_none(), "{unit}");
+    }
+    let ran = user.run(&[&line[..], &["--unit", "9=USDC"]].concat());
+    assert_eq!(ran.code, 2, "{}", ran.shown());
+}
+
+fn abi_file(user: &User, name: &str, function: &Value) -> String {
+    let file = user.home.join(name);
+    fs::write(&file, json!([function]).to_string()).unwrap();
+    file.display().to_string()
+}
+
+fn slot0(first: &str) -> Value {
+    let output = |name: &str, kind: &str| json!({ "name": name, "type": kind });
+    json!({
+        "type": "function", "name": "slot0", "stateMutability": "view", "inputs": [],
+        "outputs": [
+            output(first, "uint160"), output("b", "int24"), output("c", "uint16"),
+            output("d", "uint16"), output("e", "uint16"), output("f", "uint8"),
+            output("g", "bool"),
+        ],
+    })
+}
+
+/// A View keeps where its names came from, so asking for it again does not
+/// make them better than they were.
+#[test]
+fn a_saved_view_says_that_its_names_were_given() {
+    let user = User::on(MAINNET);
+    let file = abi_file(&user, "pool.json", &slot0("myPrice"));
+    let first = user.text(&["call", V3_POOL, "slot0", "--abi", &file]);
+    assert!(first.contains(" · given abi\n"), "{first}");
+    assert!(first.contains("myPrice"), "{first}");
+    // Without the file the contract has the name that others know it by. The
+    // outputs are still those of the file.
+    let again = user.text(&["call", "@v1"]);
+    assert!(again.contains(" · given abi\n"), "{again}");
+    let outputs = |text: &str| text.split_once('\n').unwrap().1.to_owned();
+    assert_eq!(outputs(&again), outputs(&first));
+    let answer = user.run(&["call", "@v1", "--json"]).json();
+    assert_eq!(answer["data"]["calls"][0]["names"], "given_abi");
+}
+
+/// Each file names the contract with its function, and none of the others.
+#[test]
+fn several_abi_files_each_name_their_own_contract() {
+    let user = User::on(MAINNET);
+    let pool = abi_file(&user, "pool.json", &slot0("myPrice"));
+    let other = abi_file(
+        &user,
+        "other.json",
+        &json!({
+            "type": "function", "name": "mine", "stateMutability": "view",
+            "inputs": [], "outputs": [{ "name": "myOwn", "type": "uint256" }],
+        }),
+    );
+    for files in [[&other, &pool], [&pool, &other]] {
+        let abis = ["--abi", files[0], "--abi", files[1]];
+        let text = user.text(&[&["call", V3_POOL, "slot0"][..], &abis].concat());
+        assert!(
+            text.contains("myPrice") && !text.contains("myOwn"),
+            "{text}"
+        );
+    }
+    // In a batch the ABIs that others have go first, and the files are for
+    // what nobody describes.
+    let calls = user.home.join("calls.txt");
+    fs::write(&calls, "USDC decimals()(uint8)\n").unwrap();
+    let calls = calls.display().to_string();
+    let answer = user.run(&[
+        "call", "--batch", &calls, "--abi", &pool, "--abi", &other, "--json",
+    ]);
+    assert_eq!(answer.code, 0, "{}", answer.shown());
+    assert_ne!(answer.json()["trust"]["names"], "given_abi");
+}
+
+// --- Batches ---
+
+/// One line that is no call takes nothing from the others.
+#[test]
+fn a_malformed_line_is_wrong_by_itself() {
+    let user = User::on(MAINNET);
+    let calls = user.home.join("calls.txt");
+    fs::write(
+        &calls,
+        "USDC decimals()(uint8)\nUniswapV3QuoterV2 quoteExactInputSingle (WETH,USDC\nUSDC\n",
+    )
+    .unwrap();
+    let calls = calls.display().to_string();
+    let ran = user.run(&["call", "--batch", &calls, "--json"]);
+    assert_eq!(ran.code, 2, "{}", ran.shown());
+    let answer = ran.json();
+    let all = answer["data"]["calls"].as_array().unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0]["outputs"][0]["value"], "6");
+    for wrong in &all[1..] {
+        assert_eq!(wrong["ended"], "no_answer", "{wrong}");
+        assert_eq!(wrong["problem"]["is_usage"], true, "{wrong}");
+    }
+}
+
+/// A command that is printed can be run, however little room there is.
+#[test]
+fn a_tight_cap_names_no_command_without_its_handle() {
+    let user = User::on(MAINNET);
+    let line = ["call", "--batch", QUOTES, "--unit", "amountOut=USDC"];
+    let whole = user.text(&line);
+    for most in (0..=whole.chars().count() + 1).step_by(20) {
+        let text = user.text(&[&line[..], &["--max-chars", &most.to_string()]].concat());
+        // What the answer is of, and how much of it is not here, is always
+        // said.
+        let must = |line: &&str| line.starts_with("mainnet") || line.starts_with('…');
+        let least = text.lines().filter(must);
+        let least: usize = least.map(|line| line.chars().count() + 1).sum();
+        assert!(text.chars().count() <= most.max(least), "{most}: {text}");
+        for next in text.lines().filter(|line| line.starts_with("next")) {
+            let commands = next.trim_start_matches("next").trim().split(" · ");
+            for command in commands {
+                let words: Vec<&str> = command.split(' ').collect();
+                let is_whole = words.len() == 3 && words[2].starts_with("@v");
+                assert!(is_whole, "{most}: {text}");
+                // It is of a call that can be seen.
+                assert!(text.contains(&format!("\n{} ", words[2])), "{most}: {text}");
+            }
+        }
+    }
+}
+
+/// A pipe that nobody ends takes no more than the time of the command.
+#[test]
+fn a_batch_that_never_ends_is_given_up() {
+    let user = User::on(MAINNET);
+    let start = Instant::now();
+    let mut child = user
+        .command(&["call", "--batch", "--timeout", "300ms"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut open = child.stdin.take().unwrap();
+    open.write_all(b"USDC decimals()(uint8)\n").unwrap();
+    // `wait_with_output` closes only what the child still has.
+    let output = child.wait_with_output().unwrap();
+    drop(open);
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(5), "{said}");
+    assert!(output.stdout.is_empty() && said.contains("300"), "{said}");
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+/// What is read has a bound before it is kept, and each is said.
+#[test]
+fn a_question_that_is_too_large_is_refused() {
+    let user = User::on(MAINNET);
+    let ask = |text: &str| {
+        let file = user.home.join("calls.txt");
+        fs::write(&file, text).unwrap();
+        let ran = user.run(&["call", "--batch", &file.display().to_string()]);
+        assert_eq!((ran.code, ran.stdout.as_str()), (2, ""), "{}", ran.stderr);
+        ran.stderr
+    };
+    assert!(ask(&"USDC decimals()(uint8)\n".repeat(501)).contains("500"));
+    let large = format!("# {}\n", "x".repeat(1_000)).repeat(5_000);
+    assert!(ask(&large).contains("4 MB"));
+
+    let abi = user.home.join("abi.json");
+    let file = fs::File::create(&abi).unwrap();
+    let abi = abi.display().to_string();
+    // One that is too large, and three that are when they are taken together.
+    for (megabytes, times) in [(33, 1), (11, 3)] {
+        file.set_len(megabytes << 20).unwrap();
+        let given = ["--abi", &abi].repeat(times);
+        let ran = user.run(&[&["call", V3_POOL, "slot0"], &given[..]].concat());
+        assert_eq!((ran.code, ran.stdout.as_str()), (2, ""), "{}", ran.stderr);
+        assert!(ran.stderr.contains("is the most"), "{}", ran.stderr);
+    }
+}

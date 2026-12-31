@@ -2,7 +2,7 @@
 
 `ethm` made proof the only way to read anything. A question about a balance or a quote then waited for proofs that public nodes serve slowly or not at all, and people asked another tool. So there are two paths. By default an answer is **told**: a node or another **Provider** said it, nothing checked it, and the answer says so. With `--verify` it is **proven**: `ethm_core::verify` checked every byte against a trusted header, as before.
 
-This page decides the rule ahead of most of the code. The crate and its guardrail are here now. The commands still answer on the proven path until `ethm-query`, the crate that will answer each question, exists.
+`show` and `call` are told. `ethm-query` answers them from what `ethm-providers` was told. `inspect`, `tail`, `diff`, `why` and `source` are on the proven path, and so is `show` with `--writes` or `--check-slot`, which ask for what only a proof can say. A call is not proven by `--verify` yet: the answer stays `rpc`, one line says so, and `why` runs the same function on checked state.
 
 **Types keep the two apart.** Told data is made in `ethm-providers`, which links no kernel crate: not `ethm-core`, not `ethm-eip8317` and not `ethm-registry`. It cannot name a checked input, so no mistake in it can make one. `cargo xtask guardrails` fails on such a dependency, also through another crate or behind a feature that is off, although those crates are below it. The proven path uses the same transport, and what comes back is only bytes to it until `State` had them checked. Told data is cached in another directory than proven data.
 

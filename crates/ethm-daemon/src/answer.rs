@@ -16,7 +16,8 @@ use ethm_core::{
     Verdict, prepare, prepare_for,
 };
 use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId};
-use ethm_providers::in_parallel;
+use ethm_providers::{BlockRef, Labels, NameProvider, Resolution, in_parallel};
+use ethm_query::no_label;
 use ethm_registry::{ChooseError, Described, Getters, Given, Layouts, Pinned, from_source};
 use ethm_state::{
     Block, BlockId, CodeIdentity, HeadView, Listed, ProofBudget, Source, State, StateError,
@@ -110,6 +111,9 @@ pub(crate) struct Reader<'a> {
     /// Locked for a moment at a time, and never while something is fetched.
     session: &'a Mutex<Session>,
     read: &'a Read,
+    /// What the user and this build call addresses. A Label says which one is
+    /// meant and proves nothing about it.
+    labels: &'a Labels,
     layouts: Layouts<'a>,
     /// Why there is no registry, when the user named one.
     no_registry: Option<String>,
@@ -133,6 +137,7 @@ impl<'a> Reader<'a> {
         OpenChain { state, getters }: &'a OpenChain,
         session: &'a Mutex<Session>,
         read: &'a Read,
+        labels: &'a Labels,
         registry: Option<Arc<Pinned>>,
         no_registry: Option<String>,
     ) -> Result<Self> {
@@ -160,6 +165,7 @@ impl<'a> Reader<'a> {
             state,
             session,
             read,
+            labels,
             layouts: Layouts::new(state, given, registry).asking(getters),
             no_registry,
             notes: Mutex::default(),
@@ -189,14 +195,14 @@ impl<'a> Reader<'a> {
                     let block = self.state.block(fact.at.block_hash)?;
                     let of = format!(
                         "write {}",
-                        key(self.read.chain, &Thing::Write(fact.clone()))
+                        key(self.read.chain.into(), &Thing::Write(fact.clone()))
                     );
                     let shown = self.changes(&block, None, Some(*fact))?;
                     Shown::Changes(Box::new(self.compared(shown, &of)?))
                 }
                 Subject::View(_) => {
                     return Err(usage(
-                        "`show` has no View: `ethm why` shows one, by its handle",
+                        "a View is run again by `ethm call` and explained by `ethm why`, with its handle",
                     ));
                 }
                 Subject::Block => {
@@ -223,7 +229,7 @@ impl<'a> Reader<'a> {
                 after,
                 last,
             } => Answer::Diff(Box::new(self.diff(contract, *after, *last)?)),
-            Verb::Inspect { handle } => Answer::Inspected(Box::new(self.inspect(handle)?)),
+            Verb::Inspect { target } => Answer::Inspected(Box::new(self.inspect(target)?)),
             Verb::Source { contract, want } => {
                 Answer::Source(Box::new(self.source(contract, want)?))
             }
@@ -261,6 +267,14 @@ impl<'a> Reader<'a> {
 
     // --- What was named ---
 
+    fn labelled(&self, name: &str) -> Result<Address> {
+        // Labels are files on this machine, so the block is no matter.
+        match self.labels.resolve(name, BlockRef::Latest) {
+            Ok(Resolution::Found(found)) => Ok(found.address),
+            _ => Err(usage(no_label(name, self.read.chain.name()))),
+        }
+    }
+
     fn subject(&self, target: &Target) -> Result<Subject> {
         Ok(match target {
             Target::Account(account) => Subject::Account(*account, None),
@@ -274,10 +288,11 @@ impl<'a> Reader<'a> {
                 })?;
                 Subject::Account(found, Some(name.clone()))
             }
+            Target::Label(name) => Subject::Account(self.labelled(name)?, None),
             Target::Transaction(hash) => Subject::Transaction(*hash),
             Target::Block => Subject::Block,
             Target::Handle(handle) => {
-                let thing = self.session().resolve(handle, self.read.chain)?;
+                let thing = self.session().resolve(handle, self.read.chain.into())?;
                 match thing {
                     Thing::Account(account) => Subject::Account(account, None),
                     Thing::Transaction(hash) => {
@@ -298,7 +313,7 @@ impl<'a> Reader<'a> {
                         }
                         Subject::Write(fact)
                     }
-                    Thing::View(view) => Subject::View(view),
+                    Thing::View(view) => Subject::View(Box::new(view.call)),
                 }
             }
         })
@@ -1220,24 +1235,11 @@ impl<'a> Reader<'a> {
 
     // --- inspect ---
 
-    fn inspect(&self, handle: &str) -> Result<Inspected> {
-        match self.subject(&Target::Handle(handle.into()))? {
-            Subject::Account(account, _) => {
-                let header = self.state.find(self.read.block)?;
-                let at = StatePoint::end(header.hash());
-                let identity = self.layouts.identity(account, at)?;
-                let source = self.layouts.source(&identity)?;
-                Ok(Inspected::Account {
-                    block: self.line(&header)?,
-                    identity,
-                    source: source.as_deref().map(source_line),
-                    layout: self
-                        .layouts
-                        .describe(&identity, at.block)?
-                        .as_ref()
-                        .map(layout_line),
-                })
-            }
+    fn inspect(&self, target: &Target) -> Result<Inspected> {
+        match self.subject(target)? {
+            Subject::Account(..) => Err(usage(
+                "a contract is inspected by its card, and not by one line of evidence",
+            )),
             Subject::Transaction(hash) => {
                 let (block, index) = self.transaction(hash)?;
                 let view = &block.input.txs()[index as usize];

@@ -4,12 +4,13 @@
 
 use std::{
     fs,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// A proxy that is created in block 4,317,225 and upgraded in transaction 41
 /// of block 4,317,229. The recording ends at 4,317,230.
@@ -174,4 +175,104 @@ pub(crate) fn budget(answers: &[(&str, String)]) -> (Vec<usize>, Vec<String>) {
         broken.push(format!("tokens: p95 is {p95}"));
     }
     (tokens, broken)
+}
+
+/// A client of `ethm mcp`, over the pipes a host uses.
+pub(crate) struct Mcp {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    asked: u64,
+}
+
+impl Mcp {
+    /// Sends one line as it is.
+    pub(crate) fn send(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+    }
+
+    /// The next message. Whatever the server prints has to be one.
+    pub(crate) fn next(&mut self) -> Value {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        assert!(
+            line.trim_end()
+                .bytes()
+                .all(|byte| (b' '..=b'~').contains(&byte)),
+            "{line:?}"
+        );
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line:?}"))
+    }
+
+    /// The whole answer to one request.
+    pub(crate) fn ask(&mut self, method: &str, params: &Value) -> Value {
+        self.asked += 1;
+        let id = self.asked;
+        self.send(
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string(),
+        );
+        let reply = self.next();
+        assert_eq!(
+            (&reply["jsonrpc"], &reply["id"]),
+            (&json!("2.0"), &json!(id))
+        );
+        reply
+    }
+
+    /// The result of a tool.
+    pub(crate) fn call(&mut self, tool: &str, arguments: &Value) -> Value {
+        let params = json!({ "name": tool, "arguments": arguments });
+        let reply = self.ask("tools/call", &params);
+        assert!(reply["result"].is_object(), "{reply}");
+        reply["result"].clone()
+    }
+
+    /// Closes stdin, as a host does, and waits for the end.
+    pub(crate) fn end(mut self) -> i32 {
+        drop(self.stdin.take());
+        let mut rest = String::new();
+        self.stdout.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "");
+        self.child.wait().unwrap().code().unwrap()
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The text of a tool's result: its one piece of content.
+pub(crate) fn said(result: &Value) -> &str {
+    assert_eq!(result["content"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["content"][0]["type"], "text");
+    result["content"][0]["text"].as_str().unwrap()
+}
+
+impl User {
+    pub(crate) fn mcp(&self, flags: &[&str]) -> Mcp {
+        let mut child = self
+            .command(&[&["mcp"], flags].concat())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Mcp {
+            stdin: child.stdin.take(),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            asked: 0,
+        }
+    }
+}
+
+pub(crate) fn tokens(text: &str) -> usize {
+    tiktoken_rs::o200k_base()
+        .unwrap()
+        .encode_ordinary(text)
+        .len()
 }

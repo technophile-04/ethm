@@ -26,6 +26,36 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    #[command(flatten)]
+    Read(Reading),
+    /// What an agent needs to know to use this program, for this version.
+    Skills {
+        #[command(subcommand)]
+        command: Skills,
+    },
+    /// The warm process that answers. It starts by itself.
+    Daemon {
+        #[command(subcommand)]
+        command: Daemon,
+    },
+    /// Serve these commands as MCP tools on stdin and stdout.
+    ///
+    /// The options given here hold for every call. A call can change the
+    /// session, the network and the block, and never the node that is asked.
+    Mcp {
+        /// `core` has the six read commands. `all` adds several of them in one
+        /// call, the skills and the state of the daemon.
+        #[arg(long, value_name = "SET", default_value = "core")]
+        tools: ToolSet,
+    },
+    /// Runs the daemon in this process.
+    #[command(name = "_daemon", hide = true)]
+    Serve,
+}
+
+/// A question about a chain, answered through the daemon.
+#[derive(Subcommand)]
+pub(crate) enum Reading {
     /// What is this? A contract, a transaction, a block, or a handle.
     Show {
         /// An address, a hash, a block number, `latest`, `finalized`, an ENS
@@ -112,19 +142,6 @@ pub(crate) enum Command {
         #[arg(long, value_name = "FROM-TO", requires = "file", value_parser = lines)]
         lines: Option<(usize, usize)>,
     },
-    /// What an agent needs to know to use this program, for this version.
-    Skills {
-        #[command(subcommand)]
-        command: Skills,
-    },
-    /// The warm process that answers. It starts by itself.
-    Daemon {
-        #[command(subcommand)]
-        command: Daemon,
-    },
-    /// Runs the daemon in this process.
-    #[command(name = "_daemon", hide = true)]
-    Serve,
 }
 
 #[derive(Subcommand)]
@@ -147,6 +164,13 @@ pub(crate) enum Daemon {
     Status,
     /// Stops it. The next command starts a new one, and sessions are kept.
     Stop,
+}
+
+/// Which tools `ethm mcp` has.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ToolSet {
+    Core,
+    All,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -176,7 +200,7 @@ pub(crate) struct Given {
 }
 
 /// What every command takes.
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 #[command(next_help_heading = "Global options")]
 pub(crate) struct Globals {
     /// mainnet, sepolia or hoodi. [env: ETHM_NETWORK] [default: mainnet]
@@ -247,6 +271,31 @@ pub(crate) struct Globals {
     /// 0 for ever. [env: ETHM_IDLE_TIMEOUT_MS] [default: 60m]
     #[arg(long, global = true, value_name = "TIME", value_parser = duration)]
     pub(crate) idle_timeout: Option<Duration>,
+}
+
+impl Globals {
+    /// The options of one MCP call, on a server started with these. The one
+    /// who started it chose what to trust, so a call can neither name another
+    /// node nor change a policy.
+    pub(crate) fn for_call(&self, call: Self) -> Result<Self, Failure> {
+        if let (Some(ours), Some(asked)) = (self.strict, call.strict)
+            && ours != asked
+        {
+            return Err(Failure::usage(
+                "this server was started with another --strict policy, and it holds for every call"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            network: call.network.or(self.network),
+            session: call.session.or_else(|| self.session.clone()),
+            block: call.block.or(self.block),
+            strict: self.strict.or(call.strict),
+            delta: call.delta || self.delta,
+            all: call.all || self.all,
+            ..self.clone()
+        })
+    }
 }
 
 fn slot_check(text: &str) -> Result<(U256, String), String> {

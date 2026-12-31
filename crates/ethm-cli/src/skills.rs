@@ -11,13 +11,13 @@ use crate::failure::Failure;
 /// Divides a topic into what `get` prints and what `--full` adds.
 const MORE: &str = "<!-- full -->\n";
 
-struct Topic {
-    name: &'static str,
-    about: &'static str,
+pub(crate) struct Topic {
+    pub(crate) name: &'static str,
+    pub(crate) about: &'static str,
     text: &'static str,
 }
 
-const TOPICS: [Topic; 6] = [
+pub(crate) const TOPICS: [Topic; 6] = [
     Topic {
         name: "core",
         about: "the loop: show, tail, diff, why, inspect, and what to check before trusting a slot",
@@ -45,7 +45,7 @@ const TOPICS: [Topic; 6] = [
     },
     Topic {
         name: "mcp",
-        about: "the MCP server; not in this version",
+        about: "the same commands as MCP tools: how to add them, and what differs",
         text: include_str!("../skills/mcp.md"),
     },
 ];

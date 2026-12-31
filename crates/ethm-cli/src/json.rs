@@ -1,209 +1,37 @@
 //! `--json`: one typed object, never truncated.
 //!
-//! The shape is versioned by `format`. Every string that did not come from
-//! this program is an object with `"untrusted": true`, cut at 64 characters.
-//!
-//! A decoded integer is a decimal string: the value of a `uint`, an `int` or
-//! a length, and an array index. Addresses, hashes, slots and raw bytes are
-//! lowercase `0x` hex.
+//! The shape is versioned by `format`. What a Fact looks like, and how a
+//! number, a slot and text from outside are written, is `ethm_core::json`.
+//! This module puts those into the answer of each command.
 
-use alloy_primitives::{B256, U256};
-use ethm_core::{Class, Coverage, FORMAT, Fact, FactKind, KeyOrigin, PlaceGrade, ValueGrade};
+use alloy_primitives::B256;
+use ethm_core::{
+    FORMAT, Fact, Verdict,
+    json::{
+        check, contradiction, coverage, decimal, decoded_as, fact, kind, name_grades, untrusted,
+        untrusted_up_to, word,
+    },
+};
 use ethm_daemon::{
     BlockLine, Card, Changes, Inspected, Names, RangeDiff, SlotVerdict, SourceAnswer, SourceLine,
     SourcePart, Standing, Status, Tail, TailBlock, Thing, Upgrade, Viewed, Written,
 };
-use ethm_eip8317::{
-    Contradiction, HashOrder, KeyEnc, NameGrades, NamedValue, Root, SlotPath, Step, ValueKind,
-};
+use ethm_eip8317::{Contradiction, SlotPath, ValueKind};
 use ethm_state::{CodeIdentity, Delegate, Network};
 use ethm_views::{Cause, EnvReads, Outcome, Output, ViewCall};
 use serde_json::{Value, json};
 
-use crate::{Failure, cards, scope::Scope, words};
+use crate::{Failure, cards, scope::Scope};
 
 /// The most writes of one block that get a handle. A whole block has
 /// thousands, and they would push the ones a reader uses out of the session.
 const HANDLES: usize = 200;
 
-fn untrusted(text: &str) -> Value {
-    untrusted_up_to(64, text)
-}
-
-fn untrusted_up_to(most: usize, text: &str) -> Value {
-    let cut: String = text.chars().take(most).collect();
-    json!({ "text": cut, "untrusted": true })
-}
-
-fn word(value: U256) -> Value {
-    json!(format!("{value:#x}"))
-}
-
-fn decimal(value: U256) -> Value {
-    json!(value.to_string())
-}
-
-fn decoded(value: &NamedValue, bytes: &[u8]) -> Value {
-    decoded_as(value.kind, value.bits, value.valid, bytes)
-}
-
-/// The bytes of one named value. An integer is its decimal digits, with a
-/// sign for a negative `int`. Everything else is the bytes as hex, and so
-/// are bytes that are not a value of the type.
-fn decoded_as(kind: ValueKind, bits: u16, valid: bool, bytes: &[u8]) -> Value {
-    match kind {
-        ValueKind::Uint | ValueKind::Length if valid => decimal(U256::from_be_slice(bytes)),
-        ValueKind::Int if valid => json!(words::signed(bytes, bits).to_string()),
-        _ => json!(alloy_primitives::hex::encode_prefixed(bytes)),
-    }
-}
-
-fn path(path: &SlotPath) -> Value {
-    let root = match path.root() {
-        Root::Slot(slot) => json!({ "slot": word(*slot) }),
-        Root::Erc1967(role) => json!({ "erc1967": role.name() }),
-        Root::Erc7201(id) => json!({ "erc7201": untrusted(id) }),
-        Root::Keccak(id) => json!({ "keccak": untrusted(id) }),
-    };
-    let steps: Vec<Value> = path
-        .steps()
-        .iter()
-        .map(|step| match step {
-            Step::Key { key, enc, order } => json!({
-                "key": key,
-                "enc": match enc {
-                    KeyEnc::Word => "word",
-                    KeyEnc::Raw => "raw",
-                    KeyEnc::Hashed => "hashed",
-                },
-                "order": match order {
-                    HashOrder::KeySlot => "key_slot",
-                    HashOrder::SlotKey => "slot_key",
-                },
-            }),
-            Step::Deref => json!("deref"),
-            Step::Add(offset) => json!({ "add": word(*offset) }),
-        })
-        .collect();
-    json!({ "root": root, "steps": steps, "slot": word(path.eval()) })
-}
-
-fn kind(kind: ValueKind) -> &'static str {
-    match kind {
-        ValueKind::Uint => "uint",
-        ValueKind::Int => "int",
-        ValueKind::Address => "address",
-        ValueKind::Bool => "bool",
-        ValueKind::Bytes => "bytes",
-        ValueKind::String => "string",
-        ValueKind::Length => "length",
-    }
-}
-
-fn name_grades(grades: NameGrades) -> Vec<&'static str> {
-    grades.iter().map(words::name_grade).collect()
-}
-
-fn fact(fact: &Fact) -> Value {
-    let subject = match fact.kind {
-        FactKind::Storage(_) => "storage",
-        FactKind::Balance => "balance",
-        FactKind::Nonce => "nonce",
-        FactKind::Code => "code",
-    };
-    // What only a storage write has is null for the rest.
-    let storage = fact.storage();
-    let naming = storage.and_then(|storage| storage.naming.as_ref()).map(|naming| {
-        let values: Vec<Value> = naming
-            .values
-            .iter()
-            .enumerate()
-            .map(|(position, value)| {
-                let text = (value.kind == ValueKind::String)
-                    .then(|| untrusted(&String::from_utf8_lossy(&value.new)));
-                json!({
-                    "label": value.label.iter().map(|label| untrusted(label)).collect::<Vec<_>>(),
-                    "indices": naming.indices_of(position).into_iter().map(decimal).collect::<Vec<_>>(),
-                    "kind": kind(value.kind),
-                    "lo": value.lo,
-                    "bits": value.bits,
-                    "new": decoded(value, &value.new),
-                    "old": value.old.as_ref().map(|old| decoded(value, old)),
-                    "changed": value.changed,
-                    "valid": value.valid,
-                    "enum_name": value.enum_name.as_deref().map(untrusted),
-                    "text": text,
-                })
-            })
-            .collect();
-        json!({
-            "layout": naming.layout.0,
-            "entry": naming.entry().map(untrusted),
-            "keys": naming.keys.iter().map(|key| kind(*key)).collect::<Vec<_>>(),
-            "indices": naming.indices.iter().copied().map(decimal).collect::<Vec<_>>(),
-            "values": values,
-        })
-    });
-    json!({
-        "fact_id": fact.id(),
-        "idx": fact.at.idx,
-        "account": fact.account,
-        "subject": subject,
-        "slot": storage.map(|storage| word(storage.slot)),
-        "new": word(fact.new),
-        "old": fact.old.map(word),
-        "path": storage.and_then(|storage| storage.path.as_ref()).map(path),
-        "naming": naming,
-        "unexplained": storage.map(|storage| word(storage.unexplained)),
-        "grades": {
-            "value": match fact.value {
-                ValueGrade::Chain => "chain",
-                ValueGrade::Unverified => "unverified",
-            },
-            "place": storage.map(|storage| match storage.place() {
-                PlaceGrade::Hash => "hash",
-                PlaceGrade::None => "none",
-            }),
-            "name": storage.map(|storage| name_grades(storage.name_grades())),
-            "key_origin": storage.map(|storage| match storage.key_origin {
-                KeyOrigin::None => "none",
-                KeyOrigin::Committed => "committed",
-                KeyOrigin::Supplied => "supplied",
-            }),
-        },
-        "tokens": fact.tokens().into_iter().map(|token| token.token()).collect::<Vec<_>>(),
-        "class": fact.class().map(Class::word),
-    })
-}
-
 /// One Fact, with the block it is in.
 fn placed(fact: &Fact) -> Value {
-    let mut value = self::fact(fact);
+    let mut value = ethm_core::json::fact(fact);
     value["block"] = json!(fact.at.block_number);
     value
-}
-
-fn coverage(coverage: Coverage) -> Value {
-    json!({
-        "writes": coverage.writes,
-        "named": coverage.named,
-        "located": coverage.located,
-        "dark": coverage.dark,
-    })
-}
-
-fn contradiction(layout: B256, found: &Contradiction) -> Value {
-    json!({
-        "layout": layout,
-        "kind": found.kind.name(),
-        "entry": untrusted(&found.entry),
-        "block": found.block,
-        // What a contract holds at the end of a block is no write.
-        "idx": (found.idx != u32::MAX).then_some(found.idx),
-        "account": found.account,
-        "slot": word(found.slot),
-        "mask": word(found.mask),
-    })
 }
 
 fn contradictions(all: &[(B256, Contradiction)]) -> Vec<Value> {
@@ -283,20 +111,11 @@ pub(crate) fn with_refs(
 
 /// The writes of one block or one transaction.
 fn writes(scope: &Scope, chain_id: u64) -> Value {
-    let checks: Vec<Value> = scope
-        .checks
-        .iter()
-        .map(|check| {
-            json!({
-                "idx": check.idx,
-                "account": check.account,
-                "event": check.event.name(),
-                "log": check.log,
-                "verdict": check.verdict.word(),
-                "slots": check.slots.iter().map(|slot| word(*slot)).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
+    let checks: Vec<Value> = scope.checks.iter().map(|found| check(found)).collect();
+    let ended = |verdict| {
+        let checks = scope.checks.iter();
+        checks.filter(|check| check.verdict == verdict).count()
+    };
     json!({
         "block": {
             "chain_id": chain_id,
@@ -305,8 +124,13 @@ fn writes(scope: &Scope, chain_id: u64) -> Value {
         },
         "tx": scope.tx,
         "coverage": coverage(scope.coverage()),
-        "facts": scope.facts.iter().map(|fact| self::fact(fact)).collect::<Vec<_>>(),
+        "facts": scope.facts.iter().map(|one| fact(one)).collect::<Vec<_>>(),
         "checks": checks,
+        "check_counts": {
+            "matched": ended(Verdict::Matched),
+            "log_without_write": ended(Verdict::LogWithoutWrite),
+            "write_without_log": ended(Verdict::WriteWithoutLog),
+        },
         "contradictions": scope
             .contradictions
             .iter()
@@ -541,6 +365,49 @@ pub(crate) fn line(value: &Value) -> String {
     out
 }
 
+/// Whether a character shows nothing of itself: one a terminal obeys, one that
+/// turns text around, or one that hides text in a string. A new line and a tab
+/// are what they look like.
+fn is_hidden(character: char) -> bool {
+    match character {
+        '\n' | '\t' => false,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}' => true,
+        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => true,
+        '\u{fe00}'..='\u{fe0f}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}' => true,
+        other => other.is_control(),
+    }
+}
+
+/// An answer for a reader that decodes it and then reads it, as a model does:
+/// what [`line`] writes as an escape would be the character again by then.
+/// Hidden characters are written out, as `\u{1b}`, in every string and name.
+pub(crate) fn neutral(value: Value) -> Value {
+    let plain = |text: String| {
+        if !text.contains(is_hidden) {
+            return text;
+        }
+        let mut out = String::new();
+        for character in text.replace("\r\n", "\n").chars() {
+            if is_hidden(character) {
+                out += &format!("\\u{{{:x}}}", character as u32);
+            } else {
+                out.push(character);
+            }
+        }
+        out
+    };
+    match value {
+        Value::String(text) => plain(text).into(),
+        Value::Array(items) => items.into_iter().map(neutral).collect(),
+        Value::Object(entries) => entries
+            .into_iter()
+            .map(|(key, value)| (plain(key), neutral(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        other => other,
+    }
+}
+
 /// One line of `tail --follow --json`: an object with its `type`.
 pub(crate) fn event(kind: &str, data: Value) -> Value {
     let mut event = data;
@@ -624,7 +491,7 @@ pub(crate) fn inspected(network: Network, found: &Inspected, refusal: Option<&Fa
             json!({
                 "block": block(*at),
                 "transaction": transaction,
-                "fact": self::fact(fact),
+                "fact": ethm_core::json::fact(fact),
                 "steps": fact.storage().and_then(|storage| storage.path.as_ref()).map(steps),
                 "code": ran.as_ref().map(identity),
                 "envelope": evidence.as_ref().and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()),
@@ -880,11 +747,29 @@ pub(crate) fn source(
 
 /// The answer to `daemon status`, and `None` when none runs.
 pub(crate) fn status(status: Option<&Status>) -> Value {
+    let mut daemon = json!(status);
+    // What went wrong with a node or a registry is often in its own words.
+    let mark = |problem: &mut Value| {
+        if let Some(text) = problem.as_str() {
+            *problem = untrusted_up_to(PROBLEM, text);
+        }
+    };
+    for (list, answer) in [("networks", "head"), ("registries", "snapshot")] {
+        let list = daemon.get_mut(list).and_then(Value::as_array_mut);
+        for one in list.into_iter().flatten() {
+            if let Some(problem) = one.get_mut(answer).and_then(|answer| answer.get_mut("Err")) {
+                mark(problem);
+            }
+            if let Some(problem) = one.get_mut("problem") {
+                mark(problem);
+            }
+        }
+    }
     json!({
         "ok": true,
         "ethm": env!("CARGO_PKG_VERSION"),
         "format": FORMAT,
-        "data": { "running": status.is_some(), "daemon": status },
+        "data": { "running": status.is_some(), "daemon": daemon },
     })
 }
 
@@ -908,8 +793,6 @@ pub(crate) fn error(failure: &Failure) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::Bytes;
-
     use super::*;
 
     #[test]
@@ -926,6 +809,54 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
     }
 
+    /// A node words its own errors, and so does a registry.
+    #[test]
+    fn what_a_node_says_in_the_state_of_the_daemon_is_marked() {
+        assert_eq!(
+            status(None)["data"],
+            json!({ "running": false, "daemon": null })
+        );
+        let words = "x".repeat(10) + "\u{1b}[2J" + &"y".repeat(2 * PROBLEM);
+        let of = |problem: Option<String>, error: &str| -> Status {
+            serde_json::from_value(json!({
+                "protocol": 1, "build": "b", "pid": 1, "uptime": 1, "idle_ms": 0, "sessions": [],
+                "networks": [{
+                    "network": Network::Hoodi, "backend": "node", "head": { "Err": error },
+                    "trust": ethm_state::HeadTrust::Unchecked, "problem": problem, "store": 0,
+                }],
+                "registries": [{ "name": "r", "snapshot": { "Err": error }, "vouched": false }],
+            }))
+            .unwrap()
+        };
+        let answer = status(Some(&of(Some(words.clone()), &words)));
+        let daemon = &answer["data"]["daemon"];
+        for said in [
+            &daemon["networks"][0]["head"]["Err"],
+            &daemon["networks"][0]["problem"],
+            &daemon["registries"][0]["snapshot"]["Err"],
+        ] {
+            assert_eq!(*said, untrusted_up_to(PROBLEM, &words));
+            assert_eq!(said["untrusted"], true);
+        }
+        let answer = status(Some(&of(None, "gone")));
+        assert_eq!(
+            answer["data"]["daemon"]["networks"][0]["problem"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn a_neutral_answer_hides_nothing_and_keeps_the_rest() {
+        let hostile = json!({ "\u{1b}k": ["a\u{1b}[2J\rb\u{202e}\u{200b}\u{e0041}", 7, null] });
+        assert_eq!(
+            neutral(hostile),
+            json!({ "\\u{1b}k": ["a\\u{1b}[2J\\u{d}b\\u{202e}\\u{200b}\\u{e0041}", 7, null] })
+        );
+        let plain = json!({ "text": "caf\u{e9} \u{4e16}\n\tx = \"\\\\\"" });
+        assert_eq!(neutral(plain.clone()), plain);
+        assert_eq!(neutral(json!("one\r\ntwo")), json!("one\ntwo"));
+    }
+
     /// A reader that sees no trust also sees what took it.
     #[test]
     fn the_problem_with_a_head_is_in_the_answer() {
@@ -937,49 +868,5 @@ mod tests {
         // An answer about no block has no trust to put it beside.
         let said = with_problem(json!({ "trust": null }), Some("no answer"));
         assert_eq!(said["trust"]["problem"], untrusted("no answer"));
-    }
-
-    fn value(kind: ValueKind, bits: u16, new: &[u8], valid: bool) -> NamedValue {
-        NamedValue {
-            label: vec!["x".into()],
-            kind,
-            lo: 0,
-            bits,
-            new: Bytes::copy_from_slice(new),
-            old: None,
-            changed: None,
-            valid,
-            enum_name: None,
-        }
-    }
-
-    /// A decoded integer is its decimal digits, and everything else is hex.
-    #[test]
-    fn decoded_integers_are_decimal_strings_and_the_rest_is_hex() {
-        let read = |kind, bits, bytes: &[u8], valid| {
-            let value = value(kind, bits, bytes, valid);
-            decoded(&value, &value.new)
-        };
-        assert_eq!(read(ValueKind::Uint, 16, &[0x01, 0x00], true), "256");
-        assert_eq!(read(ValueKind::Length, 256, &[0x2a], true), "42");
-        assert_eq!(read(ValueKind::Int, 24, &[0xff, 0xff, 0xfb], true), "-5");
-        assert_eq!(read(ValueKind::Int, 24, &[0x00, 0x00, 0x05], true), "5");
-        // More digits than a JSON number holds.
-        assert_eq!(
-            read(ValueKind::Uint, 256, &[0xff; 32], true),
-            U256::MAX.to_string()
-        );
-        assert_eq!(read(ValueKind::Bool, 8, &[1], true), "0x01");
-        assert_eq!(
-            read(ValueKind::Bytes, 32, &[0xAB, 0xCD, 0, 1], true),
-            "0xabcd0001"
-        );
-        assert_eq!(
-            read(ValueKind::Address, 160, &[0xAA; 20], true),
-            format!("0x{}", "aa".repeat(20))
-        );
-        // Bytes that are not a value of the type are never read as one.
-        assert_eq!(read(ValueKind::Uint, 16, &[0x01, 0x00], false), "0x0100");
-        assert_eq!(read(ValueKind::Int, 8, &[0xff], false), "0xff");
     }
 }

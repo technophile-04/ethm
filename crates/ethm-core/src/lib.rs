@@ -11,6 +11,7 @@
 //! [`BlockInput`], and [`RawBlock::check`] is the whole way there from what a
 //! node served. [`prepare`] searches it once, and the [`PreparedBlock`]
 //! says which prior values it could use and decodes into a [`FactStream`].
+//! [`json`] shows one to a reader.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -24,6 +25,7 @@ mod fact;
 mod grid;
 mod hints;
 mod input;
+pub mod json;
 mod keys;
 mod profile;
 mod search;

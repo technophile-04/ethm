@@ -131,8 +131,10 @@ impl TrustGrade {
             Self::Dark => "dark",
         }
     }
+}
 
-    pub(crate) fn of_name(grade: NameGrade) -> Self {
+impl From<NameGrade> for TrustGrade {
+    fn from(grade: NameGrade) -> Self {
         match grade {
             NameGrade::Build => Self::Build,
             NameGrade::Getter => Self::Getter,
@@ -328,7 +330,7 @@ impl Fact {
         if place == PlaceGrade::Hash {
             tokens.push(TrustGrade::Hash);
         }
-        tokens.extend(names.iter().map(TrustGrade::of_name));
+        tokens.extend(names.iter().map(TrustGrade::from));
         if place == PlaceGrade::None && names.is_empty() {
             tokens.push(TrustGrade::Dark);
         }

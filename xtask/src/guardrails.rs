@@ -72,6 +72,7 @@ pub(crate) fn run() -> Result {
         ("ethm-cli", "diff"),
         ("ethm-cli", "chain"),
         ("ethm-cli", "skills"),
+        ("ethm-cli", "mcp"),
         ("ethm-cli", "fork"),
         ("ethm-daemon", "sessions"),
         ("ethm-views", "follow"),

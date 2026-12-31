@@ -17,6 +17,7 @@ Finish gate, before calling work done. These are the remaining CI jobs:
 ```sh
 cargo build --locked -p ethm-eip8317 -p ethm-core --target thumbv7em-none-eabihf
 cargo xtask wasm-size      # builds ethm-wasm, prints the size in KB; --against <ref> adds the % change
+cargo xtask wasm-test      # the module in Node gives the native bytes
 cargo xtask guardrails     # dependency rules, AGENTS.md size, stored mutants, token budget
 ```
 
@@ -74,7 +75,8 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - A grade comes from what the bytes prove for that block. There is no per-network code path.
 - Grades are separate claims and are never blended. A contradiction takes its entry out of every Fact: the write falls back to located or dark, and no name of it is printed.
 - Dark Writes are counted and shown in every output.
-- Text read from the chain is untrusted data. Only the renderer in `ethm-cli` prints it, quoted and escaped.
+- Text read from the chain is untrusted data. Only the renderer in `ethm-cli` prints it, quoted and escaped, and `ethm_core::json` marks it.
+- An MCP tool says what its command prints. A call names no node or file.
 - Docs show output that a real binary printed.
 - Nothing a `StateBackend` serves is used before `ethm_core::verify` passed it. `State` is the only reader of a backend.
 - A file of a registry is used only after it hashes to what the Snapshot says. What a Snapshot claims is used only when it is in a directory or the reader gave its root. A kind of file that a job writes over is listed in `tree::path::changes`.

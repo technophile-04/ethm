@@ -6,6 +6,7 @@
 - Decoded integers are decimal strings. Addresses, hashes, slots and raw words are `0x` hex.
 - Text that came from the chain has `"untrusted": true` beside it.
 - `grades` lists what is proven about a write or a value: `value` is `chain` or `unverified`, and `name` holds any of `build`, `getter` and `tested`.
+- `checks` holds each standard event against its writes, and `check_counts` has how many ended which way.
 - `trust.problem` is there when no newer head could be trusted, and says why.
 - With `--delta`, `since` is where your last look was: `block` is null on the first one, and `reorged` says that its block was undone.
 - `refs` holds the handles. In a block with more than 200 writes only the first 200 get one.

@@ -17,7 +17,7 @@ use ethm_state::{BlockId, Endpoints, Network};
 use serde_json::{Value, json};
 
 use crate::{
-    args::{self, Globals},
+    args::{self, Globals, Reading},
     cards, emit,
     failure::{Failure, Reported},
     json,
@@ -42,6 +42,16 @@ pub(crate) struct Ask<'a> {
     client: Client,
     /// Why the head of the last answer is not the newest trusted one.
     problem: Option<String>,
+    /// The answer in both its forms, when it is kept and not printed.
+    kept: Option<Kept>,
+}
+
+/// An answer that was not printed: the text a terminal shows, and the object
+/// `--json` prints with the handles of that text in its `refs`.
+#[derive(Default)]
+pub(crate) struct Kept {
+    pub(crate) text: String,
+    pub(crate) object: Value,
 }
 
 fn variable(name: &str) -> Option<String> {
@@ -152,7 +162,73 @@ impl<'a> Ask<'a> {
                 .unwrap_or_else(|| "default".into()),
             client: Client::connect(home, build, idle)?,
             problem: None,
+            kept: None,
         })
+    }
+
+    /// Answers one question and gives the answer back, with nothing on
+    /// stdout. It is empty when the question has none.
+    pub(crate) fn keep(globals: &'a Globals, reading: Reading) -> (Kept, Result<(), Failure>) {
+        let mut ask = match Self::new(globals) {
+            Ok(ask) => ask,
+            Err(failure) => return (Kept::default(), Err(failure)),
+        };
+        ask.kept = Some(Kept::default());
+        let answered = ask.answer(reading);
+        let failed =
+            answered.map_err(|(Reported::Before(failure) | Reported::After(failure))| failure);
+        (ask.kept.unwrap_or_default(), failed)
+    }
+
+    /// Answers one question.
+    pub(crate) fn answer(&mut self, reading: Reading) -> Result<(), Reported> {
+        match reading {
+            Reading::Show {
+                target,
+                check_slot,
+                given,
+            } => self.show(&target, check_slot, &given.layout),
+            Reading::Tail {
+                contracts,
+                from,
+                follow,
+                only,
+                given,
+            } => self.tail(&contracts, from, only, follow, &given.layout),
+            Reading::Diff { tx: Some(_), .. } => Err(Failure::usage(
+                "--tx is for a recorded block; `ethm show <hash>` shows a transaction".into(),
+            )
+            .into()),
+            Reading::Diff {
+                target,
+                range,
+                last,
+                tx: None,
+                given,
+            } => self.diff(&target, range.as_deref(), last, &given.layout),
+            Reading::Inspect { handle, given } => self.inspect(&handle, &given.layout),
+            Reading::Why {
+                target,
+                function,
+                args,
+                given,
+            } => self.why(&target, function.as_deref(), &args, &given.layout),
+            Reading::Source {
+                contract,
+                file,
+                abi,
+                layout,
+                lines,
+            } => {
+                let want = match (file, abi, layout) {
+                    (Some(file), ..) => SourceWant::File(file),
+                    (None, true, _) => SourceWant::Abi,
+                    (None, false, true) => SourceWant::Layout,
+                    (None, false, false) => SourceWant::Files,
+                };
+                self.source(&contract, want, lines)
+            }
+        }
     }
 
     fn read(&self, verb: Verb, block: Option<BlockId>, files: &[PathBuf]) -> Result<Read, Failure> {
@@ -244,7 +320,23 @@ impl<'a> Ask<'a> {
         things: impl FnOnce() -> Vec<Thing>,
         refusal: Option<Failure>,
     ) -> Result<(), Reported> {
-        if self.globals.json {
+        let with_note = |mut lines: Vec<Line>, note: Option<Line>| {
+            let after_first = 1.min(lines.len());
+            lines.splice(after_first..after_first, note);
+            lines
+        };
+        if self.kept.is_some() {
+            let lines = with_note(lines(), self.head_note());
+            let things = line::things(&lines);
+            let handles = self
+                .client
+                .mint(&self.session, self.network, things.clone())?;
+            let object = json::with_problem(answer(refusal.as_ref()), self.problem.as_deref());
+            self.kept = Some(Kept {
+                text: line::write(&lines, &handles, false),
+                object: json::with_refs(self.network, object, &things, &handles),
+            });
+        } else if self.globals.json {
             match &refusal {
                 Some(failure) if failure.withholds() => {
                     emit(&json::line(&json::error(failure)));
@@ -252,14 +344,13 @@ impl<'a> Ask<'a> {
                 refusal => self.print_json(answer(refusal.as_ref()), things())?,
             }
         } else {
-            let mut lines = lines();
-            lines.splice(1.min(lines.len())..1.min(lines.len()), self.head_note());
+            let lines = with_note(lines(), self.head_note());
             self.print(&lines)?;
         }
         refusal.map_or(Ok(()), |failure| Err(Reported::After(failure)))
     }
 
-    pub(crate) fn show(
+    fn show(
         &mut self,
         target: &str,
         check_slots: Vec<(alloy_primitives::U256, String)>,
@@ -318,7 +409,7 @@ impl<'a> Ask<'a> {
         }
     }
 
-    pub(crate) fn diff(
+    fn diff(
         &mut self,
         target: &str,
         range: Option<&str>,
@@ -352,7 +443,7 @@ impl<'a> Ask<'a> {
         )
     }
 
-    pub(crate) fn inspect(&mut self, handle: &str, files: &[PathBuf]) -> Result<(), Reported> {
+    fn inspect(&mut self, handle: &str, files: &[PathBuf]) -> Result<(), Reported> {
         if !handle.starts_with('@') {
             return Err(Failure::usage(format!(
                 "{} is not a handle, such as @w1",
@@ -375,7 +466,7 @@ impl<'a> Ask<'a> {
         )
     }
 
-    pub(crate) fn source(
+    fn source(
         &mut self,
         contract: &str,
         want: SourceWant,
@@ -400,7 +491,7 @@ impl<'a> Ask<'a> {
         )
     }
 
-    pub(crate) fn why(
+    fn why(
         &mut self,
         target: &str,
         function: Option<&str>,
@@ -455,7 +546,7 @@ impl<'a> Ask<'a> {
         }
     }
 
-    pub(crate) fn tail(
+    fn tail(
         &mut self,
         contracts: &[String],
         from: Option<u64>,
@@ -577,27 +668,18 @@ impl<'a> Ask<'a> {
             only,
             ..self.limits()
         };
-        let tail = self.shown(tail, only);
+        let part = only.map(|class| scope::only(tail.clone(), class));
+        let part = part.as_ref().unwrap_or(&tail);
         self.finish(
             || text::tail(network, &tail, limits),
-            |refusal| json::tail(network, &tail, refusal),
-            || tail_things(&tail),
+            |refusal| json::tail(network, part, refusal),
+            || tail_things(part),
             refusal,
         )
     }
 
-    /// The part of a `tail` that JSON shows. Text leaves out the same writes
-    /// line by line, since it counts them for each contract.
-    fn shown(&self, tail: Tail, only: Option<Class>) -> Tail {
-        match only.filter(|_| self.globals.json) {
-            Some(class) => scope::only(tail, class),
-            None => tail,
-        }
-    }
-
     /// Prints what a followed `tail` found in one block.
     fn tail_events(&mut self, tail: Tail, only: Option<Class>) -> Result<(), Failure> {
-        let tail = self.shown(tail, only);
         if !self.globals.json {
             let limits = Limits {
                 only,
@@ -605,6 +687,12 @@ impl<'a> Ask<'a> {
             };
             return self.print(&text::tail(self.network, &tail, limits));
         }
+        // Text leaves out the same writes line by line, since it counts them
+        // for each contract.
+        let tail = match only {
+            Some(class) => scope::only(tail, class),
+            None => tail,
+        };
         let writes = tail
             .blocks
             .iter()
@@ -697,8 +785,8 @@ fn unexpected() -> Failure {
     .into()
 }
 
-/// `ethm daemon status`. It starts nothing.
-pub(crate) fn status(globals: &Globals) -> Result<(), Failure> {
+/// What `ethm daemon status` says. Asking starts nothing.
+pub(crate) fn status_of_daemon(decorate: bool) -> Result<Kept, Failure> {
     let (home, build) = here()?;
     let status = match Client::running(home, build)? {
         None => None,
@@ -708,15 +796,24 @@ pub(crate) fn status(globals: &Globals) -> Result<(), Failure> {
             _ => return Err(unexpected()),
         },
     };
-    if globals.json {
-        emit(&json::line(&json::status(status.as_deref())));
-        return Ok(());
-    }
     let lines = match &status {
         Some(status) => cards::status(status),
         None => vec!["no daemon runs · the next command starts one".into()],
     };
-    emit(&line::write(&lines, &[], globals.color.decorate()));
+    Ok(Kept {
+        text: line::write(&lines, &[], decorate),
+        object: json::status(status.as_deref()),
+    })
+}
+
+/// `ethm daemon status`.
+pub(crate) fn status(globals: &Globals) -> Result<(), Failure> {
+    let status = status_of_daemon(globals.color.decorate())?;
+    emit(&if globals.json {
+        json::line(&status.object)
+    } else {
+        status.text
+    });
     Ok(())
 }
 

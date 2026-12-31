@@ -65,6 +65,8 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: cargo xtask wasm-size ${BASE:+--against "$BASE"}
+      - name: Compare its bytes with the native build in Node
+        run: cargo xtask wasm-test
 
   guardrails:
     runs-on: ubuntu-latest

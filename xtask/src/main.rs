@@ -9,7 +9,7 @@ mod mutants;
 mod probe;
 mod rebuild;
 mod record;
-mod wasm_size;
+mod wasm;
 
 use std::{
     path::{Path, PathBuf},
@@ -29,8 +29,11 @@ struct Cli {
 enum Task {
     /// Check the dependency rules, the size of AGENTS.md and the stored mutants.
     Guardrails,
-    /// Build ethm-wasm and report the module size in KB.
-    WasmSize(wasm_size::Args),
+    /// Build ethm-wasm, report its size raw and gzipped, and hold it to its limit.
+    WasmSize(wasm::SizeArgs),
+    /// Run the browser module in Node on recorded blocks and hold every byte of
+    /// its answers against those of the native build.
+    WasmTest,
     /// Record one live block as a fixture, after checking it against its header.
     Record(record::Args),
     /// Record a stretch of a live chain, from its recording.json.
@@ -46,7 +49,8 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn main() -> ExitCode {
     let result = match Cli::parse().task {
         Task::Guardrails => guardrails::run(),
-        Task::WasmSize(args) => wasm_size::run(&args),
+        Task::WasmSize(args) => wasm::size(&args),
+        Task::WasmTest => wasm::test(),
         Task::Record(args) => record::run(&args),
         Task::RecordChain(args) => chain::run(&args),
         Task::Probe(args) => probe::run(&args),

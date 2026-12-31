@@ -12,12 +12,15 @@ publish.workspace = true
 alloy-primitives = { workspace = true, features = ["std"] }
 clap.workspace = true
 ethm-core.workspace = true
+ethm-eip8317.workspace = true
 ethm-registry = { workspace = true, features = ["ops"] }
 ethm-state.workspace = true
 ethm-views.workspace = true
+flate2.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 ureq = { workspace = true, features = ["json"] }
+wasm-bindgen-cli-support.workspace = true
 
 [lints]
 workspace = true

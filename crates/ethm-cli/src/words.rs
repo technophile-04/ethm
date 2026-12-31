@@ -1,10 +1,10 @@
 //! How one value is written: numbers, addresses, slots, names and grades,
 //! and how text that came from outside is made safe to print.
 
-use alloy_primitives::{Address, I256, U256, hex};
-use ethm_core::{AssignError, Fact, KeyOrigin, StorageFact, TrustGrade};
+use alloy_primitives::{Address, U256, hex};
+use ethm_core::{AssignError, Fact, KeyOrigin, StorageFact, TrustGrade, json};
 use ethm_eip8317::{
-    EnvelopeError, KeyEnc, LayoutError, NameGrade, NamedValue, Root, SlotPath, Step, ValueKind,
+    EnvelopeError, KeyEnc, LayoutError, NamedValue, Root, SlotPath, Step, ValueKind,
 };
 
 /// The most characters of outside text printed in one place.
@@ -186,24 +186,12 @@ pub(crate) fn raw(value: &[u8]) -> String {
     }
 }
 
-/// A two's complement integer of `bits` bits, read from big-endian bytes.
-pub(crate) fn signed(value: &[u8], bits: u16) -> I256 {
-    let number = U256::from_be_slice(value);
-    let width = usize::from(bits.clamp(1, 256));
-    let negative = number.bit(width - 1);
-    I256::from_raw(if negative && width < 256 {
-        number | (U256::MAX << width)
-    } else {
-        number
-    })
-}
-
 pub(crate) fn typed(value: &[u8], kind: ValueKind, bits: u16) -> String {
     let number = U256::from_be_slice(value);
     match kind {
         ValueKind::Uint | ValueKind::Length => self::number(number),
         ValueKind::Int => {
-            let signed = signed(value, bits);
+            let signed = json::signed(value, bits);
             let digits = grouped(&signed.unsigned_abs().to_string());
             if signed.is_negative() {
                 format!("-{digits}")
@@ -307,15 +295,6 @@ pub(crate) fn moved(old: Option<String>, new: String) -> String {
     match old {
         Some(old) => format!("{old} → {new}"),
         None => format!("→ {new}"),
-    }
-}
-
-/// A name grade as printed.
-pub(crate) fn name_grade(grade: NameGrade) -> &'static str {
-    match grade {
-        NameGrade::Build => "build",
-        NameGrade::Getter => "getter",
-        NameGrade::Tested => "tested",
     }
 }
 
@@ -460,12 +439,5 @@ mod tests {
         assert_eq!(escaped(&quoted), quoted);
         // And a message of any length is cut.
         assert_eq!(escaped(&"x".repeat(5_000)).chars().count(), 401);
-    }
-
-    #[test]
-    fn a_signed_value_is_read_at_its_own_width() {
-        assert_eq!(signed(&[0xff, 0xff, 0xfb], 24).to_string(), "-5");
-        assert_eq!(signed(&[0x00, 0x00, 0x05], 24).to_string(), "5");
-        assert_eq!(signed(&[0xff; 32], 256).to_string(), "-1");
     }
 }

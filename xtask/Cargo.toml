@@ -21,3 +21,6 @@ ureq = { workspace = true, features = ["json"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+ethm-eip8317.workspace = true

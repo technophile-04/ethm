@@ -5275,6 +5275,7 @@ dependencies = [
  "alloy-primitives",
  "clap",
  "ethm-core",
+ "ethm-eip8317",
  "ethm-registry",
  "ethm-state",
  "ethm-views",

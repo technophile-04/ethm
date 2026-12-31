@@ -17,6 +17,31 @@ Names of values come from [EIP-8317](https://eips.ethereum.org/EIPS/eip-8317) La
 
 Transaction `n`, counted from 0, has block access index `n + 1`. Index 0 is what runs before the transactions, and an index past the last transaction is what runs after them. Neither belongs to a transaction. Lists of the block (accounts, slots, changes, logs) are read in the order the block holds them.
 
+### From a recording to checked bytes
+
+The caller supplies the chain id and the expected block hash. Check `keccak256(header RLP)` against that hash before reading the header. In the execution headers in the recordings, fields 4 and 5 are the transaction and receipt roots, 8 is the block number and 11 is the timestamp (counting from 0). Field 21, when present, is the Change List commitment. A slot number can follow it, so taking the last field does not work.
+
+Hash the following RLP for the Change List, including on a block with no commitment. The outermost list contains the accounts directly.
+
+```text
+change list  account*
+account      [address, storage*, read slot*, balance*, nonce*, code*]
+storage      [slot, [index, post value]*]
+balance      [index, post balance]
+nonce        [index, post nonce]
+code         [index, new code bytes]
+```
+
+The address is 20 bytes. Every other scalar except code is an integer, including a slot or value received as padded hex. The RPC spellings `slot/slotChanges/blockAccessIndex` and `key/changes/index` give the same triple. `postValue`, `postBalance` and `postNonce` also appear as `value`, and `newCode` as `code`. Keep every empty list. Check the hash against field 21 before interpreting the list. A mismatch is an error. A match gives grade `chain`. An explicitly accepted list without a commitment gives grade `unverified` and still contributes its computed hash to the Stream.
+
+Hash the lists in the order received. With or without a commitment, reject repeated account addresses, repeated storage change slots within an account and repeated indices within any one slot's changes or any one balance, nonce or code list. Each index is an unsigned 32-bit integer. Read changes within each such list in increasing index order when finding the preceding value, including for named values.
+
+Check the two ordered Ethereum trie roots before using the transactions and logs. Each key is the RLP of the zero-based transaction number. Each value is the signed transaction or receipt in its block encoding, including the type byte for typed envelopes.
+
+A transaction that declares a chain id must agree with the caller's chain id. For a legacy transaction with `v >= 35`, check the chain id `floor((v - 35) / 2)` even when the RPC response omits `chainId`. Legacy signatures with `v` of 27 or 28 carry no chain id.
+
+Take the called account and input from the transaction (no called account for creation), and the emitter, topics and data from the receipt. RPC annotations such as `from` and `logIndex` do not enter the calculation.
+
 ## Finding the place of a write
 
 ### Targets
@@ -51,7 +76,7 @@ An `open` stage runs only for transactions that wrote a target with no place whe
 
 A target written only at index 0 or after the last transaction belongs to no transaction. The `all` stages place it like any other, and no `open` stage does. In a block with no transactions the `all` stages still run, with what needs none: the roots, the arrays, and the keys of `Small`. No `open` stage runs there.
 
-A hit found from `Inside` or `Code` places only writes of the accounts its starting place belongs to.
+A hit found from `Inside` or `Code` places only writes of the accounts its starting place belongs to. This restriction applies to that stage alone. For a later `Inside` stage, remember every account that read or wrote a slot the new hash reaches, even if another account supplied the code.
 
 ### The stages
 
@@ -125,6 +150,8 @@ Every hit of a stage is remembered under its hash, with the path that sorted fir
 
 A key is a 32-byte word. An address is padded with zeros on the left. Each class below is an ordered list for one transaction with no word in it twice, and `Class(n)` is its first `n` words.
 
+Keep the first occurrence. The transaction position in Shown is the zero-based number `n`. The packed scan includes the selector. The written values in Shown are storage values in account and slot order. In a hash input, slots and integer keys take exactly 32 bytes, big-endian. A text step carries the original text bytes even when its encoding calls for hashing them before concatenation.
+
 | Class | Words, in order |
 | --- | --- |
 | Named | The accounts with a nonce change in the transaction. The account it calls. For each log: its emitter, then its topics after the first |
@@ -177,6 +204,8 @@ A **constant** of code is the operand of a `PUSH32` that is at least 2^128 and h
 
 The three [ERC-1967](https://eips.ethereum.org/EIPS/eip-1967) slots: `implementation`, `admin` and `beacon`.
 
+For a role `r`, hash the UTF-8 bytes of `eip1967.proxy.` followed by `r` and subtract 1 from the resulting integer. For an ERC-7201 namespace `s`, hash its UTF-8 bytes, subtract 1, hash the 32-byte result and clear the low eight bits. Subtraction is modulo 2^256. The path carries the role number or the full namespace string, before derivation.
+
 [ERC-7201](https://eips.ethereum.org/EIPS/eip-7201) namespaces, with the slots of each that hold a mapping:
 
 | Namespace | Mapping slots |
@@ -222,14 +251,16 @@ A type is **hashed** when its contents sit behind a hash of its slot:
 | Vyper from 0.2.13 | mapping | slot first | hashed |
 | Vyper before 0.2.13 | mapping, struct, fixed array, `string`, `bytes` | slot first | hashed |
 
-From 0.2.13 on, Vyper keeps a dynamic array in place: its length, and its elements from the next slot on. Before 0.2.13 a variable, a struct member and an array element each take one slot.
+Ignore a leading `v` in a Vyper compiler version. From 0.2.13 on, Vyper keeps a dynamic array in place with its length first and its elements from the next slot on. Before 0.2.13 a variable, a struct member and an array element each take one slot. For a `string` or `bytes` declared at slot `p` before 0.2.13, the length is at `keccak256(word(p))` and the data starts one slot after the length. The declaration slot itself holds no named length.
+
+Both `inplace_array` and `dynamic_array` name the element type in `value`. A fixed array supplies `length`. Solidity packs consecutive small scalar elements into a slot, lowest bits first, without splitting an element across slots. Vyper gives each element at least one slot. For an in-place Vyper `DynArray`, `String` or `Bytes`, the region of `numberOfBytes` includes the length slot. The next entry beyond that region is outside the value. A `custom` base slot derivation uses the entry's explicit `slot`.
 
 A **walk** starts at a place and collects the hashed types it can get to with no hash. It enters a type, notes it when it is hashed, and then enters each struct member in file order, or each of the first `PLAN_ELEMENTS` elements of an array, fixed or dynamic. It never goes through a hash.
 
 - The **roots** of a layout are what the walks from its entries find, in file order. A root is the entry's own position and the distance walked.
 - The **levels** of a hashed type are what the walk from its contents finds, in walk order, each with its distance from the hash. The contents of a mapping are its value, and those of any other hashed type are its members or elements.
 
-Every hashed type of the file has levels, used by an entry or not. The types are taken by identifier, lowest bytes first. A layout joined from several files has their entries and types one file after the other, in the order they were joined, and leaves out an entry that restates an earlier one.
+Every hashed type of the file has levels, used by an entry or not. The types are taken by identifier, lowest bytes first. A layout joined from several files has their entries and types one file after the other, in the order they were joined, and leaves out an entry that restates an earlier one. For an in-place scalar, compare the resolved slot, byte offset, storage convention, width, value kind and enum names. Keep the first entry and its evidence even if the later file uses a different label or type identifier.
 
 - An entry and the value of a mapping are at depth 0, and what is directly behind any other hash is at depth 1. A member or an element is one deeper than what holds it. Nothing deeper than `PLAN_DEPTH` is entered.
 - The walks for the roots enter at most `VISIT_LIMIT` types together. The walks for the levels share a second count of `VISIT_LIMIT`, over all types in the order above.
@@ -269,7 +300,7 @@ A hit counts when it reaches a target of the account and the layout holds a valu
 There is one Fact per entry of the Change List: per slot and index for storage, and per index for a balance, a nonce or code. `new` is the value the list gives, or `keccak256` of the code.
 
 - **`old`** is the supplied prior value for the first write of a slot, and the write before it for each later one. A balance or a nonce has the change before it in the block, and nothing for the first. Code never has one. Nothing is guessed.
-- **Naming.** The layout in use for the account at that index is asked for the values at the found path. When it holds none there, it is asked for the values at the slot as a fixed position, and its answer then gives the path. A slot it says nothing about has no naming. A naming has the layout id of the file its first value was read from, which for a joined layout is one of the files and not the joined id.
+- **Naming.** Use the assignment for the account with the greatest starting index at or before the write. Assigning again at the same account and starting index replaces the earlier assignment for the search, naming and layout root. Ask that layout for the values at the found path. When it holds none there, it is asked for the values at the slot as a fixed position, and its answer then gives the path. A slot it says nothing about has no naming. A naming has the layout id of the file its first value was read from, which for a joined layout is one of the files and not the joined id.
 - **Name grades** are the ones every value named in the slot has earned from the evidence of its own Layout File, under the assignment in use at that index. A file with no evidence has earned none. See below.
 - **`unexplained`** is the changed bits (`old ^ new`, or `new` when `old` is unknown) that no named value covers or that more than one covers. With no naming it is all changed bits.
 - **Key origin** is `supplied` when the path is the one a hint gave, `committed` when any other path has a key, and `none` otherwise. A path the layout answered with, because it held nothing at the hint's, is not supplied.
@@ -280,6 +311,8 @@ There is one Fact per entry of the Change List: per slot and index for storage, 
 ### What evidence earns
 
 The evidence of a Layout File is an envelope beside it. A value is looked up by its labels joined with `.`, and its entry is the first label.
+
+Look up the joined label in the envelope's `entries` object. Read `getter.kind` and the counts `live.writes`, `live.blocks` and `live.contradictions` there. The build fields are `build.match` and `build.hand_written`. The envelope's top-level `contradictions` list identifies each affected entry by `entry`. Intersect the sets of grades of all values in the slot. An empty intersection still allows a naming with an empty grade list.
 
 | Name grade | Earned when |
 | --- | --- |
@@ -294,6 +327,8 @@ Facts are sorted by block access index, account, kind tag and slot.
 ## The log cross-check
 
 The Stream header lists each standard event of the block with the slots that answer it.
+
+The optional log position is zero-based within that transaction's receipt, counting every log, including ones that produce no check.
 
 | Tag | Event | Told by |
 | --- | --- | --- |
@@ -310,7 +345,7 @@ The Stream header lists each standard event of the block with the slots that ans
 - **Upgrade events** name the ERC-1967 slot of their role. `Upgraded` and `AdminChanged` also name the ZeppelinOS slot, `org.zeppelinos.proxy.implementation` or `org.zeppelinos.proxy.admin`. The slots are those the emitter wrote in the transaction, and none is `log_without_write`.
 - **Token events** name places by their keys: each non-zero holder of an ERC-20 transfer, the pair (owner, spender) in either order of an ERC-20 approval, the token id of an ERC-721 event. An ERC-721 approval of the zero address names nothing and is matched. An ERC-20 transfer between two zero addresses is unanswered.
 - **A place is answered** by every slot the emitter wrote in the transaction whose path has exactly those keys, all of them words, and no deref. When there is none, it is answered by one slot the emitter touched in the block: the lowest that the keys lead to, from any of the slots 0 to 63 in either hash order, or by putting them in the path of any placed write of the emitter that takes that many keys.
-- **When a place has no answer** the event is `log_without_write`, unless the emitter wrote a slot with no path in the transaction. The event is then left out, because that slot may be the answer.
+- **When a place has no answer** use the final paths of the emitter’s storage Facts in the transaction, after naming and contradictions. Even a fixed slot below `FIXED_BELOW` can have a path. Leave out the event if any such Fact lacks a path, because that slot may be the answer. Otherwise the verdict is `log_without_write`.
 - **`write_without_log`.** An account that wrote the slot of an upgrade event and did not log that event in the transaction gets one check per event, with every such slot and no log position. It holds for index 0 and for what runs after the transactions too.
 
 Checks are sorted by index, log position with none last, account and event tag. Slots are sorted, each once.
@@ -344,6 +379,8 @@ step         [0, key, encoding, order] | [1] | [2, offset]
 
 The value grade, the key origin, a name grade, a key kind, a value kind, an encoding, an order, an event and a verdict are each a `tag`. A role is a plain integer.
 
+The leading discriminants in `kind`, `root` and `step` are also plain integers. Encode slots, offsets, indices, masks (including `unexplained`) and the outer Fact's `new` and `old` as integers. A word key and the hashes in the header keep all 32 bytes. Encode labels, enum names and strings in roots as UTF-8. The fixed widths below apply to values inside a naming.
+
 | Tag | Numbers |
 | --- | --- |
 | value grade | 0 chain, 1 unverified |
@@ -358,10 +395,11 @@ The value grade, the key origin, a name grade, a key kind, a value kind, an enco
 - **A path is in normal form.** A word key is 32 bytes. An offset is not zero, two offsets never follow each other, and none follows a `[0, slot]` root: it is added to the slot.
 - **A path has a hashing step** when it has a key, a deref, or a root that is not a slot.
 - **The bytes of a value**, `new` and `old`, are fixed by its kind. A number, an address, a bool or raw bytes inside a slot take `bits / 8` bytes, rounded up, big-endian with their leading zeros. A length and a slot of string or bytes data take all 32 bytes. A Solidity string or bytes value of up to 31 bytes is its content alone, and a longer one shows its length, with the kind `length`.
-- **A value is not `valid`** when its bytes are no value of the type: a bool above 1, text that is not UTF-8, a set bit beside a Vyper value, which has its slot to itself, or a Solidity string slot no compiler writes. That is a short form with a set bit past its content or a length above 31, or a long form (lowest bit 1) with a length under 32. Such a string slot is shown as all 32 bytes under its declared kind.
+- **A value is not `valid`** when its bytes are no value of the type: a bool above 1, text that is not UTF-8, incorrect padding on an in-place Vyper scalar, or a Solidity string slot no compiler writes. That is a short form with a set bit past its content or a length above 31, or a long form (lowest bit 1) with a length under 32. Such a string slot is shown as all 32 bytes under its declared kind.
+- **Vyper scalar padding.** An in-place scalar covers its whole slot for `unexplained` and `changed?`. Report the declared width in bits. A fixed `bytesN` occupies the high N bytes with zeros below. A signed integer is sign-extended above its width. Other scalars are zero-extended.
 - **`old`** in a value is there when the old slot value is known and reads as the same kind. `changed?` is there when the old slot value is known. It says whether a bit the value covers changed.
-- **`enum name?`** is there for a valid uint whose type lists a name for that number.
-- **In a naming**, `key kind*` says how to show each key of the path. `index*` holds the array indices of the first value. Each later value with the same label is the next element of a packed array. Values are sorted by lowest bit.
+- **`enum name?`** is there for a valid uint whose type lists a name for that number in the zero-based `enumValues` array.
+- **In a naming**, `key kind*` says how to show each key of the path. `index*` holds the array indices of the first value. Slots of string or bytes data add no index. Each later value with the same label is the next element of a packed array. Values are sorted by lowest bit.
 - **The class counts** are over storage Facts: `named` when a name grade is held and nothing is unexplained, else `located` when the path has a hashing step, else `dark`.
 
 The roots of what the caller added:
@@ -373,3 +411,14 @@ prior value root  keccak256([[account, slot, value]*, [account, keccak256(code)]
 ```
 
 The entries of a root are sorted by their first fields, and an empty set is the hash of empty lists. A layout id is `keccak256` of the file as [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON, and for a layout joined from several files `keccak256` of their ids one after the other. The envelope digests are one string: `keccak256` of each envelope as canonical JSON, 32 bytes each, sorted by the id of the file it is for.
+
+Apply RFC 8785 to the Layout File as supplied, including `$comment`. For an envelope, first reconstruct the evidence record, then apply RFC 8785 and hash the result.
+
+- Absent `entries` becomes `{}` and absent `contradictions` becomes `[]`. Omit a missing or null top-level `build` or `live`, and a missing or null per-entry `getter`. Within a build, absent `twins` and `hand_written` each become `[]`.
+- Each entry has a `live` record. When missing or null it becomes `{"writes":0,"blocks":0,"contradictions":0,"last_block":null}`. A supplied record without `last_block` gets `"last_block":null`.
+- Keep `status` if it is `superseded`. Otherwise set it to `active` when the contradictions list is empty and `contradicted` when it has items.
+- Use lowercase hex for layout ids, code hashes, twins, getter selectors and account addresses, retaining their widths. Write each contradiction's `slot` and `mask` as minimal lowercase hex with a `0x` prefix, for example `0x0` and `0x3`.
+
+With no envelope, the digest string is empty. An empty layout or hint set hashes `c0` in hex. Empty prior values hash `c2c0c0`.
+
+For example, the [KenomicTestDollar envelope](../fixtures/layouts/sourcify/sepolia-kenomic-test-dollar.envelope.json) has digest `0x27361a329c71820c86cf42113a6b242983485a909c94e86b9834c5fcbcce1e6d` after restoring those four collections. The [independent decoder](../tools/reference-decoder/README.md) compares the full RLP including these roots.

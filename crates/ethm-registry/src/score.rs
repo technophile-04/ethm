@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     choose::{ChooseError, Layouts},
-    registry::Pinned,
+    registry::{Pinned, Supplied},
     snapshot::SnapshotId,
     tree::{LocalTree, RegistryError, path},
 };
@@ -284,13 +284,11 @@ fn placed(
     let (mut recipes, mut hints, mut archived) = (None, None, false);
     let mut supplied = HintSet::default();
     if let Some(registry) = registry {
-        let all = registry.recipes().map_err(ChooseError::Registry)?;
-        let computed = block.unplaced().recipe_hints(&all);
+        let Supplied { computed, kept } = registry
+            .supplied_by(&block.unplaced())
+            .map_err(ChooseError::Registry)?;
         let block = block.hinted(computed.clone());
         recipes = Some(Tier::of(&block.decode(&known)));
-        let kept = registry
-            .hints(&block.unplaced())
-            .map_err(ChooseError::Registry)?;
         supplied = computed.with(kept.clone());
         stream = block.hinted(kept).decode(&known);
         hints = Some(Tier::of(&stream));

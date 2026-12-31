@@ -1,0 +1,9 @@
+{
+  "about": "A registry from a web server is believed though the reader gave no root for it.",
+  "file": "crates/ethm-registry/src/registry.rs",
+  "find": "self.root.is_some() || self.source.is_own()",
+  "replace": "true",
+  "package": "ethm-registry",
+  "test": "trust",
+  "caught_by": "a_mirror_nobody_vouches_for_grades_no_name"
+}

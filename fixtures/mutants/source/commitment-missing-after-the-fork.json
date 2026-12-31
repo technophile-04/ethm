@@ -1,0 +1,9 @@
+{
+  "about": "A header after the fork that commits to no Change List is taken for one from before it.",
+  "file": "crates/ethm-state/src/network.rs",
+  "find": "header.change_list_hash().is_none() && self.requires_commitment(header.timestamp())",
+  "replace": "header.change_list_hash().is_none() && header.timestamp() == 0",
+  "package": "ethm-registry",
+  "test": "fork",
+  "caught_by": "a_block_after_the_fork_with_no_commitment_is_refused_everywhere"
+}

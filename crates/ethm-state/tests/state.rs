@@ -16,11 +16,16 @@ use alloy_primitives::{Address, B256, Bytes, U256, address, b256, keccak256};
 use alloy_rlp::Decodable;
 use ethm_core::{HintSet, LayoutSet, ValueGrade, prepare};
 use ethm_state::{
-    Anchor, BackendError, BlockId, Capabilities, CodeIdentity, Delegate, FixtureBackend, HeadTrust,
-    Network, ProofBudget, ProxyPattern, RecordedHead, RpcUntrusted, ServedBlock, SourceRepo, State,
-    StateBackend, StateError, StatePoint, Store, TrustError, TrustedHead,
+    Anchor, BackendError, BlockId, Capabilities, CodeIdentity, Delegate, DelegationRules,
+    FixtureBackend, HeadTrust, HeaderFrom, Network, ProofBudget, ProxyPattern, RecordedBlock,
+    RecordedHead, RpcUntrusted, ServedBlock, SourceRepo, State, StateBackend, StateError,
+    StatePoint, Store, TrustError, TrustedHead,
 };
 use serde_json::Value;
+
+fn rules() -> DelegationRules {
+    DelegationRules::default()
+}
 
 const PROXY: Address = address!("d5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d");
 const FIRST: Address = address!("98cbc62f99ee1eac611b314712f4f80798451437");
@@ -303,6 +308,38 @@ fn nothing_is_graded_chain_under_a_header_nobody_vouches_for() {
     assert_ne!(block.input.value(), ValueGrade::Chain);
 }
 
+/// Who vouches for the hash of a recorded block decides what its values are
+/// worth. A word this build does not know is not taken for a good one.
+#[test]
+fn an_unknown_word_for_who_vouches_is_refused() {
+    let file = include_bytes!("../../../fixtures/blocks/hoodi-4318120-geth.json");
+    let read = |word: Value| {
+        let file = changed(file, |block| block["header_from"] = word.clone());
+        let block = RecordedBlock::read(&file).map_err(|error| error.to_string())?;
+        Ok::<_, String>((block.header_from, block.check().unwrap().0.value()))
+    };
+    assert_eq!(
+        read("light client".into()),
+        Ok((HeaderFrom::LightClient, ValueGrade::Chain))
+    );
+    assert_eq!(
+        read("rpc".into()),
+        Ok((HeaderFrom::Rpc, ValueGrade::Unverified))
+    );
+    for word in [
+        "typo".into(),
+        "RPC".into(),
+        "".into(),
+        Value::Null,
+        1.into(),
+    ] {
+        assert!(
+            read(word.clone()).unwrap_err().contains("header_from"),
+            "{word}"
+        );
+    }
+}
+
 /// The fork-time rule: a header from after the fork always has the
 /// commitment, so one without it is a failed check and not an old block.
 #[test]
@@ -373,7 +410,7 @@ fn a_header_after_the_fork_without_the_commitment_is_refused() {
 #[test]
 fn a_proxy_is_followed_at_the_exact_block_and_index() {
     let state = hoodi();
-    let at = |point| state.code_identity(PROXY, point).unwrap();
+    let at = |point| state.code_identity(PROXY, point, &rules()).unwrap();
     assert!(!at(end(&state, 4_317_224)).has_code());
     let first = (ProxyPattern::Erc1967, FIRST);
     let second = (ProxyPattern::Erc1967, SECOND);
@@ -389,7 +426,7 @@ fn a_proxy_is_followed_at_the_exact_block_and_index() {
 
     let block = state.block(upgrade.block).unwrap();
     let steps: Vec<_> = state
-        .code_timeline(PROXY, &block)
+        .code_timeline(PROXY, &block, &rules())
         .unwrap()
         .iter()
         .map(|(idx, identity)| (*idx, behind(identity)))
@@ -406,7 +443,11 @@ fn a_safe_is_followed_and_a_beacon_is_not_guessed_at() {
     let state = state(Network::Sepolia, chain.clone(), &chain);
     let at = StatePoint::end(chain.head().unwrap());
     let beacon = state
-        .code_identity(address!("aece9b65ee4355b942c61ebfdb3ba45e9a34849b"), at)
+        .code_identity(
+            address!("aece9b65ee4355b942c61ebfdb3ba45e9a34849b"),
+            at,
+            &rules(),
+        )
         .unwrap();
     assert_eq!(
         beacon.delegate,
@@ -418,11 +459,23 @@ fn a_safe_is_followed_and_a_beacon_is_not_guessed_at() {
     assert_eq!(beacon.running(), None);
 
     let safe = state
-        .code_identity(address!("341d185ab88f56e45ad59f0cb4ceeed0f1fb6582"), at)
+        .code_identity(
+            address!("341d185ab88f56e45ad59f0cb4ceeed0f1fb6582"),
+            at,
+            &rules(),
+        )
         .unwrap();
     // SafeL2 1.4.1.
     let singleton = address!("29fcB43b46531BcA003ddC8FCB67FFE91900C762");
     assert_eq!(behind(&safe), (ProxyPattern::Safe, singleton));
+
+    // Another reader of the same network, whose rules do not have it. What
+    // one is told says nothing to the other.
+    let none = DelegationRules::parse(br#"{"delegation":1,"rules":[]}"#).unwrap();
+    let account = safe.account;
+    let other = state.code_identity(account, at, &none).unwrap();
+    assert_eq!(other.delegate, Delegate::None);
+    assert_eq!(state.code_identity(account, at, &rules()).unwrap(), safe);
 }
 
 // --- Values ---
@@ -456,11 +509,11 @@ fn a_warm_reader_gives_no_value_from_later_in_the_same_block() {
     // block. Transaction 41 comes later than index 1.
     state.block(end(&state, 4_317_230).block).unwrap();
     assert_eq!(
-        behind(&state.code_identity(PROXY, upgrade).unwrap()),
+        behind(&state.code_identity(PROXY, upgrade, &rules()).unwrap()),
         (ProxyPattern::Erc1967, SECOND)
     );
     assert_eq!(
-        behind(&state.code_identity(PROXY, first).unwrap()),
+        behind(&state.code_identity(PROXY, first, &rules()).unwrap()),
         (ProxyPattern::Erc1967, FIRST)
     );
 }

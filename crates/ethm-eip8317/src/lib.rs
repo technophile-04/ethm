@@ -30,7 +30,7 @@ mod place;
 
 pub use envelope::{
     Contradiction, ContradictionKind, EnvelopeError, Finding, LayoutEnvelope, NameGrade,
-    NameGrades, Observation, Seen, Status, TESTED_BLOCKS, TESTED_WRITES,
+    NameGrades, Observation, Seen, Standing, Status, Strength, TESTED_BLOCKS, TESTED_WRITES,
 };
 pub use layout::{Clash, ComposeError, Layout, LayoutError, LayoutId, LayoutPart, PartRole};
 pub use locate::{Decoded, EntryPath, Hit, Located, NamedValue, PathError, ValueKind};

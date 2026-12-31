@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend},
-    identity::{self, CodeIdentity, Delegate, ProxyPattern, Target},
+    identity::{self, CodeIdentity, Delegate, DelegationRules, ProxyPattern, Target},
     journal::{Field, Journal},
     network::Network,
     reader::StateReader,
@@ -1141,8 +1141,15 @@ impl State {
 
     // --- Code identity and source ---
 
-    /// Which code an account runs at a point.
-    pub fn code_identity(&self, account: Address, at: StatePoint) -> Result<CodeIdentity> {
+    /// Which code an account runs at a point. `rules` tell the proxies no
+    /// standard does. They are the reader's: two readers of one network can
+    /// have two registries.
+    pub fn code_identity(
+        &self,
+        account: Address,
+        at: StatePoint,
+        rules: &DelegationRules,
+    ) -> Result<CodeIdentity> {
         let code_hash = self.code_hash(account, at)?;
         let identity = |delegate| CodeIdentity {
             account,
@@ -1164,10 +1171,8 @@ impl State {
         }
         let named = identity::proxy_slots();
         let mut slots: Vec<U256> = named.iter().map(|(_, slot)| *slot).collect();
-        let safe = identity::is_safe_proxy(code_hash);
-        if safe {
-            slots.push(U256::ZERO);
-        }
+        let rule = rules.of(code_hash);
+        slots.extend(rule.map(|(_, slot)| slot));
         let values = self.slots(account, &slots, at)?;
         for ((pattern, _), value) in named.iter().zip(&values) {
             let Some(address) = identity::as_address(*value) else {
@@ -1183,8 +1188,10 @@ impl State {
                 pattern => target(*pattern, address)?,
             }));
         }
-        if safe && let Some(address) = values.last().copied().and_then(identity::as_address) {
-            return Ok(identity(target(ProxyPattern::Safe, address)?));
+        if let Some((pattern, _)) = rule
+            && let Some(address) = values.last().copied().and_then(identity::as_address)
+        {
+            return Ok(identity(target(pattern, address)?));
         }
         Ok(identity(Delegate::None))
     }
@@ -1195,18 +1202,19 @@ impl State {
         &self,
         account: Address,
         block: &Block,
+        rules: &DelegationRules,
     ) -> Result<Vec<(u32, CodeIdentity)>> {
         let hash = block.header.hash();
         let mut timeline = vec![(
             0,
-            self.code_identity(account, StatePoint::end(block.header.parent_hash()))?,
+            self.code_identity(account, StatePoint::end(block.header.parent_hash()), rules)?,
         )];
         // Every index at which something that decides the identity could have
         // changed. Asking at one where nothing did costs a lookup.
         let proxy_slots: BTreeSet<U256> = identity::proxy_slots()
             .iter()
             .map(|(_, slot)| *slot)
-            .chain([U256::ZERO])
+            .chain(rules.slots())
             .collect();
         let mut asked: BTreeSet<u32> = BTreeSet::new();
         loop {
@@ -1254,7 +1262,7 @@ impl State {
                     block: hash,
                     after: idx,
                 };
-                timeline.push((idx, self.code_identity(account, at)?));
+                timeline.push((idx, self.code_identity(account, at, rules)?));
             }
         }
         timeline.sort_by_key(|(idx, _)| *idx);

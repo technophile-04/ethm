@@ -7,7 +7,7 @@ use alloy_primitives::{Address, B256, U256, address};
 use common::{parse, solidity};
 use ethm_eip8317::{
     ContradictionKind, Decoded, EntryPath, EnvelopeError, Layout, LayoutEnvelope, NameGrade,
-    NameGrades, Observation, PartRole, Seen, Status, TESTED_BLOCKS, TESTED_WRITES,
+    NameGrades, Observation, PartRole, Seen, Status, Strength, TESTED_BLOCKS, TESTED_WRITES,
 };
 use serde_json::{Value, json};
 
@@ -366,4 +366,85 @@ fn an_envelope_file_with_a_member_or_a_value_it_does_not_define_is_refused() {
     ] {
         assert!(matches!(refused(change), EnvelopeError::Json(_)));
     }
+}
+
+/// `layout()` with `supply` one slot further on and nothing else changed.
+fn twin() -> Layout {
+    parse(&solidity(
+        json!([
+            { "label": "paused", "slot": "0", "type": "t_bool" },
+            { "label": "owner", "slot": "0", "offset": 1, "type": "t_address" },
+            { "label": "supply", "slot": "2", "type": "t_uint256" },
+            { "label": "limits", "type": "t_uint256",
+              "baseSlotDerivation": { "scheme": "erc7201", "namespaceId": "example.main" } }
+        ]),
+        json!({}),
+    ))
+}
+
+#[test]
+fn twins_lose_only_the_entries_they_disagree_on() {
+    let (one, other) = (layout(), twin());
+    assert_eq!(one.differing(&other).collect::<Vec<_>>(), ["supply"]);
+    let told = build(&one, "exact").with_twins(&one, &[&other]);
+    assert_eq!(
+        told.name_grades("owner"),
+        NameGrades::of(&[NameGrade::Build])
+    );
+    assert_eq!(told.name_grades("supply"), NameGrades::none());
+    let kinds: Vec<_> = told.contradictions().iter().map(|one| one.kind).collect();
+    assert_eq!(kinds, [ContradictionKind::Twin]);
+    // It survives the file, and being told again changes nothing.
+    let read = LayoutEnvelope::parse(&told.to_json()).unwrap();
+    assert_eq!(read.clone().with_twins(&one, &[&other, &one]), read);
+    assert_eq!(read, told);
+    // The twin is gone, and so is what it said.
+    assert_eq!(read.with_twins(&one, &[]), build(&one, "exact"));
+    // A layout is no twin of itself.
+    let alone = build(&one, "exact");
+    assert_eq!(alone.clone().with_twins(&one, &[&one]), alone);
+}
+
+/// The order of the selection rule, strongest first.
+#[test]
+fn a_layout_stands_by_the_strongest_claim_it_has_left() {
+    let layout = layout();
+    let getter = json!({ "entries": { "owner": {
+        "getter": { "selector": "0x8da5cb5b", "kind": "identity", "probed_at": 1 } } } });
+    let live = |contradictions: u64| {
+        json!({ "chain_id": 1, "from": 1, "to": 9, "writes": 40, "named": 30,
+                "uncovered": 0, "contradictions": contradictions })
+    };
+    let compiled = json!({ "source": "sourcify", "match": "exact", "hand_written": ["limits"] });
+    let tested = json!({ "entries": { "owner": {
+        "live": { "writes": TESTED_WRITES, "blocks": TESTED_BLOCKS, "contradictions": 0 } } } });
+    let against = |kind: &str| {
+        json!([{ "kind": kind, "entry": "supply", "block": 0, "idx": 0,
+            "account": Address::ZERO, "slot": "0x0", "mask": "0x0" }])
+    };
+    let standing = |extra: Value| envelope(&layout, extra).standing(&layout);
+    let order = [
+        standing(json!({ "build": compiled, "live": live(0) })),
+        standing(json!({ "build": compiled })),
+        standing(getter),
+        standing(tested),
+        standing(json!({ "build": compiled, "live": live(1) })),
+        None,
+    ];
+    assert!(order.windows(2).all(|two| two[0] > two[1]), "{order:?}");
+    // No live write is against it, and a twin or a getter is.
+    for kind in ["twin", "getter_mismatch"] {
+        let doubted = standing(json!({
+            "build": compiled, "live": live(0), "contradictions": against(kind) }));
+        assert_eq!(doubted.unwrap().best, Strength::BuildInDoubt, "{kind}");
+        assert!(doubted < order[3], "{kind}");
+    }
+    // A partial match, a file that was replaced, and one with nothing to say
+    // name nothing.
+    assert_eq!(build(&layout, "partial").standing(&layout), None);
+    assert_eq!(
+        standing(json!({ "build": compiled, "status": "superseded" })),
+        None
+    );
+    assert_eq!(standing(json!({})), None);
 }

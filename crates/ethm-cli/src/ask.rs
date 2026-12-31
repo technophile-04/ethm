@@ -10,10 +10,10 @@ use std::{
 use alloy_primitives::B256;
 use ethm_core::{Class, Fact};
 use ethm_daemon::{
-    Answer, Baseline, Build, Client, Cursor, Endpoints, Failed, FailedKind, GivenLayout, Home,
-    Read, Reply, Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb, Why,
+    Answer, Baseline, Build, Client, Cursor, Failed, FailedKind, GivenLayout, Home, Read,
+    RegistryAt, Reply, Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb, Why,
 };
-use ethm_state::{BlockId, Network};
+use ethm_state::{BlockId, Endpoints, Network};
 use serde_json::{Value, json};
 
 use crate::{
@@ -56,14 +56,43 @@ fn endpoint(flag: Option<&String>, what: &str, network: Network) -> Option<Strin
 
 /// A recording's path from the root: the daemon runs in another directory.
 fn recording(url: String) -> Result<String, Failure> {
-    let Some(dir) = url.strip_prefix("fixture:") else {
-        return Ok(url);
+    match url.strip_prefix("fixture:") {
+        Some(dir) => Ok(format!("fixture:{}", from_root(dir)?)),
+        None => Ok(url),
+    }
+}
+
+/// The registry to use: a URL as it is, or a path from the root. The root in
+/// the environment is that of the registry there, and not of another one.
+fn registry(globals: &Globals) -> Result<Option<RegistryAt>, Failure> {
+    let (at, root) = match (&globals.registry, variable("ETHM_REGISTRY")) {
+        (Some(at), _) => (at.clone(), None),
+        (None, Some(at)) => (at, variable("ETHM_REGISTRY_ROOT")),
+        (None, None) if globals.registry_root.is_some() => {
+            return Err(Failure::usage(
+                "--registry-root is for a registry: name it with --registry".into(),
+            ));
+        }
+        (None, None) => return Ok(None),
     };
+    let root = match (globals.registry_root, root) {
+        (Some(root), _) => Some(root),
+        (None, Some(root)) => Some(
+            root.parse()
+                .map_err(|_| Failure::usage("ETHM_REGISTRY_ROOT is not a hash".into()))?,
+        ),
+        (None, None) => None,
+    };
+    let is_url = at.starts_with("http://") || at.starts_with("https://");
+    let at = if is_url { at } else { from_root(&at)? };
+    Ok(Some(RegistryAt { at, root }))
+}
+
+fn from_root(dir: &str) -> Result<String, Failure> {
     let dir = absolute(dir).map_err(|error| Failure::missing(format!("{dir}: {error}")))?;
-    let dir = dir
-        .to_str()
-        .ok_or_else(|| Failure::usage("the recording's path is not UTF-8".into()))?;
-    Ok(format!("fixture:{dir}"))
+    dir.into_os_string()
+        .into_string()
+        .map_err(|_| Failure::usage("the path of a directory is not UTF-8".into()))
 }
 
 /// The user's directories and this build, for a line to the daemon.
@@ -145,6 +174,7 @@ impl<'a> Ask<'a> {
                 beacon: endpoint(globals.beacon.as_ref(), "BEACON", self.network),
                 checkpoint: globals.checkpoint,
             },
+            registry: registry(globals)?,
             layouts: given(files)?,
             block: block.or(globals.block).unwrap_or(BlockId::Latest),
             delta: match (globals.delta, globals.full) {

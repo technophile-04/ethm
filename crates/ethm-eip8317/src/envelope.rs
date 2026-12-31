@@ -6,7 +6,7 @@
 //! contradicted it. This module owns which evidence gives which name grade.
 
 use alloc::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     vec::Vec,
@@ -288,6 +288,30 @@ pub enum EnvelopeError {
     DerivedEntry(String),
 }
 
+/// The strongest claim an envelope still makes, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Strength {
+    /// Compiler output of which some entry was shown wrong, by a live write,
+    /// a getter or a twin. The other entries keep their grade.
+    BuildInDoubt,
+    /// Structure that agrees with every live write seen.
+    Tested,
+    /// Names from public read functions.
+    Getter,
+    /// Compiler output that nothing disagrees with.
+    Build,
+}
+
+/// What an envelope is worth next to another for the same code. The larger
+/// one is the better evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Standing {
+    /// The strongest claim.
+    pub best: Strength,
+    /// The live writes the layout explained.
+    pub named: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Build {
     source: String,
@@ -354,6 +378,11 @@ impl LayoutEnvelope {
         }
     }
 
+    /// An envelope for the same file with none of the evidence.
+    pub fn without_evidence(&self) -> Self {
+        Self::empty(self.layout, self.code_hash, self.part)
+    }
+
     /// Parses an envelope file.
     pub fn parse(json: &[u8]) -> Result<Self, EnvelopeError> {
         let raw: RawEnvelope =
@@ -364,6 +393,79 @@ impl LayoutEnvelope {
     /// The Layout File this evidence is about.
     pub fn layout(&self) -> LayoutId {
         self.layout
+    }
+
+    /// The code this evidence was gathered for.
+    pub fn code_hash(&self) -> B256 {
+        self.code_hash
+    }
+
+    /// How well the source matched the code, when a compiler made the file.
+    pub fn build_match(&self) -> Option<&str> {
+        self.build.as_ref().map(|build| build.quality.as_str())
+    }
+
+    /// Notes which other layouts a compiler gave for the same code, and takes
+    /// the grades from the entries of `layout` that any of them describes
+    /// differently. The others keep theirs.
+    ///
+    /// `twins` are all there are now, so what was noted of one that is no
+    /// longer among them is dropped. The same twins give the same envelope,
+    /// in whatever order they were found.
+    pub fn with_twins(mut self, layout: &Layout, twins: &[&Layout]) -> Self {
+        let Some(build) = &mut self.build else {
+            return self;
+        };
+        let twins: BTreeMap<B256, &Layout> = twins
+            .iter()
+            .map(|twin| (twin.id().0, *twin))
+            .filter(|(id, _)| *id != layout.id().0)
+            .collect();
+        build.twins = twins.keys().copied().collect();
+        self.contradictions
+            .retain(|known| known.kind != ContradictionKind::Twin);
+        twins
+            .values()
+            .flat_map(|twin| layout.differing(twin))
+            .collect::<BTreeSet<&str>>()
+            .into_iter()
+            .fold(self, |envelope, entry| {
+                envelope.record(&Observation::twin(&EntryPath::named(entry)))
+            })
+    }
+
+    /// What the evidence as a whole is worth next to that for another layout
+    /// of the same code. `None` when no entry of `layout` has a grade left,
+    /// or a newer file replaced this one: then it names nothing.
+    pub fn standing(&self, layout: &Layout) -> Option<Standing> {
+        if self.superseded {
+            return None;
+        }
+        let of = |names: &mut dyn Iterator<Item = &str>| {
+            names.fold(NameGrades::none(), |all, name| {
+                self.name_grades(name).iter().fold(all, NameGrades::with)
+            })
+        };
+        let grades = of(&mut layout
+            .labels()
+            .chain(self.entries.keys().map(String::as_str)));
+        let live = self.live.unwrap_or_default();
+        let sound = self.contradictions.is_empty() && live.contradictions == 0;
+        let best = if grades.contains(NameGrade::Build) && sound {
+            Strength::Build
+        } else if grades.contains(NameGrade::Getter) {
+            Strength::Getter
+        } else if grades.contains(NameGrade::Tested) {
+            Strength::Tested
+        } else if grades.contains(NameGrade::Build) {
+            Strength::BuildInDoubt
+        } else {
+            return None;
+        };
+        Some(Standing {
+            best,
+            named: live.named,
+        })
     }
 
     /// Checks that the envelope belongs to `layout`, or to one of the files
@@ -474,10 +576,13 @@ impl LayoutEnvelope {
                 mask,
             } => {
                 for entry in entries {
-                    self.entries
-                        .entry(entry.clone())
-                        .or_default()
-                        .contradictions += 1;
+                    // A twin is no live write, and it can go away again.
+                    if *kind != ContradictionKind::Twin {
+                        self.entries
+                            .entry(entry.clone())
+                            .or_default()
+                            .contradictions += 1;
+                    }
                     let top = top_label(entry);
                     let known = self
                         .contradictions

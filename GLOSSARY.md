@@ -26,6 +26,22 @@ _Avoid_: ABI, storage map, schema dump
 A **Layout File** for one code hash, such as a proxy or one version of its implementation. Parts are joined into an account's layout at a point in a block.
 _Avoid_: Partial schema, proxy ABI
 
+**Twin**:
+One of two different **Layout Files** a compiler gave for the same code hash. The hash cannot say which of them runs, so the entries on which they differ earn no `build`.
+_Avoid_: Duplicate, conflict, collision
+
+**Registry**:
+A directory of **Layout Files**, their evidence, **Key Hints**, archived blocks and rows that any static web server can hand out. Nothing in it is trusted for where it came from.
+_Avoid_: Database, index, API
+
+**Snapshot**:
+The numbered root hash over every file of a **Registry**. A reader answers from one Snapshot, and a **Stream** or a **Row** can be made again from the same one.
+_Avoid_: Version, release, backup
+
+**Archive**:
+The part of a **Registry** that keeps each block with its **Change List** as a node served it, since nodes drop the list about a day and a half later.
+_Avoid_: Archive node, history
+
 ### Reading a chain
 
 **Trusted Head**:
@@ -77,3 +93,7 @@ _Avoid_: Access list, dependency cache
 **Step**:
 One point where a **View** moved: another block with its clock, or the writes at one block access index. A step holds the answer right before and right after, and the **Facts** that made it. The steps of a block join up from the old value to the new one.
 _Avoid_: Contribution, share, diff
+
+**Row**:
+One block of the scoreboard: how many storage writes get a place with the block alone, with code, with recipes and with **Key Hints**, how many get a graded name, and how many are **Dark Writes**. It says `named and checked` or `named (unverified)`, and which **Snapshot** it was made with.
+_Avoid_: Coverage score, benchmark result

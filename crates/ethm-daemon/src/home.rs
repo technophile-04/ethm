@@ -81,6 +81,11 @@ impl Home {
         self.runtime.join("ethm.sock")
     }
 
+    /// Where the files of registries on the web are kept, by hash.
+    pub(crate) fn registry(&self) -> PathBuf {
+        self.cache.join("registry")
+    }
+
     /// Held by a client while it starts a daemon.
     pub(crate) fn start_lock(&self) -> PathBuf {
         self.runtime.join("start.lock")

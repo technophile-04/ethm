@@ -1,0 +1,9 @@
+{
+  "about": "Two archives that both lost their hints are the same.",
+  "file": "crates/ethm-registry/src/archive.rs",
+  "find": "[Some(one), Some(other)] if one == other => {}",
+  "replace": "[one, other] if one == other => {}",
+  "package": "ethm-registry",
+  "test": "archive",
+  "caught_by": "the_same_damage_on_both_sides_is_a_difference"
+}

@@ -33,6 +33,10 @@ const WASM_BINDS: [&str; 2] = ["ethm-core", "ethm-eip8317"];
 /// Other decoders are design references and never dependencies.
 const REFERENCE_ONLY: [&str; 3] = ["balq", "skim", "evm-storage"];
 
+/// What only the jobs of `ethm-registry` need. The binary that reads a chain
+/// links none of it.
+const JOBS_ONLY: [&str; 1] = ["parquet"];
+
 const AGENTS_MD_LIMIT: usize = 8 * 1024;
 
 pub(crate) fn run() -> Result {
@@ -40,23 +44,9 @@ pub(crate) fn run() -> Result {
     let mut violations = layer_violations(&serde_json::from_str(&metadata)?);
 
     for krate in PURE {
-        // `cargo tree` resolves features for this crate alone. `cargo metadata`
-        // resolves them for the whole workspace, where another member's
-        // features would show up under a pure crate.
-        let tree = cargo(&[
-            "tree",
-            "--locked",
-            "--package",
-            krate,
-            "--edges",
-            "normal",
-            "--prefix",
-            "none",
-            "--target",
-            "all",
-        ])?;
-        violations.extend(purity_violations(krate, &tree));
+        violations.extend(purity_violations(krate, &tree(krate)?));
     }
+    violations.extend(job_violations(&tree("ethm-cli")?));
 
     let agents_md = fs::metadata(root().join("AGENTS.md"))?.len() as usize;
     violations.extend(agents_md_violation(agents_md));
@@ -66,8 +56,10 @@ pub(crate) fn run() -> Result {
         println!("AGENTS.md is {agents_md} of {AGENTS_MD_LIMIT} bytes");
     }
 
-    // Stored mutants: changed bytes for `ethm-core`, and changed fixtures,
-    // layouts, stale examples and a raised text cap for the `ethm` binary,
+    // Stored mutants: changed bytes for `ethm-core`, a header without its
+    // commitment and a snapshot with a wrong root for the registry's jobs, and
+    // changed fixtures, layouts, stale examples and a raised text cap for the
+    // `ethm` binary,
     // whose tests also hold the text snapshots, the examples and the token
     // budget. The raised cap is the mutant of the budget itself: its answers
     // must fail the check that the stored snapshots pass.
@@ -80,9 +72,12 @@ pub(crate) fn run() -> Result {
         ("ethm-cli", "diff"),
         ("ethm-cli", "chain"),
         ("ethm-cli", "skills"),
+        ("ethm-cli", "fork"),
         ("ethm-daemon", "sessions"),
         ("ethm-views", "follow"),
         ("ethm-views", "getters"),
+        ("ethm-registry", "fork"),
+        ("ethm-registry", "jobs"),
     ] {
         let passed = Command::new(env!("CARGO"))
             .args([
@@ -133,6 +128,24 @@ fn stored(dir: &std::path::Path) -> Result<usize> {
         }
     }
     Ok(count)
+}
+
+/// What a crate links, as `cargo tree` prints it. It resolves features for
+/// this crate alone. `cargo metadata` resolves them for the whole workspace,
+/// where another member's features would show up under it.
+fn tree(krate: &str) -> Result<String> {
+    cargo(&[
+        "tree",
+        "--locked",
+        "--package",
+        krate,
+        "--edges",
+        "normal",
+        "--prefix",
+        "none",
+        "--target",
+        "all",
+    ])
 }
 
 fn cargo(args: &[&str]) -> Result<String> {
@@ -208,14 +221,26 @@ fn layer_violations(metadata: &Value) -> Vec<String> {
 /// Checks everything a pure crate links, given as the output of
 /// `cargo tree --prefix none`: one `name version` line per crate.
 fn purity_violations(krate: &str, tree: &str) -> Vec<String> {
-    let linked: BTreeSet<&str> = tree
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .collect();
-    linked
+    linked(tree)
         .into_iter()
         .filter(|dep| breaks_purity(dep))
         .map(|dep| format!("{krate} links {dep}, which a pure crate must not"))
+        .collect()
+}
+
+/// Checks that the binary a user reads a chain with has no job of a registry
+/// in it.
+fn job_violations(tree: &str) -> Vec<String> {
+    linked(tree)
+        .into_iter()
+        .filter(|dep| JOBS_ONLY.contains(dep))
+        .map(|dep| format!("ethm-cli links {dep}, which only the jobs of ethm-registry need"))
+        .collect()
+}
+
+fn linked(tree: &str) -> BTreeSet<&str> {
+    tree.lines()
+        .filter_map(|line| line.split_whitespace().next())
         .collect()
 }
 
@@ -367,6 +392,15 @@ serde v1.0.228 (*)
     fn a_crate_that_only_shares_a_prefix_with_revm_passes() {
         let tree = format!("{PURE_TREE}revmc v0.1.0\n");
         assert_eq!(purity_violations("ethm-core", &tree), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_job_in_the_binary_that_reads_is_caught() {
+        assert_eq!(job_violations(PURE_TREE), Vec::<String>::new());
+        assert_eq!(
+            job_violations(&format!("{PURE_TREE}parquet v60.3.0\n")),
+            ["ethm-cli links parquet, which only the jobs of ethm-registry need"]
+        );
     }
 
     #[test]

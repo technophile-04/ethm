@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use alloy_json_abi::Param;
 use alloy_primitives::{KECCAK256_EMPTY, U256};
 use ethm_eip8317::{HashOrder, Layout, LayoutEnvelope, Root, Step};
-use ethm_state::StateReader;
+use ethm_state::{CodeIdentity, StateReader};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -66,12 +66,14 @@ pub enum ProbeError {
 /// that are getters, bound to the hash of the code that decides what storage
 /// means: the implementation's for a proxy.
 ///
-/// `calls` are functions of the contract that `state` is asked about, each
-/// with arguments. A key is told from a position by being an argument, so
-/// an address makes a better one than a small number.
+/// `calls` are functions of the contract that `identity` is of, each with
+/// arguments, and it is what the contract runs at the point of `state`. A key
+/// is told from a position by being an argument, so an address makes a better
+/// one than a small number.
 pub fn probe_layout(
     state: StateReader<'_>,
     env: &BlockEnv,
+    identity: &CodeIdentity,
     calls: &[ViewCall],
 ) -> Result<ProbedLayout, ProbeError> {
     let mut storage = Vec::new();
@@ -81,11 +83,8 @@ pub fn probe_layout(
     // The bits of each root slot that are taken, and whether by a mapping.
     let mut taken: BTreeSet<(U256, u16)> = BTreeSet::new();
     let block = env.header.number();
-    let target = calls.first().ok_or(ProbeError::Unbound)?.spec.target;
-    let (running, code_hash) = state
-        .state()
-        .code_identity(target, state.point())
-        .map_err(ViewError::from)?
+    let target = identity.account;
+    let (running, code_hash) = identity
         .running()
         .filter(|(_, code_hash)| *code_hash != KECCAK256_EMPTY)
         .ok_or(ProbeError::Unbound)?;

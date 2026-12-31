@@ -1,0 +1,9 @@
+{
+  "about": "A compiler layout that a twin contradicts still comes before a getter that was checked.",
+  "file": "crates/ethm-eip8317/src/envelope.rs",
+  "find": "let sound = self.contradictions.is_empty() && live",
+  "replace": "let sound = live",
+  "package": "ethm-registry",
+  "test": "store",
+  "caught_by": "the_strongest_evidence_is_chosen"
+}

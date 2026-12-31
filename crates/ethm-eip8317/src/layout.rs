@@ -332,6 +332,29 @@ impl Layout {
             .map(|entry| entry.label.as_str())
     }
 
+    /// The top-level labels, in the order of the file.
+    pub fn labels(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|entry| entry.label.as_str())
+    }
+
+    /// The top-level labels that `other` does not put at the same place with
+    /// the same values under the same names. A label it does not have is one
+    /// of them. The names of types are not compared: no value is read or
+    /// named by them.
+    pub fn differing<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a str> {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                !other.entries.iter().any(|twin| {
+                    twin.label == entry.label
+                        && twin.slot == entry.slot
+                        && twin.offset == entry.offset
+                        && place::same((&self.places, entry.place), (&other.places, twin.place))
+                })
+            })
+            .map(|entry| entry.label.as_str())
+    }
+
     /// Joins Layout Parts into the layout of one account, such as a proxy's
     /// own slots with the slots of its implementation.
     ///

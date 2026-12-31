@@ -2,7 +2,7 @@
 
 Reads live Ethereum state as named, graded facts.
 
-`ethm` is a working codename. The project is early: it reads contracts, blocks and transactions on mainnet, Sepolia and Hoodi, follows the chain, runs a contract's own read functions on checked state, and proves what it prints.
+`ethm` is a working codename. The project is early: it reads contracts, blocks and transactions on mainnet, Sepolia and Hoodi, follows the chain, runs a contract's own read functions on checked state, and proves what it prints. `ethm-registry` makes the shared layouts and keeps the blocks.
 
 ## The problem
 
@@ -165,6 +165,8 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | `--rpc`, `ETHM_RPC_<NETWORK>` | Your own node, or `fixture:<directory>` for a recorded chain |
 | `--bal-rpc`, `ETHM_BAL_RPC_<NETWORK>` | Another node for Change Lists, when the first does not serve them |
 | `--beacon`, `ETHM_BEACON_<NETWORK>` | The light client's beacon node, or `none`. Headers are then unverified, and nothing gets `chain`. A node that does not answer has the same effect, and the answer says so. A head that fails a check is an error |
+| `--registry`, `ETHM_REGISTRY` | A directory or a URL with layouts, for blocks and contracts nobody asked Sourcify about. See [Make a registry](#make-a-registry) |
+| `--registry-root`, `ETHM_REGISTRY_ROOT` | The Snapshot of that registry to read, by its hash. Without it, names from a URL have no grade |
 | `--checkpoint` | The beacon block root to start the light client from, in place of a checkpoint service |
 | `--idle-timeout`, `ETHM_IDLE_TIMEOUT_MS` | How long the background process stays with nothing to do. 0 is for ever |
 | `ETHM_HOME` | One directory for the socket, the cache and the sessions, in place of the XDG ones |
@@ -259,6 +261,90 @@ It accepts the JSON that Geth, Nethermind and reth each serve for `eth_getBlockA
 cargo xtask record-chain hoodi-upgrade
 ```
 
+## Make a registry
+
+Without one, `ethm` asks Sourcify about each contract you name, and a whole block has no names. With `--registry` it takes them from a **Registry**: a directory of plain files, on your disk or on any static web server. `ethm` checks every file it takes against one hash, the root of a **Snapshot**.
+
+```sh
+ethm show latest --registry <directory>
+ethm show latest --registry https://<host> --registry-root <hash>
+ethm daemon status      # which snapshot is in use, and whether its grades are
+```
+
+The hash says that nothing was changed on the way. It does not say that whoever made the registry was honest, so for a URL you give the root, from someone you trust. Without it, a name from there is shown with no grade, its proxy rules are not used, and verified source comes first. Plain `http://` works for this machine alone.
+
+`ethm-registry` is a program of its own that makes one. It writes into the directory `--tree` names, `registry` when there is none. `ingest` turns verified source into layouts. It reads Sourcify's [Parquet export](https://docs.sourcify.dev/docs/repository/download-dataset/) or saved answers of its API. Two contracts here have the same code and different sources, so the one entry on which their layouts differ gets no grade:
+
+```console
+$ ethm-registry ingest --export fixtures/sourcify-export --answers fixtures/chains/hoodi-fork/sources
+3 layouts of exact matches, 5 of partial ones, 8 of them new
+  1 left out: the compiler gave no storage layout this build can read
+  twins for 0xbd6b1f5bec44715b4157883459a9f9e11e226582fb795679be84c6a7fb7c5119: no grade for _report
+2 layouts of exact matches, 0 of partial ones, 2 of them new
+```
+
+`probe` makes a layout from a contract's own getters, for code no compiler gave one for. A function that computes its answer names no slot, and stETH has nothing else:
+
+```console
+$ ethm-registry probe --rpc fixture:fixtures/chains/mainnet-legacy --plan fixtures/chains/mainnet-legacy/recording.json
+mainnet at block 26745932
+0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2  layout 0x0f40584710b829c2afa1cd88537cf59e4e681d2e29919416969c8c4c183712c5
+  for code 0xd0a06b12ac47863b5c7be4185c2deaad1c61557033f56c7d4ea74429cbb25e23, getter grade: balanceOf, allowance, decimals
+  not totalSupply: it reads more than storage
+0xdAC17F958D2ee523a2206206994597C13D831ec7  layout 0xa7bb7bac8e3d05eaf970f6864fdf1d1cf825c932af4a41648fcddb5d5cd85bb0
+  for code 0xb44fb4e949d0f78f87f79ee46428f23a2a5713ce6fc6e0beb3dda78c2ac1ea55, getter grade: balanceOf, totalSupply, owner, decimals
+  not paused: no slot it reads comes back unchanged, so it computes its answer (slots read: 1, accounts: 1)
+  not deprecated: no slot it reads comes back unchanged, so it computes its answer (slots read: 1, accounts: 1)
+0x6B175474E89094C44Da98b954EedeAC495271d0F  layout 0x1c5f101e2fec7c736e8231be31b2303ea872e76ebccc22c281625aa80684f4f9
+  for code 0x4e36f96ee1667a663dfaac57c4d185a0e369a3a217e0079d49620f34f85d1ac7, getter grade: balanceOf, totalSupply, nonces
+0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84  no layout: every function is only a View
+  not balanceOf: no slot it reads comes back unchanged, so it computes its answer (slots read: 8, accounts: 4)
+  not sharesOf: it gives no answer after any change of another slot it reads
+```
+
+`archive` keeps each block with its Change List, which nodes drop after about a day and a half. It runs until it is stopped, and asks again for every block it misses. `--fallback-bal-rpc` names a second node for those. `compare` holds two archives that were filled apart against each other. These are the blocks around the fork on Hoodi. The first of them commits to nothing:
+
+```console
+$ ethm-registry archive --network hoodi --rpc fixture:fixtures/chains/hoodi-fork --from 4219716 --once
+  kept 4219716 0x553c36f941bb091b72634d1bdb723ab0ce5e22e8d6c49c0a03268441e45936a8 from recording hoodi-fork: 8 hints, UNVERIFIED: the header commits to no change list
+  kept 4219717 0x1ce1785636f6cdaaf0daf4a5e5e8a0103b7dfc91b5d89f3683d809c3fb82aa35 from recording hoodi-fork: 0 hints
+  kept 4219718 0x52b367e664936854347091aee7660d38a899b0e8ef91cd6436c46ae44e66a854 from recording hoodi-fork: 2 hints
+hoodi 4219716-4219718: 3 of 3 blocks, 0 behind the head, headers checked
+```
+
+`snapshot` puts all of it under one hash, and `score` counts how much of a block can be read with that snapshot. **Dark Writes** come first: with all of the help, nothing proven explains them. Then each share of writes with a place has the help of those before it. A write to a small slot number has a place there and is still dark, for a small number proves nothing. No recipes exist yet:
+
+```console
+$ ethm-registry snapshot
+snapshot 1 0xd22c0584e63d4f274748c0e6cd407fade81f9a9b728f04ae02e675039bb5cecf
+  blocks           3 files  0xed6dd917b97b68db23bb6e7694ff7419693f8b57b02e23514310c660b9255eba
+  envelopes       11 files  0xbbde4bc0f8f15e6ba4bbb020f989600103cefe7e6bc8e86272022eb1ae60297a
+  hints           13 files  0x7d5a6e243aa9add355185dc443dff4fb128d6793dc58c1ba58a6836764ccb015
+  layouts         13 files  0x3925e1f9790ce01bb9d30cd366f0d0334ab56013dc477e7030435657b852ba0c
+  rules            1 files  0x3e6abacd206a589ea097200d3dac812a01f1e6dbad3d38cb127dfdcb19976fd1
+$ ethm-registry score --network hoodi --rpc fixture:fixtures/chains/hoodi-fork --block 4219716 --block 4219718
+chain 560048 block 4219716 0x553c36f941bb091b72634d1bdb723ab0ce5e22e8d6c49c0a03268441e45936a8
+  12 writes  dark 4 (33.3%)  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
+  named (unverified) 33.3% (build 4, getter 0, tested 0)
+  snapshot 1 0xd22c0584e63d4f274748c0e6cd407fade81f9a9b728f04ae02e675039bb5cecf
+  stream 0x55255c71b47605bd01971014ce007f3ead221be31f19ac90df0e5cdeff90f3b8
+chain 560048 block 4219718 0x52b367e664936854347091aee7660d38a899b0e8ef91cd6436c46ae44e66a854
+  5 writes  dark 3 (60.0%)  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
+  named and checked 40.0% (build 2, getter 0, tested 0)
+  snapshot 1 0xd22c0584e63d4f274748c0e6cd407fade81f9a9b728f04ae02e675039bb5cecf
+  stream 0x3b86be323980bd770e6f5108f036e3374b22b1992c689a55e2788ef8072422bb
+all 2 blocks
+  17 writes  dark 7 (41.2%)  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
+most unnamed writes, 5 of 5
+      4  0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02  code 0xf57acd40259872606d76197ef052f3d35588dadf919ee1f0e3cb9b62d3f4b02c
+      3  0x55555555555556AcFf9C332Ed151758858bd7a26  code 0xc3ea4e65862db12437562713bbbe065d269a209df83b99cdeed9b52e79ca3f54
+      2  0x0000F90827F1C53a10cb7A02335B175320002935  code 0x6e49e66782037c0555897870e29fa5e552daf4719552131a0abce779daec0a5d
+      1  0xfD191445EF1a3491Df1943bd08306d856a316143  code 0x31d8566db9d714688f3f0d3b02664ec44d04947fbfcceea9d4fa936ae4808dd3
+      1  0x970655D215d16B5f1be23B805Ee49649f85A5A49  code 0x90e6f374551a5549413d9724531299110e55ecf3bd1dfcbd49d63c903125ed10
+```
+
+`score --keep` puts the rows into the tree, and `probe --worst 20` starts with the contracts that would name the most. `snapshot --verify` checks a whole tree with no network. All of them exit 4 when a check fails and 5 when something is not available. [ADR 0009](docs/adr/0009-a-registry-is-a-tree-of-files-under-one-hash.md) has the reasons.
+
 ## Crates
 
 A crate depends only on crates below it. `ethm-wasm` binds the bottom two.
@@ -267,8 +353,8 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two.
 | --- | --- | --- |
 | `ethm-cli` | The `ethm` binary: arguments, text, JSON, skills, MCP | `show`, `tail`, `diff`, `why`, `inspect`, `source`, `skills`, `daemon`. No MCP yet |
 | `ethm-daemon` | Sessions, handles, baselines, the head and reorg feed | All of it, on a Unix socket |
-| `ethm-registry` | The store for layouts, envelopes, hints and rules | Layouts from verified source. The store is next |
-| `ethm-views` | Local runs of read functions, Read Sets, attribution | All of it, and layouts made from getters, which no command uses yet |
+| `ethm-registry` | The registry of layouts, envelopes, hints, blocks and rows, and the `ethm-registry` binary that makes it | All of it but recipes. The daemon does not use its Key Hints yet |
+| `ethm-views` | Local runs of read functions, Read Sets, attribution | All of it, and layouts made from getters |
 | `ethm-state` | Backends, trusted headers, the slot journal, code identity | A live and a recorded backend, a light client, six proxy patterns |
 | `ethm-core` | Input checks, key search, Facts, canonical bytes | Checks, key search (profile 1), Facts, canonical bytes, log cross-check |
 | `ethm-eip8317` | The layout format, slot formulas, decoding, the envelope | Parse, locate, decode, compose, envelope |
@@ -288,7 +374,7 @@ cargo xtask wasm-size
 cargo xtask guardrails
 ```
 
-`cargo xtask guardrails` checks what a compiler cannot: the layer rule, that the pure crates link no async runtime, EVM or network client, that every stored mutant in `fixtures/mutants` is still caught, that every example in this file and in the embedded skills is what the binary prints today, and that default answers stay under 400 tokens by a real tokenizer. A stored mutant is an input, or a line of the source, with one thing wrong that a check must refuse: a flipped byte in a header, a Change List, a transaction, a receipt or a proof node, a stream that lost a Dark Write, a Layout File with a member moved inside its slot, an example with one digit changed, a text cap raised until the answers leave the token budget, or a Read Set that forgets the block time.
+`cargo xtask guardrails` checks what a compiler cannot: the layer rule, that the pure crates link no async runtime, EVM or network client, that every stored mutant in `fixtures/mutants` is still caught, that every example in this file and in the embedded skills is what the binary prints today, and that default answers stay under 400 tokens by a real tokenizer. A stored mutant is an input, or a line of the source, with one thing wrong that a check must refuse: a flipped byte in a header, a Change List, a transaction, a receipt or a proof node, a stream that lost a Dark Write, a Layout File with a member moved inside its slot, an example with one digit changed, a text cap raised until the answers leave the token budget, a snapshot with one digit of a root changed, a header from after the fork with no commitment, or a Read Set that forgets the block time.
 
 ## Fixtures
 
@@ -301,9 +387,11 @@ cargo xtask guardrails
 | `sepolia-12443005-geth.json` | Geth 1.17.12 | Matches the header commitment |
 | `mainnet-26743249-reth.json` | reth 2.12.1 | Unverified: the header has no commitment yet |
 
-`fixtures/chains` holds stretches of live chains that `--rpc fixture:<directory>` reads: a Hoodi proxy from its creation to an upgrade in the middle of a block, seven whole Hoodi blocks in which a token balance moves, a beacon proxy and a Safe on Sepolia, an ENS name on mainnet, and four mainnet tokens from before compilers gave storage layouts. `fixtures/light-client` holds what a Hoodi beacon node served to a light client.
+`fixtures/chains` holds stretches of live chains that `--rpc fixture:<directory>` reads: a Hoodi proxy from its creation to an upgrade in the middle of a block, seven whole Hoodi blocks in which a token balance moves, a beacon proxy and a Safe on Sepolia, an ENS name on mainnet, four mainnet tokens from before compilers gave storage layouts, and the three blocks around the fork on Hoodi. The Change List of the last block before that fork is the one part no node served: none has it any more, so `cargo xtask record-chain hoodi-fork` rebuilds it from a trace of the block, after the same steps gave every change that a later block's served list has. `fixtures/light-client` holds what a Hoodi beacon node served to a light client.
 
 `fixtures/proofs` holds two `eth_getProof` answers with their headers: an account with two of its slots, and an account that does not exist.
+
+`fixtures/sourcify-export` holds rows of Sourcify's Parquet export for nine contracts, among them two with the same code and different sources.
 
 `fixtures/layouts/eip-8317` holds the example files of EIP-8317 verbatim. `fixtures/layouts/sourcify` holds the compiler's layout of two Sepolia contracts whose source is an exact match on Sourcify, converted to EIP-8317. The `.envelope.json` beside a Layout File is its evidence.
 

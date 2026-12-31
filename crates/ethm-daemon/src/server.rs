@@ -1,31 +1,28 @@
 //! The daemon's end: one per user, and a thread for each line.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs, io,
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
     process,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
-use ethm_state::{
-    BeaconLightClient, FixtureBackend, Network, RecordedHead, RpcUntrusted, Sourcify, State,
-    StateError, Store, TrustedHead, VerifiedRpc, in_parallel,
-};
+use ethm_registry::{Pinned, Registry};
+use ethm_state::{Endpoints, Network, OpenError, State, in_parallel};
 
 use crate::{
     answer::{Reader, line},
     home::Home,
     protocol::{
-        Endpoints, Failed, FailedKind, NetworkLine, PROTOCOL, Read, Reply, Request, SessionLine,
-        Status,
+        Failed, FailedKind, NetworkLine, PROTOCOL, Read, RegistryAt, RegistryLine, Reply, Request,
+        SessionLine, Status,
     },
     session::{Session, check_name, usage},
     wire::{MAX_REPLY, MAX_REQUEST, Wire},
@@ -49,7 +46,7 @@ const DELIVERY: Duration = Duration::from_secs(30);
 const MAX_LINES: usize = 128;
 /// Sessions in memory. One that is not in use is read from its file again.
 const MAX_SESSIONS: usize = 64;
-/// Networks in memory, each with its own endpoints.
+/// Networks in memory, each with its own endpoints, and registries.
 const MAX_STATES: usize = 8;
 
 /// Why a daemon did not run.
@@ -97,7 +94,8 @@ pub fn serve(home: Home, build: &str) -> Result<(), ServeError> {
         }),
         changed: Condvar::new(),
         sessions: Mutex::default(),
-        states: Mutex::default(),
+        networks: Mutex::default(),
+        registries: Mutex::default(),
     });
     let watch = server.clone();
     thread::spawn(move || watch.stop_when_idle());
@@ -165,7 +163,25 @@ struct Server {
     life: Mutex<Life>,
     changed: Condvar,
     sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
-    states: Mutex<HashMap<(Network, Endpoints), Arc<State>>>,
+    networks: Mutex<BTreeMap<Source, Arc<State>>>,
+    registries: Mutex<BTreeMap<RegistryAt, Arc<Registry>>>,
+}
+
+/// Where a user reads a network. Everyone who reads it there shares what was
+/// fetched, whatever registry each of them uses.
+type Source = (Network, Endpoints);
+
+/// A registry as it is now. One that gives no answer takes names away and
+/// nothing else, and then the second value says why.
+fn pinned(registry: Option<&Registry>) -> Result<(Option<Arc<Pinned>>, Option<String>), Failed> {
+    match registry.map(Registry::pinned).transpose() {
+        Ok(pinned) => Ok((pinned, None)),
+        Err(error) if error.is_missing() => Ok((None, Some(error.to_string()))),
+        Err(error) => Err(Failed {
+            kind: FailedKind::Check,
+            message: error.to_string(),
+        }),
+    }
 }
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -295,7 +311,10 @@ impl Server {
             Request::Read(read) => {
                 let session = self.session(&read.session)?;
                 let state = self.state(&read)?;
-                let (answer, notes) = Reader::new(&state, &session, &read)?.answer()?;
+                let registry = self.registry(&read)?;
+                let (registry, no_registry) = pinned(registry.as_deref())?;
+                let reader = Reader::new(&state, &session, &read, registry, no_registry)?;
+                let (answer, notes) = reader.answer()?;
                 let problem = state.head()?.problem;
                 let reply = encode(&Reply::Answer { answer, problem })?;
                 held(&session).keep(notes, &self.home.session(&read.session))?;
@@ -335,20 +354,45 @@ impl Server {
 
     fn state(&self, read: &Read) -> Result<Arc<State>, Failed> {
         let key = (read.network, read.endpoints.clone());
-        if let Some(known) = held(&self.states).get(&key) {
+        if let Some(known) = held(&self.networks).get(&key) {
             return Ok(known.clone());
         }
         // Opening sends nothing, so two clients at once cost nothing.
-        let state = Arc::new(open(
-            &self.home.network(read.network),
-            read.network,
-            &read.endpoints,
-        )?);
-        let mut states = held(&self.states);
-        if states.len() >= MAX_STATES {
-            states.retain(|_, one| Arc::strong_count(one) > 1);
+        let cache = self.home.network(read.network);
+        let state = read
+            .endpoints
+            .open(read.network, &cache)
+            .map_err(|error| match error {
+                OpenError::Url => usage(error.to_string()),
+                OpenError::Recording(_) => Failed {
+                    kind: FailedKind::Missing,
+                    message: error.to_string(),
+                },
+            })?;
+        let mut networks = held(&self.networks);
+        if networks.len() >= MAX_STATES {
+            networks.retain(|_, one| Arc::strong_count(one) > 1);
         }
-        Ok(states.entry(key).or_insert(state).clone())
+        Ok(networks.entry(key).or_insert(Arc::new(state)).clone())
+    }
+
+    fn registry(&self, read: &Read) -> Result<Option<Arc<Registry>>, Failed> {
+        let Some(key) = &read.registry else {
+            return Ok(None);
+        };
+        let mut registries = held(&self.registries);
+        if let Some(known) = registries.get(key) {
+            return Ok(Some(known.clone()));
+        }
+        // This reads nothing yet, and what can be wrong is the address.
+        let registry = Registry::open(&key.at, key.root, &self.home.registry())
+            .map_err(|error| usage(error.to_string()))?;
+        if registries.len() >= MAX_STATES {
+            registries.retain(|_, one| Arc::strong_count(one) > 1);
+        }
+        let registry = Arc::new(registry);
+        registries.insert(key.clone(), registry.clone());
+        Ok(Some(registry))
     }
 
     fn status(&self) -> Status {
@@ -360,12 +404,11 @@ impl Server {
             })
             .collect();
         sessions.sort_by(|one, other| one.name.cmp(&other.name));
-        let mut states: Vec<_> = held(&self.states)
+        let open: Vec<_> = held(&self.networks)
             .iter()
-            .map(|(key, state)| (key.clone(), state.clone()))
+            .map(|((network, _), state)| (*network, state.clone()))
             .collect();
-        states.sort_by(|(one, _), (other, _)| one.cmp(other));
-        let networks = in_parallel(&states, |((network, _), state)| {
+        let networks = in_parallel(&open, |(network, state)| {
             let head = state.head();
             NetworkLine {
                 network: *network,
@@ -378,6 +421,15 @@ impl Server {
                 store: state.store_size(),
             }
         });
+        let open: Vec<_> = held(&self.registries).values().cloned().collect();
+        let registries = in_parallel(&open, |registry| RegistryLine {
+            name: registry.name(),
+            snapshot: registry
+                .pinned()
+                .map(|pinned| pinned.snapshot().id())
+                .map_err(|error| error.to_string()),
+            vouched: registry.is_vouched(),
+        });
         Status {
             protocol: PROTOCOL,
             build: self.build.clone(),
@@ -386,6 +438,7 @@ impl Server {
             idle_ms: self.life().limit.as_millis() as u64,
             sessions,
             networks,
+            registries,
         }
     }
 }
@@ -409,55 +462,4 @@ fn encode(reply: &Reply) -> Result<Vec<u8>, Failed> {
     }
     bytes.push(b'\n');
     Ok(bytes)
-}
-
-/// Opens a network with the user's endpoints, or its default ones.
-fn open(cache: &Path, network: Network, endpoints: &Endpoints) -> Result<State, Failed> {
-    let defaults = network.config();
-    let store = Store::new(cache);
-    let rpc = endpoints.rpc.as_deref().unwrap_or(defaults.rpc_url);
-    if let Some(recording) = rpc.strip_prefix("fixture:") {
-        let recording =
-            Arc::new(FixtureBackend::open(recording, network).map_err(StateError::from)?);
-        let trust: Arc<dyn TrustedHead> = match endpoints.beacon.as_deref() {
-            Some("none") => Arc::new(RpcUntrusted),
-            _ => Arc::new(RecordedHead(recording.clone())),
-        };
-        return Ok(State::new(
-            network,
-            recording.clone(),
-            trust,
-            recording,
-            store,
-        ));
-    }
-    let beacon = match endpoints.beacon.as_deref() {
-        Some("none") => None,
-        beacon => Some(beacon.unwrap_or(defaults.beacon_url)),
-    };
-    for url in [Some(rpc), endpoints.bal_rpc.as_deref(), beacon]
-        .into_iter()
-        .flatten()
-    {
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            // The rest of it may be a key.
-            return Err(usage("an endpoint is an http:// or https:// URL"));
-        }
-    }
-    let trust: Arc<dyn TrustedHead> = match beacon {
-        Some(beacon) => Arc::new(BeaconLightClient::new(
-            network,
-            beacon,
-            endpoints.checkpoint,
-            store.clone(),
-        )),
-        None => Arc::new(RpcUntrusted),
-    };
-    Ok(State::new(
-        network,
-        Arc::new(VerifiedRpc::new(network, rpc, endpoints.bal_rpc.as_deref())),
-        trust,
-        Arc::new(Sourcify::default()),
-        store,
-    ))
 }

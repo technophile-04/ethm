@@ -8,7 +8,7 @@ mod common;
 
 use alloy_primitives::{Address, U256, address, hex, keccak256};
 use ethm_eip8317::{NameGrade, NameGrades};
-use ethm_state::{BlockId, Network, State, StatePoint};
+use ethm_state::{BlockId, DelegationRules, Network, State, StatePoint};
 use ethm_views::{
     BlockEnv, GetterProbe, LeftOut, NotGetter, Outcome, ProbeError, ProbedLayout, ViewCall,
     ViewError, eval_at, probe_getter, probe_layout,
@@ -50,7 +50,10 @@ fn layout(state: &State, calls: &[ViewCall]) -> Result<ProbedLayout, ProbeError>
     let header = state.find(BlockId::Latest).unwrap();
     let env = BlockEnv::of(state, &header).unwrap();
     let at = state.at(StatePoint::end(header.hash())).unwrap();
-    probe_layout(at, &env, calls)
+    let target = calls.first().ok_or(ProbeError::Unbound)?.spec.target;
+    let rules = DelegationRules::default();
+    let identity = state.code_identity(target, at.point(), &rules).unwrap();
+    probe_layout(at, &env, &identity, calls)
 }
 
 /// Runs `fixtures/contracts/getters.sol` with storage of its own.

@@ -5,8 +5,8 @@ use std::{path::Path, sync::Arc};
 
 use alloy_primitives::{Address, B256};
 use ethm_state::{
-    BlockId, FixtureBackend, Network, RecordedHead, RpcUntrusted, Sourcify, State, StatePoint,
-    Store, VerifiedRpc,
+    BlockId, DelegationRules, FixtureBackend, Network, RecordedHead, RpcUntrusted, Sourcify, State,
+    StatePoint, Store, VerifiedRpc,
 };
 use ethm_views::{BlockEnv, ViewCall, function, probe_getter, probe_layout};
 use serde_json::Value;
@@ -85,7 +85,9 @@ fn probe(plan: &Value, state: &State, at: BlockId) -> Result {
             };
             println!("  {}  {said}", call.function.signature());
         }
-        let probed = probe_layout(reader, &env, &calls)?;
+        let identity =
+            state.code_identity(contract, reader.point(), &DelegationRules::default())?;
+        let probed = probe_layout(reader, &env, &identity, &calls)?;
         for (function, reason) in &probed.left_out {
             println!("  not in the layout: {function}, because {reason}");
         }

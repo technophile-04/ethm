@@ -216,6 +216,11 @@ fn apart(one: &Bytes, other: &Bytes) -> (String, String) {
     let start = same / 32 * 32;
     let words = |it: &Bytes| match it.len() {
         0 => "no bytes".into(),
+        // The same number in more bytes is another answer.
+        length @ 1..=36 if one.len() != other.len() => {
+            let bytes = if length == 1 { "byte" } else { "bytes" };
+            format!("{length} {bytes}, {it}")
+        }
         // One value, and its zeros in front say nothing.
         32 => format!("{:#x}", U256::from_be_slice(it)),
         1..=36 => it.to_string(),
@@ -317,6 +322,30 @@ mod tests {
             path: Vec::new(),
         };
         (node, here)
+    }
+
+    /// The same number in one byte and in a word are not the same bytes, and
+    /// both sides of a difference have to look different.
+    #[test]
+    fn bytes_of_other_lengths_never_look_the_same() {
+        let short = Bytes::from(vec![0x2a]);
+        let word = Bytes::from(U256::from(0x2a).to_be_bytes_vec());
+        let none = Bytes::new();
+        let (one, other) = apart(&short, &word);
+        assert_eq!(one, "1 byte, 0x2a");
+        assert_eq!(other, format!("32 bytes, 0x{:064x}", 0x2a));
+        assert_eq!(apart(&none, &word), ("no bytes".into(), other));
+        // Two words have only their values to tell them apart.
+        let next = Bytes::from(U256::from(0x2b).to_be_bytes_vec());
+        assert_eq!(apart(&word, &next), ("0x2a".into(), "0x2b".into()));
+        // It is the same for what an event has.
+        let with = |data: &Bytes| SimulatedLog {
+            data: data.clone(),
+            ..log(Address::ZERO, 1, 2, 0)
+        };
+        let (one, other) = events_apart(&[&with(&short)], &[&with(&word)]);
+        assert!(one.contains("the data 1 byte, 0x2a"), "{one}");
+        assert!(other.contains("the data 32 bytes, 0x00"), "{other}");
     }
 
     fn about(node: Simulated, here: Ran) -> Vec<Differs> {

@@ -170,7 +170,11 @@ impl Command<'_> {
         self.pin()?;
         self.settle(&[contract])?;
         let (view, names) = self.view(contract, &meaning)?;
-        let view = NamedView { call: view, names };
+        let view = NamedView {
+            resolved: self.resolved_in(&view),
+            call: view,
+            names,
+        };
         let head = self.pin()?;
         let range = self.range(blocks, USUAL_WHY, head)?;
         if range.from == 0 {

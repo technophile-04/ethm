@@ -8,13 +8,13 @@ use serde::{Deserialize, Serialize};
 
 use super::Compared;
 use crate::{
-    answer::{CallCard, DecodedError, DecodedEvent, Money, Moved, Party, Returned},
+    answer::{CallCard, DecodedError, DecodedEvent, Money, Moved, Party, ResolvedName, Returned},
     badge::NameWord,
     engine::Command,
 };
 
 /// All that a simulation starts from, so that it can be run again. The names
-/// in the question were looked up by then.
+/// in the question were looked up by then, and stay beside it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimSpec {
     /// The block whose state it starts from.
@@ -23,6 +23,8 @@ pub struct SimSpec {
     balances: Vec<(Address, U256)>,
     codes: Vec<(Address, Bytes)>,
     slots: Vec<(Address, U256, U256)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resolved: Vec<ResolvedName>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +45,7 @@ impl SimSpec {
         at: Pinned,
         transactions: impl Iterator<Item = &'t Unsent>,
         taken: &StateOverrides,
+        resolved: &[ResolvedName],
     ) -> Self {
         let tx = |it: &Unsent| Tx {
             from: it.from,
@@ -64,7 +67,13 @@ impl SimSpec {
                 .map(|(at, it)| (*at, it.clone()))
                 .collect(),
             slots: slots.map(|((at, slot), it)| (*at, *slot, *it)).collect(),
+            resolved: resolved.to_vec(),
         }
+    }
+
+    /// The ENS names that addresses in it were given by.
+    pub fn resolved(&self) -> &[ResolvedName] {
+        &self.resolved
     }
 
     pub(super) fn parts(&self) -> (Vec<Unsent>, StateOverrides) {

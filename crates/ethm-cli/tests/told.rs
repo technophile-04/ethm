@@ -731,6 +731,10 @@ fn a_small_card_leaves_out_what_is_harmless_first() {
             let card = user.text(&[&line[..], &["--max-chars", cap]].concat());
             assert!(card.contains("!!"), "{cap}: {card}");
             assert!(
+                card.contains("!! two runs of it differ · 5 unnamed"),
+                "{cap}: {card}"
+            );
+            assert!(
                 card.chars().count() <= cap.parse().unwrap(),
                 "{cap}: {card}"
             );
@@ -747,6 +751,51 @@ fn a_simulation_is_looked_at_again_on_proven_state() {
         let whole = user.text(&[&["inspect", "@s1"], more].concat());
         assert!(whole.contains("simulated on proven state"), "{whole}");
         assert!(whole.contains(ROUTER) && !whole.contains('…'), "{whole}");
+    }
+}
+
+/// Why should anybody believe a card? Each write has its class, the slot and
+/// the steps to it, and the block, the node and the names say where they are
+/// from.
+#[test]
+fn what_is_behind_a_simulation_is_on_its_own_card() {
+    for (recording, policy) in [(SIM, None), (PROOFS, Some("--verify"))] {
+        let user = User::on(recording);
+        let line: Vec<&str> = SIM_SWAP.into_iter().chain(policy).collect();
+        let card = user.text(&line);
+        let whole = user.text(&["inspect", "@s1"]);
+        let has = |text: &str| assert!(whole.contains(text), "{text}: {whole}");
+        let state = whole.lines().find(|it| it.starts_with("state ")).unwrap();
+        let count = |class: &str| -> usize {
+            let mut parts = state.split(" · ");
+            let part = parts.find_map(|it| it.strip_suffix(class)).unwrap();
+            part.trim().parse().unwrap()
+        };
+        let writes = whole.lines().filter(|it| it.starts_with("      slot  "));
+        let writes: Vec<&str> = writes.collect();
+        let classes = [" named", " located", " dark"].map(count);
+        assert_eq!(classes.iter().sum::<usize>(), writes.len(), "{whole}");
+        assert!(classes[2] > 0, "{whole}");
+        let is_whole = |it: &&str| it.split("0x").nth(1).is_some_and(|it| it.len() == 64);
+        assert!(writes.iter().all(is_whole), "{whole}");
+        // A write is a line with its class, and the hashes that lead to it.
+        has("  located · hash\n");
+        has("  dark\n");
+        has("      keccak256   0x");
+        has("that is the slot written, so the place is proven");
+        // Where it is from.
+        let at = user.run(&["inspect", "@s1", "--json"]).json();
+        has(&format!("block    {}", at["at"]["hash"].as_str().unwrap()));
+        has(&format!(
+            "node     {}",
+            at["trust"]["node"].as_str().unwrap()
+        ));
+        has("names    from a label: ");
+        has("SwapRouter02");
+        // None of it is on the card itself.
+        for only in [" located", " dark", "node     ", "names    "] {
+            assert!(!card.contains(only), "{only}: {card}");
+        }
     }
 }
 

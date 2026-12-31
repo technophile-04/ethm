@@ -17,11 +17,11 @@ use ethm_providers::{
     Web,
 };
 use ethm_state::{DelegationRules, Header, ProxyPattern, State, StateError, in_code, pointed};
-use ethm_views::{Outcome, RunError, ViewError, ViewSpec, eval_calls_at};
+use ethm_views::{Outcome, RunError, ViewCall, ViewError, ViewSpec, eval_calls_at};
 
 use crate::{
     amount::Token,
-    answer::{Answer, At, CodeCard, Data, Named, NamedView, Party},
+    answer::{Answer, At, CodeCard, Data, Named, NamedView, Party, ResolvedName},
     badge::{NameWord, Trust, ValueWord},
     call::Calls,
     decode::Origined,
@@ -461,6 +461,7 @@ impl Engine {
             written: Vec::new(),
             notes: Vec::new(),
             asked_ens: false,
+            resolved: Vec::new(),
             only_proven: false,
             proven: None,
             newest: None,
@@ -555,6 +556,9 @@ pub(crate) struct Command<'a> {
     pub(crate) written: Vec<Event>,
     pub(crate) notes: Vec<String>,
     pub(crate) asked_ens: bool,
+    /// The ENS names that the question has an address from, in its own words
+    /// or by way of a handle.
+    pub(crate) resolved: Vec<ResolvedName>,
     /// Whether every value has to be proven. The block is out of a checked
     /// header then, and nothing of a token is asked.
     pub(crate) only_proven: bool,
@@ -701,7 +705,12 @@ impl Command<'_> {
             Target::Account(address) => Ok(plain(*address)),
             Target::Handle(handle) => match self.handles.resolve(handle)? {
                 Meant::Account(address) => Ok(plain(address)),
-                Meant::View(view) => Ok(plain(view.call.spec.target)),
+                Meant::View(view) => {
+                    let target = view.call.spec.target;
+                    let of_target = |it: &&ResolvedName| it.address == target;
+                    self.came_from(view.resolved.iter().filter(of_target));
+                    Ok(plain(target))
+                }
                 Meant::Transaction(_) => Err(QueryError::Usage(format!(
                     "{handle} is a transaction, and an account is needed here"
                 ))),
@@ -732,11 +741,35 @@ impl Command<'_> {
         self.asked_ens = true;
         let at = self.ens_block()?;
         match ens.resolve(name, at)? {
-            Resolution::Found(found) => Ok(found),
+            Resolution::Found(found) => {
+                self.came_from([&ResolvedName {
+                    name: name.to_owned(),
+                    address: found.address,
+                }]);
+                Ok(found)
+            }
             Resolution::Nothing(step) => Err(QueryError::NoAddress(format!(
                 "{name} stands for no address: {step}"
             ))),
         }
+    }
+
+    /// Notes the names that addresses in the question were given by.
+    pub(crate) fn came_from<'n>(&mut self, names: impl IntoIterator<Item = &'n ResolvedName>) {
+        for it in names {
+            if !self.resolved.contains(it) {
+                self.resolved.push(it.clone());
+            }
+        }
+    }
+
+    /// Those of them that are for an address in this call.
+    pub(crate) fn resolved_in(&self, view: &ViewCall) -> Vec<ResolvedName> {
+        let ViewSpec { target, call } = &view.spec;
+        let has = |it: &&ResolvedName| {
+            *target == it.address || call.windows(20).any(|bytes| bytes == it.address.as_slice())
+        };
+        self.resolved.iter().filter(has).cloned().collect()
     }
 
     /// The block to ask ENS at. ENS is on mainnet, so a block of another chain
@@ -771,6 +804,12 @@ impl Command<'_> {
     /// What was learned of a contract, whatever code the question gives it.
     pub(crate) fn learned_of(&self, address: Address) -> Option<Arc<Contract>> {
         self.contracts.get(&address).cloned()
+    }
+
+    /// Whether the question gives an account other code than it has.
+    pub(crate) fn has_other_code(&self, address: Address) -> bool {
+        let known = self.contracts.get(&address);
+        self.replaced.contains(&address) || known.is_some_and(|it| self.is_replaced(address, it))
     }
 
     fn is_replaced(&self, address: Address, known: &Contract) -> bool {

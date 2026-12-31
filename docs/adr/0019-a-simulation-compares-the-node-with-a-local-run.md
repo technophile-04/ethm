@@ -10,7 +10,7 @@ A node can say one move of ETH twice, in the logs of its EVM and in its trace. T
 
 Gas is not compared. Clients count what is free in their own ways, and a difference there would be on every answer and mean nothing.
 
-**Writes get their names in the way that writes of a block do.** The slots that changed become a **Change List** that no header commits to, and what was hashed becomes its **Key Hints**. The kernel decodes both as for any other block, so a **Slot Path** is checked by its hash and a write that nothing explains is a **Dark Write**. The card counts the writes that have a proven name and those that do not, and `inspect` has the class of each. There is no second decoder. Its **Facts** never have the grade `chain`, because the block does not exist.
+**Writes get their names in the way that writes of a block do.** The slots that changed become a **Change List** that no header commits to, and what was hashed becomes its **Key Hints**. The kernel decodes both as for any other block, so a **Slot Path** is checked by its hash and a write that nothing explains is a **Dark Write**. The card counts the writes that have a proven name and those that do not, and `inspect` has the class of each, its slot with every step to it, and the block, the node and the source of each name. There is no second decoder. Its **Facts** never have the grade `chain`, because the block does not exist.
 
 **Where there is only one run, the answer says so.**
 
@@ -21,7 +21,7 @@ Gas is not compared. Clients count what is free in their own ways, and a differe
 | A node without `eth_simulateV1` | The local EVM alone, on a chain with Ethereum's rules. |
 | Neither | Exit 5. |
 
-**With `--verify` the local run is the one that is shown.** It starts from state that was proven, and the badge says `simulated on proven state`. Otherwise it says `simulated on rpc state`. The node's run is still compared with it. Nothing else that a node says goes into that answer: the price of gas comes from the checked header, and an amount of a token is printed as the whole number it is, because its decimals are only told. The word stays `simulated` in both cases, since a transaction that was never sent is not a fact of a chain ([ADR 0015](0015-the-trust-badge-is-two-claims-and-the-weakest-value-word-wins.md)). `--strict` takes the first and turns down the second.
+**With `--verify` the local run is the one that is shown.** It starts from state that was proven, and the badge says `simulated on proven state`. Otherwise it says `simulated on rpc state`. The node's run is still compared with it. Nothing else that a node says goes into that answer: the price of gas comes from the checked header, and an amount of a token is printed as the whole number it is, because its decimals are only told. The word stays `simulated` in both cases, since a transaction that was never sent is not a fact of a chain ([ADR 0015](0015-the-trust-badge-is-two-claims-and-the-weakest-value-word-wins.md)). `--strict` takes the first and turns down the second. An ENS name anywhere in the question makes it the second as well: which address it stands for is what a node says. A handle keeps the names that it came from, so asking again by `@s1` or `@v1` does not change that.
 
 **A transaction that reverted is explained by the same run.** `show` and `why` run it again on the state before its block. That is not the state it saw: the transactions before it in the block are missing. So the answer says which state it was, and when the run succeeds there, it says that and that no reason is known.
 

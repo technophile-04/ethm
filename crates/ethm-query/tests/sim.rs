@@ -10,11 +10,14 @@ use std::{slice, sync::Arc};
 use alloy_primitives::{Address, B256, U256, address};
 use common::{changed, engine, node, round_trips};
 use ethm_core::Class;
-use ethm_providers::{ChainRpc, Labels, ReplayRpc, Rpc, RpcCall, RpcError};
+use ethm_providers::{
+    BlockRef, ChainRpc, Labels, NameProvider, ProviderError, ReplayRpc, Resolution, Resolved,
+    ResolvedBy, Rpc, RpcCall, RpcError, Web,
+};
 use ethm_query::{
-    Allowed, Answer, Compared, Data, Differs, Ended, Engine, Money, Proofs, QueryError, Reading,
-    Returned, SimAsked, SimulationCard, Stopped, TransactionCard, TxText, ValueWord, WhyAsked,
-    WhyCard,
+    Allowed, Answer, CallText, Compared, Data, Differs, Ended, Engine, HandleError, Handles, Meant,
+    Money, NamedView, Proofs, QueryError, Reading, Returned, SimAsked, SimulationCard, Sources,
+    Stopped, TransactionCard, TxText, ValueWord, WhyAsked, WhyCard,
 };
 use ethm_registry::Getters;
 use ethm_state::State;
@@ -352,6 +355,43 @@ fn a_contract_with_other_code_has_none_of_its_names() {
     assert_eq!(of_weth(tried(&engine, &swap)), Some(Class::Named));
 }
 
+/// Other code can return anything. What the ABI of the old one, a handle or
+/// the question itself calls that is a guess.
+#[test]
+fn what_other_code_returns_has_no_names() {
+    // It returns 42 in one word, whatever it is called with.
+    let code = "0x602a60005260206000f3";
+    let answer = format!("0x{:064x}", 42);
+    let taken = format!("code:{ROUTER:#x}={code}");
+    let typed = {
+        let mut sim = questions::sim(SWAP, VITALIK, &[&taken]);
+        let ethm_query::Does::Call(call) = &mut sim.transactions[0].does else {
+            panic!("it is a call")
+        };
+        let function = call.function.as_mut().unwrap();
+        function.signature = "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))(uint256 amountOut)".into();
+        sim
+    };
+    for sim in [questions::sim(SWAP, VITALIK, &[&taken]), typed] {
+        let (engine, _) = said_otherwise(SIM, |it| {
+            let block = &mut it["params"][0]["blockStateCalls"][0];
+            if !block["stateOverrides"].is_null() {
+                return;
+            }
+            block["stateOverrides"] =
+                serde_json::json!({ format!("{ROUTER:#x}"): { "code": code } });
+            let first = first(it);
+            first["returnData"] = answer.clone().into();
+            first["logs"] = serde_json::json!([]);
+        });
+        let card = tried(&engine, &sim);
+        let Ended::Succeeded(Returned::Bytes(bytes)) = &card.transactions[0].ended else {
+            panic!("{:?}", card.transactions[0].ended)
+        };
+        assert_eq!(bytes.to_string(), answer);
+    }
+}
+
 #[test]
 fn a_node_without_the_method_leaves_the_run_here() {
     let (engine, _) = said_otherwise(SIM, |it| {
@@ -589,6 +629,144 @@ fn a_simulation_on_proven_state_says_so_and_still_compares() {
     let card = card(answer);
     assert!(matches!(card.compared, Compared::Differ(_)));
     assert_eq!(card.transactions, honest.transactions);
+}
+
+/// A naming system in which every name is for one address.
+struct Everybody(Address);
+
+impl NameProvider for Everybody {
+    fn name(&self) -> &'static str {
+        "ens"
+    }
+
+    fn resolve(&self, name: &str, _: BlockRef) -> Result<Resolution, ProviderError> {
+        Ok(Resolution::Found(Resolved {
+            name: name.to_owned(),
+            address: self.0,
+            by: ResolvedBy::Label,
+        }))
+    }
+
+    fn reverse(
+        &self,
+        addresses: &[Address],
+        _: BlockRef,
+    ) -> Result<Vec<Option<String>>, ProviderError> {
+        Ok(vec![None; addresses.len()])
+    }
+}
+
+/// A session with one handle.
+struct One(Meant);
+
+impl Handles for One {
+    fn resolve(&self, _: &str) -> Result<Meant, HandleError> {
+        Ok(self.0.clone())
+    }
+
+    fn place(&self, _: &[Address]) -> Option<ethm_providers::Pinned> {
+        None
+    }
+
+    fn accounts(&self) -> Vec<Address> {
+        Vec::new()
+    }
+
+    fn views(&self) -> Vec<NamedView> {
+        Vec::new()
+    }
+}
+
+/// A proven chain, and a node that has one address for every name.
+fn where_every_name_is(address: Address) -> Proven {
+    let recorded = engine(VERIFY).1;
+    let web: Arc<dyn Web> = recorded.clone();
+    let engine = Engine::new(Sources {
+        chain: ethm_providers::ChainId(1).profile(),
+        rpc: Arc::new(Rpc::new(recorded.clone(), None)),
+        abis: Arc::new(ethm_providers::AbiLookup::new(
+            Vec::new(),
+            None,
+            vec![Box::new(ethm_providers::Sourcify::over(web.clone()))],
+            None,
+        )),
+        labels: Labels::open(1, None, None).unwrap(),
+        ens: Some(Arc::new(Everybody(address))),
+        web: Some(web),
+    });
+    Proven::over((engine, recorded), true)
+}
+
+/// The state is proven, and whose it is only a node says. That goes for a name
+/// in any place of the question, and for the handle of the answer.
+#[test]
+fn an_address_that_a_node_gave_for_a_name_leaves_a_simulation_told() {
+    let is_told = |answer: &Answer| {
+        assert_eq!(answer.trust.basis, Some(ValueWord::Rpc));
+        assert!(!answer.trust.is_strict());
+        let notes = &answer.trust.notes;
+        assert!(notes.iter().any(|it| it.contains("ENS name")), "{notes:?}");
+    };
+    let from = questions::sim(SWAP, "alice.eth", &[]);
+    let mut to = questions::sim(SWAP, VITALIK, &[]);
+    let mut argument = to.clone();
+    let ethm_query::Does::Call(call) = &mut to.transactions[0].does else {
+        panic!("it is a call")
+    };
+    call.target = "alice.eth".into();
+    let ethm_query::Does::Call(call) = &mut argument.transactions[0].does else {
+        panic!("it is a call")
+    };
+    let arguments = &mut call.function.as_mut().unwrap().args[0];
+    let weth = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
+    *arguments = arguments.replacen(weth, "alice.eth", 1);
+    assert!(arguments.contains("alice.eth"), "{arguments}");
+    for (sim, address) in [(from, SENDER), (to, ROUTER), (argument, WETH)] {
+        let proven = where_every_name_is(address);
+        let answer = questions::simulate(&proven.engine, &sim, Some(proven.proofs())).unwrap();
+        is_told(&answer);
+        let spec = card(answer).spec;
+        let names: Vec<&str> = spec.resolved().iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(names, ["alice.eth"]);
+        // The handle has the address, and not from whoever asked.
+        let session = One(Meant::Simulation(Box::new(spec)));
+        let asked = questions::newest(&session);
+        let again = proven.engine.sim_of("@s1", Some(proven.proofs()), &asked);
+        is_told(&again.unwrap());
+    }
+}
+
+/// The same for a call: asked again by its handle, it has no name in it that
+/// anybody could see.
+#[test]
+fn a_handle_of_a_call_keeps_the_names_it_was_asked_with() {
+    let proven = where_every_name_is(SENDER);
+    let is_told = |answer: Answer| {
+        assert_eq!(answer.trust.values, ValueWord::Rpc);
+        let Data::Calls { mut calls, .. } = answer.data else {
+            panic!("a call")
+        };
+        let call = calls.remove(0);
+        assert_eq!(call.resolved.len(), 1);
+        call
+    };
+    let calls = questions::call("USDC", "balanceOf", &["alice.eth"]);
+    let first = is_told(proven.call(&calls).unwrap());
+    let session = One(Meant::View(Box::new(NamedView {
+        call: first.view.clone().unwrap(),
+        names: first.names,
+        resolved: first.resolved.clone(),
+    })));
+    let by_handle = ethm_query::Calls {
+        calls: vec![Ok(CallText {
+            target: "@v1".into(),
+            function: None,
+        })],
+        ..ethm_query::Calls::default()
+    };
+    let asked = questions::newest(&session);
+    let again = proven.engine.call(&by_handle, Some(&proven.state), &asked);
+    assert_eq!(is_told(again.unwrap()), first);
 }
 
 /// A node that answers what a recording has, and beside it what a small chain

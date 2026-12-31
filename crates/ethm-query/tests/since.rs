@@ -256,6 +256,7 @@ fn view(engine: &Engine, call: &str) -> NamedView {
     NamedView {
         call: call.view.unwrap(),
         names: call.names,
+        resolved: Vec::new(),
     }
 }
 

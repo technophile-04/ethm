@@ -51,7 +51,7 @@ pub struct Calls {
 }
 
 /// What a proven answer says when ENS chose what it is about.
-const NAMED: &str = "the state is proven, and what an ENS name in the question stands for is what a node says: write its address to have it all proven";
+pub(crate) const NAMED: &str = "the state is proven, and what an ENS name in the question stands for is what a node says: write its address to have it all proven";
 
 /// The most calls of one question.
 pub const MOST_CALLS: usize = 500;
@@ -286,10 +286,10 @@ impl Command<'_> {
             self.note(UNSIGNED);
         }
         // The address that a name stands for is what a node says.
-        if is_signed.is_some() && self.asked_ens {
+        if is_signed.is_some() && !self.resolved.is_empty() {
             self.note(NAMED);
         }
-        let is_proven = is_signed == Some(true) && !self.asked_ens;
+        let is_proven = is_signed == Some(true) && self.resolved.is_empty();
         let mut answer = self.finish(Data::Calls { calls, round_trips }, names);
         if is_proven {
             answer.trust.values = ValueWord::Proven;
@@ -324,7 +324,10 @@ impl Command<'_> {
         let target = Target::read(&call.target).map_err(QueryError::Usage)?;
         if let (Target::Handle(handle), None) = (&target, &call.function) {
             return match self.handles.resolve(handle)? {
-                Meant::View(view) => Ok((view.call.spec.target, Meaning::View(*view))),
+                Meant::View(view) => {
+                    self.came_from(&view.resolved);
+                    Ok((view.call.spec.target, Meaning::View(*view)))
+                }
                 _ => Err(QueryError::Usage(format!(
                     "{handle} is no View: name the function to call after it"
                 ))),
@@ -461,7 +464,9 @@ impl Command<'_> {
                     (Some(made.view), returned, made.origin)
                 }
             };
+            let resolved = view.as_ref().map(|it| self.resolved_in(it));
             calls.push(Called {
+                resolved: resolved.unwrap_or_default(),
                 contract: it.contract.map(|it| self.party(it)),
                 view,
                 from,

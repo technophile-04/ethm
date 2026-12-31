@@ -90,6 +90,7 @@ fn view_of(call: &Called) -> Option<Thing> {
     Some(Thing::View(Box::new(NamedView {
         call: view,
         names: call.names,
+        resolved: call.resolved.clone(),
     })))
 }
 
@@ -313,7 +314,7 @@ struct Card {
     /// lines, by their place, with what stands for each in the fewest words.
     kept: BTreeMap<usize, Option<Line>>,
     /// What the first line has to say in any room.
-    alarm: Option<&'static str>,
+    alarm: Option<String>,
 }
 
 fn title(name: &str) -> Line {
@@ -619,7 +620,7 @@ impl Card {
         }
         match self.cap {
             Some(cap) if widths(&page.lines) > cap => {
-                smallest(page.lines, &left_out, self.alarm, answer, cap)
+                smallest(page.lines, &left_out, self.alarm.as_deref(), answer, cap)
             }
             _ => page.lines,
         }

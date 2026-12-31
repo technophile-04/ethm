@@ -125,6 +125,13 @@ impl Table {
             if let Thing::View(view) = &mut held.thing
                 && let Some(Thing::View(known)) = self.held.get(number).map(|held| &held.thing)
             {
+                // Nor does the same address in place of a name say that the
+                // handle never had it from a node.
+                for it in &known.resolved {
+                    if !view.resolved.contains(it) {
+                        view.resolved.push(it.clone());
+                    }
+                }
                 let outputs = &mut view.call.function.outputs;
                 if outputs.is_empty() {
                     outputs.clone_from(&known.call.function.outputs);
@@ -597,6 +604,30 @@ mod tests {
         // Other types do replace them.
         let other = view("supply()(address)");
         assert_eq!(mint(&other), other);
+    }
+
+    /// What a node said of a name does not become proven by way of a handle.
+    #[test]
+    fn a_view_keeps_the_names_that_it_came_from() {
+        let function = ethm_views::function("supply()", 0, None).unwrap();
+        let call = ethm_views::ViewCall::new(Address::ZERO, function, &[]).unwrap();
+        let plain = Thing::View(Box::new(call.clone().into()));
+        let named = Thing::View(Box::new(NamedView {
+            resolved: vec![ethm_query::ResolvedName {
+                name: "alice.eth".into(),
+                address: Address::ZERO,
+            }],
+            ..call.into()
+        }));
+        let mut session = Session::default();
+        for thing in [&plain, &named, &plain] {
+            assert_eq!(session.mint(HOODI, vec![thing.clone()]), ["@v1"]);
+        }
+        assert_eq!(session.resolve("@v1", HOODI).unwrap(), named);
+        // A file from before that has none, and opens.
+        let old = serde_json::to_string(&plain).unwrap();
+        assert!(!old.contains("resolved"), "{old}");
+        assert_eq!(serde_json::from_str::<Thing>(&old).unwrap(), plain);
     }
 
     #[test]

@@ -474,9 +474,9 @@ impl Command<'_> {
         };
         let names = card.names();
         // Which account a name of ENS stands for is only what a node says.
-        let is_proven = logs.is_proven && !self.asked_ens;
+        let is_proven = logs.is_proven && self.resolved.is_empty();
         if proofs.is_some() {
-            self.note(match (is_proven, self.asked_ens) {
+            self.note(match (is_proven, !self.resolved.is_empty()) {
                 (true, _) => WHOLE_NUMBERS,
                 (false, true) => {
                     "not proven: which account a name of ENS stands for is what a node says"

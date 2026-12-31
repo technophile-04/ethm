@@ -626,6 +626,7 @@ fn a_view_that_runs_again_says_who_named_it() {
     let saved = Saved(NamedView {
         call: one.view.unwrap(),
         names: one.names,
+        resolved: Vec::new(),
     });
     let asked = Asked {
         handles: &saved,
@@ -666,6 +667,7 @@ fn a_view_that_runs_again_after_an_upgrade_is_named_by_the_new_code() {
         Saved(NamedView {
             call: one.view.unwrap(),
             names: one.names,
+            resolved: Vec::new(),
         })
     };
     let warm = engine(&chain);

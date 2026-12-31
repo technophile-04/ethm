@@ -9,6 +9,7 @@ use alloy_primitives::{Address, B256};
 use ethm_core::{Fact, Header, ValueGrade, Verdict};
 use ethm_eip8317::Contradiction;
 use ethm_providers::in_parallel;
+use ethm_query::ResolvedName;
 use ethm_state::{BlockId, CodeIdentity, StatePoint};
 use ethm_views::{
     BlockEnv, CallError, Cause, JsonAbi, ReadSet, StateMutability, Value, ViewCall, ViewDelta,
@@ -18,8 +19,8 @@ use ethm_views::{
 use super::{RANGE, Reader, Result, Subject, line, missing, transaction_at, used_and_wrong};
 use crate::{
     protocol::{
-        Answer, Asked, Baseline, Cursor, Failed, FailedKind, LogCheck, Moved, ResolvedName, Sent,
-        Target, Thing, Token, ValuePlace, Version, Viewed, Why, Written,
+        Answer, Asked, Baseline, Cursor, Failed, FailedKind, LogCheck, Moved, Sent, Target, Thing,
+        Token, ValuePlace, Version, Viewed, Why, Written,
     },
     session::{Note, Watched, key, usage},
 };
@@ -116,9 +117,13 @@ impl Reader<'_> {
             Why::Handle(handle) => match self.subject(&Target::Handle(handle.clone()))? {
                 // A handle is of a View that was seen, so what happened since
                 // is what there is to say.
-                Subject::View(call) => {
+                Subject::View(view) => {
                     let resumes = self.read.delta != Baseline::Reset;
-                    Ok(Answer::Viewed(Box::new(self.viewed(*call, resumes)?)))
+                    let viewed = Viewed {
+                        resolved: view.resolved,
+                        ..self.viewed(view.call, resumes)?
+                    };
+                    Ok(Answer::Viewed(Box::new(viewed)))
                 }
                 Subject::Write(fact) => Ok(Answer::Written(Box::new(self.written(*fact)?))),
                 Subject::Account(..) => Err(usage(format!(

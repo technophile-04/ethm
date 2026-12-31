@@ -1558,3 +1558,34 @@ fn a_warm_show_takes_less_than_300_ms() {
     println!("warm show: p50 {p50:.1?}, p95 {p95:.1?}");
     assert!(p50 < Duration::from_millis(300), "p50 is {p50:?}");
 }
+
+/// Which address a name has is what a node said, and the handle of the View
+/// does not make it any better.
+#[test]
+fn a_view_that_was_found_by_a_name_is_strict_by_its_handle_too() {
+    let user = User::on(MAINNET);
+    let refused = |line: &[&str]| {
+        let ran = user.run(&[line, &["--strict"]].concat());
+        assert_eq!(ran.code, 3, "{}", ran.shown());
+        assert!(
+            ran.stderr
+                .contains("the address of ens.eth is what a node said"),
+            "{}",
+            ran.shown()
+        );
+        assert!(
+            ran.stdout
+                .contains("ens.eth · resolved by the node, not checked"),
+            "{}",
+            ran.shown()
+        );
+        ran.stderr
+    };
+    let said = refused(&["why", "ens.eth", "owner()(address)"]);
+    assert_eq!(refused(&["why", "@v1"]), said);
+    // Seen by its handle, and with the daemon started again, it is the same.
+    user.text(&["daemon", "stop"]);
+    assert_eq!(refused(&["why", "@v1"]), said);
+    let object = user.run(&["why", "@v1", "--json"]).json();
+    assert!(object.to_string().contains("ens.eth"), "{object}");
+}

@@ -305,7 +305,7 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Li
         label(&call.function.name),
         args.join(", ")
     ))
-    .handle(Thing::View(Box::new(call.clone().into())))
+    .handle(Thing::View(Box::new(found.view())))
     .text("  ")
     .styled(Style::Strong, answer)
     .text("  ")
@@ -433,7 +433,7 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Li
 /// What gets a handle in a JSON answer about a View.
 pub(crate) fn things(found: &Viewed) -> Vec<Thing> {
     let mut things = vec![
-        Thing::View(Box::new(found.call.clone().into())),
+        Thing::View(Box::new(found.view())),
         Thing::Account(found.call.spec.target),
     ];
     let mut add = |thing: Thing| {
@@ -556,7 +556,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use alloy_primitives::{Address, B256, U256};
-    use ethm_daemon::{BlockLine, Cursor, Names, ResolvedName};
+    use ethm_daemon::{BlockLine, Cursor, Names};
+    use ethm_query::ResolvedName;
     use ethm_state::StatePoint;
     use ethm_views::{EnvReads, ReadSet, ViewDelta, function};
 

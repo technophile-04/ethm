@@ -779,6 +779,15 @@ pub struct ReadChange {
     pub after: Option<Vec<Shown>>,
 }
 
+/// An ENS name with the address that a node said it has. Nothing checked that.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedName {
+    /// The name.
+    pub name: String,
+    /// The address.
+    pub address: Address,
+}
+
 /// A View, and who named what it returns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedView {
@@ -789,11 +798,19 @@ pub struct NamedView {
     /// nobody said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub names: Option<NameOrigin>,
+    /// The ENS names that addresses in it were given by. A handle keeps them,
+    /// so that what a node said of them is not taken for proven later on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved: Vec<ResolvedName>,
 }
 
 impl From<ViewCall> for NamedView {
     fn from(call: ViewCall) -> Self {
-        Self { call, names: None }
+        Self {
+            call,
+            names: None,
+            resolved: Vec::new(),
+        }
     }
 }
 
@@ -808,6 +825,8 @@ pub struct Called {
     pub from: Option<Address>,
     /// Who names what it returns. None when the question did.
     pub names: Option<NameOrigin>,
+    /// The ENS names that addresses in the call were given by.
+    pub resolved: Vec<ResolvedName>,
     /// What came of it.
     pub returned: Returned,
 }

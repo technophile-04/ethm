@@ -33,7 +33,7 @@ pub use compared::{Compared, Difference, Differs};
 use crate::{
     answer::{Answer, CallCard, Data, Returned, Shown},
     badge::ValueWord,
-    call::{Function, Meaning},
+    call::{Function, Meaning, NAMED},
     decode,
     engine::{Command, HandleError, Meant, QueryError, error_of},
     events::{Ledger, Thing, count, who},
@@ -226,7 +226,7 @@ impl Command<'_> {
             self.take(it, stage, &mut taken)?;
         }
         let at = stage.head.pinned();
-        let spec = SimSpec::new(at, read.iter().map(|it| &it.unsent), &taken);
+        let spec = SimSpec::new(at, read.iter().map(|it| &it.unsent), &taken, &self.resolved);
         Ok(Question { spec, read, taken })
     }
 
@@ -239,6 +239,7 @@ impl Command<'_> {
         let Meant::Simulation(spec) = self.handles.resolve(handle)? else {
             return Err(HandleError::Wrong(format!("{handle} is no simulation")).into());
         };
+        self.came_from(spec.resolved());
         self.at = BlockRef::At(spec.at);
         let header = match proofs {
             Some(proofs) => {
@@ -339,6 +340,7 @@ impl Command<'_> {
                 if let (Target::Handle(handle), None) = (&target, &call.function)
                     && let Meant::View(view) = self.handles.resolve(handle)?
                 {
+                    self.came_from(&view.resolved);
                     let selector = view.call.function.selector();
                     let to = view.call.spec.target;
                     self.wants(to, Some(FunctionName::Selector(selector)));
@@ -765,12 +767,18 @@ impl Command<'_> {
             _ => None,
         };
         let grade = here.as_ref().map(|it| it.grade);
-        let basis = match is_proven && grade == Some(ValueGrade::Chain) {
+        let is_signed = grade == Some(ValueGrade::Chain);
+        // The address that a name stands for is what a node says.
+        let is_named = !self.resolved.is_empty();
+        let basis = match is_proven && is_signed && !is_named {
             true => ValueWord::Proven,
             false => ValueWord::Rpc,
         };
-        if is_proven && basis != ValueWord::Proven {
+        if is_proven && !is_signed {
             self.note(UNSIGNED);
+        }
+        if is_proven && is_named {
+            self.note(NAMED);
         }
         let base_fee = stage.head.base_fee;
         let base_fee = base_fee.filter(|_| self.engine.chain.rules == EvmRules::Ethereum);
@@ -876,8 +884,12 @@ impl Command<'_> {
     fn ended(&mut self, outcome: &Outcome, path: &[Frame], read: &Read) -> Ended {
         match outcome {
             Outcome::Returned(bytes) => {
+                // Other code can return anything, whatever types the question
+                // or a handle has for the function.
+                let callee = read.unsent.to;
+                let is_other = callee.is_some_and(|it| self.has_other_code(it));
                 let of_abi = || self.view_of(&read.unsent);
-                let view = read.view.clone().or_else(of_abi);
+                let view = read.view.clone().or_else(of_abi).filter(|_| !is_other);
                 let outputs = view.and_then(|it| it.outputs(outcome));
                 let outputs = outputs.map(|it| {
                     let mut values: Vec<Shown> = decode::shown(it);

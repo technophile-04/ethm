@@ -1,21 +1,25 @@
 //! The cards of what ran here: a simulation, the calls down to a revert, and
 //! the blocks in which a View moved.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use alloy_primitives::U256;
-use ethm_core::{Class, Fact};
+use ethm_core::{Class, Coverage, Fact, StorageFact};
 use ethm_daemon::Thing;
+use ethm_providers::NameOrigin;
 use ethm_query::{
-    Allowed, Answer, Approval, CallCard, Compared, Ended, Ending, FrameCard, ReplayCard, Returned,
-    SimulationCard, Stopped, TransactionCard, TriedCard, ViewStep, WhyCard,
+    Allowed, Answer, Approval, CallCard, Compared, Ended, Ending, FrameCard, Party, ReplayCard,
+    Returned, SimulationCard, Stopped, TransactionCard, TriedCard, ViewStep, WhyCard,
 };
 use ethm_state::Chain;
 
-use super::{Card, KINDS, badge, counted, heard, place, title};
+use super::{Card, KINDS, badge, counted, heard, place, source_words, title};
 use crate::{
+    cards::{proof, whole},
     line::{Line, Style},
     text::{self, plural},
     told::{Extra, money, named, native, party, values},
-    words::{Room, escaped, grouped, raw},
+    words::{Room, escaped, grades, grouped, label_of_name, path, raw},
 };
 
 /// That the node and the run here do not say the same.
@@ -32,23 +36,108 @@ const BESIDE: usize = 2;
 
 /// Which contracts wrote, and how many of the writes have a name. What else
 /// is known of those that have none is for `inspect`.
-fn known_of(facts: &[Fact]) -> String {
+fn known_of(facts: &[Fact], is_inspect: bool) -> String {
     let mut contracts: Vec<_> = facts.iter().map(|it| it.account).collect();
     contracts.sort_unstable();
     contracts.dedup();
-    let unnamed = unnamed(facts);
+    let all = Coverage::of(facts);
+    let known = match is_inspect {
+        true => format!(
+            "{} named · {} located · {} dark",
+            all.named, all.located, all.dark
+        ),
+        false => format!("{} named · {} unnamed", all.named, unnamed(facts)),
+    };
     format!(
-        "{} in {} · {} named · {unnamed} unnamed",
+        "{} in {} · {known}",
         plural(facts.len() as u64, "write"),
         plural(contracts.len() as u64, "contract"),
-        facts.len() - unnamed,
     )
+}
+
+/// The class of a write, with the grades that it has it by.
+fn class_of(fact: &Fact) -> String {
+    let class = match fact.class() {
+        Some(Class::Named) => "named",
+        Some(Class::Located) => "located",
+        Some(Class::Dark) | None => return "dark".into(),
+    };
+    match grades(fact) {
+        grades if grades.is_empty() => class.into(),
+        grades => format!("{class} · {grades}"),
+    }
+}
+
+/// The whole slot of a write with each step to it, and the whole words that
+/// it had and has.
+fn behind(fact: &Fact, storage: &StorageFact) -> Vec<Line> {
+    let old = fact.old.map_or("not known".into(), whole);
+    let mut lines = vec![
+        Line::from(format!("  slot        {}", whole(storage.slot))),
+        Line::from(format!("  old         {old}")),
+        Line::from(format!("  new         {}", whole(fact.new))),
+    ];
+    if let Some(naming) = &storage.naming {
+        lines.push(format!("  layout      {}", naming.layout.0).into());
+    }
+    match &storage.path {
+        Some(place) if place.has_hash_step() => lines.extend(proof(place, storage.slot)),
+        Some(place) => lines.push(
+            format!(
+                "  place       {}: a fixed slot, with no hash to check",
+                path(place, Room::Whole)
+            )
+            .into(),
+        ),
+        None => lines.push("  place       not found: nothing the run hashed leads to it".into()),
+    }
+    lines
 }
 
 /// How many of these have no name that is known to be right.
 fn unnamed(facts: &[Fact]) -> usize {
     let named = facts.iter().filter(|it| it.class() == Some(Class::Named));
     facts.len() - named.count()
+}
+
+/// Every name on the card of a simulation that somebody gave, with who did.
+fn names_in(it: &SimulationCard) -> Vec<(&str, NameOrigin)> {
+    let mut parties: Vec<&Party> = Vec::new();
+    let mut calls: Vec<&CallCard> = Vec::new();
+    let mut names = Vec::new();
+    let mut ended = Vec::new();
+    for one in &it.transactions {
+        parties.extend([Some(&one.from), one.to.as_ref()].into_iter().flatten());
+        calls.extend(&one.call);
+        ended.push(&one.ended);
+        for event in &one.events {
+            parties.push(&event.emitter);
+            names.extend(event.name.as_deref().zip(event.origin));
+        }
+        for frame in &one.path {
+            let on = [Some(&frame.from), frame.to.as_ref(), frame.code.as_ref()];
+            parties.extend(on.into_iter().flatten());
+            calls.extend(&frame.call);
+            ended.push(&frame.ended);
+        }
+    }
+    parties.extend(it.moved.iter().map(|it| &it.account));
+    for it in &it.approvals {
+        parties.extend([&it.owner, &it.spender, &it.token]);
+        parties.extend(&it.through);
+    }
+    let of_parties = parties.into_iter().filter_map(|it| it.name.as_ref());
+    names.extend(of_parties.map(|it| (it.text.as_str(), it.origin)));
+    let of_calls = calls.into_iter().filter_map(|it| it.function.as_ref());
+    names.extend(of_calls.map(|it| (it.name.as_str(), it.origin)));
+    names.extend(ended.into_iter().filter_map(|it| match it {
+        Ended::Reverted { error, .. } => {
+            let error = error.as_ref()?;
+            Some((error.name.as_str(), error.origin?))
+        }
+        _ => None,
+    }));
+    names
 }
 
 /// The word for how all of them end.
@@ -80,13 +169,19 @@ impl Card {
             .text(place(answer.at).replacen(" at", " on", 1))
             .text(" · ")
             .styled(style, word);
-        let header = match &it.compared {
-            Compared::Differ(_) => header.text(" · ").styled(Style::Bad, DIFFER),
-            _ => header,
+        // A room without a line for either still has both on the first one.
+        self.alarm = matches!(it.compared, Compared::Differ(_)).then(|| {
+            match it.writes.as_deref().map_or(0, unnamed) {
+                0 => DIFFER.into(),
+                unnamed => format!("{DIFFER} · {unnamed} unnamed"),
+            }
+        });
+        let header = match &self.alarm {
+            Some(alarm) => header.text(" · ").styled(Style::Bad, alarm.clone()),
+            None => header,
         };
         self.page.push(badge(header, answer));
         if let Compared::Differ(all) = &it.compared {
-            self.alarm = Some(DIFFER);
             for differs in all {
                 self.kept.insert(self.page.lines.len(), None);
                 let of = match it.transactions.len() {
@@ -136,6 +231,9 @@ impl Card {
         }
         self.page
             .push(self.compared(&it.compared, it.stopped.is_some()));
+        if extra.is_inspect {
+            self.came_from(answer, it);
+        }
         if it.transactions.len() > 1 {
             for (at, one) in it.transactions.iter().enumerate() {
                 if !one.path.is_empty() {
@@ -313,7 +411,7 @@ impl Card {
             }
             return;
         }
-        let mut words = known_of(facts);
+        let mut words = known_of(facts, extra.is_inspect);
         let lists = extra.lists_writes || self.cap.is_none();
         if !lists {
             words += " · --writes lists them";
@@ -333,6 +431,7 @@ impl Card {
             None => Room::Whole,
             Some(_) => Room::Ends,
         };
+        let indented = |line: Line| Line::from("    ").then(line);
         let mut last = None;
         for fact in facts {
             let Some(storage) = fact.storage() else {
@@ -344,8 +443,43 @@ impl Card {
                 last = Some(fact.account);
             }
             let bodies = text::written(fact, storage, room).into_iter();
+            let bodies = bodies.map(|it| indented(it.into()));
+            if !extra.is_inspect {
+                self.rows.extend(bodies);
+                continue;
+            }
+            let class = class_of(fact);
             self.rows
-                .extend(bodies.map(|it| Line::from(format!("    {it}"))));
+                .extend(bodies.map(|it| it.text("  ").styled(Style::Faint, class.clone())));
+            let behind = behind(fact, storage).into_iter();
+            self.rows.extend(behind.map(indented));
+        }
+    }
+
+    /// Which block and which node all of it is from, and who gave each name.
+    fn came_from(&mut self, answer: &Answer, it: &SimulationCard) {
+        if let Some(at) = answer.at {
+            self.page.push(title("block").hash(at.hash));
+        }
+        let node = escaped(&answer.trust.node);
+        self.page.push(title("node").text(node));
+        let mut names: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for (text, origin) in names_in(it) {
+            let of = names.entry(source_words(origin)).or_default();
+            of.insert(named(text, Some(origin)));
+        }
+        let given = names.into_iter().map(|(origin, all)| {
+            let all: Vec<String> = all.into_iter().collect();
+            Line::from(format!("{origin}: {}", all.join(", ")))
+        });
+        let resolved = it.spec.resolved().iter().map(|it| {
+            Line::from(format!("{} is ", label_of_name(&it.name)))
+                .account(self.chain, it.address, false)
+                .text(": resolved by the node, not checked")
+        });
+        for (at, line) in given.chain(resolved).enumerate() {
+            let first = title(if at == 0 { "names" } else { "" });
+            self.page.push(first.then(line));
         }
     }
 

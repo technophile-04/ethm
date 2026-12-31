@@ -358,13 +358,13 @@ fn word_of(text: &str) -> String {
     word.map_or_else(|_| label_of_name(text), |it| it.to_string())
 }
 
-fn whole(value: U256) -> String {
+pub(crate) fn whole(value: U256) -> String {
     B256::from(value).to_string()
 }
 
 /// The path of a slot, one hash or sum at a time, with every input whole. A
 /// reader can do each step again with any keccak256.
-fn proof(place: &SlotPath, slot: U256) -> Vec<Line> {
+pub(crate) fn proof(place: &SlotPath, slot: U256) -> Vec<Line> {
     let mut at = place.root().eval();
     let mut lines = vec![Line::from(format!(
         "  start       {} = {}",

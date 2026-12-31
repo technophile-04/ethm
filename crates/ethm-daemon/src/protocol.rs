@@ -11,7 +11,8 @@ use ethm_core::{Coverage, Fact, FactStream};
 use ethm_eip8317::{Contradiction, NameGrade, NameGrades, ValueKind};
 use ethm_providers::{ChainId, NodeChoice};
 use ethm_query::{
-    BlockAt, Calls, DiffAsked, LogsAsked, NamedView, SimAsked, SimSpec, TailAsked, WhyAsked,
+    BlockAt, Calls, DiffAsked, LogsAsked, NamedView, ResolvedName, SimAsked, SimSpec, TailAsked,
+    WhyAsked,
 };
 use ethm_registry::{LayoutGrade, SnapshotId};
 use ethm_state::{Chain, CodeIdentity, Endpoints, HeadTrust, SourceMatch};
@@ -861,15 +862,6 @@ pub enum SourcePart {
     Layout(serde_json::Value),
 }
 
-/// An ENS name with the address that a node said it has. Nothing checked that.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResolvedName {
-    /// The name.
-    pub name: String,
-    /// The address.
-    pub address: Address,
-}
-
 /// The answer to `why` for a View.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Viewed {
@@ -905,6 +897,16 @@ pub struct Viewed {
     pub contradictions: Vec<(B256, Contradiction)>,
     /// Why some source could not be looked up.
     pub source_problem: Option<String>,
+}
+
+impl Viewed {
+    /// The View as a handle keeps it.
+    pub fn view(&self) -> NamedView {
+        NamedView {
+            resolved: self.resolved.clone(),
+            ..self.call.clone().into()
+        }
+    }
 }
 
 /// One change of a View.

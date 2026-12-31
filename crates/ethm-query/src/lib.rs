@@ -60,8 +60,8 @@ pub use answer::{
     Called, CalledFunction, CodeCard, ContractCard, Data, DecodedError, DecodedEvent, DiffCard,
     EnsCard, Flow, Followed, Found, Further, Group, GroupKey, Kind, LogsCard, Money, Moved, Named,
     NamedView, NetLine, Older, Party, Primary, ProxyCard, Read, ReadChange, Reading, Recent,
-    Returned, RunChange, Sent, Shown, SourceCard, Subject, TailBlock, TailCard, TailTransaction,
-    Tailed, TransactionCard, ViewMove, WalletCard, Wrong,
+    ResolvedName, Returned, RunChange, Sent, Shown, SourceCard, Subject, TailBlock, TailCard,
+    TailTransaction, Tailed, TransactionCard, ViewMove, WalletCard, Wrong,
 };
 pub use badge::{NameWord, Trust, ValueWord};
 pub use call::{CallText, Calls, Function, MOST_CALLS, OutputSelector};

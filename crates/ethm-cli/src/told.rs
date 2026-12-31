@@ -61,7 +61,7 @@ fn refusal_of_run(answer: &Answer, it: &SimulationCard, policy: Strict) -> Optio
     }
     if !answer.trust.is_strict() {
         return Some(Failure::strict(
-            "the state it started from is told: a node said so, and no trusted header was held against it".into(),
+            "what it started from is told: a node said so, and no trusted header was held against it".into(),
         ));
     }
     let Some(writes) = &it.writes else {
@@ -112,6 +112,9 @@ pub(crate) struct Extra<'a> {
     pub(crate) writes: Option<&'a Writes>,
     /// Whether each write of a simulation is listed.
     pub(crate) lists_writes: bool,
+    /// Whether it was asked what is behind a simulation: the class and the
+    /// place of each write, and where all of it is from.
+    pub(crate) is_inspect: bool,
 }
 
 /// What contracts wrote in some blocks, by the Change Lists of those.

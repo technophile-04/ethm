@@ -595,6 +595,8 @@ impl<'a> Ask<'a> {
             } => PROVEN,
             _ => TOLD,
         };
+        // Nothing else asks about a simulation by its handle.
+        let is_inspect = matches!(question, Question::Simulation { .. });
         let query = Query {
             session: self.session.clone(),
             node,
@@ -614,6 +616,7 @@ impl<'a> Ask<'a> {
             is_recorded,
             writes: None,
             lists_writes: false,
+            is_inspect,
         })
     }
 
@@ -632,6 +635,7 @@ impl<'a> Ask<'a> {
             ago: told.ago(),
             writes: told.writes.as_ref(),
             lists_writes: told.lists_writes,
+            is_inspect: told.is_inspect,
         };
         let lines = told::card(answer, extra, cap);
         let is_json = self.globals.json && self.kept.is_none();
@@ -1756,6 +1760,8 @@ struct Told {
     writes: Option<Writes>,
     /// Whether each write of a simulation is listed.
     lists_writes: bool,
+    /// Whether it is what `inspect` was asked for.
+    is_inspect: bool,
 }
 
 impl Told {

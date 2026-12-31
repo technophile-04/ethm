@@ -18,6 +18,8 @@ mod ingest;
 mod probe;
 #[cfg(feature = "ops")]
 mod publish;
+#[cfg(feature = "ops")]
+mod recipes;
 mod registry;
 #[cfg(feature = "ops")]
 mod score;
@@ -25,6 +27,8 @@ mod score;
 mod seal;
 mod snapshot;
 mod solc;
+#[cfg(feature = "ops")]
+mod trace;
 mod tree;
 
 #[cfg(feature = "ops")]
@@ -43,4 +47,6 @@ pub use score::{CHECKED, Dark, NameCounts, Row, Tier, score, score_alone, workli
 pub use seal::{seal, verify};
 pub use snapshot::{Snapshot, SnapshotId, TreeRoot};
 pub use solc::{Converted, SolcError, from_source};
+#[cfg(feature = "ops")]
+pub use trace::{RecordedTraces, TraceNode, TraceSource, Traced, collect_hints};
 pub use tree::{HttpTree, LocalTree, RegistryError, RegistrySource};

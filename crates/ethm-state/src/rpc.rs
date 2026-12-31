@@ -46,7 +46,6 @@ fn agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| {
         ureq::Agent::config_builder()
             .timeout_connect(Some(CONNECT))
-            .timeout_global(Some(ANSWER))
             .http_status_as_error(false)
             .max_idle_connections(IDLE * 4)
             .max_idle_connections_per_host(IDLE)
@@ -77,6 +76,8 @@ pub struct Endpoint {
     name: String,
     /// The largest answer to read.
     most: u64,
+    /// How long to wait for one.
+    longest: Duration,
 }
 
 impl Endpoint {
@@ -86,7 +87,16 @@ impl Endpoint {
             url: url.trim_end_matches('/').into(),
             name: public_name(url),
             most: MAX_ANSWER,
+            longest: ANSWER,
         }
+    }
+
+    /// The same endpoint, waited for at most this long. For questions that
+    /// make a node work.
+    #[must_use]
+    pub fn within(mut self, longest: Duration) -> Self {
+        self.longest = longest;
+        self
     }
 
     /// Whether nobody between here and the server can read or change what is
@@ -131,6 +141,7 @@ impl Endpoint {
                     .post(&url)
                     .config()
                     .https_only(tls)
+                    .timeout_global(Some(self.longest))
                     .build()
                     .header("content-type", "application/json")
                     .send(body.to_string())?,
@@ -138,6 +149,7 @@ impl Endpoint {
                     .get(&url)
                     .config()
                     .https_only(tls)
+                    .timeout_global(Some(self.longest))
                     .build()
                     .header("accept", "application/json")
                     .call()?,
@@ -187,6 +199,28 @@ impl Endpoint {
             (404, _) => Ok(None),
             (status, _) => Err(self.failed(format!("answered {status}"))),
         }
+    }
+
+    /// Calls a JSON-RPC method and gives its `result`. Nothing in it was
+    /// checked. `what` is what it asks for, for the message that there is
+    /// none.
+    pub fn call(
+        &self,
+        method: &'static str,
+        params: Value,
+        what: &str,
+    ) -> Result<Value, BackendError> {
+        let result = self.ask(&Call::new(method, params, what))?;
+        serde_json::from_str(result.get()).map_err(|error| self.failed(error))
+    }
+
+    fn ask(&self, call: &Call) -> Result<Json, BackendError> {
+        let (status, body) = self.send_one("", Some(&call.request(1)))?;
+        let answer = serde_json::from_slice(&body).map_err(|_| {
+            let method = call.method;
+            self.failed(format!("{method} answered {status} with no JSON"))
+        })?;
+        self.read(status, call, &answer)
     }
 
     /// The `result` in a JSON-RPC answer. No result means that there is no
@@ -397,7 +431,7 @@ impl Node {
             .zip(calls)
             .filter_map(|(found, call)| found.is_none().then_some(call))
             .collect();
-        let again = in_parallel(&again, |call| self.alone(call));
+        let again = in_parallel(&again, |call| self.endpoint.ask(call));
         let missing = found.iter_mut().filter(|found| found.is_none());
         for (missing, answer) in missing.zip(again) {
             *missing = Some(answer);
@@ -407,21 +441,11 @@ impl Node {
 
     fn each(&self, calls: &[Call]) -> Vec<Result<Json, BackendError>> {
         if self.on_network.get().is_none()
-            && let Err(other) = self.greeted(self.alone(&Call::chain_id()))
+            && let Err(other) = self.greeted(self.endpoint.ask(&Call::chain_id()))
         {
             return vec![Err(other); calls.len()];
         }
-        in_parallel(calls, |call| self.alone(call))
-    }
-
-    fn alone(&self, call: &Call) -> Result<Json, BackendError> {
-        let (status, body) = self.endpoint.send_one("", Some(&call.request(1)))?;
-        let answer = serde_json::from_slice(&body).map_err(|_| {
-            let method = call.method;
-            self.endpoint
-                .failed(format!("{method} answered {status} with no JSON"))
-        })?;
-        self.endpoint.read(status, call, &answer)
+        in_parallel(calls, |call| self.endpoint.ask(call))
     }
 
     /// Takes a node's chain id.

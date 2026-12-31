@@ -14,7 +14,9 @@ use std::{
     time::Duration,
 };
 
+use alloy_eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange};
 use alloy_primitives::{Address, B256, Bytes, U256, b256};
+use ethm_core::{BlockInput, ChangeList, TxView};
 use ethm_registry::{Archive, LocalTree, Pinned, Registry, RegistryError};
 use ethm_state::{
     BackendError, BlockId, Capabilities, FixtureBackend, Network, RecordedHead, ServedBlock, State,
@@ -77,6 +79,32 @@ pub fn fixtures() -> PathBuf {
 
 pub fn hash(text: &str) -> B256 {
     text.parse().unwrap()
+}
+
+/// A block that never ran, whose one transaction wrote these slots of an
+/// account and shows nothing.
+pub fn wrote(account: Address, slots: &[U256]) -> BlockInput {
+    let mut slots = slots.to_vec();
+    slots.sort();
+    let change = StorageChange {
+        block_access_index: BlockAccessIndex(1),
+        new_value: U256::from(7),
+    };
+    let changes = AccountChanges {
+        address: account,
+        storage_changes: slots
+            .into_iter()
+            .map(|slot| SlotChanges {
+                slot,
+                changes: vec![change.clone()],
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut rlp = Vec::new();
+    alloy_rlp::encode_list(&[changes], &mut rlp);
+    let list = ChangeList::unverified(&rlp).unwrap();
+    BlockInput::simulated(1, list, vec![TxView::default()])
 }
 
 /// Block 4,219,717 is the first of Hoodi whose header commits to its Change

@@ -1,0 +1,95 @@
+{
+  "recipe": 1,
+  "name": "permit2",
+  "about": "nonce bitmaps and allowances of Permit2, which has one address on every chain",
+  "source": "https://github.com/Uniswap/permit2/blob/main/src/interfaces/ISignatureTransfer.sol",
+  "accounts": [
+    "0x000000000022d473030f116ddee9f6b43ac78ba3"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "word": "0x0"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "names"
+          }
+        },
+        {
+          "key": {
+            "shr": [
+              {
+                "windows": 32
+              },
+              8
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x0"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "words"
+          }
+        },
+        {
+          "key": {
+            "one_of": [
+              {
+                "shr": [
+                  {
+                    "any": "words"
+                  },
+                  8
+                ]
+              },
+              {
+                "shr": [
+                  {
+                    "any": "words"
+                  },
+                  200
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x1"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "names"
+          }
+        },
+        {
+          "key": {
+            "any": "names"
+          }
+        },
+        {
+          "key": {
+            "any": "words"
+          }
+        }
+      ]
+    }
+  ]
+}

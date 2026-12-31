@@ -1,0 +1,57 @@
+{
+  "recipe": 1,
+  "name": "bitmap-nonces",
+  "about": "nonce bitmaps: 256 nonces to a slot, by owner and word",
+  "source": "https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/utils/structs/BitMaps.sol",
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            16
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "own_topics"
+          }
+        },
+        {
+          "key": {
+            "shr": [
+              {
+                "any": "words"
+              },
+              8
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            64
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "shr": [
+              {
+                "any": "words"
+              },
+              8
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

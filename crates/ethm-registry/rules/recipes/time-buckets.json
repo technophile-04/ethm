@@ -1,0 +1,236 @@
+{
+  "recipe": 1,
+  "name": "time-buckets",
+  "about": "mappings keyed by the hour, the day or the week of the block",
+  "source": "https://docs.soliditylang.org/en/latest/internals/layout_in_storage.html",
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            320
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "div": [
+              {
+                "any": "clock"
+              },
+              3600
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            320
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "div": [
+              {
+                "any": "clock"
+              },
+              86400
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            320
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "div": [
+              {
+                "any": "clock"
+              },
+              604800
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            24
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "div": [
+              {
+                "any": "clock"
+              },
+              3600
+            ]
+          }
+        },
+        {
+          "key": {
+            "any": "names"
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            24
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "div": [
+              {
+                "any": "clock"
+              },
+              86400
+            ]
+          }
+        },
+        {
+          "key": {
+            "any": "names"
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            24
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "div": [
+              {
+                "any": "clock"
+              },
+              604800
+            ]
+          }
+        },
+        {
+          "key": {
+            "any": "names"
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            24
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "names"
+          }
+        },
+        {
+          "key": {
+            "div": [
+              {
+                "any": "clock"
+              },
+              3600
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            24
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "names"
+          }
+        },
+        {
+          "key": {
+            "div": [
+              {
+                "any": "clock"
+              },
+              86400
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            24
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "names"
+          }
+        },
+        {
+          "key": {
+            "div": [
+              {
+                "any": "clock"
+              },
+              604800
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

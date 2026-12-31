@@ -318,7 +318,8 @@ impl<'a> Reader<'a> {
 
     // --- Decoding ---
 
-    /// Everything a block says, with prior values for the accounts asked about.
+    /// Everything a block says, with prior values for the accounts asked about
+    /// and with the places the registry knows for what the block leaves open.
     fn decode(
         &self,
         block: &Block,
@@ -328,6 +329,8 @@ impl<'a> Reader<'a> {
     ) -> Result<FactStream> {
         let hints = HintSet::default();
         let prepared = prepare(&block.input, layouts, &hints);
+        let supplied = self.layouts.supplied(&prepared)?;
+        let prepared = prepared.hinted(supplied);
         let prestate = self
             .state
             .prestate(block, &prepared.needs(), asked, budget)?;

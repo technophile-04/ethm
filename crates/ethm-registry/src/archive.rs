@@ -349,7 +349,7 @@ impl<'a> Archive<'a> {
                 let file = path::block(self.network.chain_id(), *number, *hash);
                 files.push((file, found.file));
             }
-            self.keep_by_slot(hints)?;
+            keep_by_slot(self.tree, hints)?;
             // The blocks are last, so one that is there has its hints too.
             for (file, bytes) in files {
                 self.tree.write(&file, &bytes)?;
@@ -520,33 +520,33 @@ impl<'a> Archive<'a> {
         }
         Ok((None, notes))
     }
+}
 
-    /// Adds hints to those by slot. The first one for a slot stays: both hash
-    /// to it.
-    fn keep_by_slot(&self, hints: Vec<KeyHint>) -> Result<(), RegistryError> {
-        let mut files: BTreeMap<String, BTreeMap<U256, KeyHint>> = BTreeMap::new();
-        for hint in hints {
-            let of = files.entry(path::hint(hint.slot())).or_default();
-            of.entry(hint.slot()).or_insert(hint);
-        }
-        for (file, mut new) in files {
-            let known = self.tree.read(&file)?.unwrap_or_default();
-            if !known.is_empty() {
-                let known = HintSet::decode(&known)
-                    .map_err(|error| RegistryError::invalid(&file, error))?;
-                let count = known.hints().len();
-                for hint in known.hints() {
-                    new.insert(hint.slot(), hint.clone());
-                }
-                if new.len() == count {
-                    continue;
-                }
-            }
-            let all = HintSet::new(new.into_values().collect());
-            self.tree.write(&file, &all.encode())?;
-        }
-        Ok(())
+/// Adds hints to those by slot. The first one for a slot stays: both hash
+/// to it.
+pub(crate) fn keep_by_slot(tree: &LocalTree, hints: Vec<KeyHint>) -> Result<(), RegistryError> {
+    let mut files: BTreeMap<String, BTreeMap<U256, KeyHint>> = BTreeMap::new();
+    for hint in hints {
+        let of = files.entry(path::hint(hint.slot())).or_default();
+        of.entry(hint.slot()).or_insert(hint);
     }
+    for (file, mut new) in files {
+        let known = tree.read(&file)?.unwrap_or_default();
+        if !known.is_empty() {
+            let known =
+                HintSet::decode(&known).map_err(|error| RegistryError::invalid(&file, error))?;
+            let count = known.hints().len();
+            for hint in known.hints() {
+                new.insert(hint.slot(), hint.clone());
+            }
+            if new.len() == count {
+                continue;
+            }
+        }
+        let all = HintSet::new(new.into_values().collect());
+        tree.write(&file, &all.encode())?;
+    }
+    Ok(())
 }
 
 struct Fetched {

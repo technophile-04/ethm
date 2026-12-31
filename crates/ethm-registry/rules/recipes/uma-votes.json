@@ -1,0 +1,471 @@
+{
+  "recipe": 1,
+  "name": "uma-votes",
+  "about": "price requests of UMA's VotingV2, keyed by the hash of identifier, time and ancillary data",
+  "source": "https://github.com/UMAprotocol/protocol/blob/master/packages/core/contracts/data-verification-mechanism/implementation/VotingV2.sol",
+  "accounts": [
+    "0x004395edb43efca9885cedad51ec9faf93bd34ac"
+  ],
+  "events": [
+    "VoteCommitted(address,address,uint32,bytes32,uint256,bytes)",
+    "VoteRevealed(address,address,uint32,bytes32,uint256,bytes,int256,uint128)"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "word": "0x8"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "topic": 3
+                },
+                {
+                  "data": 1
+                },
+                {
+                  "word": "0x60"
+                },
+                {
+                  "data_from": 3
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x8"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "topic": 3
+                },
+                {
+                  "data": 1
+                },
+                {
+                  "word": "0x60"
+                },
+                {
+                  "data_from": 3
+                }
+              ]
+            }
+          }
+        },
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "data": 0
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x8"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "topic": 3
+                },
+                {
+                  "data": 1
+                },
+                {
+                  "word": "0x60"
+                },
+                {
+                  "data_from": 3
+                }
+              ]
+            }
+          }
+        },
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "data": 0
+          }
+        },
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "data": 3
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x8"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "topic": 3
+                },
+                {
+                  "data": 1
+                },
+                {
+                  "word": "0x60"
+                },
+                {
+                  "data_from": 3
+                }
+              ]
+            }
+          }
+        },
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "data": 0
+          }
+        },
+        {
+          "add": 1
+        },
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "data": 3
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x8"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "topic": 3
+                },
+                {
+                  "data": 1
+                },
+                {
+                  "word": "0x60"
+                },
+                {
+                  "data_from": 3
+                }
+              ]
+            }
+          }
+        },
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "data": 0
+          }
+        },
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "data": 3
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x8"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "topic": 3
+                },
+                {
+                  "data": 1
+                },
+                {
+                  "word": "0x60"
+                },
+                {
+                  "data_from": 5
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x8"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "topic": 3
+                },
+                {
+                  "data": 1
+                },
+                {
+                  "word": "0x60"
+                },
+                {
+                  "data_from": 5
+                }
+              ]
+            }
+          }
+        },
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "data": 0
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x8"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "topic": 3
+                },
+                {
+                  "data": 1
+                },
+                {
+                  "word": "0x60"
+                },
+                {
+                  "data_from": 5
+                }
+              ]
+            }
+          }
+        },
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "data": 0
+          }
+        },
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "data": 3
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x8"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "topic": 3
+                },
+                {
+                  "data": 1
+                },
+                {
+                  "word": "0x60"
+                },
+                {
+                  "data_from": 5
+                }
+              ]
+            }
+          }
+        },
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "data": 0
+          }
+        },
+        {
+          "add": 1
+        },
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "data": 3
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x8"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "topic": 3
+                },
+                {
+                  "data": 1
+                },
+                {
+                  "word": "0x60"
+                },
+                {
+                  "data_from": 5
+                }
+              ]
+            }
+          }
+        },
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "data": 0
+          }
+        },
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "data": 3
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

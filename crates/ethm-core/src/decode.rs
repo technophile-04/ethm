@@ -33,6 +33,7 @@ use crate::{
     },
     hints::HintSet,
     input::BlockInput,
+    recipe::Recipes,
     search::{Found, Scope, Search},
     sets::{Assignment, LayoutSet, Prestate},
     standards::cross_check,
@@ -54,7 +55,7 @@ pub struct NeedSet {
 pub struct PreparedBlock<'a> {
     input: &'a BlockInput,
     layouts: &'a LayoutSet,
-    hints: &'a HintSet,
+    hints: Cow<'a, HintSet>,
     search: Search<'a>,
     found: Found,
 }
@@ -103,7 +104,7 @@ fn search<'a>(
     PreparedBlock {
         input,
         layouts,
-        hints,
+        hints: Cow::Borrowed(hints),
         search,
         found,
     }
@@ -183,7 +184,7 @@ struct Reading<'a> {
     place: Option<(&'a SlotPath, KeyOrigin)>,
 }
 
-impl PreparedBlock<'_> {
+impl<'a> PreparedBlock<'a> {
     /// What the Change List has of the accounts in scope.
     fn accounts(&self) -> impl Iterator<Item = &AccountChanges> {
         let accounts = self.input.change_list().accounts().iter();
@@ -211,8 +212,38 @@ impl PreparedBlock<'_> {
         }
         NeedSet {
             slots: slots.into_iter().collect(),
-            codes: self.search.unplaced(&self.found),
+            codes: self.search.unplaced_accounts(&self.found),
         }
+    }
+
+    /// The block.
+    pub fn input(&self) -> &'a BlockInput {
+        self.input
+    }
+
+    /// The written slots that have no place yet, by account.
+    pub fn unplaced(&self) -> Vec<(Address, U256)> {
+        self.search.unplaced(&self.found)
+    }
+
+    /// The places `recipes` find for the slots that have [none
+    /// yet](Self::unplaced), each checked by its own hash. They are used only
+    /// when they are given back as [`hinted`](Self::hinted).
+    pub fn cooked(&self, recipes: &Recipes) -> HintSet {
+        recipes.hints(self.input, self.search.keys(), &self.unplaced())
+    }
+
+    /// Adds hints to those the block was prepared with, without a second
+    /// search. It is the same as [`prepare`] with all of them: of two for one
+    /// slot the one it was prepared with stays.
+    #[must_use]
+    pub fn hinted(mut self, hints: HintSet) -> Self {
+        if hints.hints().is_empty() {
+            return self;
+        }
+        self.search.give(&hints, &mut self.found);
+        self.hints = Cow::Owned(self.hints.with(hints));
+        self
     }
 
     /// Turns the block into its Facts: one per entry of the Change List.

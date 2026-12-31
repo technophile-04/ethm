@@ -1,0 +1,82 @@
+{
+  "recipe": 1,
+  "name": "layerzero-uln",
+  "about": "verified packets of a LayerZero ULN: by packet header, payload and verifier",
+  "source": "https://github.com/LayerZero-Labs/LayerZero-v2/blob/main/packages/layerzero-v2/evm/messagelib/contracts/uln/ReceiveUlnBase.sol",
+  "accounts": [
+    "0xc02ab410f0734efa3f14628780e6e695156024c2",
+    "0x245b6e8ffe9ea5fc301e32d16f66bd4c2123eefc"
+  ],
+  "events": [
+    "PayloadVerified(address,bytes,uint256,bytes32)"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            4
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "one_of": [
+              {
+                "keccak": {
+                  "any": "strings"
+                }
+              },
+              {
+                "keccak": {
+                  "windows": 81
+                }
+              }
+            ]
+          }
+        },
+        {
+          "key": {
+            "any": "words"
+          }
+        },
+        {
+          "key": {
+            "any": "names"
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x2"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "data_bytes": [
+                160,
+                81
+              ]
+            }
+          }
+        },
+        {
+          "key": {
+            "data": 3
+          }
+        },
+        {
+          "key": {
+            "data": 0
+          }
+        }
+      ]
+    }
+  ]
+}

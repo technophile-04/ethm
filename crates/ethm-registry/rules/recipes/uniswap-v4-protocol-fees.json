@@ -1,0 +1,27 @@
+{
+  "recipe": 1,
+  "name": "uniswap-v4-protocol-fees",
+  "about": "fees the Uniswap v4 PoolManager keeps by currency, where no event names the currency",
+  "source": "https://github.com/Uniswap/v4-core/blob/main/src/ProtocolFees.sol",
+  "accounts": [
+    "0x000000000004444c5dc75cb358380d2e3de08a90"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "word": "0x1"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "pad": {
+              "windows": 20
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

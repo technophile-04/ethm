@@ -1,0 +1,40 @@
+{
+  "recipe": 1,
+  "name": "aave-power-snapshots",
+  "about": "voting and proposition power of an Aave governance token: by account and number of the snapshot",
+  "source": "https://github.com/aave/aave-token-v3",
+  "events": [
+    "DelegatedPowerChanged(address,uint256,uint8)"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "one_of": [
+            {
+              "word": "0x7"
+            },
+            {
+              "word": "0xa"
+            }
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "topic": 1
+          }
+        },
+        {
+          "key": {
+            "range": [
+              0,
+              65536
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

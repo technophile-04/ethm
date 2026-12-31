@@ -1,0 +1,28 @@
+{
+  "recipe": 1,
+  "name": "angstrom-rewards",
+  "about": "reward growth of a pool in Angstrom: the pool's own is behind an array of 2^24 ticks",
+  "source": "https://github.com/SorellaLabs/angstrom/blob/main/contracts/src/types/PoolRewards.sol",
+  "accounts": [
+    "0x0000000aa232009084bd71a5797d089aa4edfad4"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "word": "0x7"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "names"
+          }
+        },
+        {
+          "add": 16777216
+        }
+      ]
+    }
+  ]
+}

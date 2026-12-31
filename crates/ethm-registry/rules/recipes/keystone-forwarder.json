@@ -1,0 +1,91 @@
+{
+  "recipe": 1,
+  "name": "keystone-forwarder",
+  "about": "reports of a Chainlink Keystone forwarder: by receiver, workflow and report",
+  "source": "https://github.com/smartcontractkit/chainlink-evm/blob/develop/contracts/src/v0.8/keystone/KeystoneForwarder.sol",
+  "events": [
+    "ReportProcessed(address,bytes32,bytes2,bool)"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "word": "0x4"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "one_of": [
+              {
+                "keccak": {
+                  "pack": [
+                    {
+                      "topic": 1
+                    },
+                    {
+                      "topic": 2
+                    },
+                    {
+                      "first": [
+                        {
+                          "topic": 3
+                        },
+                        2
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "keccak": {
+                  "pack": [
+                    {
+                      "last": [
+                        {
+                          "topic": 1
+                        },
+                        20
+                      ]
+                    },
+                    {
+                      "topic": 2
+                    },
+                    {
+                      "first": [
+                        {
+                          "topic": 3
+                        },
+                        2
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "keccak": {
+                  "pack": [
+                    {
+                      "last": [
+                        {
+                          "topic": 1
+                        },
+                        20
+                      ]
+                    },
+                    {
+                      "topic": 2
+                    },
+                    {
+                      "topic": 3
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "recipe": 1,
+  "name": "ssv-network",
+  "about": "storage of the SSV network, whose modules each start near the hash of a string",
+  "source": "https://github.com/ssvlabs/ssv-network/tree/main/contracts/libraries",
+  "accounts": [
+    "0xdd9bc35ae942ef0cfa76930954a156b3ff30a4e1"
+  ],
+  "slots": [
+    {
+      "from": {
+        "keccak": [
+          "ssv.network.storage.main",
+          "ssv.network.storage.protocol",
+          "ssv.network.storage.eb"
+        ]
+      }
+    },
+    {
+      "from": {
+        "keccak": [
+          "ssv.network.storage.eb"
+        ]
+      },
+      "then": [
+        {
+          "add": 1
+        },
+        {
+          "key": {
+            "range": [
+              0,
+              8192
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "keccak": [
+          "ssv.network.storage.main"
+        ]
+      },
+      "then": [
+        {
+          "add": 9
+        },
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "last": [
+                    {
+                      "any": "own_topics"
+                    },
+                    20
+                  ]
+                },
+                {
+                  "one_of": [
+                    {
+                      "windows": 128
+                    },
+                    {
+                      "windows": 224
+                    },
+                    {
+                      "windows": 320
+                    },
+                    {
+                      "windows": 416
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

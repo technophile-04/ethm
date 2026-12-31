@@ -40,19 +40,16 @@ pub struct Tier {
 }
 
 impl Tier {
-    fn of(stream: &FactStream) -> (Self, BTreeSet<U256>) {
+    fn of(stream: &FactStream) -> Self {
         let mut tier = Self::default();
-        let mut unplaced = BTreeSet::new();
         for storage in stream.facts.iter().filter_map(|fact| fact.storage()) {
             if storage.place() == PlaceGrade::Hash {
                 tier.hashed += 1;
             } else if storage.slot < U256::from(FIXED_BELOW) {
                 tier.fixed += 1;
-            } else {
-                unplaced.insert(storage.slot);
             }
         }
-        (tier, unplaced)
+        tier
     }
 
     /// All of them.
@@ -125,8 +122,8 @@ pub struct Row {
     /// Placed with the code of the accounts too. `None` when no state was
     /// read.
     pub bytecode: Option<Tier>,
-    /// Placed with recipes for contracts that compute their slots too. There
-    /// are none yet.
+    /// Placed with the registry's recipes for contracts that compute their
+    /// slots too. `None` with no registry.
     pub recipes: Option<Tier>,
     /// Placed with the registry's Key Hints too. `None` with no registry.
     pub hints: Option<Tier>,
@@ -219,7 +216,7 @@ pub fn score(
         }
     }
 
-    let (mut row, hints) = placed(input, &alone, Some(&prestate), registry)?;
+    let (mut row, hints) = placed(alone, Some(&prestate), registry)?;
     let known = chooser.registered_in(block, usize::MAX)?;
     unread.extend(known.unread);
     let layouts = chooser.assign(block, &[], &known.named)?;
@@ -254,7 +251,7 @@ pub fn score_alone(
     registry: Option<&Arc<Pinned>>,
 ) -> Result<Row, ChooseError> {
     let (nothing, none) = (LayoutSet::empty(), HintSet::default());
-    let (row, _) = placed(input, &prepare(input, &nothing, &none), codes, registry)?;
+    let (row, _) = placed(prepare(input, &nothing, &none), codes, registry)?;
     Ok(row)
 }
 
@@ -268,36 +265,38 @@ fn wrote(input: &BlockInput) -> Vec<Address> {
 }
 
 /// The tiers that need no layout, each with all the help of those before it,
-/// and the registry's Key Hints for what the block alone does not place.
-/// `alone` is the block with no help.
+/// and what the registry's recipes and Key Hints give for the writes the
+/// block alone does not place. `block` is prepared with no help.
 fn placed(
-    input: &BlockInput,
-    alone: &PreparedBlock<'_>,
+    block: PreparedBlock<'_>,
     codes: Option<&Prestate>,
     registry: Option<&Arc<Pinned>>,
 ) -> Result<(Row, HintSet), ChooseError> {
-    let mut stream = alone.decode(&Prestate::empty());
-    let (generic, unplaced) = Tier::of(&stream);
+    let input = block.input();
+    let known = codes.cloned().unwrap_or_else(Prestate::empty);
+    let mut stream = block.decode(&Prestate::empty());
+    let generic = Tier::of(&stream);
     let mut bytecode = None;
-    if let Some(codes) = codes {
-        stream = alone.decode(codes);
-        bytecode = Some(Tier::of(&stream).0);
+    if codes.is_some() {
+        stream = block.decode(&known);
+        bytecode = Some(Tier::of(&stream));
     }
-    let (mut hints, mut supplied, mut archived) = (None, HintSet::default(), false);
+    let (mut recipes, mut hints, mut archived) = (None, None, false);
+    let mut supplied = HintSet::default();
     if let Some(registry) = registry {
-        let (chain_id, hash) = (input.chain_id(), input.hash());
-        let slots: Vec<U256> = unplaced.into_iter().collect();
-        supplied = registry
-            .hints(chain_id, hash, &slots)
-            .map_err(ChooseError::Registry)?;
-        let known = codes.cloned().unwrap_or_else(Prestate::empty);
-        stream = decode(input, &LayoutSet::empty(), &supplied, &known);
-        hints = Some(Tier::of(&stream).0);
-        let block = registry
-            .block(chain_id, input.number(), hash)
+        let all = registry.recipes().map_err(ChooseError::Registry)?;
+        let cooked = block.cooked(&all);
+        let block = block.hinted(cooked.clone());
+        recipes = Some(Tier::of(&block.decode(&known)));
+        let kept = registry.hints(&block).map_err(ChooseError::Registry)?;
+        supplied = cooked.with(kept.clone());
+        stream = block.hinted(kept).decode(&known);
+        hints = Some(Tier::of(&stream));
+        let kept = registry
+            .block(input.chain_id(), input.number(), input.hash())
             .map_err(ChooseError::Registry)?;
         archived =
-            block.is_some_and(|(_, kept)| kept.change_list().hash() == input.change_list().hash());
+            kept.is_some_and(|(_, kept)| kept.change_list().hash() == input.change_list().hash());
     }
     let row = Row {
         row: 1,
@@ -315,7 +314,7 @@ fn placed(
         dark: stream.header.coverage.dark,
         generic,
         bytecode,
-        recipes: None,
+        recipes,
         hints,
         named: None,
         unread: 0,

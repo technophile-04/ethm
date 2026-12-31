@@ -1,0 +1,38 @@
+{
+  "recipe": 1,
+  "name": "solady-erc20-spent",
+  "about": "allowances of a Solady ERC20 that a transfer spent. No event names the spender",
+  "source": "https://github.com/Vectorized/solady/blob/main/src/tokens/ERC20.sol",
+  "events": [
+    "Transfer(address,address,uint256)"
+  ],
+  "slots": [
+    {
+      "from": {
+        "preimage": {
+          "pack": [
+            {
+              "last": [
+                {
+                  "topic": 1
+                },
+                20
+              ]
+            },
+            {
+              "bytes": "0x00000000000000007f5e9f20"
+            },
+            {
+              "last": [
+                {
+                  "any": "accounts"
+                },
+                20
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

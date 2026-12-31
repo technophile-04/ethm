@@ -1,0 +1,57 @@
+{
+  "recipe": 1,
+  "name": "erc7201-namespaces",
+  "about": "fields and mappings below ERC-7201 namespaces that verified contracts declare",
+  "source": "https://eips.ethereum.org/EIPS/eip-7201",
+  "slots": [
+    {
+      "from": {
+        "erc7201": [
+          "coinbase.storage.MultiOwnable",
+          "hastra.storage.NavEngine",
+          "hastra.storage.NavEngineV2",
+          "kiln.storage.vault",
+          "kiln.storage.blockList",
+          "plumenetwork.storage.NestAccountant",
+          "plumenetwork.storage.Auth",
+          "hopper.storage.ERC7540",
+          "hopper.storage.FeeManager",
+          "hopper.storage.vault",
+          "hopper.storage.LogicRegistry",
+          "hopper.storage.FeeRegistry",
+          "hopper.storage.Roles",
+          "hopper.storage.Whitelistable",
+          "hopper.storage.GuardrailsManager"
+        ]
+      }
+    },
+    {
+      "from": {
+        "erc7201": [
+          "coinbase.storage.MultiOwnable",
+          "hastra.storage.NavEngine",
+          "hastra.storage.NavEngineV2",
+          "kiln.storage.vault",
+          "kiln.storage.blockList",
+          "plumenetwork.storage.NestAccountant",
+          "plumenetwork.storage.Auth",
+          "hopper.storage.ERC7540",
+          "hopper.storage.FeeManager",
+          "hopper.storage.vault",
+          "hopper.storage.LogicRegistry",
+          "hopper.storage.FeeRegistry",
+          "hopper.storage.Roles",
+          "hopper.storage.Whitelistable",
+          "hopper.storage.GuardrailsManager"
+        ]
+      },
+      "then": [
+        {
+          "key": {
+            "any": "words"
+          }
+        }
+      ]
+    }
+  ]
+}

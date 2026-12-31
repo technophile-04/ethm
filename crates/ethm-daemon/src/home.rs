@@ -82,7 +82,7 @@ impl Home {
     }
 
     /// Where the files of registries on the web are kept, by hash.
-    pub(crate) fn registry(&self) -> PathBuf {
+    pub fn registry(&self) -> PathBuf {
         self.cache.join("registry")
     }
 

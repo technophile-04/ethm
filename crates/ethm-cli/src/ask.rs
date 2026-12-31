@@ -3,6 +3,7 @@
 use std::{
     env, fs,
     path::{Path, PathBuf, absolute},
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -13,6 +14,7 @@ use ethm_daemon::{
     Answer, Baseline, Build, Client, Cursor, Failed, FailedKind, GivenLayout, Home, Read,
     RegistryAt, Reply, Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb, Why,
 };
+use ethm_registry::{Pinned, Registry};
 use ethm_state::{BlockId, Endpoints, Network};
 use serde_json::{Value, json};
 
@@ -96,6 +98,14 @@ fn registry(globals: &Globals) -> Result<Option<RegistryAt>, Failure> {
     let is_url = at.starts_with("http://") || at.starts_with("https://");
     let at = if is_url { at } else { from_root(&at)? };
     Ok(Some(RegistryAt { at, root }))
+}
+
+/// The registry of `--registry` as it is now, read by this process.
+pub(crate) fn pinned(globals: &Globals) -> Result<Arc<Pinned>, Failure> {
+    let RegistryAt { at, root } = registry(globals)?
+        .ok_or_else(|| Failure::usage("name the registry with --registry".into()))?;
+    let (home, _) = here()?;
+    Ok(Registry::open(&at, root, &home.registry())?.pinned()?)
 }
 
 fn from_root(dir: &str) -> Result<String, Failure> {

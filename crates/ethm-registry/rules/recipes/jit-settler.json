@@ -1,0 +1,15 @@
+{
+  "recipe": 1,
+  "name": "jit-settler",
+  "about": "route data that JITSettler keeps between two calls",
+  "source": "https://sourcify.dev/server/v2/contract/1/0x96a875242618E50450f470646Fff8980fC2D406b",
+  "slots": [
+    {
+      "from": {
+        "keccak": [
+          "Settler.route.data"
+        ]
+      }
+    }
+  ]
+}

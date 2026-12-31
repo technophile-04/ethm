@@ -1,0 +1,56 @@
+{
+  "recipe": 1,
+  "name": "staked-v3-positions",
+  "about": "positions of a pool whose liquidity a gauge holds: the owner in the key is the gauge, and no event of the pool names it",
+  "source": "https://github.com/velodrome-finance/slipstream/blob/main/contracts/core/CLPool.sol",
+  "events": [
+    "Burn(address,int24,int24,uint128,uint256,uint256)",
+    "Collect(address,address,int24,int24,uint128,uint128)"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "range": [
+            4,
+            24
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "last": [
+                    {
+                      "any": "accounts"
+                    },
+                    20
+                  ]
+                },
+                {
+                  "last": [
+                    {
+                      "topic": 2
+                    },
+                    3
+                  ]
+                },
+                {
+                  "last": [
+                    {
+                      "topic": 3
+                    },
+                    3
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

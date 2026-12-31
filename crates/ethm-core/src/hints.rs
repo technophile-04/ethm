@@ -3,7 +3,7 @@
 use alloc::{collections::BTreeMap, vec::Vec};
 
 use alloy_primitives::{Bytes, U256, keccak256};
-use ethm_eip8317::{BytesKeyEnc, HashOrder, SlotPath};
+use ethm_eip8317::{BytesKeyEnc, HashOrder, SlotPath, Step};
 
 use crate::{
     input::BlockInput,
@@ -24,6 +24,10 @@ pub enum HintError {
     /// The path is a fixed slot number, so no hash backs it.
     #[error("the path has no hashing step, so nothing checks it")]
     NoHash,
+    /// A step adds more than any struct or array takes. With a free number at
+    /// the end every path would reach every slot.
+    #[error("the path adds {0}, and no hash checks a step that far")]
+    TooFar(U256),
 }
 
 /// A path that hashes to a slot.
@@ -37,10 +41,18 @@ pub struct KeyHint {
 }
 
 impl KeyHint {
-    /// Checks that `path` has a hashing step and evaluates to `slot`.
+    /// Checks that `path` has a hashing step, adds less than
+    /// [`FIXED_BELOW`] at a time, forward or back, and evaluates to `slot`.
     pub fn new(slot: U256, path: SlotPath) -> Result<Self, HintError> {
         if !path.has_hash_step() {
             return Err(HintError::NoHash);
+        }
+        let far = path.steps().iter().find_map(|step| match step {
+            Step::Add(n) if *n.min(&n.wrapping_neg()) >= U256::from(FIXED_BELOW) => Some(*n),
+            _ => None,
+        });
+        if let Some(far) = far {
+            return Err(HintError::TooFar(far));
         }
         let found = path.eval();
         if found != slot {
@@ -102,6 +114,14 @@ impl HintSet {
                 })
                 .collect(),
         )
+    }
+
+    /// The hints of both. Of two for one slot the one of `self` is kept.
+    #[must_use]
+    pub fn with(&self, more: Self) -> Self {
+        let mut hints = self.hints.clone();
+        hints.extend(more.hints);
+        Self::new(hints)
     }
 
     /// The hints in slot order.

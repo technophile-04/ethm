@@ -3,6 +3,7 @@
 use std::fmt::Display;
 
 use ethm_daemon::{ConnectError, Failed, FailedKind};
+use ethm_registry::RegistryError;
 use ethm_state::Network;
 
 use crate::words;
@@ -109,6 +110,16 @@ impl Failure {
 
     pub(crate) fn no_topic(message: String) -> Self {
         Self::new(5, "not_available", &message, "ethm skills list")
+    }
+}
+
+impl From<RegistryError> for Failure {
+    fn from(error: RegistryError) -> Self {
+        if error.is_missing() {
+            Self::missing(error.to_string())
+        } else {
+            Self::check(error)
+        }
     }
 }
 

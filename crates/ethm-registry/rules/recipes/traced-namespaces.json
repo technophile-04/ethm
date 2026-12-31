@@ -1,0 +1,137 @@
+{
+  "recipe": 1,
+  "name": "traced-namespaces",
+  "about": "mappings of unverified contracts below constants that their own traces show",
+  "source": "https://ethereum.org/en/developers/docs/evm/opcodes/",
+  "accounts": [
+    "0x88649f4743a758171077b98ee2003f1989b1615a",
+    "0x6aba0315493b7e6989041c91181337b662fb1b90",
+    "0x73d8bd54f7cf5fab43fe4ef40a62d390644946db",
+    "0x27ca963c279c93801941e1eb8799c23f407d68e7",
+    "0x82595fc9b72c0a3e5e0d4d83759cb3e56191befb",
+    "0x451f4f1ac068461939fdbafa4297394ac5dbc516",
+    "0xaca92e438df0b2401ff60da7e4337b687a2435da",
+    "0x77777777dcc4d5a8b6e418fd04d8997ef11000ee",
+    "0xfb786b5e6520284aa6a8dfa3b4f7a09ed423e25f"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "one_of": [
+            {
+              "word": "0x2c355a1029f7297de90b706beea350b0073a5f8d06c07726a159113e4caa7d69"
+            },
+            {
+              "word": "0x16e84c2dbfa53b4a7203d35619fa215428efef7afd02210aec0dbc6e5b6b8c5d"
+            },
+            {
+              "word": "0x3a2f645189119a01150ecd24edf4e9b42d19c21b786a4fd1d6ff01e98d0bd0f1"
+            },
+            {
+              "word": "0x96e2f02350077f4ff1746770dbe5db3c04b7db2c8763c8fc21bf66b35e96af"
+            },
+            {
+              "word": "0xe4d917799bfa17adc9f13c6ed3a66a72ab8172d9c09a1a59d42fce76948395c7"
+            },
+            {
+              "word": "0x4ed2dedde31265cbcda88664fc3d5477eeb2b497a68d56cc5b388d90d7639502"
+            },
+            {
+              "word": "0xf3e70f8f465a86c8fbd4fe3f056c01f1780ff48bb940c7786ad5615ce2f46f05"
+            }
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "one_of": [
+              {
+                "any": "words"
+              },
+              {
+                "pad": {
+                  "windows": 3
+                }
+              },
+              {
+                "pad": {
+                  "windows": 7
+                }
+              },
+              {
+                "range": [
+                  0,
+                  256
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0xf3e70f8f465a86c8fbd4fe3f056c01f1780ff48bb940c7786ad5615ce2f46f05"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "words"
+          }
+        },
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "any": "words"
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "one_of": [
+            {
+              "word": "0xcbbe23efb65c1eaba394256c463812c20abdb5376e247eba1d0e1e92054da100"
+            },
+            {
+              "word": "0xdd3dca88e892815d13ea80f1982e32e4fe3d0a89f03d14d3565bf56d58c31a00"
+            }
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "words"
+          }
+        },
+        {
+          "key": {
+            "any": "words"
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0xdc881cb05e4e981d28f2c49ec9604b5a0676bcc75afb8e4a2cd07140c6b7ae09"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "words"
+          }
+        }
+      ]
+    }
+  ]
+}

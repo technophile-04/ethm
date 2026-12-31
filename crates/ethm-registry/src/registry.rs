@@ -11,17 +11,17 @@ use std::{
 use alloy_primitives::{Address, B256, U256};
 #[cfg(feature = "ops")]
 use ethm_core::BlockInput;
-use ethm_core::{HintSet, KeyHint};
+use ethm_core::{HintSet, KeyHint, PreparedBlock, Recipe, Recipes};
 use ethm_eip8317::{Layout, LayoutEnvelope, LayoutId, Status};
-use ethm_state::DelegationRules;
 #[cfg(feature = "ops")]
 use ethm_state::RecordedBlock;
+use ethm_state::{DelegationRules, in_parallel};
 use serde_json::Value;
 
 #[cfg(feature = "ops")]
 use crate::seal::read_block;
 use crate::{
-    snapshot::Snapshot,
+    snapshot::{Snapshot, lines},
     tree::{HttpTree, LocalTree, RegistryError, RegistrySource, checked, path},
 };
 
@@ -32,6 +32,8 @@ const FRESH: Duration = Duration::from_secs(60);
 const SILENT: Duration = Duration::from_secs(10);
 /// Choices and lists in memory.
 const REMEMBERED: usize = 20_000;
+/// Blocks whose places are in memory.
+const BLOCKS: usize = 64;
 
 /// A layout with its evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +98,9 @@ pub(crate) fn envelopes_of(
         })
         .collect()
 }
+
+/// Written slots with no place, and who wrote them.
+type Open = Vec<(Address, U256)>;
 
 type Answer = Result<Arc<Pinned>, RegistryError>;
 
@@ -195,6 +200,8 @@ impl Registry {
             snapshot,
             vouched: self.is_vouched(),
             rules: DelegationRules::default(),
+            recipes: Mutex::default(),
+            places: Mutex::default(),
             lists: Mutex::default(),
             known: Mutex::default(),
         };
@@ -231,6 +238,10 @@ pub struct Pinned {
     /// Whether what it claims is taken: see [`Registry`].
     vouched: bool,
     rules: DelegationRules,
+    recipes: Mutex<Option<Arc<Recipes>>>,
+    /// What was found for the open slots of a block. A reader asks for the
+    /// same few blocks again and again.
+    places: Mutex<HashMap<(B256, Open), HintSet>>,
     lists: Mutex<HashMap<B256, Vec<u8>>>,
     /// The layouts of each code that was asked about.
     known: Mutex<HashMap<B256, Arc<Vec<Candidate>>>>,
@@ -255,22 +266,24 @@ impl Pinned {
         checked(file, bytes, hash)
     }
 
+    /// The list of files with this hash.
+    fn list(&self, hash: B256) -> Result<Vec<u8>, RegistryError> {
+        if let Some(known) = lock(&self.lists).get(&hash) {
+            return Ok(known.clone());
+        }
+        let bytes = self.fetch(&path::node(hash), hash)?;
+        let mut lists = lock(&self.lists);
+        if lists.len() >= REMEMBERED {
+            lists.clear();
+        }
+        lists.insert(hash, bytes.clone());
+        Ok(bytes)
+    }
+
     /// A file of the snapshot. `None` when it has no such file, whatever the
     /// source has.
     fn read(&self, file: &str) -> Result<Option<Vec<u8>>, RegistryError> {
-        let list = |hash: B256| {
-            if let Some(known) = lock(&self.lists).get(&hash) {
-                return Ok(known.clone());
-            }
-            let bytes = self.fetch(&path::node(hash), hash)?;
-            let mut lists = lock(&self.lists);
-            if lists.len() >= REMEMBERED {
-                lists.clear();
-            }
-            lists.insert(hash, bytes.clone());
-            Ok(bytes)
-        };
-        match self.snapshot.hash_of(file, list)? {
+        match self.snapshot.hash_of(file, |hash| self.list(hash))? {
             Some(hash) => self.fetch(file, hash).map(Some),
             None => Ok(None),
         }
@@ -334,15 +347,82 @@ impl Pinned {
         bytes.map(|bytes| read_block(&file, &bytes)).transpose()
     }
 
-    /// The Key Hints for some slots of a block: those that came with the
-    /// block, and those any block before it showed. Each is checked by its
-    /// own hash when it is read.
-    pub fn hints(
+    /// The recipes of the snapshot. Nobody has to vouch for one: what it
+    /// finds is checked by its own hash.
+    pub fn recipes(&self) -> Result<Arc<Recipes>, RegistryError> {
+        if let Some(known) = &*lock(&self.recipes) {
+            return Ok(known.clone());
+        }
+        let invalid =
+            |problem: &dyn ToString| RegistryError::invalid(path::RECIPES, problem.to_string());
+        let mut files = Vec::new();
+        if let Some(tree) = self.snapshot.tree(path::RECIPES) {
+            for (_, list) in lines(tree.root, &self.list(tree.root)?)? {
+                let part = self.list(list)?;
+                let part = lines(list, &part)?;
+                files.extend(part.iter().map(|(file, hash)| ((*file).to_owned(), *hash)));
+                // Before any is fetched, for the list is as long as whoever
+                // made it wants.
+                if files.len() > Recipes::MOST {
+                    return Err(invalid(&"there are too many"));
+                }
+            }
+        }
+        let read = in_parallel(&files, |(file, hash)| {
+            Recipe::parse(&self.fetch(file, *hash)?)
+                .map_err(|error| RegistryError::invalid(file, error))
+        });
+        let all = read.into_iter().collect::<Result<_, _>>()?;
+        let recipes = Arc::new(Recipes::new(all).map_err(|error| invalid(&error))?);
+        *lock(&self.recipes) = Some(recipes.clone());
+        Ok(recipes)
+    }
+
+    /// The places the snapshot knows for the writes a block leaves without
+    /// one: those a recipe computes, then those a Key Hint has.
+    pub fn supplied(&self, block: &PreparedBlock<'_>) -> Result<HintSet, RegistryError> {
+        let open = block.unplaced();
+        if open.is_empty() {
+            return Ok(HintSet::default());
+        }
+        let hash = block.input().hash();
+        // One that never ran has no hash to be known by.
+        let key = (!hash.is_zero()).then_some((hash, open));
+        if let Some(key) = &key
+            && let Some(known) = lock(&self.places).get(key)
+        {
+            return Ok(known.clone());
+        }
+        let cooked = block.cooked(&*self.recipes()?);
+        let slots = block.unplaced().into_iter().map(|(_, slot)| slot);
+        let slots = slots.filter(|slot| cooked.path(*slot).is_none()).collect();
+        let supplied = cooked.with(self.kept(block, &slots)?);
+        if let Some(key) = key {
+            let mut places = lock(&self.places);
+            if places.len() >= BLOCKS {
+                places.clear();
+            }
+            places.insert(key, supplied.clone());
+        }
+        Ok(supplied)
+    }
+
+    /// The Key Hints for the writes a block leaves without a place: those a
+    /// run of the block gave, those that came with it, and those any other
+    /// block showed. Each is checked by its own hash when it is read.
+    pub fn hints(&self, block: &PreparedBlock<'_>) -> Result<HintSet, RegistryError> {
+        let slots = block.unplaced().into_iter().map(|(_, slot)| slot);
+        self.kept(block, &slots.collect())
+    }
+
+    fn kept(
         &self,
-        chain_id: u64,
-        block: B256,
-        slots: &[U256],
+        block: &PreparedBlock<'_>,
+        slots: &BTreeSet<U256>,
     ) -> Result<HintSet, RegistryError> {
+        if slots.is_empty() {
+            return Ok(HintSet::default());
+        }
         let mut found: BTreeMap<U256, KeyHint> = BTreeMap::new();
         let mut take = |file: String| -> Result<(), RegistryError> {
             let Some(bytes) = self.read(&file)? else {
@@ -361,7 +441,9 @@ impl Pinned {
         for file in files {
             take(file)?;
         }
-        take(path::hints(chain_id, block))?;
+        let (chain_id, hash) = (block.input().chain_id(), block.input().hash());
+        take(path::hints(chain_id, hash))?;
+        take(path::traced(chain_id, hash))?;
         Ok(HintSet::new(found.into_values().collect()))
     }
 

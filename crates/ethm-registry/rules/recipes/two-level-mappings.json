@@ -1,0 +1,74 @@
+{
+  "recipe": 1,
+  "name": "two-level-mappings",
+  "about": "mappings of two levels with both keys in plain sight, at the slots a compiler gives",
+  "source": "https://docs.soliditylang.org/en/latest/internals/layout_in_storage.html",
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            16
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "own_topics"
+          }
+        },
+        {
+          "key": {
+            "any": "words"
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            16
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "words"
+          }
+        },
+        {
+          "key": {
+            "any": "own_topics"
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            16
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "words"
+          }
+        },
+        {
+          "key": {
+            "any": "clock"
+          }
+        }
+      ]
+    }
+  ]
+}

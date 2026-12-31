@@ -22,7 +22,8 @@ use std::{
 
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use ethm_core::{
-    BlockInput, FIXED_BELOW, FactStream, HintSet, LayoutSet, PlaceGrade, Prestate, RawBlock, decode,
+    BlockInput, FIXED_BELOW, FactStream, HintSet, LayoutSet, PlaceGrade, Prestate, RawBlock,
+    Recipe, Recipes, prepare,
 };
 use serde_json::Value;
 
@@ -38,6 +39,10 @@ pub(crate) struct Args {
     /// {"code", "targets"}}, "impls": {address: code}}`.
     #[arg(long, value_name = "FILE")]
     codes: Option<PathBuf>,
+    /// A directory of recipes to search with after the profile. The time and
+    /// the stream hashes are then those with the recipes.
+    #[arg(long, value_name = "DIR")]
+    recipes: Option<PathBuf>,
     /// Writes an earlier measurement left without a place, as a list of
     /// `{"n", "addr", "slot", "rung"}`, to report how many of each rung are
     /// placed now.
@@ -97,6 +102,16 @@ fn prestate(file: &PathBuf) -> Result<Prestate> {
         prestate = prestate.with_code(address.parse::<Address>()?, code(runs)?);
     }
     Ok(prestate)
+}
+
+fn recipes(dir: &PathBuf) -> Result<Recipes> {
+    let mut recipes = Vec::new();
+    for file in fs::read_dir(dir)? {
+        let path = file?.path();
+        let recipe = Recipe::parse(&fs::read(&path)?);
+        recipes.push(recipe.map_err(|error| format!("{}: {error}", path.display()))?);
+    }
+    Ok(Recipes::new(recipes)?)
 }
 
 /// Reads and checks every block, so a pass over them measures decoding and
@@ -164,7 +179,15 @@ pub(crate) fn run(args: &Args) -> Result {
         None => Prestate::empty(),
     };
     let (layouts, hints) = (LayoutSet::empty(), HintSet::default());
-    let decode = |input: &BlockInput| decode(input, &layouts, &hints, &prestate);
+    let recipes = match &args.recipes {
+        Some(dir) => recipes(dir)?,
+        None => Recipes::default(),
+    };
+    let decode = |input: &BlockInput| {
+        let prepared = prepare(input, &layouts, &hints);
+        let cooked = prepared.cooked(&recipes);
+        prepared.hinted(cooked).decode(&prestate)
+    };
 
     let mut total = Tally::default();
     // (block, account, slot) of every write, and whether it got a place.

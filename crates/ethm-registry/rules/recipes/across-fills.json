@@ -1,0 +1,65 @@
+{
+  "recipe": 1,
+  "name": "across-fills",
+  "about": "fills of Across, keyed by the hash of the relay and the chain it ends on. For relays that carry no message",
+  "source": "https://github.com/across-protocol/contracts/blob/master/contracts/SpokePool.sol",
+  "accounts": [
+    "0x5c7bcd6e7de5423a257d81b442095a1a6ced35c5"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "word": "0x872"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "word": "0x40"
+                },
+                {
+                  "word": "0x1"
+                },
+                {
+                  "one_of": [
+                    {
+                      "windows": 416
+                    },
+                    {
+                      "windows": 448
+                    },
+                    {
+                      "windows": 480
+                    },
+                    {
+                      "windows": 512
+                    },
+                    {
+                      "windows": 544
+                    },
+                    {
+                      "windows": 576
+                    },
+                    {
+                      "windows": 608
+                    },
+                    {
+                      "windows": 640
+                    },
+                    {
+                      "windows": 672
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "recipe": 1,
+  "name": "olo-book",
+  "about": "levels and orders of OloBook: the key of a book from the calldata, with the number of a level or of an order",
+  "source": "https://sourcify.dev/server/v2/contract/1/0xbf6ff6396D192a8E34f986203e745a95cf34B780",
+  "accounts": [
+    "0xbf6ff6396d192a8e34f986203e745a95cf34b780",
+    "0x7e9d2ec6e78445b1c069dee1069c826018613ac3"
+  ],
+  "slots": [
+    {
+      "from": {
+        "preimage": {
+          "pack": [
+            {
+              "calldata": [
+                4,
+                35
+              ]
+            },
+            {
+              "last": [
+                {
+                  "range": [
+                    0,
+                    256
+                  ]
+                },
+                1
+              ]
+            },
+            {
+              "bytes": "0x01"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            2,
+            9
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "pack": [
+              {
+                "calldata": [
+                  4,
+                  28
+                ]
+              },
+              {
+                "last": [
+                  {
+                    "range": [
+                      0,
+                      65536
+                    ]
+                  },
+                  4
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

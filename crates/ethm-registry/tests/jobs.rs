@@ -182,6 +182,8 @@ fn what_fails_a_check_is_told_from_what_is_missing() {
         "error: block 4219717 is after the hoodi fork, and its header commits to no change list\n"
     );
 
+    // With no recipes, so that a new one does not change the snapshot.
+    fs::create_dir_all(me.0.0.join("tree/recipes")).unwrap();
     me.text("ingest --answers fixtures/chains/hoodi-fork/sources");
     me.text("snapshot");
     me.text("snapshot --verify");

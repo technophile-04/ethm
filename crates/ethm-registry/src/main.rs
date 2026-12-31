@@ -17,11 +17,12 @@ use std::{
 
 use alloy_primitives::{Address, B256, Bytes};
 use clap::{Args, Parser, Subcommand};
-use ethm_core::Prestate;
+use ethm_core::{BlockInput, Prestate};
 use ethm_registry::{
     Archive, ArchiveError, Archived, CHECKED, ChooseError, Compared, IngestError, Ingested,
-    LocalTree, Pinned, ProbeFailed, Probed, Registry, RegistryError, Round, Row, Tier, compare,
-    ingest_answers, ingest_export, plan, probe, score, score_alone, seal, verify, worklist,
+    LocalTree, Pinned, ProbeFailed, Probed, RecordedTraces, Registry, RegistryError, Round, Row,
+    Tier, TraceNode, TraceSource, collect_hints, compare, ingest_answers, ingest_export, plan,
+    probe, score, score_alone, seal, verify, worklist,
 };
 use ethm_state::{
     BlockId, Endpoints, Network, OpenError, RecordedBlock, State, StateBackend, StateError, Store,
@@ -101,6 +102,24 @@ enum Command {
         /// Fill what is missing and stop.
         #[arg(long)]
         once: bool,
+    },
+    /// Run transactions again for the keys of writes nothing else places.
+    ///
+    /// The node only says what was hashed. Each hash is made again here, and
+    /// one that is not the slot is dropped.
+    CollectHints {
+        #[command(flatten)]
+        node: Node,
+        /// The node that answers `debug_traceTransaction`, when not the one
+        /// of --rpc. `fixture:<directory>` is one with recorded `traces`.
+        #[arg(long, value_name = "URL")]
+        trace_rpc: Option<String>,
+        /// A block. Repeatable. The newest one without any.
+        #[arg(long, value_name = "BLOCK")]
+        block: Vec<u64>,
+        /// A recorded block. Repeatable.
+        #[arg(long, value_name = "FILE", conflicts_with = "block")]
+        block_file: Vec<PathBuf>,
     },
     /// Hold this archive against another one, block by block.
     Compare {
@@ -191,6 +210,19 @@ impl Node {
             }
         };
         Ok(dir.join(self.network.name()))
+    }
+
+    /// Who runs a transaction again: the node at `other`, or this one.
+    fn traces(&self, other: Option<&str>) -> Result<Box<dyn TraceSource>, Failure> {
+        let given = other.or(self.rpc.as_deref());
+        let url = given.unwrap_or(self.network.config().rpc_url);
+        if let Some(dir) = url.strip_prefix("fixture:") {
+            return Ok(Box::new(RecordedTraces::new(dir)));
+        }
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(OpenError::Url.into());
+        }
+        Ok(Box::new(TraceNode::new(url)))
     }
 
     /// The network with the blocks of a snapshot in front of the node. A
@@ -322,6 +354,12 @@ fn read(file: &Path) -> Result<Vec<u8>, Failure> {
     fs::read(file).map_err(|error| Failure::missing(format!("{}: {error}", file.display())))
 }
 
+/// A recorded block, before its checks.
+fn block_in(file: &Path) -> Result<RecordedBlock, Failure> {
+    RecordedBlock::read(&read(file)?)
+        .map_err(|error| Failure::usage(format!("{}: {error}", file.display())))
+}
+
 fn main() -> ExitCode {
     let Cli { tree: dir, command } = Cli::parse();
     match run(&dir, command) {
@@ -411,6 +449,53 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
             to,
             once,
         } => archive(&tree, &node, fallback_bal_rpc, from, to, once),
+        Command::CollectHints {
+            node,
+            trace_rpc,
+            block,
+            block_file,
+        } => {
+            let source = node.traces(trace_rpc.as_deref())?;
+            let registry = pinned(dir)?;
+            let mut blocks: Vec<(BlockInput, Vec<B256>)> = Vec::new();
+            for file in &block_file {
+                let (input, transactions) = block_in(file)?.check()?;
+                let hashes = transactions.txs().iter().map(|tx| tx.hash).collect();
+                blocks.push((input, hashes));
+            }
+            if block_file.is_empty() {
+                let state = node.state(registry.as_ref())?;
+                for id in ids(&block) {
+                    let block = state.block(state.find(id)?.hash())?;
+                    blocks.push((block.input.clone(), block.transactions.clone()));
+                }
+            }
+            let mut missing = 0;
+            for (input, transactions) in &blocks {
+                let done =
+                    collect_hints(&tree, registry.as_deref(), &*source, input, transactions)?;
+                println!(
+                    "block {} {}: {} of {} slots found in {} runs from {}",
+                    input.number(),
+                    input.hash(),
+                    done.found,
+                    done.open,
+                    done.runs - done.missing.len(),
+                    source.name()
+                );
+                for why in &done.missing {
+                    println!("  not run: {}", escaped(why));
+                }
+                missing += done.missing.len();
+            }
+            match missing {
+                0 => Ok(()),
+                count => Err(Failure::missing(format!(
+                    "{count} transactions were not run again: --trace-rpc names a node that \
+                     answers debug_traceTransaction with a JavaScript tracer"
+                ))),
+            }
+        }
         Command::Compare {
             other,
             network,
@@ -432,10 +517,7 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
                 let codes = codes.map(|file| code_file(&file)).transpose()?;
                 let mut rows = Vec::new();
                 for file in block_file {
-                    let name = file.display();
-                    let (input, _) = RecordedBlock::read(&read(&file)?)
-                        .map_err(|error| Failure::usage(format!("{name}: {error}")))?
-                        .check()?;
+                    let (input, _) = block_in(&file)?.check()?;
                     rows.push(score_alone(&input, codes.as_ref(), registry.as_ref())?);
                 }
                 rows
@@ -665,18 +747,22 @@ fn compared(compared: &Compared) -> Result<(), Failure> {
     }
 }
 
+/// The blocks with these numbers, or the newest one.
+fn ids(numbers: &[u64]) -> Vec<BlockId> {
+    if numbers.is_empty() {
+        return vec![BlockId::Latest];
+    }
+    numbers.iter().copied().map(BlockId::Number).collect()
+}
+
 fn scored(
     node: &Node,
     registry: Option<&Arc<Pinned>>,
     blocks: &[u64],
 ) -> Result<Vec<Row>, Failure> {
     let state = node.state(registry)?;
-    let mut ids: Vec<BlockId> = blocks.iter().copied().map(BlockId::Number).collect();
-    if ids.is_empty() {
-        ids.push(BlockId::Latest);
-    }
     let mut rows = Vec::new();
-    for id in ids {
+    for id in ids(blocks) {
         let block = state.block(state.find(id)?.hash())?;
         rows.push(score(&state, registry, &block)?);
     }

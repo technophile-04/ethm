@@ -1,0 +1,94 @@
+{
+  "recipe": 1,
+  "name": "erc20-hidden-spender",
+  "about": "allowances that a transfer spent or an approval set, where no event names the spender or the owner",
+  "source": "https://eips.ethereum.org/EIPS/eip-20",
+  "events": [
+    "Transfer(address,address,uint256)",
+    "Approval(address,address,uint256)"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            16
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "topic": 1
+          }
+        },
+        {
+          "key": {
+            "any": "accounts"
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "one_of": [
+            {
+              "range": [
+                16,
+                64
+              ]
+            },
+            {
+              "range": [
+                101,
+                104
+              ]
+            },
+            {
+              "range": [
+                151,
+                155
+              ]
+            }
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "topic": 1
+          }
+        },
+        {
+          "key": {
+            "any": "words"
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "erc7201": [
+          "openzeppelin.storage.ERC20"
+        ]
+      },
+      "then": [
+        {
+          "add": 1
+        },
+        {
+          "key": {
+            "topic": 1
+          }
+        },
+        {
+          "key": {
+            "any": "accounts"
+          }
+        }
+      ]
+    }
+  ]
+}

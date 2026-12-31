@@ -1,0 +1,83 @@
+{
+  "recipe": 1,
+  "name": "erc7821-nonces",
+  "about": "nonces of accounts that run signed batches: the nonce is packed in the last word of the signature data",
+  "source": "https://eips.ethereum.org/EIPS/eip-7821",
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "one_of": [
+            {
+              "word": "0xb035242b6a1b64fd1e2d869c03a3cc0e80fe7f55db29c2560bab38e489fab700"
+            },
+            {
+              "word": "0x3b86514c5c56b21f08d8e56ab090292e07c2483b3e667a2a45849dcb71368604"
+            },
+            {
+              "word": "0xd6c5439fbf63286b2c0ac0a1b8d4f8627cb22277c573ac5bdfcd25b823a8500"
+            },
+            {
+              "word": "0xd9d7a7c53397192c900e9efe0c402a04d11dc02d8a5304032290f8ce7ee22301"
+            },
+            {
+              "word": "0x38e43173794a5e57898b1f24f7c0ceda9a2f1736991fcd9a74d57704490bbb05"
+            }
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "one_of": [
+              {
+                "shr": [
+                  {
+                    "any": "words"
+                  },
+                  8
+                ]
+              },
+              {
+                "shr": [
+                  {
+                    "any": "words"
+                  },
+                  64
+                ]
+              },
+              {
+                "shr": [
+                  {
+                    "windows": 32
+                  },
+                  8
+                ]
+              },
+              {
+                "shr": [
+                  {
+                    "windows": 32
+                  },
+                  64
+                ]
+              },
+              {
+                "range": [
+                  0,
+                  16
+                ]
+              },
+              {
+                "any": "words"
+              },
+              {
+                "any": "parts"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

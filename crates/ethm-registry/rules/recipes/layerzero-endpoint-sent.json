@@ -1,0 +1,48 @@
+{
+  "recipe": 1,
+  "name": "layerzero-endpoint-sent",
+  "about": "the last nonce a LayerZero endpoint gave a sender",
+  "source": "https://github.com/LayerZero-Labs/LayerZero-v2/blob/main/packages/layerzero-v2/evm/protocol/contracts/MessagingChannel.sol",
+  "events": [
+    "PacketSent(bytes,bytes,address)"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "word": "0x3"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "pad": {
+              "data_bytes": [
+                141,
+                32
+              ]
+            }
+          }
+        },
+        {
+          "key": {
+            "pad": {
+              "data_bytes": [
+                173,
+                4
+              ]
+            }
+          }
+        },
+        {
+          "key": {
+            "data_bytes": [
+              177,
+              32
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

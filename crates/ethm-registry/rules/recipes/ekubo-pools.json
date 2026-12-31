@@ -1,0 +1,19 @@
+{
+  "recipe": 1,
+  "name": "ekubo-pools",
+  "about": "pools of Ekubo Core, keyed by the hash of token0, token1 and the pool's configuration",
+  "source": "https://github.com/EkuboProtocol/evm-contracts",
+  "accounts": [
+    "0x00000000000014aa86c5d3c41765bb24e11bd701",
+    "0xe0e0e08a6a4b9dc7bd67bcb7aade5cf48157d444"
+  ],
+  "slots": [
+    {
+      "from": {
+        "preimage": {
+          "windows": 96
+        }
+      }
+    }
+  ]
+}

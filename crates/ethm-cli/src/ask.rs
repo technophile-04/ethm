@@ -10,8 +10,8 @@ use std::{
 use alloy_primitives::B256;
 use ethm_core::{Class, Fact};
 use ethm_daemon::{
-    Answer, Baseline, Build, Client, Cursor, Failed, FailedKind, GivenLayout, Home, Read, Reply,
-    Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb, Why,
+    Answer, Baseline, Build, Client, Cursor, Failed, FailedKind, GivenLayout, Home, Read,
+    RegistryAt, Reply, Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb, Why,
 };
 use ethm_state::{BlockId, Endpoints, Network};
 use serde_json::{Value, json};
@@ -62,12 +62,30 @@ fn recording(url: String) -> Result<String, Failure> {
     }
 }
 
-/// A registry's URL as it is, or its path from the root.
-fn registry(at: String) -> Result<String, Failure> {
-    match at.starts_with("http://") || at.starts_with("https://") {
-        true => Ok(at),
-        false => from_root(&at),
-    }
+/// The registry to use: a URL as it is, or a path from the root. The root in
+/// the environment is that of the registry there, and not of another one.
+fn registry(globals: &Globals) -> Result<Option<RegistryAt>, Failure> {
+    let (at, root) = match (&globals.registry, variable("ETHM_REGISTRY")) {
+        (Some(at), _) => (at.clone(), None),
+        (None, Some(at)) => (at, variable("ETHM_REGISTRY_ROOT")),
+        (None, None) if globals.registry_root.is_some() => {
+            return Err(Failure::usage(
+                "--registry-root is for a registry: name it with --registry".into(),
+            ));
+        }
+        (None, None) => return Ok(None),
+    };
+    let root = match (globals.registry_root, root) {
+        (Some(root), _) => Some(root),
+        (None, Some(root)) => Some(
+            root.parse()
+                .map_err(|_| Failure::usage("ETHM_REGISTRY_ROOT is not a hash".into()))?,
+        ),
+        (None, None) => None,
+    };
+    let is_url = at.starts_with("http://") || at.starts_with("https://");
+    let at = if is_url { at } else { from_root(&at)? };
+    Ok(Some(RegistryAt { at, root }))
 }
 
 fn from_root(dir: &str) -> Result<String, Failure> {
@@ -156,12 +174,7 @@ impl<'a> Ask<'a> {
                 beacon: endpoint(globals.beacon.as_ref(), "BEACON", self.network),
                 checkpoint: globals.checkpoint,
             },
-            registry: globals
-                .registry
-                .clone()
-                .or_else(|| variable("ETHM_REGISTRY"))
-                .map(registry)
-                .transpose()?,
+            registry: registry(globals)?,
             layouts: given(files)?,
             block: block.or(globals.block).unwrap_or(BlockId::Latest),
             delta: match (globals.delta, globals.full) {

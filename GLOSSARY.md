@@ -95,5 +95,5 @@ One point where a **View** moved: another block with its clock, or the writes at
 _Avoid_: Contribution, share, diff
 
 **Row**:
-One block of the scoreboard: how many storage writes get a place with the block alone, with code, with recipes and with **Key Hints**, and how many get a graded name. It says `named and checked` or `named (unverified)`, and which **Snapshot** it was made with.
+One block of the scoreboard: how many storage writes get a place with the block alone, with code, with recipes and with **Key Hints**, how many get a graded name, and how many are **Dark Writes**. It says `named and checked` or `named (unverified)`, and which **Snapshot** it was made with.
 _Avoid_: Coverage score, benchmark result

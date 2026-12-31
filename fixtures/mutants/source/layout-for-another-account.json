@@ -1,0 +1,9 @@
+{
+  "about": "A layout that is bound to one deployment is used for every account with the same code.",
+  "file": "crates/ethm-registry/src/registry.rs",
+  "find": "one.layout.applies(chain_id, holder, Some(code_hash), None);",
+  "replace": "one.layout.applies(chain_id, holder, Some(code_hash), None) || true;",
+  "package": "ethm-registry",
+  "test": "trust",
+  "caught_by": "a_layout_bound_to_an_account_is_for_no_other_one"
+}

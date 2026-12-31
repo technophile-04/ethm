@@ -7,7 +7,7 @@ use alloy_primitives::{Address, B256, U256, address};
 use common::{parse, solidity};
 use ethm_eip8317::{
     ContradictionKind, Decoded, EntryPath, EnvelopeError, Layout, LayoutEnvelope, NameGrade,
-    NameGrades, Observation, PartRole, Seen, Status, TESTED_BLOCKS, TESTED_WRITES,
+    NameGrades, Observation, PartRole, Seen, Status, Strength, TESTED_BLOCKS, TESTED_WRITES,
 };
 use serde_json::{Value, json};
 
@@ -386,7 +386,7 @@ fn twin() -> Layout {
 fn twins_lose_only_the_entries_they_disagree_on() {
     let (one, other) = (layout(), twin());
     assert_eq!(one.differing(&other).collect::<Vec<_>>(), ["supply"]);
-    let told = build(&one, "exact").with_twin(&one, &other);
+    let told = build(&one, "exact").with_twins(&one, &[&other]);
     assert_eq!(
         told.name_grades("owner"),
         NameGrades::of(&[NameGrade::Build])
@@ -396,11 +396,13 @@ fn twins_lose_only_the_entries_they_disagree_on() {
     assert_eq!(kinds, [ContradictionKind::Twin]);
     // It survives the file, and being told again changes nothing.
     let read = LayoutEnvelope::parse(&told.to_json()).unwrap();
-    assert_eq!(read.clone().with_twin(&one, &other), read);
+    assert_eq!(read.clone().with_twins(&one, &[&other, &one]), read);
     assert_eq!(read, told);
+    // The twin is gone, and so is what it said.
+    assert_eq!(read.with_twins(&one, &[]), build(&one, "exact"));
     // A layout is no twin of itself.
     let alone = build(&one, "exact");
-    assert_eq!(alone.clone().with_twin(&one, &one), alone);
+    assert_eq!(alone.clone().with_twins(&one, &[&one]), alone);
 }
 
 /// The order of the selection rule, strongest first.
@@ -416,6 +418,10 @@ fn a_layout_stands_by_the_strongest_claim_it_has_left() {
     let compiled = json!({ "source": "sourcify", "match": "exact", "hand_written": ["limits"] });
     let tested = json!({ "entries": { "owner": {
         "live": { "writes": TESTED_WRITES, "blocks": TESTED_BLOCKS, "contradictions": 0 } } } });
+    let against = |kind: &str| {
+        json!([{ "kind": kind, "entry": "supply", "block": 0, "idx": 0,
+            "account": Address::ZERO, "slot": "0x0", "mask": "0x0" }])
+    };
     let standing = |extra: Value| envelope(&layout, extra).standing(&layout);
     let order = [
         standing(json!({ "build": compiled, "live": live(0) })),
@@ -426,6 +432,13 @@ fn a_layout_stands_by_the_strongest_claim_it_has_left() {
         None,
     ];
     assert!(order.windows(2).all(|two| two[0] > two[1]), "{order:?}");
+    // No live write is against it, and a twin or a getter is.
+    for kind in ["twin", "getter_mismatch"] {
+        let doubted = standing(json!({
+            "build": compiled, "live": live(0), "contradictions": against(kind) }));
+        assert_eq!(doubted.unwrap().best, Strength::BuildInDoubt, "{kind}");
+        assert!(doubted < order[3], "{kind}");
+    }
     // A partial match, a file that was replaced, and one with nothing to say
     // name nothing.
     assert_eq!(build(&layout, "partial").standing(&layout), None);

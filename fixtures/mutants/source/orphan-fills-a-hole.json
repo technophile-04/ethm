@@ -1,0 +1,9 @@
+{
+  "about": "A block that was undone counts as the block the chain has at that number.",
+  "file": "crates/ethm-registry/src/archive.rs",
+  "find": ".is_some_and(|all| all.contains(hash))",
+  "replace": ".is_some_and(|all| !all.is_empty() || all.contains(hash))",
+  "package": "ethm-registry",
+  "test": "archive",
+  "caught_by": "an_orphan_does_not_hide_a_hole"
+}

@@ -83,12 +83,11 @@ impl Ingested {
             SourceMatch::Partial => self.partial += 1,
         }
         self.changed += u64::from(added.changed);
-        for (_, entries) in added.twins {
-            self.twins
-                .entry(source.code_hash)
-                .or_default()
-                .extend(entries);
-        }
+        // A layout that came later can have settled it.
+        match added.twins {
+            Some(entries) => self.twins.insert(source.code_hash, entries),
+            None => self.twins.remove(&source.code_hash),
+        };
         Ok(())
     }
 }
@@ -109,6 +108,9 @@ pub fn ingest_answers(dir: &Path, tree: &LocalTree) -> Result<Ingested, IngestEr
     }
     Ok(done)
 }
+
+/// The code hashes a compilation is of, and whether one matches exactly.
+type Codes = BTreeMap<B256, bool>;
 
 /// Puts the layout of every contract in an export into a tree. `dir` has the
 /// export's folders, each with any number of its files. A row whose other
@@ -167,17 +169,16 @@ pub fn ingest_export(dir: &Path, tree: &LocalTree) -> Result<Ingested, IngestErr
         }
         Ok(())
     })?;
-    let mut compilations: HashMap<String, BTreeSet<(B256, bool)>> = HashMap::new();
+    let mut compilations: HashMap<String, Codes> = HashMap::new();
     rows(dir, "code", &["code_hash", "code_hash_keccak"], |row| {
         if let Ok(hash) = B256::try_from(bytes(&row[1]))
             && let Some(of) = codes.remove(bytes(&row[0]))
         {
             for (compilation, how) in of {
-                let exact = how == SourceMatch::Exact;
-                compilations
-                    .entry(compilation)
-                    .or_default()
-                    .insert((hash, exact));
+                // Two deployments of one code can match differently, and the
+                // better match holds for the code.
+                let codes = compilations.entry(compilation).or_default();
+                *codes.entry(hash).or_default() |= how == SourceMatch::Exact;
             }
         }
         Ok(())
@@ -194,22 +195,20 @@ pub fn ingest_export(dir: &Path, tree: &LocalTree) -> Result<Ingested, IngestErr
     // A type a contract defines is only told by its source, and the rest
     // need none.
     let mut waiting: HashMap<String, Source> = HashMap::new();
-    let found = |mut source: Source,
-                 codes: BTreeSet<(B256, bool)>,
-                 done: &mut Ingested|
-     -> Result<(), IngestError> {
-        for (code_hash, exact) in codes {
-            source.code_hash = code_hash;
-            source.matched = if exact {
-                SourceMatch::Exact
-            } else {
-                SourceMatch::Partial
-            };
-            done.keep(&source, tree)?;
-        }
-        Ok(())
-    };
-    let mut later: HashMap<String, BTreeSet<(B256, bool)>> = HashMap::new();
+    let found =
+        |mut source: Source, codes: Codes, done: &mut Ingested| -> Result<(), IngestError> {
+            for (code_hash, exact) in codes {
+                source.code_hash = code_hash;
+                source.matched = if exact {
+                    SourceMatch::Exact
+                } else {
+                    SourceMatch::Partial
+                };
+                done.keep(&source, tree)?;
+            }
+            Ok(())
+        };
+    let mut later: HashMap<String, Codes> = HashMap::new();
     rows(
         dir,
         "compiled_contracts",

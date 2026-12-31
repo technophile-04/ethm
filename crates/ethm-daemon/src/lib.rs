@@ -31,8 +31,8 @@ pub use home::Home;
 pub use protocol::{
     Answer, Asked, Baseline, BlockLine, Card, Changes, Cursor, Failed, FailedKind, GivenLayout,
     Inspected, LayoutLine, LiveValue, LogCheck, Moved, Names, NetworkLine, PROTOCOL, RangeDiff,
-    Read, RegistryLine, Reorg, Reply, Request, Seen, Sent, SessionLine, Shown, Since, SlotCheck,
-    SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, Status, Tail,
-    TailBlock, Target, Thing, Token, Upgrade, ValuePlace, Verb, Viewed, Why, Written,
+    Read, RegistryAt, RegistryLine, Reorg, Reply, Request, Seen, Sent, SessionLine, Shown, Since,
+    SlotCheck, SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, Status,
+    Tail, TailBlock, Target, Thing, Token, Upgrade, ValuePlace, Verb, Viewed, Why, Written,
 };
 pub use server::{ServeError, serve};

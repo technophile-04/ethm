@@ -1,0 +1,9 @@
+{
+  "about": "A row is made with the writes a node serves now, and not with those in the snapshot it names.",
+  "file": "crates/ethm-registry/src/archive.rs",
+  "find": "Some(block.ok()??.0.served)",
+  "replace": "block.ok()??;\n        None",
+  "package": "ethm-registry",
+  "test": "fork",
+  "caught_by": "a_row_has_the_writes_the_snapshot_has"
+}

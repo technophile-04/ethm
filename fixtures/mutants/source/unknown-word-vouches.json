@@ -1,0 +1,9 @@
+{
+  "about": "A word this build does not know for who vouches for a header is taken for the light client.",
+  "file": "crates/ethm-state/src/recorded.rs",
+  "find": "            Some(_) => Err(RecordedError::Type(\n                \"header_from\",\n                \"`light client` or `rpc`\",\n            )),",
+  "replace": "            Some(_) => Ok(Self::LightClient),",
+  "package": "ethm-state",
+  "test": "state",
+  "caught_by": "an_unknown_word_for_who_vouches_is_refused"
+}

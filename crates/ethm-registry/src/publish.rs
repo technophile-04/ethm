@@ -1,6 +1,10 @@
 //! Putting a layout with its evidence into a tree on disk.
 
-use ethm_eip8317::{LayoutEnvelope, LayoutId};
+use std::collections::BTreeSet;
+
+use alloy_primitives::B256;
+use ethm_eip8317::{Layout, LayoutEnvelope};
+use ethm_state::DelegationRules;
 use serde_json::Value;
 
 use crate::{
@@ -14,23 +18,31 @@ use crate::{
 pub struct Added {
     /// Whether anything in the tree changed.
     pub changed: bool,
-    /// The other layouts the compiler gave for the same code, each with the
-    /// entries the two describe differently. Those entries have no grade.
-    pub twins: Vec<(LayoutId, Vec<String>)>,
+    /// The entries that the compiler's layouts for the same code describe
+    /// differently, among all that are there now. They have no grade. `None`
+    /// when it gave only one layout. Partial matches count only while there
+    /// is no exact one.
+    pub twins: Option<BTreeSet<String>>,
 }
 
 impl LocalTree {
     /// Every layout the tree has now for the code with this hash.
-    pub(crate) fn candidates(
-        &self,
-        code_hash: alloy_primitives::B256,
-    ) -> Result<Vec<Candidate>, RegistryError> {
+    pub(crate) fn candidates(&self, code_hash: B256) -> Result<Vec<Candidate>, RegistryError> {
         let file = path::envelopes(code_hash);
         match self.read(&file)? {
             Some(bytes) => {
                 envelopes_of(code_hash, &file, &bytes, |id| self.read(&path::layout(id)))
             }
             None => Ok(Vec::new()),
+        }
+    }
+
+    /// The delegation rules the tree has now, or those of this build.
+    pub fn rules(&self) -> Result<DelegationRules, RegistryError> {
+        match self.read(path::RULES)? {
+            Some(bytes) => DelegationRules::parse(&bytes)
+                .map_err(|error| RegistryError::invalid(path::RULES, error)),
+            None => Ok(DelegationRules::default()),
         }
     }
 
@@ -54,21 +66,17 @@ impl LocalTree {
                 envelope: new.envelope.clone(),
             }),
         }
-        let mut added = Added::default();
-        let layouts = all.clone();
-        for one in &mut all {
-            for other in &layouts {
-                if one.envelope.build_match() != other.envelope.build_match() {
-                    continue;
-                }
-                one.envelope = one.envelope.clone().with_twin(&one.layout, &other.layout);
-                if one.layout.id() == id && other.layout.id() != id {
-                    let entries = one.layout.differing(&other.layout).map(str::to_owned);
-                    added.twins.push((other.layout.id(), entries.collect()));
-                }
-            }
-        }
         all.sort_by_key(|one| one.layout.id());
+        let (partial, exact) = (twins(&mut all, "partial"), twins(&mut all, "exact"));
+        let is_exact = |one: &Candidate| one.envelope.build_match() == Some("exact");
+        let mut added = Added {
+            changed: false,
+            twins: if all.iter().any(is_exact) {
+                exact
+            } else {
+                partial
+            },
+        };
         let list: Vec<Vec<u8>> = all.iter().map(|one| one.envelope.to_json()).collect();
         let list = [b"[".as_slice(), &list.join(&b","[..]), b"]"].concat();
         for (file, bytes) in [
@@ -84,6 +92,25 @@ impl LocalTree {
     }
 }
 
+/// Tells each layout of source that matches with this quality of the others.
+/// Gives the entries they differ on, when there is more than one layout.
+fn twins(all: &mut [Candidate], quality: &str) -> Option<BTreeSet<String>> {
+    let is_one = |one: &&Candidate| one.envelope.build_match() == Some(quality);
+    let layouts: Vec<Layout> = all
+        .iter()
+        .filter(is_one)
+        .map(|one| one.layout.clone())
+        .collect();
+    let layouts: Vec<&Layout> = layouts.iter().collect();
+    let mut differing = BTreeSet::new();
+    for one in all.iter_mut().filter(|one| is_one(&&**one)) {
+        one.envelope = one.envelope.clone().with_twins(&one.layout, &layouts);
+        let others = layouts.iter().flat_map(|other| one.layout.differing(other));
+        differing.extend(others.map(str::to_owned));
+    }
+    (layouts.len() > 1).then_some(differing)
+}
+
 /// The evidence two envelopes for one layout have together. Live counts and
 /// contradictions are those of the first, which is the one with a history.
 fn joined(old: &LayoutEnvelope, new: &LayoutEnvelope) -> Result<LayoutEnvelope, RegistryError> {
@@ -96,11 +123,7 @@ fn joined(old: &LayoutEnvelope, new: &LayoutEnvelope) -> Result<LayoutEnvelope, 
     let (mut all, new_one) = (read(old)?, read(new)?);
     let better = old.build_match() != Some("exact") && new.build_match().is_some();
     if better {
-        let twins = all["build"]["twins"].take();
         all["build"] = new_one["build"].clone();
-        if twins.is_array() && old.build_match() == new.build_match() {
-            all["build"]["twins"] = twins;
-        }
     }
     for (name, evidence) in new_one["entries"].as_object().into_iter().flatten() {
         if all["entries"][name].is_null() {

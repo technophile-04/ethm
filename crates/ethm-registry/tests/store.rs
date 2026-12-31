@@ -2,17 +2,10 @@
 
 mod common;
 
-use std::{
-    fs,
-    io::{Read, Write},
-    net::TcpListener,
-    path::Path,
-    sync::{Arc, Mutex},
-    thread,
-};
+use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path};
 
-use alloy_primitives::{B256, U256, keccak256};
-use common::{Scratch, fixtures, hash};
+use alloy_primitives::{Address, B256, U256, keccak256};
+use common::{Scratch, fixtures, hash, mirror::serve};
 use ethm_core::{HintSet, KeyHint};
 use ethm_eip8317::{HashOrder, Layout, LayoutEnvelope, SlotPath};
 use ethm_registry::{
@@ -22,6 +15,8 @@ use serde_json::{Value, json};
 
 /// The code of a real hook contract in the export.
 const HOOK: &str = "0x5be8915265e76b37aff3bc974d915283120f048e4ce378bd32fab55e7ccef1bb";
+/// An account with some code. No layout here is bound to one.
+const HOLDER: Address = Address::repeat_byte(0x11);
 
 fn published() -> (Scratch, LocalTree) {
     let scratch = Scratch::new();
@@ -32,7 +27,12 @@ fn published() -> (Scratch, LocalTree) {
 }
 
 fn layout_file(scratch: &Scratch) -> String {
-    let chosen = scratch.read().unwrap().layout(hash(HOOK)).unwrap().unwrap();
+    let chosen = scratch
+        .read()
+        .unwrap()
+        .layout(1, HOLDER, hash(HOOK))
+        .unwrap()
+        .unwrap();
     format!("layouts/{}.json", chosen.layout.id().0)
 }
 
@@ -48,7 +48,7 @@ fn a_snapshot_changes_when_a_file_does_and_only_then() {
     assert_eq!(seal(&same).unwrap(), first);
 
     // The rules it came with are part of it, and others are another one.
-    assert!(scratch.read().unwrap().rules().unwrap().is_some());
+    assert!(first.tree("rules").is_some());
     let rules = scratch.0.join("rules/delegation.json");
     let text = fs::read_to_string(&rules).unwrap();
     fs::remove_file(&rules).unwrap();
@@ -74,6 +74,9 @@ fn a_changed_byte_in_any_file_is_refused() {
     let layout = layout_file(&scratch);
     let files = scratch.files();
     let snapshot = "snapshots/1.json".to_owned();
+    let rules = "rules/delegation.json".to_owned();
+    let bytes = fs::read(scratch.0.join(&rules)).unwrap();
+    let rules = [rules, format!("published/{}", keccak256(bytes))];
     for (file, bytes) in &files {
         if file == "snapshots/latest.json" {
             continue;
@@ -82,6 +85,15 @@ fn a_changed_byte_in_any_file_is_refused() {
         let last = changed.len() - 3;
         changed[last] ^= 1;
         fs::write(scratch.0.join(file), &changed).unwrap();
+        // People edit the rules in place, so the snapshot has a copy. One of
+        // the two is enough.
+        let is_rules = rules.contains(file);
+        if is_rules {
+            verify(&tree, None).unwrap();
+            for copy in &rules {
+                fs::write(scratch.0.join(copy), &changed).unwrap();
+            }
+        }
         let error = verify(&tree, None).unwrap_err();
         // What a snapshot holds on to is the same file under another name.
         let same = |path: &String| files.contains(&(path.clone(), bytes.clone()));
@@ -91,13 +103,20 @@ fn a_changed_byte_in_any_file_is_refused() {
         );
         assert!(!error.is_missing());
         if [&layout, &snapshot].contains(&file) {
-            let read = scratch.read().and_then(|at| at.layout(hash(HOOK)));
+            let read = scratch
+                .read()
+                .and_then(|at| at.layout(1, HOLDER, hash(HOOK)));
             assert!(
                 matches!(read, Err(RegistryError::Corrupt { .. })),
                 "{file} was used"
             );
         }
         fs::write(scratch.0.join(file), bytes).unwrap();
+        if is_rules {
+            for copy in &rules {
+                fs::write(scratch.0.join(copy), bytes).unwrap();
+            }
+        }
     }
     verify(&tree, None).unwrap();
 }
@@ -117,45 +136,224 @@ fn a_file_in_the_wrong_place_stops_a_snapshot() {
     assert_eq!(scratch.read().unwrap().snapshot().id().number, 1);
 }
 
+/// The new snapshot would name an envelope for a layout it does not have, and
+/// every reader of that code would be stopped by it.
+#[test]
+fn a_layout_that_went_away_stops_a_snapshot() {
+    let (scratch, tree) = published();
+    let layout = layout_file(&scratch);
+    fs::remove_file(scratch.0.join(&layout)).unwrap();
+    let error = seal(&tree).unwrap_err();
+    assert!(
+        matches!(&error, RegistryError::Invalid { path, .. } if path.starts_with("envelopes/")),
+        "{error}"
+    );
+    assert_eq!(scratch.read().unwrap().snapshot().id().number, 1);
+}
+
+/// The lists of a snapshot: the files of each part of each directory.
+type Lists = BTreeMap<String, BTreeMap<String, Vec<(String, B256)>>>;
+
+/// A snapshot somebody made by hand, with every hash in it right.
+struct Forged {
+    number: u64,
+    parent: Option<B256>,
+    lists: Lists,
+    /// What it says it has more than it does.
+    more: u64,
+}
+
+impl Forged {
+    fn of(scratch: &Scratch) -> Self {
+        let read = |file: String| fs::read_to_string(scratch.0.join(file)).unwrap();
+        let list = |hash: &str| -> Vec<(String, B256)> {
+            read(format!("nodes/{hash}.txt"))
+                .lines()
+                .map(|line| line.rsplit_once(' ').unwrap())
+                .map(|(name, found)| (name.into(), self::hash(found)))
+                .collect()
+        };
+        let snapshot: Value = serde_json::from_str(&read("snapshots/1.json".into())).unwrap();
+        let trees = snapshot["trees"].as_object().unwrap().iter();
+        let lists = trees.map(|(name, root)| {
+            let parts = list(root["root"].as_str().unwrap()).into_iter();
+            let parts = parts.map(|(part, hash)| (part, list(&hash.to_string())));
+            (name.clone(), parts.collect())
+        });
+        Self {
+            number: 1,
+            parent: None,
+            lists: lists.collect(),
+            more: 0,
+        }
+    }
+
+    fn publish(&self, scratch: &Scratch) {
+        let put = |file: String, text: &str| fs::write(scratch.0.join(file), text).unwrap();
+        let keep = |lines: &[(String, B256)]| {
+            let text: String = lines
+                .iter()
+                .map(|(name, hash)| format!("{name} {hash}\n"))
+                .collect();
+            let hash = keccak256(&text);
+            put(format!("nodes/{hash}.txt"), &text);
+            hash
+        };
+        let trees: BTreeMap<&String, Value> = self
+            .lists
+            .iter()
+            .map(|(name, parts)| {
+                let files = parts.values().map(Vec::len).sum::<usize>() as u64 + self.more;
+                let parts: Vec<_> = parts
+                    .iter()
+                    .map(|(part, files)| (part.clone(), keep(files)))
+                    .collect();
+                (name, json!({ "root": keep(&parts), "files": files }))
+            })
+            .collect();
+        let text = json!({ "snapshot": 1, "number": self.number, "parent": self.parent,
+            "trees": trees })
+        .to_string();
+        let id = keccak256(&text);
+        put(format!("snapshots/{}.json", self.number), &text);
+        put(format!("published/{id}"), &text);
+        let latest = json!({ "number": self.number, "id": id });
+        put("snapshots/latest.json".into(), &latest.to_string());
+    }
+
+    /// Takes a file out of its list.
+    fn take(&mut self, file: &str) -> (String, B256) {
+        let name = file.split('/').next().unwrap();
+        let parts = self.lists.get_mut(name).unwrap();
+        let list = parts
+            .values_mut()
+            .find(|list| list.iter().any(|(one, _)| one == file))
+            .unwrap();
+        let at = list.iter().position(|(one, _)| one == file).unwrap();
+        list.remove(at)
+    }
+}
+
+/// What a check of every hash does not see. Each of these would answer a
+/// reader with less than the snapshot says it has, or with something else.
+#[test]
+fn a_snapshot_with_the_right_hashes_and_the_wrong_lists_is_refused() {
+    type Change = fn(&mut Forged, &str);
+    let changes: [(&str, Change, &str); 9] = [
+        ("nothing", |_, _| {}, ""),
+        (
+            "a layout that is on disk alone",
+            |forged, layout| drop(forged.take(layout)),
+            "is not there",
+        ),
+        ("a count", |forged, _| forged.more = 1, "it says "),
+        (
+            "a file in the list of another one",
+            |forged, layout| {
+                let moved = forged.take(layout);
+                let part = u8::from_str_radix(&part_of(layout), 16).unwrap() ^ 1;
+                let parts = forged.lists.get_mut("layouts").unwrap();
+                parts.insert(format!("{part:02x}"), vec![moved]);
+            },
+            "is not a file of its place",
+        ),
+        (
+            "a file of another directory",
+            |forged, layout| {
+                let moved = forged.take(layout);
+                let rules = forged.lists.get_mut("rules").unwrap();
+                rules.insert(part_of(layout), vec![moved]);
+            },
+            "is not a file of its place",
+        ),
+        (
+            "a file that is there twice",
+            |forged, layout| {
+                let (name, hash) = forged.take(layout);
+                let parts = forged.lists.get_mut("layouts").unwrap();
+                let list = parts.entry(part_of(layout)).or_default();
+                list.extend([(name.clone(), hash), (name, hash)]);
+            },
+            "not in order, each once",
+        ),
+        (
+            "a path out of the registry",
+            |forged, _| {
+                let out = "layouts/../../elsewhere.json".to_owned();
+                let parts = forged.lists.get_mut("layouts").unwrap();
+                parts.insert(part_of(&out), vec![(out, B256::ZERO)]);
+            },
+            "is not a file of its place",
+        ),
+        (
+            "a later one with none before it",
+            |forged, _| forged.number = 2,
+            "only the first has none before it",
+        ),
+        (
+            "a first one with one before it",
+            |forged, _| forged.parent = Some(B256::repeat_byte(7)),
+            "only the first has none before it",
+        ),
+    ];
+    for (what, change, wanted) in changes {
+        let (scratch, tree) = published();
+        let layout = layout_file(&scratch);
+        let mut forged = Forged::of(&scratch);
+        change(&mut forged, &layout);
+        forged.publish(&scratch);
+        match verify(&tree, None) {
+            Ok(_) => assert_eq!(what, "nothing"),
+            Err(error) => {
+                assert!(!wanted.is_empty() && !error.is_missing(), "{what}: {error}");
+                assert!(error.to_string().contains(wanted), "{what}: {error}");
+            }
+        }
+    }
+}
+
+/// The list a file is in: the first byte of the hash of its path.
+fn part_of(file: &str) -> String {
+    format!("{:02x}", keccak256(file)[0])
+}
+
+/// A tree can come from somebody else, with links in it to files that are not
+/// theirs to publish or to write.
+#[test]
+fn a_link_in_a_tree_is_not_followed() {
+    let refused = |result: Result<(), RegistryError>| {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("there is a link"), "{error}");
+    };
+    // The whole directory, and one file of it.
+    for whole in [true, false] {
+        let (scratch, tree) = published();
+        let layout = layout_file(&scratch);
+        let place = if whole { "layouts" } else { &layout };
+        let elsewhere = Scratch::new();
+        fs::rename(scratch.0.join(place), elsewhere.0.join("moved")).unwrap();
+        symlink(elsewhere.0.join("moved"), scratch.0.join(place)).unwrap();
+        refused(seal(&tree).map(drop));
+        refused(verify(&tree, None).map(drop));
+        let read = scratch.read().unwrap().layout(1, HOLDER, hash(HOOK));
+        refused(read.map(drop));
+    }
+    // A job writes nothing through one.
+    let (scratch, elsewhere) = (Scratch::new(), Scratch::new());
+    symlink(&elsewhere.0, scratch.0.join("layouts")).unwrap();
+    ingest_export(
+        &fixtures().join("sourcify-export"),
+        &LocalTree::new(&scratch.0),
+    )
+    .unwrap_err();
+    assert!(elsewhere.files().is_empty());
+}
+
 #[test]
 fn a_registry_that_was_never_published_says_so() {
     let scratch = Scratch::new();
     let error = scratch.read().err().unwrap();
     assert!(error.is_missing(), "{error}");
-}
-
-/// A static web server over a directory, and the paths it was asked for.
-fn serve(dir: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/mirror", listener.local_addr().unwrap());
-    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
-    let (dir, log) = (dir.to_owned(), asked.clone());
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let mut request = Vec::new();
-            let mut byte = [0];
-            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() > 0 {
-                request.push(byte[0]);
-            }
-            let request = String::from_utf8(request).unwrap();
-            let path = request.split(' ').nth(1).unwrap_or_default();
-            let path = path.trim_start_matches("/mirror/").to_owned();
-            let (status, body) = match fs::read(dir.join(&path)) {
-                Ok(body) => ("200 OK", body),
-                Err(_) => ("404 Not Found", Vec::new()),
-            };
-            log.lock().unwrap().push(path);
-            let head = format!(
-                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            stream
-                .write_all(&[head.as_bytes(), &body].concat())
-                .unwrap();
-        }
-    });
-    (url, asked)
 }
 
 #[test]
@@ -165,8 +363,8 @@ fn a_mirror_is_checked_and_asked_for_each_file_once() {
     let cache = Scratch::new();
     let (url, asked) = serve(&scratch.0);
     let chosen = |cache: &Path| {
-        let registry = Registry::open(&url, cache);
-        registry.pinned()?.layout(hash(HOOK))
+        let registry = Registry::open(&url, None, cache)?;
+        registry.pinned()?.layout(1, HOLDER, hash(HOOK))
     };
     assert!(chosen(&cache.0).unwrap().is_some());
     let first = asked.lock().unwrap().len();
@@ -195,13 +393,16 @@ fn a_mirror_is_checked_and_asked_for_each_file_once() {
     assert!(chosen(&cache.0).unwrap().is_some());
 }
 
-/// A layout of one variable and its evidence.
+/// A layout of a variable and the `rest`, with its evidence.
 fn candidate(label: &str, evidence: Value) -> Candidate {
     let code = B256::repeat_byte(9);
     let layout = json!({
         "compiler": { "language": "manual" },
         "context": { "codeHashes": [code] },
-        "storage": [{ "label": label, "slot": "0", "offset": 0, "type": "t_uint256" }],
+        "storage": [
+            { "label": label, "slot": "0", "offset": 0, "type": "t_uint256" },
+            { "label": "rest", "slot": "1", "offset": 0, "type": "t_uint256" },
+        ],
         "types": { "t_uint256": {
             "encoding": "inplace", "label": "uint256", "numberOfBytes": "32", "decodeAs": "uint",
         } },
@@ -221,6 +422,11 @@ fn candidate(label: &str, evidence: Value) -> Candidate {
 fn live(named: u64, contradictions: u64) -> Value {
     json!({ "chain_id": 1, "from": 1, "to": 9, "writes": 90, "named": named, "uncovered": 0,
         "contradictions": contradictions })
+}
+
+fn against(kind: &str, entry: &str) -> Value {
+    json!([{ "kind": kind, "entry": entry, "block": 0, "idx": 0, "account": Address::ZERO,
+        "slot": "0x0", "mask": "0x0" }])
 }
 
 /// The rule in order: compiler output no live write is against, getters,
@@ -246,6 +452,11 @@ fn the_strongest_evidence_is_chosen() {
             json!({ "entries": { "seen": { "live": tested } }, "live": live(90, 0) }),
         ),
         candidate(
+            "twinned",
+            json!({ "build": build("exact"), "live": live(89, 0),
+                "contradictions": against("twin", "rest") }),
+        ),
+        candidate(
             "doubted",
             json!({ "build": build("exact"), "live": live(80, 1) }),
         ),
@@ -257,17 +468,32 @@ fn the_strongest_evidence_is_chosen() {
             if reversed {
                 rest.reverse();
             }
-            assert_eq!(select(rest).unwrap(), ranked[first]);
+            assert_eq!(select(&rest).unwrap(), &ranked[first]);
         }
     }
     let equal = ["a", "b"].map(|name| candidate(name, json!({ "build": build("exact") })));
     let smaller = equal.iter().min_by_key(|one| one.layout.id()).unwrap();
-    assert_eq!(select(equal.to_vec()).as_ref(), Some(smaller));
+    assert_eq!(select(&equal), Some(smaller));
+    // Two with no grade: one was shown wrong. It is not chosen, though its id
+    // is the smaller one.
+    let part = ["a", "b"].map(|name| candidate(name, json!({ "build": build("partial") })));
+    let [wrong, clean] = if part[0].layout.id() < part[1].layout.id() {
+        ["a", "b"]
+    } else {
+        ["b", "a"]
+    };
+    let wrong = candidate(
+        wrong,
+        json!({ "build": build("partial"), "status": "contradicted",
+            "contradictions": against("twin", "rest") }),
+    );
+    let clean = candidate(clean, json!({ "build": build("partial") }));
+    assert_eq!(select([&wrong, &clean]), Some(&clean));
     let old = candidate(
         "old",
         json!({ "build": build("exact"), "status": "superseded" }),
     );
-    assert_eq!(select(vec![old]), None);
+    assert_eq!(select([&old]), None);
 }
 
 /// A hint is good for the one slot it hashes to, and one that is not is never

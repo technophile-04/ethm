@@ -7,14 +7,19 @@ mod common;
 use std::{fs, sync::Arc};
 
 use alloy_consensus::Header;
-use alloy_primitives::keccak256;
+use alloy_primitives::{B256, keccak256};
 use alloy_rlp::Decodable;
-use common::{FIRST_AFTER, Fork, LAST_BEFORE, NEXT, Scratch, fixtures};
+use common::{FIRST_AFTER, Fork, LAST_BEFORE, NEXT, Partly, Scratch, fixtures};
 use ethm_core::verify;
 use ethm_registry::{
-    ArchiveError, Archived, LocalTree, Row, compare, ingest_answers, score, seal, verify as whole,
+    ArchiveError, Archived, LocalTree, Pinned, Row, compare, ingest_answers, score, seal,
+    verify as whole,
 };
-use ethm_state::{BlockId, Network, RecordedBlock, StateBackend, StateError};
+use ethm_state::{
+    BlockId, Network, RecordedBlock, RecordedHead, ServedBlock, State, StateBackend, StateError,
+    Store,
+};
+use serde_json::{Value, json};
 
 /// A registry made before the fork, with the layouts of what is written to
 /// around it.
@@ -64,11 +69,7 @@ fn the_label_changes_with_the_first_committed_block_and_nothing_else() {
     after.keep(&tree).unwrap();
     seal(&tree).unwrap();
     whole(&tree, None).unwrap();
-    let node = Archived::new(
-        LocalTree::new(&scratch.0),
-        Network::Hoodi,
-        fork.chain.clone(),
-    );
+    let node = Archived::new(scratch.read().unwrap(), Network::Hoodi, fork.chain.clone());
     let again = fork.state(Arc::new(node));
     let block = again.block(NEXT).unwrap();
     assert_eq!(score(&again, Some(&pinned), &block).unwrap(), after);
@@ -110,7 +111,7 @@ fn a_block_after_the_fork_with_no_commitment_is_refused_everywhere() {
     };
     refused(&mutant.check().unwrap_err());
 
-    let kept: serde_json::Value = serde_json::from_slice(&mutant.to_json()).unwrap();
+    let kept: Value = serde_json::from_slice(&mutant.to_json()).unwrap();
     let file = format!("blocks/{}.json", mutant.hash);
     fs::write(fork.dir.0.join(file), kept.to_string()).unwrap();
     let (scratch, tree) = registry();
@@ -156,6 +157,97 @@ fn two_archives_of_the_fork_are_the_same() {
     let same = compare(&one, &other, Network::Hoodi, None, None).unwrap();
     assert_eq!(same.range, Some((4_219_716, 4_219_718)));
     assert_eq!((same.same, same.differences.len()), (3, 0));
+}
+
+/// The block before the fork commits to no Change List, so two of them pass
+/// every check, and only the snapshot says which one a row was made with.
+#[test]
+fn a_row_has_the_writes_the_snapshot_has() {
+    let fork = Fork::at(NEXT);
+    let (scratch, tree) = registry();
+    let archive = fork.archive(&tree, vec![fork.chain.clone()]);
+    archive.round(Some(4_219_716), None).unwrap();
+    seal(&tree).unwrap();
+    let first = scratch.read().unwrap();
+    let row = |pinned: &Arc<Pinned>| {
+        let node = Archived::new(pinned.clone(), Network::Hoodi, fork.chain.clone());
+        let state = fork.state(Arc::new(node));
+        let block = state.block(LAST_BEFORE).unwrap();
+        score(&state, Some(pinned), &block).unwrap()
+    };
+    let before = row(&first);
+    assert!(before.archived);
+    assert_eq!(before.writes, 12);
+
+    // The archive gets the other one, and so does the node.
+    let short = |file: std::path::PathBuf| {
+        let mut block: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let accounts = block["change_list"].as_array_mut().unwrap();
+        for account in accounts {
+            account["storageChanges"] = json!([]);
+        }
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, block.to_string()).unwrap();
+    };
+    let kept = format!("blocks/560048/4219716-{LAST_BEFORE}.json");
+    let bytes = fs::read(scratch.0.join(&kept)).unwrap();
+    short(scratch.0.join(&kept));
+    short(fork.dir.0.join(format!("blocks/{LAST_BEFORE}.json")));
+
+    // The snapshot no longer has its file, and says so. It is not read as
+    // the block it was.
+    let node = Archived::new(first.clone(), Network::Hoodi, fork.chain.clone());
+    let state = fork.state(Arc::new(node));
+    let block = state.block(LAST_BEFORE).unwrap();
+    assert!(score(&state, Some(&first), &block).is_err());
+
+    // A later snapshot has the other one, and each has its own row.
+    seal(&tree).unwrap();
+    let second = row(&scratch.read().unwrap());
+    assert!(second.archived);
+    assert_eq!(second.writes, 0);
+    fs::write(scratch.0.join(&kept), bytes).unwrap();
+    assert_eq!(row(&first), before);
+
+    // With no such block in the snapshot a row says that it is one node's.
+    let (scratch, _) = registry();
+    let row = row(&scratch.read().unwrap());
+    assert_eq!((row.archived, row.writes), (false, 0));
+}
+
+/// What this machine read of such a block before is on its disk, from another
+/// node. A row is not made with that.
+#[test]
+fn a_block_that_was_read_before_does_not_stand_in() {
+    let fork = Fork::at(LAST_BEFORE);
+    let disk = Scratch::new();
+    let writes = |serves: fn(B256, ServedBlock) -> Option<ServedBlock>, kept: bool| {
+        let store = Store::new(&disk.0);
+        let state = State::new(
+            Network::Hoodi,
+            Arc::new(Partly {
+                node: fork.chain.clone(),
+                name: "node",
+                serves,
+                says: None,
+                live: true,
+            }),
+            Arc::new(RecordedHead(fork.chain.clone())),
+            fork.chain.clone(),
+            if kept { store } else { store.without_blocks() },
+        );
+        let block = state.block(LAST_BEFORE).unwrap();
+        block.input.change_list().accounts().len()
+    };
+    let nothing = |_, mut block: ServedBlock| {
+        block.change_list = b"[]".into();
+        Some(block)
+    };
+    let all = |_, block| Some(block);
+    assert_eq!(writes(nothing, true), 0);
+    // Right for a reader who asks what the chain did, and not for a row.
+    assert_eq!(writes(all, true), 0);
+    assert!(writes(all, false) > 0);
 }
 
 /// The archive never rests, and readers have the last snapshot until there

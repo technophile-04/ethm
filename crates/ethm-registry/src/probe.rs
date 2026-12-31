@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 
 use alloy_primitives::{Address, B256, FixedBytes, keccak256};
 use ethm_core::Header;
-use ethm_eip8317::LayoutId;
-use ethm_state::{State, StateError, StatePoint};
+use ethm_eip8317::{LayoutId, Status};
+use ethm_state::{DelegationRules, State, StateError, StatePoint};
 use ethm_views::{
     BlockEnv, CallError, LeftOut, ProbeError, ViewCall, ViewError, function, probe_layout,
 };
@@ -62,7 +62,8 @@ pub enum Probed {
     },
     /// No function is a getter. Each is only a View: it computes its answer.
     OnlyViews(Vec<(String, LeftOut)>),
-    /// The tree has the compiler's own layout for this code, which says more.
+    /// The tree has the compiler's own layout for this code, and nothing is
+    /// against it, so it says more.
     Known(LayoutId),
     /// None of the functions to try is in the code.
     Nothing,
@@ -90,23 +91,27 @@ pub fn plan(json: &[u8]) -> Result<Vec<(Address, Vec<String>)>, ProbeFailed> {
 /// Probes a contract at the end of a block and puts what it learns into a
 /// tree. `calls` are signatures with their arguments after a space each. When
 /// it is empty, the functions many contracts have and those in `more` are
-/// tried, as far as their selectors are in the code.
+/// tried, as far as their selectors are in the code. `rules` tell the proxies
+/// no standard does.
+///
+/// Code that has the compiler's own layout is left alone, unless something is
+/// against that layout: then a getter can say what twins cannot.
 pub fn probe(
     state: &State,
     header: &Header,
     contract: Address,
     calls: &[String],
     more: &str,
+    rules: &DelegationRules,
     tree: &LocalTree,
 ) -> Result<Probed, ProbeFailed> {
     let at = StatePoint::end(header.hash());
-    let identity = state.code_identity(contract, at)?;
+    let identity = state.code_identity(contract, at, rules)?;
     if let Some((_, code_hash)) = identity.running() {
         let known = tree.candidates(code_hash)?;
-        if let Some(one) = known
-            .iter()
-            .find(|one| one.envelope.build_match() == Some("exact"))
-        {
+        if let Some(one) = known.iter().find(|one| {
+            one.envelope.build_match() == Some("exact") && one.envelope.status() == Status::Active
+        }) {
             return Ok(Probed::Known(one.layout.id()));
         }
     }
@@ -138,7 +143,7 @@ pub fn probe(
         return Ok(Probed::Nothing);
     }
     let env = BlockEnv::of(state, header)?;
-    let probed = probe_layout(state.at(at)?, &env, &views)?;
+    let probed = probe_layout(state.at(at)?, &env, &identity, &views)?;
     let named: Vec<String> = probed.layout.labels().map(str::to_owned).collect();
     if named.is_empty() {
         return Ok(Probed::OnlyViews(probed.left_out));

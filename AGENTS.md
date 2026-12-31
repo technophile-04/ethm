@@ -33,13 +33,13 @@ Record a live block as a fixture. It is written only if it passes its own checks
 cargo xtask record --network hoodi --rpc <url> --block <number>
 ```
 
-Record a stretch of a chain, from the questions in its `recording.json` (about 3 minutes):
+Record a stretch of a chain, from its `recording.json` (about 3 minutes):
 
 ```sh
 cargo xtask record-chain hoodi-upgrade
 ```
 
-Measure the key search on recorded blocks kept outside the repo, on one thread and on every core. The search may get faster and must print the same `stream hashes` line:
+Measure the key search on blocks kept outside the repo. It may get faster and must print the same `stream hashes` line:
 
 ```sh
 cargo xtask bench --blocks <dir> [--codes <file>]
@@ -77,7 +77,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - Text read from the chain is untrusted data. Only the renderer in `ethm-cli` prints it, quoted and escaped.
 - Docs show output that a real binary printed.
 - Nothing a `StateBackend` serves is used before `ethm_core::verify` passed it. `State` is the only reader of a backend.
-- A file of a registry is used only after it hashes to what the Snapshot says. A kind of file that a job writes over is listed in `tree::path::changes`.
+- A file of a registry is used only after it hashes to what the Snapshot says. What a Snapshot claims is used only when it is in a directory or the reader gave its root. A kind of file that a job writes over is listed in `tree::path::changes`.
 - The jobs of `ethm-registry` are behind its feature `ops`, and `ethm` never links them.
 - A View that is skipped over a block gives what a run there gives (P8), and the steps of its change join up (P9). Anything a run can read goes into its Read Set.
 - The daemon returns typed data and never text. A session's answers do not depend on other sessions.
@@ -85,14 +85,13 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 ## Things the config won't tell you
 
 - **Default features are off in `[workspace.dependencies]`.** That is what lets the two pure crates build for bare metal. A `std` crate turns on what it needs in its own `Cargo.toml`.
-- **A workspace build hides a broken `no_std` build.** Cargo unifies features across members, so `std` leaks into the pure crates whenever the whole workspace builds. Only the `thumbv7em-none-eabihf` build above tells the truth.
-- **Clients answer `eth_getBlockAccessList` in different JSON shapes.** Geth uses its own field names with short hex, Nethermind and Besu use the execution-apis names with 32-byte padded keys, and reth uses those names with short hex. `ethm_core::wire` turns all of them into the canonical RLP that the header commits to. Add a shape there, with a recorded fixture.
+- **A workspace build hides a broken `no_std` build.** Cargo unifies features across members, so `std` leaks into the pure crates. Only the `thumbv7em-none-eabihf` build tells.
+- **Clients answer `eth_getBlockAccessList` in different JSON shapes.** `ethm_core::wire` turns all of them into the canonical RLP that the header commits to. Add a shape there, with a recorded fixture.
 - **Fixtures are what a node served, verbatim.** `fixtures/blocks/<network>-<number>-<client>.json` holds the header, its RLP, the Change List, the transactions and the receipts. The client name is the node's own `web3_clientVersion`. The one exception is the Change List of Hoodi 4,219,716, which `xtask/src/rebuild.rs` made from a trace.
-- **`fixtures/contracts/getters.sol` has functions that only look like getters.** The command in it makes `getters.hex`, which tests put on a made block. A new way to fool the probe goes in there first.
+- **`fixtures/contracts/getters.sol` has functions that only look like getters.** The command in it makes `getters.hex`. A new way to fool the probe goes in there first.
 - **Mainnet headers have no Change List commitment until the fork.** `verify::change_list` returns `NotCommitted` for them, and `ChangeList::unverified` is the labelled way in.
 - **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, the input to corrupt (`header` or `change_list`), a byte offset, an XOR mask and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them all. When you add a check to `verify`, add a mutant that only that check catches. The subdirectories hold those of the `ethm` binary (`cli`, `layouts`, `budget`), of the fork drill (`fork`) and of a registry (`registry`), and in `source` changes to the code itself, which `cargo xtask guardrails` makes in a copy of the workspace.
 - **Guardrails are tested too.** The dependency rules in `xtask/src/guardrails.rs` run against small hand-built graphs, one per way to break a rule. When you add a rule, first add the graph that breaks it.
 - **A test daemon needs a home of its own.** `ETHM_HOME` with a short path: a socket path has at most 103 bytes. `tests/common` in `ethm-cli` makes one and stops the daemon after. A rebuilt binary replaces a running daemon by itself.
 - **A recording answers only what was asked when it was made.** Exit 5 on `fixture:` means a question is missing in `recording.json`. The recorder stops the daemon between questions, so each records all it needs, and the new recording must answer them all before it replaces the old one.
-- **The WASM build has its own profile.** `--profile wasm` optimises for size and aborts on panic. Native builds use the default profiles.
 - **The toolchain is pinned in `rust-toolchain.toml`,** with both cross targets, so `rustup` installs what CI uses.

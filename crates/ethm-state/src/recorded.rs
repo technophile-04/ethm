@@ -33,16 +33,53 @@ pub enum RecordedError {
     },
 }
 
+/// Who said that a hash is a block's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderFrom {
+    /// A light client checked who signed for it.
+    LightClient,
+    /// A node named it, and nobody signed for it. No value of the block is
+    /// then graded `chain`.
+    Rpc,
+    /// The file does not say, as a fixture does not. Whoever keeps the file
+    /// vouches for the hash.
+    Keeper,
+}
+
+impl HeaderFrom {
+    /// Reads `header_from`. A word this build does not know is refused: it
+    /// may be the name of something that proves less.
+    fn read(said: Option<&Value>) -> Result<Self, RecordedError> {
+        match said.map(Value::as_str) {
+            None => Ok(Self::Keeper),
+            Some(Some("light client")) => Ok(Self::LightClient),
+            Some(Some("rpc")) => Ok(Self::Rpc),
+            Some(_) => Err(RecordedError::Type(
+                "header_from",
+                "`light client` or `rpc`",
+            )),
+        }
+    }
+
+    /// The word in a file.
+    fn word(self) -> Option<&'static str> {
+        match self {
+            Self::LightClient => Some("light client"),
+            Self::Rpc => Some("rpc"),
+            Self::Keeper => None,
+        }
+    }
+}
+
 /// A block as a node served it, with its hash and its network.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedBlock {
     /// The network.
     pub network: Network,
-    /// The block hash. Whoever keeps the file vouches for it.
+    /// The block hash.
     pub hash: B256,
-    /// Whether that is all there is to say for the hash: a node named it, and
-    /// no light client signed for it.
-    pub from_rpc: bool,
+    /// Who vouches for it.
+    pub header_from: HeaderFrom,
     /// The parts.
     pub served: ServedBlock,
 }
@@ -81,7 +118,7 @@ impl RecordedBlock {
         Ok(Self {
             network,
             hash,
-            from_rpc: file["header_from"] == "rpc",
+            header_from: HeaderFrom::read(file.get("header_from"))?,
             served: ServedBlock {
                 header_rlp: Bytes::from(header_rlp),
                 change_list: part("change_list")?,
@@ -94,18 +131,19 @@ impl RecordedBlock {
     /// The file. The same block gives the same bytes.
     pub fn to_json(&self) -> Vec<u8> {
         let part = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
-        json!({
+        let mut file = json!({
             "network": self.network.name(),
             "chain_id": self.network.chain_id(),
             "block_hash": self.hash,
-            "header_from": if self.from_rpc { "rpc" } else { "light client" },
             "header_rlp": self.served.header_rlp,
             "change_list": part(&self.served.change_list),
             "transactions": part(&self.served.transactions),
             "receipts": part(&self.served.receipts),
-        })
-        .to_string()
-        .into_bytes()
+        });
+        if let Some(word) = self.header_from.word() {
+            file["header_from"] = word.into();
+        }
+        file.to_string().into_bytes()
     }
 
     /// Checks the header against the hash and every part against the header.
@@ -127,7 +165,7 @@ impl RecordedBlock {
                 block: self.hash,
                 source,
             })?;
-        let input = if self.from_rpc {
+        let input = if self.header_from == HeaderFrom::Rpc {
             input.untrusted()
         } else {
             input

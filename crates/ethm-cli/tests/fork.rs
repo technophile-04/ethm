@@ -3,6 +3,8 @@
 //! block with no other source.
 
 mod common;
+#[path = "../../ethm-registry/tests/common/mirror.rs"]
+mod mirror;
 
 use std::{fs, path::Path};
 
@@ -124,8 +126,62 @@ fn a_registry_names_a_block_nobody_asked_a_contract_of() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("named 2 (40%)"));
 
     let status = user.text(&["daemon", "status"]);
-    let line = format!("  layouts {registry} · registry snapshot 1 0x");
+    let line = format!("layouts   {registry} · registry snapshot 1 0x");
     assert!(status.contains(&line), "{status}");
+    assert!(!status.contains("no root given"), "{status}");
+}
+
+/// The same registry on a web server. Whoever runs that can put any name in
+/// it, so a name has a grade only with the root the reader gave.
+#[test]
+fn a_registry_from_a_url_has_grades_only_with_its_root() {
+    let (user, _, registry) = user();
+    let (url, _) = mirror::serve(Path::new(&registry));
+    let latest = fs::read(Path::new(&registry).join("snapshots/latest.json")).unwrap();
+    let latest: serde_json::Value = serde_json::from_slice(&latest).unwrap();
+    let root = latest["id"].as_str().unwrap();
+
+    let show = ["show", "4219718", "--registry", &url];
+    let alone = user.text(&show);
+    assert!(alone.contains("named 0 (0%)"), "{alone}");
+    assert!(!alone.contains("build"), "{alone}");
+    let status = user.text(&["daemon", "status"]);
+    assert!(
+        status.contains("no root given, so none of its names has a grade and its proxy rules are not used: add --registry-root"),
+        "{status}"
+    );
+
+    let with = user.text(&[&show[..], &["--registry-root", root]].concat());
+    assert!(with.contains("named 2 (40%)"), "{with}");
+    assert!(with.contains("chain hash build"), "{with}");
+    // The one without a root is another reader, and still has no grade.
+    assert_eq!(user.text(&show), alone);
+
+    // From the environment, where the root is that of the registry there.
+    let run = |args: &[&str]| {
+        let mut command = user.command(args);
+        command.env("ETHM_REGISTRY", &url);
+        command.env("ETHM_REGISTRY_ROOT", root);
+        String::from_utf8(command.output().unwrap().stdout).unwrap()
+    };
+    assert!(run(&["show", "4219718"]).contains("named 2 (40%)"));
+    assert!(run(&show).contains("named 0 (0%)"));
+
+    // One it does not have takes the names away, and one alone is a mistake.
+    let other = format!("0x{}", "5".repeat(64));
+    let gone = user.text(&[&show[..], &["--registry-root", &other]].concat());
+    assert!(gone.contains("named 0 (0%)"), "{gone}");
+    assert!(gone.contains("cannot be read: published/0x5555"), "{gone}");
+    let ran = user.run(&["show", "4219718", "--registry-root", root]);
+    assert_eq!(ran.code, 2, "{}", ran.shown());
+    let ran = user.run(&[
+        "show",
+        "4219718",
+        "--registry",
+        "http://example.com/registry",
+    ]);
+    assert_eq!(ran.code, 2, "{}", ran.shown());
+    assert!(ran.stderr.contains("use https"), "{}", ran.stderr);
 }
 
 #[test]

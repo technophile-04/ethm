@@ -15,7 +15,7 @@ use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
 use serde::{Deserialize, Serialize};
 
 /// The version of the shapes below.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 
 /// One request of the CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -66,9 +66,8 @@ pub struct Read {
     pub network: Network,
     /// Where its data comes from.
     pub endpoints: Endpoints,
-    /// The registry to look layouts up in: an absolute path or an
-    /// `http(s)://` URL.
-    pub registry: Option<String>,
+    /// The registry to look layouts up in.
+    pub registry: Option<RegistryAt>,
     /// Layouts to try first.
     pub layouts: Vec<GivenLayout>,
     /// The block to read at, as the user named it.
@@ -78,6 +77,16 @@ pub struct Read {
     pub delta: Baseline,
     /// The verb.
     pub verb: Verb,
+}
+
+/// A registry as the user names it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RegistryAt {
+    /// An absolute path or an `http(s)://` URL.
+    pub at: String,
+    /// The snapshot to read, by the hash of its file. Without it, the newest
+    /// one is read, and one from a URL is not believed on any name.
+    pub root: Option<B256>,
 }
 
 /// How an answer uses the baseline its session keeps for the verb and
@@ -847,6 +856,8 @@ pub struct Status {
     pub sessions: Vec<SessionLine>,
     /// The networks it reads.
     pub networks: Vec<NetworkLine>,
+    /// The registries its answers took layouts from.
+    pub registries: Vec<RegistryLine>,
 }
 
 /// One session.
@@ -873,8 +884,6 @@ pub struct NetworkLine {
     pub problem: Option<String>,
     /// The bytes kept on disk.
     pub store: u64,
-    /// The registry its layouts come from first, when there is one.
-    pub registry: Option<RegistryLine>,
 }
 
 /// A registry in `daemon status`.
@@ -884,6 +893,10 @@ pub struct RegistryLine {
     pub name: String,
     /// The snapshot in use, or why there is none.
     pub snapshot: Result<SnapshotId, String>,
+    /// Whether the user has reason to believe it: it is their own directory,
+    /// or they gave its root. Else no name from it has a grade, and its
+    /// delegation rules are not used.
+    pub vouched: bool,
 }
 
 /// Something a handle can name.

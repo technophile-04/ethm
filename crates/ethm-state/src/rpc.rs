@@ -2,6 +2,7 @@
 
 use std::{
     io::Read,
+    net::IpAddr,
     sync::OnceLock,
     thread,
     time::{Duration, Instant},
@@ -44,6 +45,8 @@ pub struct Endpoint {
     url: String,
     name: String,
     agent: ureq::Agent,
+    /// The largest answer to read.
+    most: u64,
 }
 
 impl Endpoint {
@@ -52,14 +55,33 @@ impl Endpoint {
         Self {
             url: url.trim_end_matches('/').into(),
             name: public_name(url),
+            most: MAX_ANSWER,
             agent: ureq::Agent::config_builder()
                 .timeout_connect(Some(CONNECT))
                 .timeout_global(Some(ANSWER))
                 .http_status_as_error(false)
+                // An answer cannot send a reader on to a server that anyone
+                // in between can speak for.
+                .https_only(url.starts_with("https://"))
                 .user_agent("ethm")
                 .build()
                 .new_agent(),
         }
+    }
+
+    /// Whether nobody between here and the server can read or change what is
+    /// said: it is reached over TLS, or it is on this machine.
+    pub fn is_private(&self) -> bool {
+        let Ok(url) = self.url.parse::<ureq::http::Uri>() else {
+            return false;
+        };
+        let host = url.host().unwrap_or_default();
+        let address = host.trim_start_matches('[').trim_end_matches(']');
+        url.scheme_str() == Some("https")
+            || host == "localhost"
+            || address
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
     }
 
     /// The scheme and the host.
@@ -97,9 +119,19 @@ impl Endpoint {
             response
                 .into_body()
                 .into_reader()
-                .take(MAX_ANSWER)
+                // One more says that there was more.
+                .take(self.most + 1)
                 .read_to_end(&mut bytes)?;
             Ok((status, bytes))
+        };
+        // A part of an answer is not one. The rest would not come the second
+        // time, so it is not asked for again.
+        let whole = |answer: Result<(u16, Vec<u8>), ureq::Error>| match answer {
+            Ok((_, bytes)) if bytes.len() as u64 > self.most => Err(self.failed(format!(
+                "the answer is over {} MB, which is the most that is read",
+                self.most >> 20
+            ))),
+            answer => answer.map_err(|error| self.failed(error)),
         };
         let first = once();
         let again = match &first {
@@ -107,10 +139,10 @@ impl Endpoint {
             Err(_) => true,
         };
         if !again {
-            return first.map_err(|error| self.failed(error));
+            return whole(first);
         }
         thread::sleep(Duration::from_millis(400));
-        once().map_err(|error| self.failed(error))
+        whole(once())
     }
 
     /// `GET`s a path. `None` is an answer of 404.
@@ -430,6 +462,51 @@ mod tests {
             (4444, "pruned history unavailable"),
         ] {
             assert!(!says_later(200, &json!(code), message), "{message}");
+        }
+    }
+
+    /// An answer that is too long is said to be, and its first part is not
+    /// taken for all of it.
+    #[test]
+    fn an_answer_that_is_too_long_is_not_cut() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 1024]).unwrap();
+                let answer =
+                    "HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\n123456789";
+                std::io::Write::write_all(&mut stream, answer.as_bytes()).unwrap();
+            }
+        });
+        let most = |most| Endpoint {
+            most,
+            ..Endpoint::new(&url)
+        };
+        assert_eq!(most(9).get("/").unwrap().unwrap(), b"123456789");
+        let error = most(8).get("/").unwrap_err().to_string();
+        assert!(error.contains("the answer is over"), "{error}");
+    }
+
+    #[test]
+    fn only_tls_and_this_machine_are_private() {
+        for url in [
+            "https://registry.example/v1",
+            "http://localhost:8080",
+            "http://127.0.0.1/",
+            "http://[::1]:80/x",
+        ] {
+            assert!(Endpoint::new(url).is_private(), "{url}");
+        }
+        for url in [
+            "http://registry.example",
+            "http://localhost@registry.example",
+            "http://localhost.registry.example",
+            "http://127.0.0.1.registry.example",
+            "http://192.168.1.2",
+        ] {
+            assert!(!Endpoint::new(url).is_private(), "{url}");
         }
     }
 

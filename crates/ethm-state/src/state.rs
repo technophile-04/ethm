@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     hash::Hash,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -242,7 +242,6 @@ pub struct State {
     backend: Arc<dyn StateBackend>,
     trust: Arc<dyn TrustedHead>,
     sources: Arc<dyn SourceRepo>,
-    rules: RwLock<DelegationRules>,
     /// Where served bytes are kept. A recording is on disk already.
     store: Option<Store>,
     memory: Mutex<Memory>,
@@ -265,19 +264,9 @@ impl State {
             backend,
             trust,
             sources,
-            rules: RwLock::default(),
             store,
             memory: Mutex::default(),
         }
-    }
-
-    /// Uses other rules for the proxies no standard tells from here on.
-    pub fn use_rules(&self, rules: DelegationRules) {
-        *self.rules.write().unwrap_or_else(PoisonError::into_inner) = rules;
-    }
-
-    fn rules(&self) -> RwLockReadGuard<'_, DelegationRules> {
-        self.rules.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The network.
@@ -1152,8 +1141,15 @@ impl State {
 
     // --- Code identity and source ---
 
-    /// Which code an account runs at a point.
-    pub fn code_identity(&self, account: Address, at: StatePoint) -> Result<CodeIdentity> {
+    /// Which code an account runs at a point. `rules` tell the proxies no
+    /// standard does. They are the reader's: two readers of one network can
+    /// have two registries.
+    pub fn code_identity(
+        &self,
+        account: Address,
+        at: StatePoint,
+        rules: &DelegationRules,
+    ) -> Result<CodeIdentity> {
         let code_hash = self.code_hash(account, at)?;
         let identity = |delegate| CodeIdentity {
             account,
@@ -1175,7 +1171,7 @@ impl State {
         }
         let named = identity::proxy_slots();
         let mut slots: Vec<U256> = named.iter().map(|(_, slot)| *slot).collect();
-        let rule = self.rules().of(code_hash);
+        let rule = rules.of(code_hash);
         slots.extend(rule.map(|(_, slot)| slot));
         let values = self.slots(account, &slots, at)?;
         for ((pattern, _), value) in named.iter().zip(&values) {
@@ -1206,18 +1202,19 @@ impl State {
         &self,
         account: Address,
         block: &Block,
+        rules: &DelegationRules,
     ) -> Result<Vec<(u32, CodeIdentity)>> {
         let hash = block.header.hash();
         let mut timeline = vec![(
             0,
-            self.code_identity(account, StatePoint::end(block.header.parent_hash()))?,
+            self.code_identity(account, StatePoint::end(block.header.parent_hash()), rules)?,
         )];
         // Every index at which something that decides the identity could have
         // changed. Asking at one where nothing did costs a lookup.
         let proxy_slots: BTreeSet<U256> = identity::proxy_slots()
             .iter()
             .map(|(_, slot)| *slot)
-            .chain(self.rules().slots())
+            .chain(rules.slots())
             .collect();
         let mut asked: BTreeSet<u32> = BTreeSet::new();
         loop {
@@ -1265,7 +1262,7 @@ impl State {
                     block: hash,
                     after: idx,
                 };
-                timeline.push((idx, self.code_identity(account, at)?));
+                timeline.push((idx, self.code_identity(account, at, rules)?));
             }
         }
         timeline.sort_by_key(|(idx, _)| *idx);

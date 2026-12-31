@@ -5,7 +5,7 @@
 //! a point in a block ([`Layouts`]), and the registry: a directory of files
 //! that any static web server can hand out ([`Registry`]). A registry has no
 //! service behind it. Every file is checked against one hash, so it does not
-//! matter who serves it.
+//! matter who serves it. Who made it does: see [`Registry`].
 
 #![forbid(unsafe_code)]
 
@@ -16,25 +16,31 @@ mod choose;
 mod ingest;
 #[cfg(feature = "ops")]
 mod probe;
+#[cfg(feature = "ops")]
 mod publish;
 mod registry;
 #[cfg(feature = "ops")]
 mod score;
+#[cfg(feature = "ops")]
+mod seal;
 mod snapshot;
 mod solc;
 mod tree;
 
 #[cfg(feature = "ops")]
 pub use archive::{Archive, ArchiveError, Archived, Compared, Kept, Round, compare};
-pub use choose::{ChooseError, Described, Given, LayoutGrade, Layouts};
+pub use choose::{ChooseError, Described, Given, InRegistry, LayoutGrade, Layouts};
 #[cfg(feature = "ops")]
 pub use ingest::{IngestError, Ingested, ingest_answers, ingest_export};
 #[cfg(feature = "ops")]
 pub use probe::{ProbeFailed, Probed, plan, probe};
+#[cfg(feature = "ops")]
 pub use publish::Added;
 pub use registry::{Candidate, Pinned, Registry, select};
 #[cfg(feature = "ops")]
-pub use score::{Dark, NameCounts, Row, Tier, score, score_alone, worklist};
-pub use snapshot::{Snapshot, SnapshotId, TreeRoot, seal, verify};
+pub use score::{CHECKED, Dark, NameCounts, Row, Tier, score, score_alone, worklist};
+#[cfg(feature = "ops")]
+pub use seal::{seal, verify};
+pub use snapshot::{Snapshot, SnapshotId, TreeRoot};
 pub use solc::{Converted, SolcError, from_source};
 pub use tree::{HttpTree, LocalTree, RegistryError, RegistrySource};

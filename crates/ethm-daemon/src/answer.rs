@@ -319,7 +319,7 @@ impl<'a> Reader<'a> {
     /// More accounts to describe in a block nobody asked for one account of:
     /// those the registry has a layout for, and that wrote most.
     fn registered(&self, block: &Block, described: &[Address]) -> Result<Vec<Address>> {
-        let mut found = self.layouts.registered_in(block, REGISTERED)?;
+        let mut found = self.layouts.registered_in(block, REGISTERED)?.named;
         found.retain(|account| !described.contains(account));
         Ok(found)
     }
@@ -387,7 +387,7 @@ impl<'a> Reader<'a> {
             );
         }
         let served = in_parallel(&subjects, |account| {
-            match self.state.code_timeline(*account, block) {
+            match self.layouts.timeline(*account, block) {
                 Ok(_) => Ok(true),
                 Err(error) if error.is_missing() => Ok(false),
                 Err(error) => Err(error),
@@ -479,7 +479,7 @@ impl<'a> Reader<'a> {
     fn names(&self, accounts: &[Address], at: StatePoint) -> Result<Names> {
         let mut names = Names::new();
         let found = in_parallel(accounts, |account| {
-            let identity = self.state.code_identity(*account, at)?;
+            let identity = self.layouts.identity(*account, at)?;
             self.layouts.name(&identity)
         });
         for (account, name) in accounts.iter().zip(found) {
@@ -500,7 +500,7 @@ impl<'a> Reader<'a> {
     ) -> Result<Card> {
         let header = self.state.find(self.read.block)?;
         let at = StatePoint::end(header.hash());
-        let identity = self.state.code_identity(account, at)?;
+        let identity = self.layouts.identity(account, at)?;
         let block = self.line(&header)?;
         self.fetch_ahead(&identity, &header);
 
@@ -789,7 +789,7 @@ impl<'a> Reader<'a> {
 
     /// The changes of the code an account runs in one block.
     fn steps(&self, account: Address, block: &Block) -> Result<Vec<Upgrade>> {
-        let timeline = match self.state.code_timeline(account, block) {
+        let timeline = match self.layouts.timeline(account, block) {
             Ok(timeline) => timeline,
             // The state before the block is gone, so there is nothing to
             // compare with.
@@ -1095,7 +1095,7 @@ impl<'a> Reader<'a> {
             Subject::Account(account, _) => {
                 let header = self.state.find(self.read.block)?;
                 let at = StatePoint::end(header.hash());
-                let identity = self.state.code_identity(account, at)?;
+                let identity = self.layouts.identity(account, at)?;
                 let source = self.layouts.source(&identity)?;
                 Ok(Inspected::Account {
                     block: self.line(&header)?,
@@ -1139,7 +1139,7 @@ impl<'a> Reader<'a> {
                 };
                 // The write is known without it, so a node that keeps no state
                 // that old takes only this line away.
-                let identity = match self.state.code_identity(fact.account, at) {
+                let identity = match self.layouts.identity(fact.account, at) {
                     Ok(identity) => Some(identity),
                     Err(error) if error.is_missing() => None,
                     Err(error) => return Err(error.into()),
@@ -1180,8 +1180,8 @@ impl<'a> Reader<'a> {
         let (account, _) = self.account(contract)?;
         let header = self.state.find(self.read.block)?;
         let identity = self
-            .state
-            .code_identity(account, StatePoint::end(header.hash()))?;
+            .layouts
+            .identity(account, StatePoint::end(header.hash()))?;
         if !identity.has_code() {
             return Err(missing(format!(
                 "{account} has no code at block {}",

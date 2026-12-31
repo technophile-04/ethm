@@ -1,0 +1,9 @@
+{
+  "about": "A snapshot is made though a layout that an envelope is for went away.",
+  "file": "crates/ethm-registry/src/seal.rs",
+  "find": "let again = layout_gone &&",
+  "replace": "let again = layout_gone && file.is_empty() &&",
+  "package": "ethm-registry",
+  "test": "store",
+  "caught_by": "a_layout_that_went_away_stops_a_snapshot"
+}

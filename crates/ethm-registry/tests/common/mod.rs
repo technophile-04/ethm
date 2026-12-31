@@ -1,6 +1,8 @@
 //! What the tests of the registry share.
 #![allow(dead_code, unreachable_pub)]
 
+pub mod mirror;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -34,7 +36,13 @@ impl Scratch {
 
     /// The registry in it, read from disk with nothing remembered.
     pub fn read(&self) -> Result<Arc<Pinned>, RegistryError> {
-        Registry::open(self.0.to_str().unwrap(), Path::new("/nowhere")).pinned()
+        Registry::open(self.0.to_str().unwrap(), None, Path::new("/nowhere"))?.pinned()
+    }
+
+    /// The blocks in it, by the name of the file.
+    pub fn blocks(&self) -> Vec<String> {
+        let files = self.files().into_iter().map(|(name, _)| name);
+        files.filter(|name| name.starts_with("blocks/")).collect()
     }
 
     /// Every file in it with its bytes.
@@ -79,7 +87,7 @@ pub const FIRST_AFTER: B256 =
     b256!("1ce1785636f6cdaaf0daf4a5e5e8a0103b7dfc91b5d89f3683d809c3fb82aa35");
 pub const NEXT: B256 = b256!("52b367e664936854347091aee7660d38a899b0e8ef91cd6436c46ae44e66a854");
 
-fn copy(from: &Path, to: &Path) {
+pub fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -129,12 +137,13 @@ impl Fork {
         tree: &'a LocalTree,
         backends: Vec<Arc<dyn StateBackend>>,
     ) -> Archive<'a> {
-        Archive {
+        Archive::new(
             tree,
-            network: Network::Hoodi,
+            Network::Hoodi,
             backends,
-            trust: Arc::new(RecordedHead(self.chain.clone())),
-        }
+            Arc::new(RecordedHead(self.chain.clone())),
+            Store::new("/nowhere"),
+        )
     }
 }
 
@@ -143,20 +152,27 @@ pub struct Partly {
     pub node: Arc<FixtureBackend>,
     pub name: &'static str,
     pub serves: fn(B256, ServedBlock) -> Option<ServedBlock>,
+    /// The block it says is there, whatever number it is asked for.
+    pub says: Option<B256>,
+    /// Whether it is a running node, whose answers are kept on disk.
+    pub live: bool,
 }
 
 impl StateBackend for Partly {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             name: self.name.into(),
-            live: false,
+            live: self.live,
         }
     }
     fn head(&self) -> Result<B256, BackendError> {
         self.node.head()
     }
     fn header(&self, id: BlockId) -> Result<Bytes, BackendError> {
-        self.node.header(id)
+        match (id, self.says) {
+            (BlockId::Hash(_), _) | (_, None) => self.node.header(id),
+            (_, Some(hash)) => self.node.header(BlockId::Hash(hash)),
+        }
     }
     fn block(&self, hash: B256) -> Result<ServedBlock, BackendError> {
         (self.serves)(hash, self.node.block(hash)?)

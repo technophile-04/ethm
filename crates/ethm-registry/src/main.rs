@@ -19,16 +19,21 @@ use alloy_primitives::{Address, B256, Bytes};
 use clap::{Args, Parser, Subcommand};
 use ethm_core::Prestate;
 use ethm_registry::{
-    Archive, ArchiveError, Archived, ChooseError, Compared, IngestError, Ingested, LocalTree,
-    Pinned, ProbeFailed, Probed, Registry, RegistryError, Round, Row, Tier, compare,
+    Archive, ArchiveError, Archived, CHECKED, ChooseError, Compared, IngestError, Ingested,
+    LocalTree, Pinned, ProbeFailed, Probed, Registry, RegistryError, Round, Row, Tier, compare,
     ingest_answers, ingest_export, plan, probe, score, score_alone, seal, verify, worklist,
 };
-use ethm_state::{BlockId, Endpoints, Network, OpenError, RecordedBlock, State, StateError, Store};
+use ethm_state::{
+    BlockId, Endpoints, Network, OpenError, RecordedBlock, State, StateBackend, StateError, Store,
+};
+use ethm_views::{ProbeError, ViewError};
 
 /// How often a running archive looks for a new block.
 const SLOT: Duration = Duration::from_secs(12);
 /// Contracts printed of the list of those with the most unnamed writes.
 const WORST: usize = 10;
+/// Characters printed of one piece of text that is not of this program.
+const SHOWN: usize = 400;
 
 /// Makes a registry of layouts, hints and blocks that any static web server
 /// can hand out.
@@ -36,7 +41,7 @@ const WORST: usize = 10;
 #[command(
     name = "ethm-registry",
     version,
-    after_help = "Exit codes: 0 success, 2 usage, 4 a check failed (a block, a snapshot, or two archives that differ), 5 not available."
+    after_help = "Exit codes: 0 success, 1 a bug, 2 usage, 4 a check failed (a block, a snapshot, or two archives that differ), 5 not available."
 )]
 struct Cli {
     /// The directory of the registry.
@@ -188,17 +193,24 @@ impl Node {
         Ok(dir.join(self.network.name()))
     }
 
-    /// The network with the blocks of the archive in front of the node.
-    fn state(&self, tree: &Path) -> Result<State, Failure> {
+    /// The network with the blocks of a snapshot in front of the node. A
+    /// block that is not in it comes from the node each time, so an earlier
+    /// run decides nothing.
+    fn state(&self, snapshot: Option<&Arc<Pinned>>) -> Result<State, Failure> {
         let cache = self.cache()?;
         let parts = self.endpoints().parts(self.network, &cache)?;
-        let blocks = Archived::new(LocalTree::new(tree), self.network, parts.backend);
+        let backend: Arc<dyn StateBackend> = match snapshot {
+            Some(snapshot) => {
+                Arc::new(Archived::new(snapshot.clone(), self.network, parts.backend))
+            }
+            None => parts.backend,
+        };
         Ok(State::new(
             self.network,
-            Arc::new(blocks),
+            backend,
             parts.trust,
             parts.sources,
-            Store::new(&cache),
+            Store::new(&cache).without_blocks(),
         ))
     }
 }
@@ -283,7 +295,16 @@ impl From<ProbeFailed> for Failure {
             ProbeFailed::State(error) => error.into(),
             ProbeFailed::Registry(error) => error.into(),
             ProbeFailed::Call(_) | ProbeFailed::Plan(_) => Self::usage(error),
-            ProbeFailed::View(_) | ProbeFailed::Probe(_) => Self::missing(error),
+            ProbeFailed::View(error) | ProbeFailed::Probe(ProbeError::View(error)) => match error {
+                ViewError::State(error) => error.into(),
+                ViewError::Code { .. } => Self::check(error),
+                ViewError::Evm(_) => Self::missing(error),
+            },
+            ProbeFailed::Probe(ProbeError::Unbound) => Self::missing(error),
+            ProbeFailed::Probe(ProbeError::Layout(_)) => Self {
+                code: 1,
+                message: error.to_string(),
+            },
         }
     }
 }
@@ -306,7 +327,7 @@ fn main() -> ExitCode {
     match run(&dir, command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
-            eprintln!("error: {}", failure.message);
+            eprintln!("error: {}", escaped(&failure.message));
             ExitCode::from(failure.code)
         }
     }
@@ -335,7 +356,13 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
             let contracts = match (file, worst) {
                 (Some(file), _) => plan(&read(&file)?)?,
                 (None, Some(count)) => {
-                    let rows = kept_rows(dir, node.network)?;
+                    let rows = Row::kept(&tree, node.network)?;
+                    if rows.is_empty() {
+                        return Err(Failure::missing(format!(
+                            "no scores of {}: `score --keep` makes them",
+                            node.network
+                        )));
+                    }
                     let worst = worklist(&rows).into_iter().take(count);
                     worst.map(|dark| (dark.account, Vec::new())).collect()
                 }
@@ -351,20 +378,21 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
                     .map_err(|_| Failure::usage("the signatures are not text"))?,
                 None => String::new(),
             };
-            let state = node.state(dir)?;
+            let state = node.state(pinned(dir)?.as_ref())?;
+            let rules = tree.rules()?;
             let header = state.find(block.map_or(BlockId::Latest, BlockId::Number))?;
             println!("{} at block {}", node.network, header.number());
             // What one contract lacks says nothing about the next one.
             let mut failed = 0;
             for (contract, calls) in contracts {
-                match probe(&state, &header, contract, &calls, &more, &tree) {
+                match probe(&state, &header, contract, &calls, &more, &rules, &tree) {
                     Ok(done) => probed(contract, &done),
                     Err(error) => {
                         let failure = Failure::from(error);
                         if failure.code != 5 {
                             return Err(failure);
                         }
-                        println!("{contract}  not probed: {}", failure.message);
+                        println!("{contract}  not probed: {}", escaped(&failure.message));
                         failed += 1;
                     }
                 }
@@ -397,12 +425,9 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
             keep,
             json,
         } => {
-            let registry = match pinned(dir) {
-                Err(RegistryError::NoSnapshot(_)) => None,
-                registry => Some(registry?),
-            };
+            let registry = pinned(dir)?;
             let rows = if block_file.is_empty() {
-                scored(&node, dir, registry.as_ref(), &block)?
+                scored(&node, registry.as_ref(), &block)?
             } else {
                 let codes = codes.map(|file| code_file(&file)).transpose()?;
                 let mut rows = Vec::new();
@@ -453,8 +478,34 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
     }
 }
 
-fn pinned(dir: &Path) -> Result<Arc<Pinned>, RegistryError> {
-    Registry::new(Arc::new(LocalTree::new(dir))).pinned()
+/// The newest snapshot of the tree, when it has one.
+fn pinned(dir: &Path) -> Result<Option<Arc<Pinned>>, RegistryError> {
+    match Registry::new(Arc::new(LocalTree::new(dir)), None).pinned() {
+        Err(RegistryError::NoSnapshot(_)) => Ok(None),
+        pinned => pinned.map(Some),
+    }
+}
+
+/// Text an outsider can have written, on one line of a terminal: what is not
+/// printable ASCII is escaped, and it is cut at 400 characters.
+fn escaped(text: &str) -> String {
+    let mut out = String::new();
+    for character in text.chars().take(SHOWN) {
+        match character {
+            ' '..='~' => out.push(character),
+            other => out.extend(other.escape_unicode()),
+        }
+    }
+    if text.chars().count() > SHOWN {
+        out += "...";
+    }
+    out
+}
+
+/// Labels and names of a contract, as many as fit.
+fn names<'a>(all: impl IntoIterator<Item = &'a String>) -> String {
+    let all: Vec<&str> = all.into_iter().map(String::as_str).collect();
+    escaped(&all.join(", "))
 }
 
 fn ingested(done: &Ingested) {
@@ -466,13 +517,12 @@ fn ingested(done: &Ingested) {
         println!("  {count} left out: {why}");
     }
     for (code_hash, entries) in &done.twins {
-        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
         println!(
             "  twins for {code_hash}: {}",
             if entries.is_empty() {
                 "they agree on every entry".into()
             } else {
-                format!("no grade for {}", entries.join(", "))
+                format!("no grade for {}", names(entries))
             }
         );
     }
@@ -487,7 +537,7 @@ fn probed(contract: Address, probed: &Probed) {
             left_out,
         } => {
             println!("{contract}  layout {}", layout.0);
-            println!("  for code {code_hash}, getter grade: {}", named.join(", "));
+            println!("  for code {code_hash}, getter grade: {}", names(named));
             left_out
         }
         Probed::OnlyViews(left_out) => {
@@ -504,7 +554,7 @@ fn probed(contract: Address, probed: &Probed) {
         }
     };
     for (function, reason) in left_out {
-        println!("  not {function}: {reason}");
+        println!("  not {}: {reason}", escaped(function));
     }
 }
 
@@ -529,12 +579,13 @@ fn archive(
         };
         backends.push(endpoints.parts(node.network, &cache)?.backend);
     }
-    let archive = Archive {
+    let archive = Archive::new(
         tree,
-        network: node.network,
+        node.network,
         backends,
-        trust: parts.trust,
-    };
+        parts.trust,
+        Store::new(&cache),
+    );
     loop {
         match archive.round(from, to) {
             Ok(round) => {
@@ -549,7 +600,9 @@ fn archive(
                     };
                 }
             }
-            Err(error) if error.is_missing() && !once => eprintln!("waiting: {error}"),
+            Err(error) if error.is_missing() && !once => {
+                eprintln!("waiting: {}", escaped(&error.to_string()));
+            }
             Err(error) => return Err(error.into()),
         }
         thread::sleep(SLOT);
@@ -558,7 +611,7 @@ fn archive(
 
 fn print_round(network: Network, round: &Round) {
     for note in &round.notes {
-        println!("  note: {note}");
+        println!("  note: {}", escaped(note));
     }
     for kept in &round.kept {
         println!(
@@ -575,7 +628,7 @@ fn print_round(network: Network, round: &Round) {
         );
     }
     for (_, why) in &round.missing {
-        println!("  missing: {why}");
+        println!("  missing: {}", escaped(why));
     }
     let Some((first, last)) = round.range else {
         println!(
@@ -588,7 +641,8 @@ fn print_round(network: Network, round: &Round) {
         "{network} {first}-{last}: {} of {} blocks, {} behind the head, headers {}",
         last - first + 1 - round.missing.len() as u64,
         last - first + 1,
-        round.head - last,
+        // `--to` can be a block the head has not reached again after a reorg.
+        round.head.saturating_sub(last),
         if round.trusted {
             "checked"
         } else {
@@ -602,7 +656,7 @@ fn compared(compared: &Compared) -> Result<(), Failure> {
         return Err(Failure::missing("the two archives have no range in common"));
     };
     for (number, what) in &compared.differences {
-        println!("  {number}: {what}");
+        println!("  {number}: {}", escaped(what));
     }
     println!("{first}-{last}: {} blocks are the same", compared.same);
     match last - first + 1 - compared.same {
@@ -613,14 +667,10 @@ fn compared(compared: &Compared) -> Result<(), Failure> {
 
 fn scored(
     node: &Node,
-    dir: &Path,
     registry: Option<&Arc<Pinned>>,
     blocks: &[u64],
 ) -> Result<Vec<Row>, Failure> {
-    let state = node.state(dir)?;
-    if let Some(rules) = registry.and_then(|registry| registry.rules().transpose()) {
-        state.use_rules(rules?);
-    }
+    let state = node.state(registry)?;
     let mut ids: Vec<BlockId> = blocks.iter().copied().map(BlockId::Number).collect();
     if ids.is_empty() {
         ids.push(BlockId::Latest);
@@ -643,35 +693,20 @@ fn code_file(file: &Path) -> Result<Prestate, Failure> {
         }))
 }
 
-/// The rows a tree has for a network.
-fn kept_rows(dir: &Path, network: Network) -> Result<Vec<Row>, Failure> {
-    let dir = dir.join("scores").join(network.chain_id().to_string());
-    let files = fs::read_dir(&dir).map_err(|_| {
-        Failure::missing(format!("no scores of {network}: `score --keep` makes them"))
-    })?;
-    let mut rows = Vec::new();
-    for file in files {
-        let file = file.map_err(Failure::missing)?.path();
-        rows.push(
-            serde_json::from_slice(&read(&file)?)
-                .map_err(|error| Failure::check(format!("{}: {error}", file.display())))?,
-        );
-    }
-    Ok(rows)
-}
-
 fn share(part: u64, of: u64) -> String {
     format!("{:.1}%", 100.0 * part as f64 / of.max(1) as f64)
 }
 
 fn tiers(rows: &[Row]) -> String {
     let writes: u64 = rows.iter().map(|row| row.writes).sum();
+    let dark: u64 = rows.iter().map(|row| row.dark).sum();
     let tier = |pick: fn(&Row) -> Option<Tier>| {
         let placed: Option<u64> = rows.iter().map(|row| pick(row).map(Tier::placed)).sum();
         placed.map_or("-".into(), |placed| share(placed, writes))
     };
     format!(
-        "{writes} writes  generic {}  +bytecode {}  +recipes {}  +hints {}",
+        "{writes} writes  dark {dark} ({})  generic {}  +bytecode {}  +recipes {}  +hints {}",
+        share(dark, writes),
         tier(|row| Some(row.generic)),
         tier(|row| row.bytecode),
         tier(|row| row.recipes),
@@ -702,6 +737,9 @@ fn print_row(row: &Row) {
     match row.snapshot {
         Some(snapshot) => println!("  snapshot {} {}", snapshot.number, snapshot.id),
         None => println!("  no snapshot"),
+    }
+    if row.snapshot.is_some() && !row.archived && row.names != CHECKED {
+        println!("  the snapshot does not have the block, so another node can give another row");
     }
     println!("  stream {}", row.stream);
 }

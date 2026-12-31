@@ -120,7 +120,7 @@ impl Reader<'_> {
     fn call(&self, target: Address, signature: &str, args: &[String]) -> Result<ViewCall> {
         let header = self.state.find(self.read.block)?;
         let at = StatePoint::end(header.hash());
-        let identity = self.state.code_identity(target, at)?;
+        let identity = self.layouts.identity(target, at)?;
         if !identity.has_code() {
             return Err(missing(format!(
                 "{target} has no code at block {}",
@@ -236,7 +236,7 @@ impl Reader<'_> {
             return Ok(true);
         }
         for account in reads.accounts() {
-            let identity = self.state.code_identity(account, at).map_err(Failed::from);
+            let identity = self.layouts.identity(account, at).map_err(Failed::from);
             let Some(identity) = served(identity)? else {
                 return Ok(true);
             };
@@ -415,7 +415,7 @@ impl Reader<'_> {
             after: index,
         };
         let asked = |to: Address| -> Result<Option<Asked>> {
-            let identity = self.state.code_identity(to, before)?;
+            let identity = self.layouts.identity(to, before)?;
             let abi = self.abi(&identity)?;
             Ok(abi
                 .and_then(|abi| called(&abi, &view.input))

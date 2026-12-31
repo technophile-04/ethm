@@ -11,11 +11,11 @@ use std::{
 
 use alloy_primitives::{Address, B256, U256};
 use ethm_core::{
-    BlockInput, Class, FIXED_BELOW, FactStream, HintSet, LayoutSet, NeedSet, PlaceGrade, Prestate,
-    ValueGrade, decode, prepare,
+    BlockInput, Class, FIXED_BELOW, FactStream, HintSet, LayoutSet, NeedSet, PlaceGrade,
+    PreparedBlock, Prestate, ValueGrade, decode, prepare,
 };
 use ethm_eip8317::NameGrade;
-use ethm_state::{Block, State, StatePoint, in_parallel};
+use ethm_state::{Block, Network, State, StatePoint, in_parallel};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -24,6 +24,10 @@ use crate::{
     snapshot::SnapshotId,
     tree::{LocalTree, RegistryError, path},
 };
+
+/// What a row says when its header commits to the writes and somebody vouches
+/// for the header.
+pub const CHECKED: &str = "named and checked";
 
 /// The writes that have a place with one more kind of help than the tier
 /// before it.
@@ -102,11 +106,20 @@ pub struct Row {
     pub block_hash: B256,
     /// The snapshot that was used. `None` when there was no registry.
     pub snapshot: Option<SnapshotId>,
+    /// Whether the snapshot has the block with these very writes. Without
+    /// that, a row of a block whose header does not commit to them says what
+    /// one node served, and another node can give another row.
+    pub archived: bool,
     /// `named and checked`, or `named (unverified)` when the header does not
     /// commit to the writes or nobody vouches for the header.
     pub names: String,
     /// Every storage write.
     pub writes: u64,
+    /// Of those, the Dark Writes: with all the help below, no graded name
+    /// explains them and no checked hash places them. One at a fixed slot is
+    /// placed in the tiers and is dark here, for a small slot number proves
+    /// nothing.
+    pub dark: u64,
     /// Placed with the block alone.
     pub generic: Tier,
     /// Placed with the code of the accounts too. `None` when no state was
@@ -136,10 +149,26 @@ impl Row {
         bytes.push(b'\n');
         tree.write(&path::score(self.chain_id, self.block), &bytes)
     }
+
+    /// Every row a tree has for a network, by block.
+    pub fn kept(tree: &LocalTree, network: Network) -> Result<Vec<Self>, RegistryError> {
+        let mut rows: Vec<Self> = Vec::new();
+        for file in tree.list(&path::scores(network.chain_id()))? {
+            let bytes = tree.read(&file)?.unwrap_or_default();
+            let row = serde_json::from_slice(&bytes);
+            rows.push(row.map_err(|error| RegistryError::invalid(&file, error))?);
+        }
+        rows.sort_by_key(|row| row.block);
+        Ok(rows)
+    }
 }
 
 /// Scores a block with the state before it: which code each account runs, and
 /// so which layout is for it.
+///
+/// What no node serves is counted as `unread`. A file of the registry that
+/// cannot be read is an error: a row without it would say less than the
+/// snapshot it names.
 pub fn score(
     state: &State,
     registry: Option<&Arc<Pinned>>,
@@ -148,25 +177,27 @@ pub fn score(
     let input = &block.input;
     let before = StatePoint::end(block.header.parent_hash());
     let accounts: Vec<Address> = wrote(input);
+    let chooser = Layouts::new(state, Vec::new(), registry.cloned()).whole();
     let read = in_parallel(&accounts, |account| {
-        let identity = match state.code_identity(*account, before) {
+        let identity = match chooser.identity(*account, before) {
             Err(error) if error.is_missing() => return Ok(None),
             identity => identity?,
         };
         Ok(Some(identity.running()))
     });
     let mut running: BTreeMap<Address, Option<(Address, B256)>> = BTreeMap::new();
-    let mut unread = 0;
+    let mut unread: BTreeSet<Address> = BTreeSet::new();
     for (account, read) in accounts.iter().zip(read) {
         match read.map_err(ChooseError::State)? {
             Some(runs) => drop(running.insert(*account, runs)),
-            None => unread += 1,
+            None => drop(unread.insert(*account)),
         }
     }
 
     // The bases a proxy's storage hangs off are in its implementation's code.
     let (nothing, none) = (LayoutSet::empty(), HintSet::default());
-    let NeedSet { codes, .. } = prepare(input, &nothing, &none).needs();
+    let alone = prepare(input, &nothing, &none);
+    let NeedSet { codes, .. } = alone.needs();
     let code = in_parallel(&codes, |account| {
         let Some(Some((address, _))) = running.get(account) else {
             return Ok(None);
@@ -180,23 +211,18 @@ pub fn score(
     for (account, code) in codes.into_iter().zip(code) {
         match code.map_err(ChooseError::State)? {
             Some(code) if !code.is_empty() => prestate = prestate.with_code(account, code),
-            Some(_) => {}
-            // One with no state was counted before.
-            None if running.get(&account).is_some_and(Option::is_some) => unread += 1,
-            None => {}
+            None if running.get(&account).is_some_and(Option::is_some) => {
+                unread.insert(account);
+            }
+            // It has no code, or it was counted before.
+            Some(_) | None => {}
         }
     }
 
-    let mut row = placed(input, Some(&prestate), registry)?;
-    let (layouts, hints) = match registry {
-        Some(registry) => {
-            let chooser = Layouts::new(state, Vec::new(), Some(registry.clone()));
-            let named = chooser.registered_in(block, usize::MAX)?;
-            let layouts = chooser.assign(block, &[], &named)?;
-            (layouts, all_hints(input, registry)?)
-        }
-        None => (LayoutSet::empty(), HintSet::default()),
-    };
+    let (mut row, hints) = placed(input, &alone, Some(&prestate), registry)?;
+    let known = chooser.registered_in(block, usize::MAX)?;
+    unread.extend(known.unread);
+    let layouts = chooser.assign(block, &[], &known.named)?;
     let stream = decode(input, &layouts, &hints, &prestate);
     let mut named = NameCounts::default();
     for storage in stream.facts.iter().filter_map(|fact| fact.storage()) {
@@ -213,7 +239,8 @@ pub fn score(
     }
     let code_hash = |account: &Address| Some(running.get(account)?.as_ref()?.1);
     row.named = Some(named);
-    row.unread = unread;
+    row.dark = stream.header.coverage.dark;
+    row.unread = unread.len() as u64;
     row.stream = stream.hash();
     row.unnamed = unnamed(&stream, code_hash);
     Ok(row)
@@ -226,7 +253,9 @@ pub fn score_alone(
     codes: Option<&Prestate>,
     registry: Option<&Arc<Pinned>>,
 ) -> Result<Row, ChooseError> {
-    placed(input, codes, registry)
+    let (nothing, none) = (LayoutSet::empty(), HintSet::default());
+    let (row, _) = placed(input, &prepare(input, &nothing, &none), codes, registry)?;
+    Ok(row)
 }
 
 /// The accounts with a storage write, in the order of the block.
@@ -238,54 +267,52 @@ fn wrote(input: &BlockInput) -> Vec<Address> {
         .collect()
 }
 
-fn all_hints(input: &BlockInput, registry: &Pinned) -> Result<HintSet, ChooseError> {
-    let nothing = (LayoutSet::empty(), HintSet::default());
-    let stream = decode(input, &nothing.0, &nothing.1, &Prestate::empty());
-    let (_, unplaced) = Tier::of(&stream);
-    let slots: Vec<U256> = unplaced.into_iter().collect();
-    registry
-        .hints(input.chain_id(), input.hash(), &slots)
-        .map_err(ChooseError::Registry)
-}
-
-/// The tiers that need no layout, each with all the help of those before it.
+/// The tiers that need no layout, each with all the help of those before it,
+/// and the registry's Key Hints for what the block alone does not place.
+/// `alone` is the block with no help.
 fn placed(
     input: &BlockInput,
+    alone: &PreparedBlock<'_>,
     codes: Option<&Prestate>,
     registry: Option<&Arc<Pinned>>,
-) -> Result<Row, ChooseError> {
-    let (layouts, none) = (LayoutSet::empty(), HintSet::default());
-    let prepared = prepare(input, &layouts, &none);
-    let mut stream = prepared.decode(&Prestate::empty());
-    let (generic, _) = Tier::of(&stream);
+) -> Result<(Row, HintSet), ChooseError> {
+    let mut stream = alone.decode(&Prestate::empty());
+    let (generic, unplaced) = Tier::of(&stream);
     let mut bytecode = None;
     if let Some(codes) = codes {
-        stream = prepared.decode(codes);
+        stream = alone.decode(codes);
         bytecode = Some(Tier::of(&stream).0);
     }
-    let mut hints = None;
+    let (mut hints, mut supplied, mut archived) = (None, HintSet::default(), false);
     if let Some(registry) = registry {
-        let supplied = all_hints(input, registry)?;
-        stream = decode(
-            input,
-            &layouts,
-            &supplied,
-            codes.unwrap_or(&Prestate::empty()),
-        );
+        let (chain_id, hash) = (input.chain_id(), input.hash());
+        let slots: Vec<U256> = unplaced.into_iter().collect();
+        supplied = registry
+            .hints(chain_id, hash, &slots)
+            .map_err(ChooseError::Registry)?;
+        let known = codes.cloned().unwrap_or_else(Prestate::empty);
+        stream = decode(input, &LayoutSet::empty(), &supplied, &known);
         hints = Some(Tier::of(&stream).0);
+        let block = registry
+            .block(chain_id, input.number(), hash)
+            .map_err(ChooseError::Registry)?;
+        archived =
+            block.is_some_and(|(_, kept)| kept.change_list().hash() == input.change_list().hash());
     }
-    Ok(Row {
+    let row = Row {
         row: 1,
         chain_id: input.chain_id(),
         block: input.number(),
         block_hash: input.hash(),
         snapshot: registry.map(|registry| registry.snapshot().id()),
+        archived,
         names: match input.value() {
-            ValueGrade::Chain => "named and checked",
+            ValueGrade::Chain => CHECKED,
             ValueGrade::Unverified => "named (unverified)",
         }
         .into(),
         writes: stream.header.coverage.writes,
+        dark: stream.header.coverage.dark,
         generic,
         bytecode,
         recipes: None,
@@ -294,7 +321,8 @@ fn placed(
         unread: 0,
         stream: stream.hash(),
         unnamed: unnamed(&stream, |_| None),
-    })
+    };
+    Ok((row, supplied))
 }
 
 fn unnamed(stream: &FactStream, code_hash: impl Fn(&Address) -> Option<B256>) -> Vec<Dark> {

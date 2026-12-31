@@ -166,6 +166,7 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | `--bal-rpc`, `ETHM_BAL_RPC_<NETWORK>` | Another node for Change Lists, when the first does not serve them |
 | `--beacon`, `ETHM_BEACON_<NETWORK>` | The light client's beacon node, or `none`. Headers are then unverified, and nothing gets `chain`. A node that does not answer has the same effect, and the answer says so. A head that fails a check is an error |
 | `--registry`, `ETHM_REGISTRY` | A directory or a URL with layouts, for blocks and contracts nobody asked Sourcify about. See [Make a registry](#make-a-registry) |
+| `--registry-root`, `ETHM_REGISTRY_ROOT` | The Snapshot of that registry to read, by its hash. Without it, names from a URL have no grade |
 | `--checkpoint` | The beacon block root to start the light client from, in place of a checkpoint service |
 | `--idle-timeout`, `ETHM_IDLE_TIMEOUT_MS` | How long the background process stays with nothing to do. 0 is for ever |
 | `ETHM_HOME` | One directory for the socket, the cache and the sessions, in place of the XDG ones |
@@ -262,12 +263,15 @@ cargo xtask record-chain hoodi-upgrade
 
 ## Make a registry
 
-Without one, `ethm` asks Sourcify about each contract you name, and a whole block has no names. With `--registry` it takes them from a **Registry**: a directory of plain files, on your disk or on any static web server. `ethm` checks every file it takes against one hash, so it does not matter who serves it.
+Without one, `ethm` asks Sourcify about each contract you name, and a whole block has no names. With `--registry` it takes them from a **Registry**: a directory of plain files, on your disk or on any static web server. `ethm` checks every file it takes against one hash, the root of a **Snapshot**.
 
 ```sh
-ethm show latest --registry <directory or URL>
-ethm daemon status      # which snapshot is in use
+ethm show latest --registry <directory>
+ethm show latest --registry https://<host> --registry-root <hash>
+ethm daemon status      # which snapshot is in use, and whether its grades are
 ```
+
+The hash says that nothing was changed on the way. It does not say that whoever made the registry was honest, so for a URL you give the root, from someone you trust. Without it, a name from there is shown with no grade, its proxy rules are not used, and verified source comes first. Plain `http://` works for this machine alone.
 
 `ethm-registry` is a program of its own that makes one. It writes into the directory `--tree` names, `registry` when there is none. `ingest` turns verified source into layouts. It reads Sourcify's [Parquet export](https://docs.sourcify.dev/docs/repository/download-dataset/) or saved answers of its API. Two contracts here have the same code and different sources, so the one entry on which their layouts differ gets no grade:
 
@@ -308,29 +312,29 @@ $ ethm-registry archive --network hoodi --rpc fixture:fixtures/chains/hoodi-fork
 hoodi 4219716-4219718: 3 of 3 blocks, 0 behind the head, headers checked
 ```
 
-`snapshot` puts all of it under one hash, and `score` counts how much of a block can be read with that snapshot. Each share has the help of those before it. No recipes exist yet:
+`snapshot` puts all of it under one hash, and `score` counts how much of a block can be read with that snapshot. **Dark Writes** come first: with all of the help, nothing proven explains them. Then each share of writes with a place has the help of those before it. A write to a small slot number has a place there and is still dark, for a small number proves nothing. No recipes exist yet:
 
 ```console
 $ ethm-registry snapshot
-snapshot 1 0x4f6793e72c2589d2c4df03f16b987d138a2cced38a31541c51f66d394bae42f8
+snapshot 1 0xd22c0584e63d4f274748c0e6cd407fade81f9a9b728f04ae02e675039bb5cecf
   blocks           3 files  0xed6dd917b97b68db23bb6e7694ff7419693f8b57b02e23514310c660b9255eba
-  envelopes       11 files  0x62a3c61df30d2dc0873def9fe515b275036d89c4940dbe55e5ec84006963aa75
+  envelopes       11 files  0xbbde4bc0f8f15e6ba4bbb020f989600103cefe7e6bc8e86272022eb1ae60297a
   hints           13 files  0x7d5a6e243aa9add355185dc443dff4fb128d6793dc58c1ba58a6836764ccb015
   layouts         13 files  0x3925e1f9790ce01bb9d30cd366f0d0334ab56013dc477e7030435657b852ba0c
   rules            1 files  0x3e6abacd206a589ea097200d3dac812a01f1e6dbad3d38cb127dfdcb19976fd1
 $ ethm-registry score --network hoodi --rpc fixture:fixtures/chains/hoodi-fork --block 4219716 --block 4219718
 chain 560048 block 4219716 0x553c36f941bb091b72634d1bdb723ab0ce5e22e8d6c49c0a03268441e45936a8
-  12 writes  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
+  12 writes  dark 4 (33.3%)  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
   named (unverified) 33.3% (build 4, getter 0, tested 0)
-  snapshot 1 0x4f6793e72c2589d2c4df03f16b987d138a2cced38a31541c51f66d394bae42f8
+  snapshot 1 0xd22c0584e63d4f274748c0e6cd407fade81f9a9b728f04ae02e675039bb5cecf
   stream 0x55255c71b47605bd01971014ce007f3ead221be31f19ac90df0e5cdeff90f3b8
 chain 560048 block 4219718 0x52b367e664936854347091aee7660d38a899b0e8ef91cd6436c46ae44e66a854
-  5 writes  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
+  5 writes  dark 3 (60.0%)  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
   named and checked 40.0% (build 2, getter 0, tested 0)
-  snapshot 1 0x4f6793e72c2589d2c4df03f16b987d138a2cced38a31541c51f66d394bae42f8
+  snapshot 1 0xd22c0584e63d4f274748c0e6cd407fade81f9a9b728f04ae02e675039bb5cecf
   stream 0x3b86be323980bd770e6f5108f036e3374b22b1992c689a55e2788ef8072422bb
 all 2 blocks
-  17 writes  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
+  17 writes  dark 7 (41.2%)  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
 most unnamed writes, 5 of 5
       4  0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02  code 0xf57acd40259872606d76197ef052f3d35588dadf919ee1f0e3cb9b62d3f4b02c
       3  0x55555555555556AcFf9C332Ed151758858bd7a26  code 0xc3ea4e65862db12437562713bbbe065d269a209df83b99cdeed9b52e79ca3f54

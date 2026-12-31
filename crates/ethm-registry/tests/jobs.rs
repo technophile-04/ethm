@@ -8,8 +8,9 @@ use std::{
     process::{Command, Stdio},
 };
 
-use common::{FIRST_AFTER, Fork, LAST_BEFORE, NEXT, Scratch, fixtures};
+use common::{FIRST_AFTER, Fork, LAST_BEFORE, NEXT, Scratch, copy, fixtures};
 use ethm_registry::Row;
+use serde_json::Value;
 
 /// An operator with a tree of their own.
 struct Operator(Scratch);
@@ -131,6 +132,8 @@ fn a_row_is_the_same_each_time() {
             (686, 646, "named and checked"),
         ]
     );
+    let dark: Vec<u64> = rows.iter().map(|row| row.dark).collect();
+    assert_eq!(dark, [10, 50, 77]);
     assert!(rows.iter().all(|row| row.snapshot.is_none()
         && row.named.is_none()
         && row.bytecode.is_none()
@@ -156,7 +159,9 @@ fn a_row_is_the_same_each_time() {
     ));
     assert_eq!([kept(4_219_716), kept(4_219_718)], first);
 
-    // The list of what to look at next comes from the rows that were kept.
+    // The list of what to look at next comes from the rows that were kept,
+    // and a file browser leaves files of its own among them.
+    fs::write(me.0.0.join("tree/scores/560048/.DS_Store"), [0, 1]).unwrap();
     let out = me.text(&format!("probe {} --worst 1 --block 4219717", fork(&chain)));
     assert_eq!(out.lines().count(), 2, "{out}");
 }
@@ -227,6 +232,118 @@ fn an_archive_goes_through_the_fork_and_agrees_with_another() {
     // Nobody has the blocks before the recording.
     let line = format!("archive --once --from 4219714 {}", fork(&chain));
     assert_eq!(one.refused(&line, 5), "error: 2 blocks are missing\n");
+}
+
+/// Text of a contract's author on the operator's terminal: it starts no new
+/// line there, moves no cursor and is not without end.
+#[test]
+fn a_name_from_outside_is_printed_as_text() {
+    let me = Operator::new();
+    let answers = fixtures().join("chains/hoodi-fork/sources");
+    let file = fs::read_dir(&answers).unwrap().next().unwrap().unwrap();
+    let long = "a".repeat(5_000);
+    for (dir, label) in [
+        ("one", "ok\u{1b}[2Jsnapshot 9\n0x00".to_owned()),
+        ("two", long),
+    ] {
+        let mut answer: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+        answer["storageLayout"]["storage"][0]["label"] = label.into();
+        let dir = me.0.0.join(dir);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(file.file_name()), answer.to_string()).unwrap();
+        me.text(&format!("ingest --answers {}", dir.display()));
+    }
+    let out = me.text(&format!("ingest --answers {}", answers.display()));
+    let twins = out.lines().find(|line| line.contains("no grade for"));
+    let twins = twins.unwrap_or_else(|| panic!("{out}"));
+    assert!(
+        out.bytes()
+            .all(|byte| byte == b'\n' || (b' '..=b'~').contains(&byte))
+    );
+    assert!(twins.len() < 600, "{twins}");
+    let out = me.text(&format!(
+        "ingest --answers {}",
+        me.0.0.join("one").display()
+    ));
+    assert!(!out.contains('\u{1b}') && !out.contains("\n0x00"), "{out}");
+}
+
+/// A proof that is wrong is found by a call that reads the slot, long after
+/// the account was looked up. That is a failed check, and a proof that is not
+/// there is not one.
+#[test]
+fn a_wrong_proof_inside_a_call_is_a_failed_check() {
+    let me = Operator::new();
+    let chain = me.0.0.join("chain");
+    copy(&fixtures().join("chains/mainnet-legacy"), &chain);
+    let line = format!(
+        "probe --network mainnet --rpc fixture:{0} --plan {0}/recording.json",
+        chain.display()
+    );
+    let proof = fs::read_dir(chain.join("proofs"))
+        .unwrap()
+        .find_map(|file| {
+            let file = file.unwrap().path();
+            let is_weth = file
+                .to_str()
+                .unwrap()
+                .ends_with("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2.json");
+            is_weth.then_some(file)
+        });
+    let proof = proof.unwrap();
+    let real = fs::read(&proof).unwrap();
+    let mut wrong: Value = serde_json::from_slice(&real).unwrap();
+    // The balance of an account, which only the call asks for.
+    let slots = wrong["storageProof"].as_array_mut().unwrap();
+    let slot = slots
+        .iter_mut()
+        .find(|slot| slot["key"].as_str().unwrap().starts_with("0x9cca97fb"))
+        .unwrap();
+    let last = slot["proof"].as_array_mut().unwrap().last_mut().unwrap();
+    let mut text = last.as_str().unwrap().to_owned();
+    let digit = if text.pop() == Some('0') { '1' } else { '0' };
+    text.push(digit);
+    *last = text.into();
+    fs::write(&proof, wrong.to_string()).unwrap();
+    me.refused(&line, 4);
+
+    fs::remove_file(&proof).unwrap();
+    let error = me.refused(&line, 5);
+    assert_eq!(error, "error: 1 contracts were not probed\n");
+    fs::write(&proof, real).unwrap();
+    me.text(&line);
+}
+
+/// Which proxies are followed when a contract is probed is what the tree
+/// says, as when it is scored.
+#[test]
+fn a_probe_uses_the_rules_of_the_tree() {
+    let me = Operator::new();
+    let line = "probe --network sepolia --rpc fixture:fixtures/chains/sepolia-proxies \
+                --contract 0x341d185ab88f56e45ad59f0cb4ceeed0f1fb6582";
+    let built_in = me.run(line);
+    let rules = me.0.0.join("tree/rules");
+    fs::create_dir_all(&rules).unwrap();
+    let rules = rules.join("delegation.json");
+    fs::write(&rules, r#"{"delegation":1,"rules":[]}"#).unwrap();
+    // Its own code is one jump to the singleton and has no read function.
+    assert!(me.text(line).contains("no known read function"));
+    assert!(
+        !built_in.1.contains("no known read function"),
+        "{built_in:?}"
+    );
+    fs::write(&rules, "[]").unwrap();
+    assert!(me.refused(line, 4).contains("rules/delegation.json"));
+}
+
+/// After a reorg the head can be below the last final block for a moment.
+#[test]
+fn a_head_below_the_range_is_no_error() {
+    let me = Operator::new();
+    let chain = Fork::at(NEXT);
+    chain.chain.set_heads(LAST_BEFORE, NEXT);
+    let out = me.text(&format!("archive --once {}", fork(&chain)));
+    assert!(out.contains(" 0 behind the head"), "{out}");
 }
 
 /// The README shows a registry being made. Its examples run here in their

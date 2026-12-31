@@ -8,7 +8,10 @@ use std::{
 use alloy_primitives::{Address, B256};
 use ethm_core::LayoutSet;
 use ethm_eip8317::{ComposeError, Layout, LayoutEnvelope, LayoutPart, PartRole, Strength};
-use ethm_state::{Block, CodeIdentity, Source, SourceMatch, State, StateError, in_parallel};
+use ethm_state::{
+    Block, CodeIdentity, DelegationRules, Source, SourceMatch, State, StateError, StatePoint,
+    in_parallel,
+};
 use serde_json::json;
 
 use crate::{
@@ -54,6 +57,9 @@ pub enum LayoutGrade {
     Getter,
     /// Structure that every live write seen agrees with.
     Tested,
+    /// A registry says so that the reader gave no root for. Its names may be
+    /// anybody's.
+    Unvouched,
     /// A file the reader gave.
     Given,
 }
@@ -75,11 +81,26 @@ pub struct Described {
 /// and nothing else, so it is not an error here. [`problem`](Self::problem)
 /// says it. A registry that answers with other bytes than it published is an
 /// error.
+///
+/// Which code an account runs is asked here too, for the registry has the
+/// rules for proxies no standard tells. One answer so has its layouts and its
+/// rules from one snapshot, whatever another reader of the network uses.
 pub struct Layouts<'a> {
     state: &'a State,
     given: Vec<Given>,
     registry: Option<Arc<Pinned>>,
+    rules: DelegationRules,
+    whole: bool,
     problem: Mutex<Option<String>>,
+}
+
+/// What the registry says of the accounts a block wrote to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InRegistry {
+    /// Those it has a layout for.
+    pub named: Vec<Address>,
+    /// Those whose code no node served, so nothing can be said of them.
+    pub unread: Vec<Address>,
 }
 
 impl<'a> Layouts<'a> {
@@ -89,9 +110,37 @@ impl<'a> Layouts<'a> {
         Self {
             state,
             given,
+            rules: registry
+                .as_ref()
+                .map_or_else(DelegationRules::default, |pinned| pinned.rules().clone()),
             registry,
+            whole: false,
             problem: Mutex::default(),
         }
+    }
+
+    /// The same, but a registry that does not answer is an error. For a
+    /// reader that keeps what it finds, and so must not find less today.
+    pub fn whole(self) -> Self {
+        Self {
+            whole: true,
+            ..self
+        }
+    }
+
+    /// Which code an account runs at a point.
+    pub fn identity(&self, account: Address, at: StatePoint) -> Result<CodeIdentity, StateError> {
+        self.state.code_identity(account, at, &self.rules)
+    }
+
+    /// Which code an account runs through a block: see
+    /// [`State::code_timeline`].
+    pub fn timeline(
+        &self,
+        account: Address,
+        block: &Block,
+    ) -> Result<Vec<(u32, CodeIdentity)>, StateError> {
+        self.state.code_timeline(account, block, &self.rules)
     }
 
     /// The files a reader gave.
@@ -107,6 +156,10 @@ impl<'a> Layouts<'a> {
             .clone()
     }
 
+    fn note(&self, problem: &dyn ToString) {
+        *self.problem.lock().unwrap_or_else(PoisonError::into_inner) = Some(problem.to_string());
+    }
+
     /// The verified source of the code with this hash, which `address` has.
     pub fn source_of(
         &self,
@@ -115,8 +168,7 @@ impl<'a> Layouts<'a> {
     ) -> Result<Option<Arc<Source>>, StateError> {
         match self.state.source(address, code_hash) {
             Err(error) if error.is_missing() => {
-                *self.problem.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some(error.to_string());
+                self.note(&error);
                 Ok(None)
             }
             found => found,
@@ -165,7 +217,7 @@ impl<'a> Layouts<'a> {
             if files.any(|given| given.layout.code_hashes().is_none()) {
                 return Ok(true);
             }
-            match self.state.code_timeline(*account, block) {
+            match self.timeline(*account, block) {
                 Ok(steps) => Ok(steps.iter().any(|(_, identity)| {
                     self.given.iter().any(|given| self.is_for(given, identity))
                 })),
@@ -273,23 +325,44 @@ impl<'a> Layouts<'a> {
     }
 
     /// The best layout of some code: the registry's, or else the compiler's
-    /// for its verified source.
+    /// for its verified source. A registry nobody vouches for comes second:
+    /// its names would hide those that have a grade.
     fn known(
         &self,
         address: Address,
         code_hash: B256,
         reach: Reach,
     ) -> Result<Option<Described>, ChooseError> {
-        if let Some(found) = self.registered(code_hash)? {
+        let vouched = self.registry.as_ref().is_some_and(|all| all.is_vouched());
+        if reach == Reach::Source
+            && !vouched
+            && let Some(found) = self.compiled(address, code_hash)?
+        {
+            return Ok(Some(found));
+        }
+        if let Some(found) = self.registered(address, code_hash)? {
             return Ok(Some(Described {
-                layout: found.layout.clone(),
-                envelopes: vec![found.envelope.clone()],
-                grade: grade(&found),
+                grade: if vouched {
+                    grade(&found)
+                } else {
+                    LayoutGrade::Unvouched
+                },
+                layout: found.layout,
+                envelopes: vec![found.envelope],
             }));
         }
-        if reach == Reach::Registry {
-            return Ok(None);
+        if reach == Reach::Source && vouched {
+            return self.compiled(address, code_hash);
         }
+        Ok(None)
+    }
+
+    /// The compiler's layout for the verified source of some code.
+    fn compiled(
+        &self,
+        address: Address,
+        code_hash: B256,
+    ) -> Result<Option<Described>, ChooseError> {
         let Some(source) = self.source_of(address, code_hash)? else {
             return Ok(None);
         };
@@ -303,14 +376,18 @@ impl<'a> Layouts<'a> {
         }))
     }
 
-    fn registered(&self, code_hash: B256) -> Result<Option<Arc<Candidate>>, ChooseError> {
+    /// The registry's layout for the code that `holder` has.
+    fn registered(
+        &self,
+        holder: Address,
+        code_hash: B256,
+    ) -> Result<Option<Candidate>, ChooseError> {
         let Some(registry) = &self.registry else {
             return Ok(None);
         };
-        match registry.layout(code_hash) {
-            Err(error) if error.is_missing() => {
-                *self.problem.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some(error.to_string());
+        match registry.layout(self.state.network().chain_id(), holder, code_hash) {
+            Err(error) if error.is_missing() && !self.whole => {
+                self.note(&error);
                 Ok(None)
             }
             found => found.map_err(ChooseError::Registry),
@@ -319,10 +396,11 @@ impl<'a> Layouts<'a> {
 
     /// The accounts a block wrote to most whose code the registry has a
     /// layout for, among the first `most` of them. Each takes some requests,
-    /// for the code it runs. One whose state is not served is left out.
-    pub fn registered_in(&self, block: &Block, most: usize) -> Result<Vec<Address>, ChooseError> {
+    /// for the code it runs.
+    pub fn registered_in(&self, block: &Block, most: usize) -> Result<InRegistry, ChooseError> {
+        let mut all = InRegistry::default();
         if self.registry.is_none() {
-            return Ok(Vec::new());
+            return Ok(all);
         }
         let mut wrote: Vec<(Reverse<usize>, Address)> = block
             .input
@@ -334,25 +412,29 @@ impl<'a> Layouts<'a> {
             .collect();
         wrote.sort_unstable();
         wrote.truncate(most);
-        let found = in_parallel(&wrote, |(_, account)| -> Result<bool, ChooseError> {
-            let steps = match self.state.code_timeline(*account, block) {
-                Err(error) if error.is_missing() => return Ok(false),
+        let found = in_parallel(&wrote, |(_, account)| {
+            let steps = match self.timeline(*account, block) {
+                Err(error) if error.is_missing() => {
+                    self.note(&error);
+                    return Ok(None);
+                }
                 steps => steps?,
             };
-            for (_, code_hash) in steps.iter().filter_map(|(_, one)| one.running()) {
-                if self.registered(code_hash)?.is_some() {
-                    return Ok(true);
+            for (address, code_hash) in steps.iter().filter_map(|(_, one)| one.running()) {
+                if self.registered(address, code_hash)?.is_some() {
+                    return Ok(Some(true));
                 }
             }
-            Ok(false)
+            Ok::<_, ChooseError>(Some(false))
         });
-        let mut named = Vec::new();
         for ((_, account), found) in wrote.into_iter().zip(found) {
-            if found? {
-                named.push(account);
+            match found? {
+                Some(true) => all.named.push(account),
+                Some(false) => {}
+                None => all.unread.push(account),
             }
         }
-        Ok(named)
+        Ok(all)
     }
 
     /// The layouts of some accounts through a block. An account that is
@@ -371,8 +453,7 @@ impl<'a> Layouts<'a> {
         // Each account can take a proof and a request for its source, and
         // none waits for another.
         let steps = |account: Address, reach: Reach| -> Result<Vec<Step>, ChooseError> {
-            self.state
-                .code_timeline(account, block)?
+            self.timeline(account, block)?
                 .into_iter()
                 .map(|(from_idx, identity)| {
                     Ok(Step {

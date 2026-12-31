@@ -40,7 +40,7 @@ pub use journal::{Advance, Field, Journal};
 pub use network::{Network, NetworkConfig, UnknownNetwork};
 pub use private::{private_dir, write_private};
 pub use reader::StateReader;
-pub use recorded::{RecordedBlock, RecordedError};
+pub use recorded::{HeaderFrom, RecordedBlock, RecordedError};
 pub use rpc::{Endpoint, VerifiedRpc};
 pub use source::{Source, SourceMatch, SourceRepo, Sourcify};
 pub use state::{Block, HeadView, ProofBudget, State, StateError, StatePoint, in_parallel};

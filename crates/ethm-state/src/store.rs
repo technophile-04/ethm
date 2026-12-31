@@ -43,6 +43,8 @@ pub struct Store {
     limit: Option<u64>,
     /// The bytes written since the last look at the limit.
     written: Arc<AtomicU64>,
+    /// Whether whole blocks are kept here.
+    blocks: bool,
 }
 
 impl Store {
@@ -52,6 +54,7 @@ impl Store {
             dir: dir.into(),
             limit: None,
             written: Arc::default(),
+            blocks: true,
         }
     }
 
@@ -61,6 +64,17 @@ impl Store {
         self.trim(limit);
         Self {
             limit: Some(limit),
+            ..self
+        }
+    }
+
+    /// The same store without the parts of blocks. It neither keeps nor gives
+    /// any, so every block comes from the backend. For a reader who has to
+    /// say where a block is from: before the fork two nodes can serve two
+    /// Change Lists for one hash.
+    pub fn without_blocks(self) -> Self {
+        Self {
+            blocks: false,
             ..self
         }
     }
@@ -132,6 +146,9 @@ impl Store {
     }
 
     pub(crate) fn block(&self, hash: B256) -> Option<ServedBlock> {
+        if !self.blocks {
+            return None;
+        }
         let block = self.read_json(&format!("blocks/{hash}.json"))?;
         let part = |name: &str| {
             block
@@ -148,6 +165,9 @@ impl Store {
     }
 
     pub(crate) fn keep_block(&self, hash: B256, block: &ServedBlock) {
+        if !self.blocks {
+            return;
+        }
         let part = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
         let whole = json!({
             "header_rlp": block.header_rlp,

@@ -14,7 +14,7 @@ A grade is one claim about one line. Claims are listed side by side and never ad
 
 Three words describe a write as a whole. A **named** write has a place and a proven name. A **located** write has a place only. A **dark** write has neither. The first line always counts all three, whatever was cut.
 
-A contract you ask about gets names from its verified source. A whole block, or a `tail` with no contract, has names only from a registry of layouts: `ETHM_REGISTRY=<directory or URL>`.
+A contract you ask about gets names from its verified source. A whole block, or a `tail` with no contract, has names only from a registry of layouts: `ETHM_REGISTRY=<directory or URL>`. Names from a URL have a grade only with `ETHM_REGISTRY_ROOT=<hash>`, a root you got from someone you trust.
 
 ## What stands behind the header
 

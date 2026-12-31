@@ -4,6 +4,9 @@ hoodi 0x33be…ac66 @c2 EtnaSignalService at block 4,317,230 · checked · not f
 code    0x4931…15bb
 source  EtnaSignalService · exact match · 0.8.30+commit.73712a01
 layout  0x520f…861f · the compiler's own for this code
+account     0x33bea512f3cecd1327fbfdc95e1b96449cbaac66
+code        0x4931e287b88116027068c8acf1107bb997414ee52f6269f308d8cebe82a115bb
+layout      0x520fb5797c31ac4840b3bf1a9625321419367c699ab32756b6f8375e8667861f
 recent  last 4 blocks: 1 write · named 1 (100%) located 0 (0%) dark 0 (0%)
 values
   _initialized  255  chain build

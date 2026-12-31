@@ -2,11 +2,12 @@
 
 use std::{path::PathBuf, time::Duration};
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{B256, U256};
 use clap::{Parser, Subcommand, ValueEnum};
 use ethm_core::Class;
 use ethm_daemon::Target;
-use ethm_providers::{BlockRef, ChainId};
+use ethm_providers::{BlockRef, ChainId, Pinned};
+use ethm_query::OutputSelector;
 use ethm_state::BlockId;
 
 use crate::{Failure, line::Color, scope::Strict, text, words};
@@ -93,10 +94,10 @@ pub(crate) enum Reading {
         /// Who calls. Such a call goes out by itself and gets no handle.
         #[arg(long, value_name = "ADDRESS")]
         from: Option<String>,
-        /// An output that is an amount of a token, such as `amountOut=USDC`.
-        /// Repeatable.
+        /// An output that is an amount of a token, by its name or its place,
+        /// such as `amountOut=USDC` or `0=USDC`. Repeatable.
         #[arg(long, value_name = "OUTPUT=TOKEN", value_parser = unit)]
-        unit: Vec<(String, String)>,
+        unit: Vec<(OutputSelector, String)>,
         /// One call on each line of a file, or of stdin: the contract, the
         /// function and its arguments. All go out together.
         #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "-")]
@@ -239,9 +240,10 @@ pub(crate) struct Given {
 #[derive(clap::Args)]
 pub(crate) struct Named {
     /// Read the names of functions, events and errors from a JSON ABI or a
-    /// build artifact.
+    /// build artifact. It is for the contract that is asked about, and for any
+    /// other that nobody describes and that it fits. Repeatable.
     #[arg(long, value_name = "FILE")]
-    pub(crate) abi: Option<PathBuf>,
+    pub(crate) abi: Vec<PathBuf>,
 }
 
 /// What every command takes.
@@ -302,8 +304,9 @@ pub(crate) struct Globals {
     /// [env: ETHM_RPC_<NETWORK>, then ETH_RPC_URL]
     #[arg(long, visible_alias = "rpc-url", global = true, value_name = "URL")]
     pub(crate) rpc: Option<String>,
-    /// How long the whole command may take: `500ms`, `10s`, `2m`. `show` and
-    /// `call` take 10s when it is not given, and what proves takes its time.
+    /// How long the whole command may take: `500ms`, `10s`, `2m`. When it is
+    /// not given a node has 10s for `show` and `call`, and what proves takes
+    /// its time.
     #[arg(long, global = true, value_name = "TIME", value_parser = duration)]
     pub(crate) timeout: Option<Duration>,
     /// Another node for change lists, when the first one does not serve
@@ -387,13 +390,13 @@ fn slot_check(text: &str) -> Result<(U256, String), String> {
     Ok((slot, name.into()))
 }
 
-fn unit(text: &str) -> Result<(String, String), String> {
+fn unit(text: &str) -> Result<(OutputSelector, String), String> {
     let parts = text.split_once('=');
     let (output, token) = parts.ok_or("write it as <output>=<token>, such as amountOut=USDC")?;
     if output.is_empty() || token.is_empty() {
         return Err("an output and a token are both needed".into());
     }
-    Ok((output.into(), token.into()))
+    Ok((OutputSelector::read(output), token.into()))
 }
 
 fn lines(text: &str) -> Result<(usize, usize), String> {
@@ -437,61 +440,27 @@ fn duration(text: &str) -> Result<Duration, String> {
         .ok_or_else(|| "that time is too long".into())
 }
 
-/// What a user pointed at, with the block when it is one.
-///
-/// A 32-byte hash is always a transaction's. A block hash goes in `--block`,
-/// so no answer is about another thing than the one that was meant.
+/// What a user pointed at, with the block when it is one. What each form means
+/// is a rule of [`ethm_query::Target`]. `block` is the one in `--block`.
 pub(crate) fn target(text: &str) -> Result<(Target, Option<BlockId>), Failure> {
-    if text.starts_with('@') {
-        return Ok((Target::Handle(text.into()), None));
-    }
+    use ethm_query::Target as Form;
+
     if text == "block" {
         return Ok((Target::Block, None));
     }
-    if text.starts_with("0x") || text.starts_with("0X") {
-        let found = match text.len() {
-            42 => text.parse::<Address>().ok().map(Target::Account),
-            66 => text.parse::<B256>().ok().map(Target::Transaction),
-            _ => None,
-        };
-        return found.map(|found| (found, None)).ok_or_else(|| {
-            Failure::usage(format!(
-                "{} is not an address of 20 bytes or a transaction hash of 32",
-                words::quoted(text)
-            ))
-        });
-    }
-    if let Ok(block) = block_id(text) {
-        return Ok((Target::Block, Some(block)));
-    }
-    if is_name(text) {
-        return Ok((Target::Name(text.to_ascii_lowercase()), None));
-    }
-    if is_label(text) {
-        return Ok((Target::Label(text.into()), None));
-    }
-    Err(Failure::usage(format!(
-        "{} is not an address, a hash, a block, an ENS name, a label or a handle",
-        words::quoted(text)
-    )))
-}
-
-/// Whether text has the form of a Label: one word.
-fn is_label(text: &str) -> bool {
-    let is_word = |it: char| it.is_ascii_alphanumeric() || it == '-' || it == '_';
-    text.starts_with(|it: char| it.is_ascii_alphanumeric()) && text.chars().all(is_word)
-}
-
-/// Whether text has the form of an ENS name, and not that of a file. Names
-/// outside ASCII have rules this program does not know, and hashing one by
-/// other rules would find somebody else.
-fn is_name(text: &str) -> bool {
-    text.is_ascii()
-        && text.contains('.')
-        && !text.contains('/')
-        && !text.ends_with(".json")
-        && !text.starts_with('.')
-        && !text.ends_with('.')
+    Ok(match Form::read(text).map_err(Failure::usage)? {
+        Form::Account(account) => (Target::Account(account), None),
+        Form::Transaction(hash) => (Target::Transaction(hash), None),
+        Form::Handle(handle) => (Target::Handle(handle), None),
+        Form::Ens(name) => (Target::Name(name), None),
+        Form::Label(name) => (Target::Label(name), None),
+        Form::Block(BlockRef::Latest) => (Target::Block, Some(BlockId::Latest)),
+        Form::Block(BlockRef::Finalized) => (Target::Block, Some(BlockId::Finalized)),
+        Form::Block(BlockRef::Number(number)) => (Target::Block, Some(BlockId::Number(number))),
+        Form::Block(BlockRef::Hash(hash) | BlockRef::At(Pinned { hash, .. })) => {
+            (Target::Block, Some(BlockId::Hash(hash)))
+        }
+    })
 }
 
 /// A `<after>..<to>` range. Either end may be left out: the start is then
@@ -519,42 +488,20 @@ pub(crate) fn range(text: &str) -> Result<(Option<u64>, Option<BlockId>), Failur
 mod tests {
     use super::*;
 
+    /// The rest is in `ethm_query::Target`, which reads them all.
     #[test]
-    fn a_target_is_read_by_its_form_alone() {
-        let hash = format!("0x{}", "ab".repeat(32));
-        let account = format!("0x{}", "ab".repeat(20));
+    fn a_target_that_is_a_block_says_which() {
         let read = |text: &str| target(text).ok();
-        assert_eq!(
-            read(&hash),
-            Some((Target::Transaction(B256::repeat_byte(0xab)), None))
-        );
-        assert_eq!(
-            read(&account),
-            Some((Target::Account(Address::repeat_byte(0xab)), None))
-        );
-        assert_eq!(
-            read("4317229"),
-            Some((Target::Block, Some(BlockId::Number(4_317_229))))
-        );
+        let number = |number| Some((Target::Block, Some(BlockId::Number(number))));
+        assert_eq!(read("4317229"), number(4_317_229));
+        assert_eq!(read("4,317,229"), number(4_317_229));
         assert_eq!(read("latest"), Some((Target::Block, Some(BlockId::Latest))));
-        assert_eq!(read("@w3"), Some((Target::Handle("@w3".into()), None)));
+        assert_eq!(read("block"), Some((Target::Block, None)));
         assert_eq!(
-            read("vitalik.eth"),
+            read("Vitalik.eth"),
             Some((Target::Name("vitalik.eth".into()), None))
         );
-        assert_eq!(read("USDC"), Some((Target::Label("USDC".into()), None)));
-        for bad in [
-            "",
-            "0x12",
-            "a b",
-            "-1",
-            "a/b.eth",
-            "x.json",
-            "vitalık.eth",
-            &hash[..65],
-        ] {
-            assert!(read(bad).is_none(), "{bad}");
-        }
+        assert!(read("fixtures/blocks/x.json").is_none());
     }
 
     #[test]
@@ -569,8 +516,12 @@ mod tests {
         assert_eq!(slot_check("5=owner"), Ok((U256::from(5), "owner".into())));
         assert_eq!(slot_check("0x10=a=b"), Ok((U256::from(16), "a=b".into())));
         assert!(slot_check("owner").is_err() && slot_check("5=").is_err());
-        let is_usdc = |found: (String, String)| found == ("amountOut".into(), "USDC".into());
-        assert!(unit("amountOut=USDC").is_ok_and(is_usdc));
+        let of_usdc = |output| Ok((output, "USDC".to_owned()));
+        assert_eq!(
+            unit("amountOut=USDC"),
+            of_usdc(OutputSelector::Name("amountOut".into()))
+        );
+        assert_eq!(unit("0=USDC"), of_usdc(OutputSelector::Index(0)));
         assert!(unit("amountOut").is_err() && unit("=USDC").is_err() && unit("a=").is_err());
         assert_eq!(duration("90s"), Ok(Duration::from_secs(90)));
         assert_eq!(duration("0"), Ok(Duration::ZERO));

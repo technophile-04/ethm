@@ -34,23 +34,27 @@ impl Command<'_> {
     fn shown_account(mut self, target: &Target) -> Result<Answer, QueryError> {
         let resolved = self.account(target)?;
         let address = resolved.address;
-        // What is known of a contract is enough to ask for the rest at once. A
-        // name mostly stands for a wallet, and its block is known already. So
-        // then what is at the address is asked for with what a wallet has.
-        if self.recall(address).is_none() && self.head.is_none() {
-            self.learn(&[address])?;
-        }
-        if self.met(address).is_none()
-            && let Some(card) = self.wallet_card(&resolved)?
-        {
-            let names = card.names();
-            return Ok(self.finish(Data::Wallet(Box::new(card)), names));
-        }
-        let card = self.settled(|command| {
-            command.learn(&[address])?;
-            command.contract_card(&resolved)
+        self.is_target(address);
+        let (data, names) = self.settled(|command| {
+            // What is known of a contract is enough to ask for the rest at
+            // once. A name mostly stands for a wallet, and its block is known
+            // already. So then what is at the address is asked for with what a
+            // wallet has.
+            if command.head.is_none() {
+                command.learn(&[address])?;
+            }
+            if command.recall(address).is_none()
+                && let Some(card) = command.wallet_card(&resolved)?
+            {
+                let names = card.names();
+                return Ok(Some((Data::Wallet(Box::new(card)), names)));
+            }
+            let card = command.contract_card(&resolved)?;
+            Ok(card.map(|card| {
+                let names = card.names();
+                (Data::Contract(Box::new(card)), names)
+            }))
         })?;
-        let names = card.names();
-        Ok(self.finish(Data::Contract(Box::new(card)), names))
+        Ok(self.finish(data, names))
     }
 }

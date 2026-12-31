@@ -11,8 +11,8 @@ use ethm_providers::{
     AbiLookup, BlockRef, ChainId, EnsUniversal, Labels, NameProvider, Rpc, Sourcify, Web,
 };
 use ethm_query::{
-    Answer, Asked, CallText, Calls, Engine, Function, Handles, NoHandles, QueryError, Sources,
-    Target,
+    Answer, Asked, CallText, Calls, Engine, Function, Handles, NoHandles, OutputSelector,
+    QueryError, Sources, Target,
 };
 
 /// Uniswap v4, whose source matches all but its metadata.
@@ -43,7 +43,7 @@ pub(crate) fn engine(rpc: Rpc, web: Arc<dyn Web>, chain_id: u64) -> Engine {
         chain: ChainId(chain_id).profile(),
         rpc,
         abis: Arc::new(AbiLookup::new(
-            None,
+            Vec::new(),
             None,
             vec![Box::new(Sourcify::over(web))],
             None,
@@ -69,22 +69,22 @@ pub(crate) fn show(engine: &Engine, target: &str) -> Result<Answer, QueryError> 
 
 pub(crate) fn call(target: &str, signature: &str, args: &[&str]) -> Calls {
     Calls {
-        calls: vec![CallText {
+        calls: vec![Ok(CallText {
             target: target.into(),
             function: Some(Function {
                 signature: signature.into(),
                 args: args.iter().map(|it| (*it).to_owned()).collect(),
             }),
-        }],
+        })],
         ..Calls::default()
     }
 }
 
 pub(crate) fn quotes() -> Calls {
     Calls {
-        calls: CallText::read_all(QUOTES).unwrap(),
+        calls: CallText::read_all(QUOTES),
         from: None,
-        units: vec![("amountOut".into(), "USDC".into())],
+        units: vec![(OutputSelector::Name("amountOut".into()), "USDC".into())],
     }
 }
 
@@ -105,7 +105,7 @@ pub(crate) const SHOWN: [&str; 5] = [
 
 pub(crate) fn endings() -> Calls {
     Calls {
-        calls: CallText::read_all(ENDINGS).unwrap(),
+        calls: CallText::read_all(ENDINGS),
         ..Calls::default()
     }
 }

@@ -1,10 +1,10 @@
 //! A contract: its code, its source, and what it says of itself.
 
 use alloy_json_abi::{Function, StateMutability};
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::{SolCall, sol};
 use ethm_providers::{
-    BlockRef, Called, ContractCall, Hints, MULTICALL3, Resolved, ResolvedBy, StateQuery,
+    BlockRef, Called, ContractCall, MULTICALL3, Resolved, ResolvedBy, StateQuery,
 };
 use ethm_views::{ViewSpec, decoded};
 
@@ -55,8 +55,8 @@ sol! {
 }
 
 impl Command<'_> {
-    /// One round trip. None when the contract runs other code than what was
-    /// learned of it.
+    /// One round trip, in which the contract is looked at again. None when it
+    /// runs other code than what was known of it.
     pub(super) fn contract_card(
         &mut self,
         resolved: &Resolved,
@@ -69,53 +69,38 @@ impl Command<'_> {
         let reads = &readable[..readable.len().min(MOST_READS)];
         let mut questions = Questions::default();
         let specs: Vec<ViewSpec> = reads.iter().map(|it| spec(address, it)).collect();
-        for spec in &specs {
-            questions.ask(ContractCall::new(address, spec.call.clone()));
-        }
+        let asked: Vec<usize> = specs
+            .iter()
+            .map(|spec| questions.ask(ContractCall::new(address, spec.call.clone())))
+            .collect();
         // The balance as a call, so that all of it is one fold.
         let balance = getEthBalanceCall { account: address }.abi_encode();
         let balance = ContractCall::new(MULTICALL3, balance);
         questions.ask(balance.clone());
-        let mut tokens = Vec::new();
         for spec in &specs {
             self.with_rule(spec, |rule, place| {
-                tokens.extend(rule.tokens(place));
-                for question in rule.questions(place) {
-                    questions.ask(question);
-                }
+                self.ask_rule(&mut questions, rule, place);
             });
         }
-        for token in tokens {
-            if self.token(token).is_none() {
-                questions.ask_token(token);
-            }
-        }
 
-        let slots: Vec<(Address, B256)> = contract
-            .slots
-            .iter()
-            .map(|(slot, _)| (address, *slot))
-            .collect();
-        let answer = self.rpc.read(
+        // What it runs can be a contract that has a name in this session.
+        let behind = contract.running.as_ref().map(|it| it.address);
+        let mut about = self.met_before(behind.as_slice());
+        about.push(address);
+        let look = self.look(&about, &mut questions);
+        let mut answer = self.rpc.read(
             self.at,
             &StateQuery {
                 calls: questions.calls.clone(),
-                hints: Hints {
-                    accounts: Vec::new(),
-                    slots: slots.clone(),
-                },
+                hints: look.hints.clone(),
                 ..StateQuery::default()
             },
         )?;
         self.hold(answer.head);
-        let seen = slots.iter().zip(&answer.hinted_slots);
-        let seen: Vec<(B256, B256)> = seen
-            .filter_map(|((_, slot), value)| Some((*slot, *value.as_ref().ok()?)))
-            .collect();
-        if !self.is_still(address, &seen) {
+        questions.hear(std::mem::take(&mut answer.calls));
+        if !self.looked(&look, &answer, &questions)? {
             return Ok(None);
         }
-        questions.hear(answer.calls);
         self.hear_tokens(&questions);
         let mut named = Vec::new();
         for spec in &specs {
@@ -123,13 +108,13 @@ impl Command<'_> {
                 named.extend(rule.named(place, &|call| questions.returned(call)));
             });
         }
-        self.learn_tokens(&named)?;
+        self.learn_named(named)?;
 
         if let Some(failure) = questions.unanswered() {
             self.note(&format!("not every function was read: {failure}"));
         }
         let mut said = Vec::new();
-        for ((function, spec), at) in reads.iter().zip(&specs).zip(0..) {
+        for ((function, spec), at) in reads.iter().zip(&specs).zip(asked) {
             let Some(Ok(Called::Returned(bytes))) = questions.answer(at) else {
                 continue;
             };

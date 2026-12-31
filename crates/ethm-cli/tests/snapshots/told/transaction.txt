@@ -1,5 +1,5 @@
 $ ethm show 0xbc92464e9ee7bbbb60a60f02212681e045810eeb7f3b88397d082379bca2838f
-mainnet tx 0xbc92…838f @tx1 · block 26,750,029 index 155 · succeeded · rpc · label · not final
+mainnet tx 0xbc92…838f @tx1 · block 26,750,029 index 155 · succeeded · rpc · partial abi · final
 from     0x101e…e47c @c18 → UniversalRouter 0x2361…de85 @c19 · sends 0.06 ETH
 call     execute(commands 0x0b00, inputs [0x0000…0000, 0x0000…0000], deadline 1,798,719,037)
 paid     0.0000759927 ETH · gas 112,586 of 203,105

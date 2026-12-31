@@ -313,7 +313,7 @@ impl<'a> Reader<'a> {
                         }
                         Subject::Write(fact)
                     }
-                    Thing::View(view) => Subject::View(view),
+                    Thing::View(view) => Subject::View(Box::new(view.call)),
                 }
             }
         })

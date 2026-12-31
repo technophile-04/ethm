@@ -224,12 +224,14 @@ fn the_text_is_what_the_stored_snapshots_say() {
         let stored = fs::read_to_string(snapshot(name))
             .unwrap_or_else(|_| panic!("{name}: no snapshot, run with ETHM_UPDATE_SNAPSHOTS=1"));
         assert_eq!(text, stored, "{name}");
-        answers.push((name, ran.stdout));
+        // `inspect` prints whole hashes and has no cap: whoever asks wants to
+        // check one thing.
+        if !command.starts_with("inspect") {
+            answers.push((name, ran.stdout));
+        }
     }
-    // `inspect` prints whole hashes and has no cap: a reader is there to
-    // check, and asks for one thing.
     // An error goes to the other stream, so nothing was answered.
-    answers.retain(|(name, text)| !name.starts_with("inspect") && !text.is_empty());
+    answers.retain(|(_, text)| !text.is_empty());
     let (tokens, broken) = budget(&answers);
     println!("tokens per answer: {tokens:?}");
     assert_eq!(broken, Vec::<String>::new(), "all: {tokens:?}");

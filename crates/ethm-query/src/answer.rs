@@ -246,27 +246,41 @@ pub struct BlockCard {
     pub parent: B256,
     /// How many transactions it has.
     pub transactions: usize,
-    /// How many of them reverted. None without receipts.
-    pub reverted: Option<usize>,
     /// The gas they used.
     pub gas_used: u64,
     /// The gas there was room for.
     pub gas_limit: u64,
     /// The price of gas that is burned.
     pub base_fee: Option<U256>,
-    /// What its transactions sent of the chain's own coin, in wei. What
-    /// contracts sent on is not in it.
-    pub sent: U256,
-    /// How many transactions sent any.
-    pub senders: usize,
-    /// How many times tokens moved. None without receipts.
-    pub token_transfers: Option<usize>,
+    /// What came of its transactions. None without receipts.
+    pub outcome: Option<BlockOutcome>,
+}
+
+/// What the receipts of a block say.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockOutcome {
+    /// What the transactions did that succeeded. None when a receipt does not
+    /// say whether its transaction did, as before 2017.
+    pub sent: Option<Sent>,
+    /// How many times tokens moved.
+    pub token_transfers: usize,
     /// How many tokens did.
     pub tokens: usize,
     /// The contracts that emitted the most, with how many events.
     pub busiest: Vec<(Party, usize)>,
     /// How many contracts emitted something.
     pub emitters: usize,
+}
+
+/// What the transactions of a block sent of the chain's own coin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    /// How many reverted, so that what they sent stayed where it was.
+    pub reverted: usize,
+    /// The sum of the others, in wei. What contracts sent on is not in it.
+    pub sum: U256,
+    /// How many transactions sent any.
+    pub senders: usize,
 }
 
 /// What a transaction calls.
@@ -351,6 +365,24 @@ pub struct TransactionCard {
     pub moved: Vec<Moved>,
     /// What was emitted, in order.
     pub events: Vec<DecodedEvent>,
+}
+
+/// A View, and who named what it returns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedView {
+    /// The View.
+    #[serde(flatten)]
+    pub call: ViewCall,
+    /// Whose ABI the names are from. None when a question gave them, or when
+    /// nobody said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<NameOrigin>,
+}
+
+impl From<ViewCall> for NamedView {
+    fn from(call: ViewCall) -> Self {
+        Self { call, names: None }
+    }
 }
 
 /// One call, and what came of it.

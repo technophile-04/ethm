@@ -8,10 +8,10 @@ use alloy_primitives::Address;
 use common::{engine, round_trips};
 use ethm_providers::{BlockRef, NameOrigin};
 use ethm_query::{
-    Answer, Asked, CallText, Called, Calls, Data, HandleError, Handles, Meant, NameWord,
-    QueryError, Reading, Returned, Shown,
+    Answer, Asked, CallText, Called, Calls, Data, HandleError, Handles, Meant, NamedView,
+    OutputSelector, QueryError, Reading, Returned, Shown,
 };
-use ethm_views::{Value, ViewCall};
+use ethm_views::Value;
 
 fn calls(answer: Answer) -> Vec<Called> {
     match answer.data {
@@ -79,11 +79,12 @@ fn a_call_that_fails_takes_nothing_from_the_others() {
         Returned::Reverted { error, .. } => error.clone(),
         other => panic!("{other:?}"),
     };
+    // Nobody calls when nobody is named, so the zero address sends.
     let reason = error(0).unwrap();
     assert_eq!((reason.name.as_str(), reason.origin), ("Error", None));
     assert_eq!(
         reason.arguments[0].value,
-        Value::String("ERC20: transfer amount exceeds balance".into())
+        Value::String("ERC20: transfer from the zero address".into())
     );
     assert_eq!(error(1), None);
     let locked = error(2).unwrap();
@@ -152,8 +153,8 @@ fn a_whole_signature_needs_no_abi_first() {
     // The first round trip has the call in it.
     let first = &replay.asked()[0];
     assert!(first.iter().any(|it| it.method == "eth_call"), "{first:?}");
-    // A Label named the contract, and nothing else is named.
-    assert_eq!(answer.trust.names, Some(NameWord::Label));
+    // A Label named the contract, and that is no claim about its code.
+    assert_eq!(answer.trust.names, None);
     let calls = calls(answer);
     assert_eq!(
         scaled(&values(&calls[0])[0]),
@@ -181,19 +182,19 @@ fn a_name_stands_for_its_address_in_an_argument() {
 }
 
 /// A session with one account and one View.
-struct Session(ViewCall);
+struct Session(NamedView);
 
 impl Handles for Session {
     fn resolve(&self, handle: &str) -> Result<Meant, HandleError> {
         match handle {
-            "@c1" => Ok(Meant::Account(self.0.spec.target)),
+            "@c1" => Ok(Meant::Account(self.0.call.spec.target)),
             "@v1" => Ok(Meant::View(Box::new(self.0.clone()))),
             _ => Err(HandleError::Gone(format!("{handle} is gone"))),
         }
     }
 
     fn accounts(&self) -> Vec<Address> {
-        vec![self.0.spec.target]
+        vec![self.0.call.spec.target]
     }
 }
 
@@ -203,13 +204,13 @@ fn a_view_runs_again_by_its_handle() {
     let decimals = questions::call("USDC", "decimals()(uint8)", &[]);
     let first = questions::ask(&engine, &decimals).unwrap();
     let view = calls(first.clone())[0].view.clone().unwrap();
-    let session = Session(view);
+    let session = Session(view.into());
     let ask = |target: &str| {
         let calls = Calls {
-            calls: vec![CallText {
+            calls: vec![Ok(CallText {
                 target: target.into(),
                 function: None,
-            }],
+            })],
             ..Calls::default()
         };
         let asked = Asked {
@@ -232,7 +233,7 @@ fn a_view_runs_again_by_its_handle() {
 fn a_unit_for_an_output_that_is_not_there_is_refused() {
     let (engine, _) = engine("mainnet-commands");
     let quotes = Calls {
-        units: vec![("amountOutt".into(), "USDC".into())],
+        units: vec![(OutputSelector::read("amountOutt"), "USDC".into())],
         ..questions::quotes()
     };
     let error = questions::ask(&engine, &quotes).unwrap_err();
@@ -242,7 +243,7 @@ fn a_unit_for_an_output_that_is_not_there_is_refused() {
     );
     // And the token has to be one that is known by more than its symbol.
     let quotes = Calls {
-        units: vec![("amountOut".into(), "NOTATOKEN".into())],
+        units: vec![(OutputSelector::read("amountOut"), "NOTATOKEN".into())],
         ..questions::quotes()
     };
     let error = questions::ask(&engine, &quotes).unwrap_err();

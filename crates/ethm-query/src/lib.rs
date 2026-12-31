@@ -33,12 +33,13 @@ mod units;
 
 pub use amount::{Amount, Price, Token};
 pub use answer::{
-    Answer, At, BlockCard, CallCard, Called, CalledFunction, CodeCard, ContractCard, Data,
-    DecodedError, DecodedEvent, EnsCard, Money, Moved, Named, Party, Primary, ProxyCard, Read,
-    Reading, Returned, Shown, SourceCard, TransactionCard, WalletCard, Wrong,
+    Answer, At, BlockCard, BlockOutcome, CallCard, Called, CalledFunction, CodeCard, ContractCard,
+    Data, DecodedError, DecodedEvent, EnsCard, Money, Moved, Named, NamedView, Party, Primary,
+    ProxyCard, Read, Reading, Returned, Sent, Shown, SourceCard, TransactionCard, WalletCard,
+    Wrong,
 };
 pub use badge::{NameWord, Trust, ValueWord};
-pub use call::{CallText, Calls, Function};
+pub use call::{CallText, Calls, Function, MOST_CALLS, OutputSelector};
 pub use decode::panic_words;
 pub use engine::{
     Asked, Engine, HandleError, Handles, Meant, NoHandles, QueryError, Sources, no_label,

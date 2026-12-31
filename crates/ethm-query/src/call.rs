@@ -1,13 +1,14 @@
 //! `call`: what functions of contracts return, all at one block.
 
 use alloy_primitives::{Address, B256};
-use ethm_providers::{Called as Said, ContractCall, RpcFailure, StateQuery};
+use ethm_providers::{
+    Called as Said, ContractCall, FunctionName, NameOrigin, RpcFailure, StateQuery,
+};
 use ethm_views::{Function as Abi, Outcome, Value, ViewCall, ViewSpec, function, split};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    amount::Token,
-    answer::{Answer, Called, Data, Reading, Returned, Shown, Wrong},
+    answer::{Answer, Called, Data, NamedView, Reading, Returned, Shown, Wrong},
     decode,
     engine::{Command, HandleError, Meant, QueryError, error_of},
     known::Questions,
@@ -36,18 +37,66 @@ pub struct Function {
 /// Several calls, and what holds for all of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Calls {
-    /// The calls.
-    pub calls: Vec<CallText>,
+    /// The calls. A line of a batch that is none is there with what is wrong
+    /// with it, so that it takes nothing from the others.
+    pub calls: Vec<Result<CallText, String>>,
     /// Who calls.
     pub from: Option<String>,
     /// Outputs, each with the token it is an amount of.
-    pub units: Vec<(String, String)>,
+    pub units: Vec<(OutputSelector, String)>,
+}
+
+/// The most calls of one question.
+pub const MOST_CALLS: usize = 500;
+/// The longest line of a batch, in bytes.
+const MOST_LINE: usize = 64 << 10;
+
+/// Which output of a call is meant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputSelector {
+    /// The one with this name.
+    Name(String),
+    /// The one at this place, from 0.
+    Index(usize),
+}
+
+impl OutputSelector {
+    /// Reads one. A name in Solidity never starts with a digit.
+    pub fn read(text: &str) -> Self {
+        text.parse()
+            .map_or_else(|_| Self::Name(text.into()), Self::Index)
+    }
+
+    /// Where it is among the outputs of a call.
+    fn find(&self, values: &[Shown]) -> Option<usize> {
+        match self {
+            Self::Name(name) => values.iter().position(|it| it.name == *name),
+            Self::Index(at) => (*at < values.len()).then_some(*at),
+        }
+    }
+}
+
+impl std::fmt::Display for OutputSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name(name) => f.write_str(name),
+            Self::Index(at) => write!(f, "output {at}"),
+        }
+    }
 }
 
 impl CallText {
     /// Reads a line of a batch: the contract, the function and its arguments,
     /// with spaces between them.
     pub fn read(line: &str) -> Result<Self, String> {
+        if line.len() > MOST_LINE {
+            let start: String = line.chars().take(40).collect();
+            return Err(format!(
+                "the line `{start}…` has {} bytes, and {MOST_LINE} is the most",
+                line.len()
+            ));
+        }
         let words = split(line.trim(), char::is_whitespace)
             .ok_or_else(|| format!("a bracket or a quote is left open in `{line}`"))?;
         let mut words = words
@@ -63,11 +112,14 @@ impl CallText {
     }
 
     /// The calls of a batch, one on each line. An empty line and one that
-    /// starts with `#` are none.
-    pub fn read_all(text: &str) -> Result<Vec<Self>, String> {
+    /// starts with `#` are none. A line that cannot be read has an error of its
+    /// own.
+    pub fn read_all(text: &str) -> Vec<Result<Self, String>> {
         let lines = text.lines().map(str::trim);
         lines
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            // One more than there can be is enough to say so.
+            .take(MOST_CALLS + 1)
             .map(Self::read)
             .collect()
     }
@@ -83,17 +135,31 @@ struct Pending {
 struct Made {
     view: ViewCall,
     /// Whose ABI gave the types it returns. None when the question did.
-    origin: Option<ethm_providers::NameOrigin>,
-    /// Its place among the questions.
+    origin: Option<NameOrigin>,
+    /// Its place among the calls.
     at: usize,
 }
 
 /// The function that is meant, before its contract is known.
 enum Meaning {
     /// Everything about it.
-    View(ViewCall),
+    View(NamedView),
     /// Its text.
     Text(Function),
+}
+
+impl Meaning {
+    /// What the function is called, for a file that may describe it.
+    fn function(&self) -> FunctionName {
+        let selector = |function: &Abi| FunctionName::Selector(function.selector());
+        match self {
+            Self::View(view) => selector(&view.call.function),
+            Self::Text(text) => Abi::parse(&text.signature).map_or_else(
+                |_| FunctionName::Name(text.signature.clone()),
+                |it| selector(&it),
+            ),
+        }
+    }
 }
 
 fn wrong(problem: impl ToString) -> Wrong {
@@ -126,6 +192,11 @@ impl Command<'_> {
         if asked.calls.is_empty() {
             return Err(QueryError::Usage("there is no call to make".into()));
         }
+        if asked.calls.len() > MOST_CALLS {
+            return Err(QueryError::Usage(format!(
+                "there are more than {MOST_CALLS} calls, and that is the most for one question"
+            )));
+        }
         let from = asked.from.as_deref();
         let from = from
             .map(|it| self.address(it))
@@ -138,13 +209,22 @@ impl Command<'_> {
 
         let mut meant = Vec::new();
         for call in &asked.calls {
-            let it = match self.meant(call) {
+            let read = call.as_ref().map_err(|it| QueryError::Usage(it.clone()));
+            let it = match read.and_then(|call| self.meant(call)) {
                 Ok(it) => Ok(it),
                 Err(error) => Err(error.of_one(asked.calls.len())?),
             };
             meant.push(it);
         }
-        let contracts: Vec<Address> = meant.iter().flatten().map(|(it, _)| *it).collect();
+        let mut contracts: Vec<Address> = meant.iter().flatten().map(|(it, _)| *it).collect();
+        contracts.sort();
+        contracts.dedup();
+        for (contract, meaning) in meant.iter().flatten() {
+            self.wants(*contract, Some(meaning.function()));
+        }
+        if let [contract] = contracts[..] {
+            self.is_target(contract);
+        }
         // The types of a function that was only named are in its ABI. When all
         // are written out, what is at the addresses can come beside the answer.
         let is_whole = |it: &(Address, Meaning)| match &it.1 {
@@ -153,21 +233,20 @@ impl Command<'_> {
                 Abi::parse(&text.signature).is_ok_and(|it| !it.outputs.is_empty())
             }
         };
-        if !meant.iter().flatten().all(is_whole) {
-            self.learn(&contracts)?;
-        }
         let calls = self.settled(|command| {
-            // Nothing is asked here, unless a contract changed.
             if !meant.iter().flatten().all(is_whole) {
                 command.learn(&contracts)?;
             }
             command.answered(&meant, &contracts, from, &units)
         })?;
         for (output, _) in &units {
-            let is_there = |shown: &Shown| shown.name == *output;
-            let has = |it: &Called| matches!(&it.returned, Returned::Values(all) if all.iter().any(is_there));
-            let returned = |it: &Called| matches!(it.returned, Returned::Values(_));
-            if calls.iter().any(returned) && !calls.iter().any(has) {
+            let returned = calls.iter().filter_map(|it| match &it.returned {
+                Returned::Values(all) => Some(all),
+                _ => None,
+            });
+            let returned: Vec<_> = returned.collect();
+            let has_it = |all: &&Vec<Shown>| output.find(all).is_some();
+            if !returned.is_empty() && !returned.iter().any(has_it) {
                 return Err(QueryError::Usage(format!(
                     "no call here returns `{output}`: --unit takes the name of an output, or its place from 0"
                 )));
@@ -190,7 +269,7 @@ impl Command<'_> {
         let target = Target::read(&call.target).map_err(QueryError::Usage)?;
         if let (Target::Handle(handle), None) = (&target, &call.function) {
             return match self.handles.resolve(handle)? {
-                Meant::View(view) => Ok((view.spec.target, Meaning::View(*view))),
+                Meant::View(view) => Ok((view.call.spec.target, Meaning::View(*view))),
                 _ => Err(QueryError::Usage(format!(
                     "{handle} is no View: name the function to call after it"
                 ))),
@@ -210,8 +289,11 @@ impl Command<'_> {
         meant: &[Result<(Address, Meaning), Wrong>],
         contracts: &[Address],
         from: Option<Address>,
-        units: &[(String, Address)],
+        units: &[(OutputSelector, Address)],
     ) -> Result<Option<Vec<Called>>, QueryError> {
+        // What was written runs by itself, and what only says what an answer
+        // means is looked up beside it.
+        let mut asked: Vec<ContractCall> = Vec::new();
         let mut questions = Questions::default();
         let mut pending = Vec::new();
         for it in meant {
@@ -227,7 +309,11 @@ impl Command<'_> {
                         Ok((view, origin)) => {
                             let mut call = ContractCall::new(*contract, view.spec.call.clone());
                             call.from = from;
-                            let at = questions.ask(call);
+                            let known = asked.iter().position(|it| *it == call);
+                            let at = known.unwrap_or_else(|| {
+                                asked.push(call);
+                                asked.len() - 1
+                            });
                             Ok(Made { view, origin, at })
                         }
                     },
@@ -236,58 +322,34 @@ impl Command<'_> {
         }
         let made = |it: &Pending| it.made.as_ref().ok().map(|it| it.view.clone());
         let views: Vec<ViewCall> = pending.iter().filter_map(made).collect();
-        let mut tokens: Vec<Address> = units.iter().map(|(_, token)| *token).collect();
+        for (_, token) in units {
+            self.ask_token(&mut questions, *token);
+        }
         for view in &views {
             self.with_rule(&view.spec, |rule, place| {
-                tokens.extend(rule.tokens(place));
-                for question in rule.questions(place) {
-                    questions.ask(question);
-                }
+                self.ask_rule(&mut questions, rule, place);
             });
         }
-        for token in &tokens {
-            if self.token(*token).is_none() {
-                questions.ask_token(*token);
-            }
-        }
 
-        let mut seen = Vec::new();
-        if !questions.calls.is_empty() {
-            let hints = self.unknown(contracts);
-            // Only a proxy can run other code than a moment ago.
-            let mut still = hints.clone();
-            for contract in contracts {
-                let known = self.contract(*contract).filter(|it| it.running.is_some());
-                for (slot, _) in known.iter().flat_map(|it| &it.slots) {
-                    if !still.slots.contains(&(*contract, *slot)) {
-                        still.slots.push((*contract, *slot));
-                    }
-                }
-            }
+        let mut said = Vec::new();
+        if asked.is_empty() {
+            self.pin()?;
+        } else {
+            let look = self.look(contracts, &mut questions);
             let query = StateQuery {
                 calls: questions.calls.clone(),
-                hints: still.clone(),
+                alone: asked,
+                hints: look.hints.clone(),
                 ..StateQuery::default()
             };
             let mut answer = self.rpc.read(self.at, &query)?;
             self.hold(answer.head);
             questions.hear(std::mem::take(&mut answer.calls));
-            self.hear_tokens(&questions);
-            for (at, (contract, slot)) in still.slots.iter().enumerate().skip(hints.slots.len()) {
-                if let Ok(value) = &answer.hinted_slots[at] {
-                    seen.push((*contract, (*slot, *value)));
-                }
-            }
-            if !hints.accounts.is_empty() {
-                self.learned(&hints, &answer)?;
-            }
-        } else {
-            self.pin()?;
-        }
-        for (contract, value) in seen {
-            if !self.is_still(contract, &[value]) {
+            said = std::mem::take(&mut answer.alone);
+            if !self.looked(&look, &answer, &questions)? {
                 return Ok(None);
             }
+            self.hear_tokens(&questions);
         }
 
         // The tokens that a contract named only now.
@@ -297,7 +359,7 @@ impl Command<'_> {
                 named.extend(rule.named(place, &|call| questions.returned(call)));
             });
         }
-        self.learn_tokens(&named)?;
+        self.learn_named(named)?;
 
         let mut calls = Vec::new();
         for it in pending {
@@ -305,7 +367,7 @@ impl Command<'_> {
                 Err(problem) => (None, Returned::Failed(problem), None),
                 Ok(mut made) => {
                     self.name_outputs(&mut made);
-                    let said = questions.answer(made.at).cloned();
+                    let said = said.get(made.at).cloned();
                     if let (1, Some(Err(failure))) = (meant.len(), &said) {
                         return Err(failure.clone().into());
                     }
@@ -330,9 +392,9 @@ impl Command<'_> {
         &mut self,
         contract: Address,
         meaning: &Meaning,
-    ) -> Result<(ViewCall, Option<ethm_providers::NameOrigin>), QueryError> {
+    ) -> Result<(ViewCall, Option<NameOrigin>), QueryError> {
         let text = match meaning {
-            Meaning::View(view) => return Ok((view.clone(), None)),
+            Meaning::View(view) => return Ok((view.call.clone(), view.names)),
             Meaning::Text(text) => text,
         };
         let known = self.contract(contract);
@@ -390,10 +452,13 @@ impl Command<'_> {
         let function = &mut made.view.function;
         let has_names = |it: &Abi| it.outputs.iter().any(|it| !it.name.is_empty());
         let same = |it: &&Abi| it.selector() == function.selector() && types(it) == types(function);
-        if !has_names(function)
-            && let Some(known) = abi.functions().find(same)
-            && has_names(known)
-        {
+        let Some(known) = abi.functions().find(same).filter(|it| has_names(it)) else {
+            return;
+        };
+        // One that was kept without a word of who named it is this ABI's when
+        // it is all the same.
+        let is_its = made.origin.is_none() && function == known;
+        if !has_names(function) || is_its {
             *function = known.clone();
             made.origin = Some(origin);
         }
@@ -419,7 +484,7 @@ impl Command<'_> {
         view: &ViewCall,
         said: Option<Result<Said, RpcFailure>>,
         questions: &Questions,
-        units: &[(String, Address)],
+        units: &[(OutputSelector, Address)],
     ) -> Returned {
         let bytes = match said {
             Some(Ok(Said::Returned(bytes))) => bytes,
@@ -455,14 +520,12 @@ impl Command<'_> {
         let mut values = decode::shown(outputs);
         self.dress(&view.spec, &mut values, questions);
         for (output, token) in units {
-            let at = values.iter().position(|it| it.name == *output);
-            let at = at.or_else(|| output.parse().ok().filter(|at| *at < values.len()));
-            let Some(at) = at else { continue };
-            if values[at].name.is_empty() {
-                // So that it is known which one was meant.
-                values[at].name.clone_from(output);
-            }
-            match self.token(*token).flatten() {
+            let Some(at) = output.find(&values) else {
+                continue;
+            };
+            // The user said what it is, so a rule has no more to say of it.
+            values[at].reading = None;
+            match self.token(*token) {
                 Some(token) => {
                     if !values[at].scale(token) {
                         self.note(&format!("{output} is no number, so it is no amount"));
@@ -478,13 +541,8 @@ impl Command<'_> {
 
     /// Says what values stand for, where a rule or a Label knows.
     pub(crate) fn dress(&mut self, spec: &ViewSpec, values: &mut [Shown], questions: &Questions) {
-        // A copy, so that the rule can look into it.
-        let tokens = self.tokens.clone();
-        let token = |address: Address| match address.is_zero() {
-            true => Some(Token::native()),
-            false => tokens.get(&address).cloned().flatten(),
-        };
         self.with_rule(spec, |rule, place| {
+            let token = |address| self.token(address);
             rule.read(place, values, &|call| questions.returned(call), &token);
         });
         self.name_accounts(values);
@@ -517,10 +575,15 @@ mod tests {
         assert_eq!(function.args, ["(WETH, USDC, 10ether,500,0)"]);
 
         let all = "# reads\n\nUSDC balanceOf(address)(uint256)  @c1\n  @v1  \n";
-        let all = CallText::read_all(all).unwrap();
+        let all = CallText::read_all(all).into_iter();
+        let all: Vec<_> = all.map(Result::unwrap).collect();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].function.as_ref().unwrap().args, ["@c1"]);
         assert_eq!((all[1].target.as_str(), &all[1].function), ("@v1", &None));
-        assert!(CallText::read_all("USDC f (1,2").is_err());
+        // A line that is no call takes nothing from the one after it.
+        let all = CallText::read_all("USDC f (1,2\nUSDC decimals");
+        assert!(all[0].is_err() && all[1].is_ok(), "{all:?}");
+        let long = format!("USDC f {}", "1".repeat(MOST_LINE));
+        assert!(CallText::read(&long).unwrap_err().len() < 200);
     }
 }

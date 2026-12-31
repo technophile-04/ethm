@@ -11,7 +11,7 @@ mod json;
 
 use alloy_primitives::{Address, U256};
 use ethm_daemon::Thing;
-use ethm_providers::{ChainId, EvmRules, NameOrigin};
+use ethm_providers::{ChainId, NameOrigin};
 use ethm_query::{Amount, Answer, Data, Money, Party, Price, Reading, Returned, Shown, Token};
 use ethm_views::Value;
 
@@ -72,10 +72,7 @@ pub(crate) fn things(answer: &Answer) -> Vec<Thing> {
 
 /// The chain's own coin. On a chain that nobody described it can be any.
 fn coin(chain: ChainId) -> &'static str {
-    match chain.profile().rules {
-        EvmRules::Unknown => "native",
-        _ => "ETH",
-    }
+    chain.profile().coin.unwrap_or("native")
 }
 
 /// An amount to read. Digits are left off and never rounded, so it does not

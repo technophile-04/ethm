@@ -2,10 +2,15 @@
 //!
 //! Everything that comes back is of one block. A question that names it by its
 //! hash is of no other. A question about the newest block would take a round
-//! trip only to learn that hash, so calls go out before it is known, and the
-//! fold asks `Multicall3` which block it runs in. The number, the time and the
-//! hash of the one before have to be those of the head that came beside it. If
-//! they are not, the calls are asked again by hash.
+//! trip only to learn that hash, so calls go out before it is known. They are
+//! held to the head that comes beside them:
+//!
+//! - A fold asks `Multicall3` which block it runs in. The number, the time and
+//!   the hash of the one before have to be those of that head.
+//! - A call by itself cannot say so. The head is asked for before such calls,
+//!   between them and after them, and has to be the same each time.
+//!
+//! If they are not, the calls are asked again by hash.
 
 use alloy_primitives::{Address, B256, Bytes, U64, U256};
 use alloy_sol_types::{SolCall, sol};
@@ -29,6 +34,10 @@ sol! {
 
 /// How many calls say which block a fold runs in.
 const NAMING: usize = 3;
+
+/// How many calls go out by themselves before the head is asked for again. A
+/// request to a node has room for more than these.
+const HELD: usize = 16;
 
 /// The head of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,8 +65,12 @@ impl Head {
 /// What is asked about state, all at one block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateQuery {
-    /// Calls of contracts.
+    /// Calls that only look something up. They are folded, so the caller is
+    /// `Multicall3`, and all of them run in one transaction.
     pub calls: Vec<ContractCall>,
+    /// Calls that run as somebody wrote them: nobody calls unless the call
+    /// says who, and none sees what another one left behind.
+    pub alone: Vec<ContractCall>,
     /// Accounts, each with its code, its ETH and its nonce.
     pub accounts: Vec<Address>,
     /// Storage slots.
@@ -69,8 +82,8 @@ pub struct StateQuery {
 /// Accounts and slots that are looked at beside a question.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hints {
-    /// Accounts.
-    pub accounts: Vec<Address>,
+    /// Accounts, for their code alone.
+    pub codes: Vec<Address>,
     /// Storage slots.
     pub slots: Vec<(Address, B256)>,
 }
@@ -91,14 +104,16 @@ pub struct AccountState {
 pub struct StateAnswer {
     /// The block that all of it is of.
     pub head: Head,
-    /// What came of each call.
+    /// What came of each call that was folded.
     pub calls: Vec<Answer<Called>>,
+    /// What came of each call by itself.
+    pub alone: Vec<Answer<Called>>,
     /// Each account.
     pub accounts: Vec<Answer<AccountState>>,
     /// Each slot.
     pub slots: Vec<Answer<B256>>,
-    /// Each account of the hints.
-    pub hinted_accounts: Vec<Answer<AccountState>>,
+    /// Each code of the hints. It is empty when there is none.
+    pub hinted_codes: Vec<Answer<Bytes>>,
     /// Each slot of the hints.
     pub hinted_slots: Vec<Answer<B256>>,
 }
@@ -135,7 +150,9 @@ impl Rpc {
         let only_calls = query.accounts.is_empty()
             && query.slots.is_empty()
             && query.calls.iter().all(|call| call.from.is_none());
-        if only_calls && !query.calls.is_empty() && self.folds.name_their_block() {
+        let has_calls = !(query.calls.is_empty() && query.alone.is_empty());
+        let can_fold = query.calls.is_empty() || self.folds.name_their_block();
+        if only_calls && has_calls && can_fold {
             return self.read_by_name(at, query);
         }
         let head = self.head(at)?;
@@ -143,9 +160,8 @@ impl Rpc {
     }
 
     /// What there is at about this block, with its head, always in one round
-    /// trip. When `at` has no hash the answers need not be of one block. So
-    /// they say what to ask next, or are of what does not change, like the
-    /// decimals of a token.
+    /// trip. When `at` has no hash the answers need not be of one block, so
+    /// they only say what to ask next.
     pub fn glance(&self, at: BlockRef, query: &StateQuery) -> Answer<StateAnswer> {
         let tag = match at {
             BlockRef::Hash(hash) | BlockRef::At(Pinned { hash, .. }) => {
@@ -173,6 +189,7 @@ impl Rpc {
         };
         let kept: Option<(Block, Vec<Receipt>)> =
             hash.and_then(|hash| Some((self.kept(hash, "block")?, self.kept(hash, "receipts")?)));
+        let kept = kept.filter(|(block, receipts)| are_of(receipts, block));
         let mut calls = vec![block_head(BlockRef::Finalized)];
         if kept.is_none() {
             calls.push(RpcCall {
@@ -190,7 +207,7 @@ impl Rpc {
             .ok()
             .and_then(|said| self.heard_head(method, BlockRef::Finalized, &said).ok());
         let (block, receipts) = match kept {
-            Some((block, receipts)) => (block, Ok(receipts)),
+            Some((block, receipts)) => (block, Ok(Some(receipts))),
             None => {
                 let said = next().map_err(|error| self.failed(method, &error))?;
                 let block: Block = self.read_as(method, &said, "that block")?;
@@ -204,10 +221,19 @@ impl Rpc {
                     .map_err(|error| self.failed(RECEIPTS, &error))
                     .and_then(|said| self.heard_receipts(&said, &block))
                     // They are of another block when a new one came in between.
-                    .and_then(|its| its.map_or_else(|| self.block_receipts(pinned), Ok));
+                    .and_then(|its| match its {
+                        None => self.block_receipts(pinned).map(Some),
+                        its => Ok(its),
+                    });
                 (block, receipts)
             }
         };
+        // Each transaction is read by the receipt at its place.
+        let receipts = receipts.and_then(|receipts| {
+            receipts
+                .filter(|its| are_of(its, &block))
+                .ok_or_else(|| self.odd(RECEIPTS, "they are not those of its transactions"))
+        });
         Ok(WholeBlock {
             is_final: last_final.map(|last| block.number <= last.number),
             block,
@@ -272,8 +298,11 @@ impl Rpc {
         calls.extend(query.others(tag));
         let before = calls.len();
         calls.extend(asked.iter().map(|call| call.at(tag)));
+        let folded = calls.len() - before;
+        calls.extend(query.alone.iter().map(|call| call.at(tag)));
         let mut said = self.send(calls);
-        let together = said.split_off(before);
+        let mut together = said.split_off(before);
+        let alone = together.split_off(folded);
         let head = match head {
             Ok(head) => head,
             Err(at) => {
@@ -285,11 +314,12 @@ impl Rpc {
             }
         };
         let calls = self.heard_together(&query.calls, &asked, together, head.pinned());
-        Ok(self.heard_others(query, said).answer(head, calls))
+        let alone = alone.into_iter().map(|said| self.called(said)).collect();
+        Ok(self.heard_others(query, said).answer(head, calls, alone))
     }
 
-    /// Asks calls at a block that is not named by a hash, and holds the fold
-    /// to the head beside it.
+    /// Asks calls at a block that is not named by a hash, and holds them to the
+    /// head beside them.
     fn read_by_name(&self, at: BlockRef, query: &StateQuery) -> Answer<StateAnswer> {
         let calls = &query.calls;
         let head = block_head(at);
@@ -303,12 +333,18 @@ impl Rpc {
         let folds = calls
             .chunks(FOLD - NAMING)
             .map(|some| super::fold::fold(&[&naming[..], some].concat()).at(&tag));
-        let mut asked = vec![head];
+        let mut asked = vec![head.clone()];
         asked.extend(query.others(&tag));
         let before = asked.len();
         asked.extend(folds);
+        let folded = asked.len() - before;
+        for some in query.alone.chunks(HELD) {
+            asked.extend(some.iter().map(|call| call.at(&tag)));
+            asked.push(head.clone());
+        }
         let mut others = self.send(asked);
-        let said = others.split_off(before);
+        let mut said = others.split_off(before);
+        let alone = said.split_off(folded);
         let head = others.remove(0);
         let head = head.map_err(|error| self.failed(method, &error))?;
         let head = self.heard_head(method, at, &head)?;
@@ -335,7 +371,38 @@ impl Rpc {
         .into_iter();
         let answer = |answer: Option<_>| answer.or_else(|| again.next());
         let answers = answers.into_iter().filter_map(answer).collect();
-        Ok(self.heard_others(query, others).answer(head, answers))
+        let alone = match self.held_to(&head, method, at, alone) {
+            Some(alone) => alone,
+            None => self.each(&query.alone, pinned),
+        };
+        Ok(self
+            .heard_others(query, others)
+            .answer(head, answers, alone))
+    }
+
+    /// What came of calls by themselves, when every head between them is this
+    /// one. None when a block came in while they ran.
+    fn held_to(
+        &self,
+        head: &Head,
+        method: &'static str,
+        at: BlockRef,
+        said: Vec<Result<Box<RawValue>, RpcError>>,
+    ) -> Option<Vec<Answer<Called>>> {
+        let count = said.len();
+        let mut calls = Vec::with_capacity(count);
+        for (place, said) in said.into_iter().enumerate() {
+            let is_head = place % (HELD + 1) == HELD || place + 1 == count;
+            if !is_head {
+                calls.push(self.called(said));
+                continue;
+            }
+            let again = said.ok().map(|said| self.heard_head(method, at, &said));
+            if again != Some(Ok(*head)) {
+                return None;
+            }
+        }
+        Some(calls)
     }
 
     /// Whether the block that a fold saw is the one with this head.
@@ -382,8 +449,7 @@ impl Rpc {
     fn heard_receipts(&self, said: &RawValue, block: &Block) -> Answer<Option<Vec<Receipt>>> {
         let receipts: Vec<Receipt> =
             self.read_as("eth_getBlockReceipts", said, "that block's receipts")?;
-        let is_its = |receipt: &Receipt| receipt.block_hash == block.hash;
-        if receipts.len() != block.transactions.len() || !receipts.iter().all(is_its) {
+        if !are_of(&receipts, block) {
             return Ok(None);
         }
         self.keep(block.hash, "receipts", said);
@@ -398,8 +464,7 @@ impl Rpc {
     ) -> Others {
         let mut said = said.into_iter();
         let mut next = || said.next().expect("each call has an answer");
-        let accounts = query.accounts.iter().chain(&query.hints.accounts);
-        let accounts = accounts.map(|_| {
+        let accounts = query.accounts.iter().map(|_| {
             let [code, balance, nonce] = [next(), next(), next()];
             Ok(AccountState {
                 code: self.heard("eth_getCode", code)?,
@@ -407,7 +472,9 @@ impl Rpc {
                 nonce: self.heard::<U64>("eth_getTransactionCount", nonce)?.to(),
             })
         });
-        let mut accounts: Vec<_> = accounts.collect();
+        let accounts: Vec<_> = accounts.collect();
+        let codes = query.hints.codes.iter();
+        let hinted_codes = codes.map(|_| self.heard("eth_getCode", next())).collect();
         // Some clients leave out the zeros in front.
         let slots = query.slots.iter().chain(&query.hints.slots).map(|_| {
             self.heard::<U256>("eth_getStorageAt", next())
@@ -415,7 +482,7 @@ impl Rpc {
         });
         let mut slots: Vec<_> = slots.collect();
         Others {
-            hinted_accounts: accounts.split_off(query.accounts.len()),
+            hinted_codes,
             accounts,
             hinted_slots: slots.split_off(query.slots.len()),
             slots,
@@ -435,19 +502,22 @@ impl Rpc {
 impl StateQuery {
     /// Everything in it that is no call of a contract.
     fn others(&self, tag: &Value) -> Vec<RpcCall> {
-        let accounts = self.accounts.iter().chain(&self.hints.accounts);
-        let accounts = accounts.flat_map(|account| {
-            ["eth_getCode", "eth_getBalance", "eth_getTransactionCount"].map(|method| RpcCall {
-                method,
-                params: json!([account, tag]),
-            })
+        let of = |method, account: &Address| RpcCall {
+            method,
+            params: json!([account, tag]),
+        };
+        let accounts = self.accounts.iter().flat_map(|account| {
+            ["eth_getCode", "eth_getBalance", "eth_getTransactionCount"]
+                .map(|method| of(method, account))
         });
+        let codes = self.hints.codes.iter();
+        let codes = codes.map(|account| of("eth_getCode", account));
         let slots = self.slots.iter().chain(&self.hints.slots);
         let slots = slots.map(|(account, slot)| RpcCall {
             method: "eth_getStorageAt",
             params: json!([account, slot, tag]),
         });
-        accounts.chain(slots).collect()
+        accounts.chain(codes).chain(slots).collect()
     }
 }
 
@@ -455,21 +525,43 @@ impl StateQuery {
 struct Others {
     accounts: Vec<Answer<AccountState>>,
     slots: Vec<Answer<B256>>,
-    hinted_accounts: Vec<Answer<AccountState>>,
+    hinted_codes: Vec<Answer<Bytes>>,
     hinted_slots: Vec<Answer<B256>>,
 }
 
 impl Others {
-    fn answer(self, head: Head, calls: Vec<Answer<Called>>) -> StateAnswer {
+    fn answer(
+        self,
+        head: Head,
+        calls: Vec<Answer<Called>>,
+        alone: Vec<Answer<Called>>,
+    ) -> StateAnswer {
         StateAnswer {
             head,
             calls,
+            alone,
             accounts: self.accounts,
             slots: self.slots,
-            hinted_accounts: self.hinted_accounts,
+            hinted_codes: self.hinted_codes,
             hinted_slots: self.hinted_slots,
         }
     }
+}
+
+/// Whether these are the receipts of a block, each at the place of its own
+/// transaction.
+fn are_of(receipts: &[Receipt], block: &Block) -> bool {
+    let is_its = |(at, (receipt, sent)): (usize, (&Receipt, &Transaction))| {
+        receipt.block_hash == block.hash
+            && receipt.transaction_hash == sent.hash
+            && receipt.transaction_index == U64::from(at)
+    };
+    receipts.len() == block.transactions.len()
+        && receipts
+            .iter()
+            .zip(&block.transactions)
+            .enumerate()
+            .all(is_its)
 }
 
 /// The question for the head of a block.

@@ -25,13 +25,13 @@ next     ethm inspect @c1 · ethm source @c1
 
 ```console
 $ ethm call USDC 'balanceOf(address)(uint256)' PoolManager
-mainnet USDC 0xa0b8…eb48 @c4 at block 26,750,029 · rpc · label
+mainnet USDC 0xa0b8…eb48 @c4 at block 26,750,029 · rpc
 balanceOf(0x0000…8a90) @v1
   29,020,603.990029 "USDC"
 next     ethm why @v1 · ethm call @v1
 ```
 
-The first line ends with where it came from: `rpc` is a node's word that nobody checked, `proven` means that a trusted header commits to it. A second word is for names that are weaker than exact source: `partial abi`, `label`, `4byte`, `no abi`. A number is scaled only when a rule or `--unit <output>=<token>` says of which token it is. `--strict` exits 3 on `rpc`.
+The first line ends with where it came from: `rpc` is a node's word that nobody checked, `proven` means that a trusted header commits to it. A second word is for names that are weaker than exact source: `partial abi`, `given abi`, `4byte`, `no abi`. A number is scaled only when a rule or `--unit <output>=<token>` says of which token it is. `--strict` exits 3 on `rpc`.
 
 ## Then prove
 

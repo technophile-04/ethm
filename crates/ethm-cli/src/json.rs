@@ -104,7 +104,7 @@ pub(crate) fn with_refs(
             Thing::Account(account) => json!(account),
             Thing::Transaction(hash) => json!(hash),
             Thing::Write(fact) => json!(fact.id()),
-            Thing::View(view) => json!(view.spec.id(chain.0)),
+            Thing::View(view) => json!(view.call.spec.id(chain.0)),
         };
     }
     answer

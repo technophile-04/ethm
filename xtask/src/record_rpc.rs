@@ -14,7 +14,8 @@ mod questions;
 use std::{
     fs,
     sync::{Arc, Mutex},
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 use ethm_providers::{
@@ -23,7 +24,11 @@ use ethm_providers::{
     NodeChoice, Pinned, Receipt, Recording, Resolution, ResolvedBy, Rpc, RpcCall, RpcError,
     Sourcify, Transaction, UNIVERSAL_RESOLVER, Web,
 };
-use serde_json::{json, value::RawValue};
+use ethm_query::{Answer, QueryError};
+use serde_json::{
+    json,
+    value::{RawValue, to_raw_value},
+};
 
 use crate::{Result, root};
 
@@ -38,6 +43,11 @@ pub(crate) struct Args {
     /// Ask this node in place of the chain's own.
     #[arg(long, value_name = "URL")]
     rpc: Option<String>,
+    /// Ask at this block, as if it was the newest. The node has to keep its
+    /// state. So a recording can be made again when only the questions are
+    /// others, and every number in it stays.
+    #[arg(long, value_name = "NUMBER")]
+    block: Option<u64>,
 }
 
 /// What is asked for one recording.
@@ -87,7 +97,7 @@ fn record(args: &Args, name: &str, chain: &str, questions: Questions) -> Result 
         params: json!([]),
     }]);
     let client = client.into_iter().next().ok_or("no answer")??;
-    let at = rpc.pin(BlockRef::Latest)?;
+    let at = rpc.pin(args.block.map_or(BlockRef::Latest, BlockRef::Number))?;
     // The questions of a test start from the block, and not from the newest.
     recorder.forget();
     recorder.hold(at.number);
@@ -351,16 +361,20 @@ fn commands_of_all_kinds(asked: &Asked) -> Result {
         let alone = asked.engine(1);
         for (time, engine) in [("cold", &alone), ("warm", &alone), ("after all", &engine)] {
             let what = format!("show {target}, {time}");
-            asked.timed(&what, || commands::show(engine, target))?;
+            asked.timed(&what, || patiently(|| commands::show(engine, target)))?;
         }
     }
     for calls in commands::calls() {
-        let function = calls.calls[0].function.as_ref();
+        let function = calls.calls[0]
+            .as_ref()
+            .map_err(String::clone)?
+            .function
+            .as_ref();
         let function = function.map_or("", |it| it.signature.as_str());
         let alone = asked.engine(1);
         for (time, engine) in [("cold", &alone), ("warm", &alone), ("after all", &engine)] {
             let what = format!("call {function}, {time}");
-            asked.timed(&what, || commands::ask(engine, &calls))?;
+            asked.timed(&what, || patiently(|| commands::ask(engine, &calls)))?;
         }
     }
     let before = asked.recorder.copy();
@@ -377,11 +391,31 @@ fn commands_of_all_kinds(asked: &Asked) -> Result {
     for hash in hashes {
         for (time, engine) in [("cold", &asked.engine(1)), ("after all", &engine)] {
             asked.timed(&format!("show {hash}, {time}"), || {
-                commands::show(engine, &hash)
+                patiently(|| commands::show(engine, &hash))
             })?;
         }
     }
     Ok(())
+}
+
+/// Asks again when an answer went without names that somebody was too slow to
+/// give. A test would miss them in the recording.
+fn patiently(
+    ask: impl Fn() -> std::result::Result<Answer, QueryError>,
+) -> std::result::Result<Answer, QueryError> {
+    let is_whole = |answer: &std::result::Result<Answer, QueryError>| {
+        let missing = |note: &String| note.contains("in time") || note.contains("missing");
+        matches!(answer, Ok(it) if !it.trust.notes.iter().any(missing))
+    };
+    let mut answer = ask();
+    for _ in 0..5 {
+        if is_whole(&answer) {
+            break;
+        }
+        thread::sleep(Duration::from_secs(2));
+        answer = ask();
+    }
+    answer
 }
 
 /// The newest transaction of the last blocks that is like this.
@@ -474,6 +508,7 @@ impl ChainRpc for Recorder {
         self.node.is_public()
     }
 
+    /// What was asked once is given again, as the recording will.
     fn send(&self, calls: &[RpcCall]) -> Vec<std::result::Result<Box<RawValue>, RpcError>> {
         let newest = *self.newest.lock().expect("nothing panics with it");
         let mut sent = calls.to_vec();
@@ -483,12 +518,43 @@ impl ChainRpc for Recorder {
                 *param = json!(format!("{number:#x}"));
             }
         }
-        let answers = self.node.send(&sent);
+        let is_it =
+            |it: &Exchange, call: &RpcCall| it.method == call.method && it.params == call.params;
+        let known = self.copy().exchanges;
+        let known = calls
+            .iter()
+            .map(|call| known.iter().find(|it| is_it(it, call)));
+        let known: Vec<Option<Exchange>> = known.map(Option::<&_>::cloned).collect();
+        let is_open = |(_, known): &(RpcCall, &Option<Exchange>)| known.is_none();
+        let open: Vec<RpcCall> = sent
+            .into_iter()
+            .zip(&known)
+            .filter(is_open)
+            .map(|(call, _)| call)
+            .collect();
+        let mut heard = match open.is_empty() {
+            true => Vec::new(),
+            false => self.node.send(&open),
+        }
+        .into_iter();
+        let mut answers = Vec::new();
+        for known in known {
+            answers.push(match known {
+                None => heard.next().expect("each call has an answer"),
+                Some(Exchange {
+                    error: Some(error), ..
+                }) => Err(error),
+                Some(it) => Ok(it
+                    .result
+                    .unwrap_or_else(|| to_raw_value(&()).expect("null is JSON"))),
+            });
+        }
         let mut kept = self.kept.lock().expect("nothing panics with it");
         kept.round_trips += 1;
         for (call, answer) in calls.iter().zip(&answers) {
-            let is_it = |it: &Exchange| it.method == call.method && it.params == call.params;
-            if kept.exchanges.iter().any(is_it) {
+            // A node that was only away for a moment is asked again.
+            let is_away = matches!(answer, Err(RpcError::Silent(_) | RpcError::Status(_)));
+            if is_away || kept.exchanges.iter().any(|it| is_it(it, call)) {
                 continue;
             }
             kept.exchanges.push(Exchange {
@@ -503,10 +569,15 @@ impl ChainRpc for Recorder {
 }
 
 impl Web for Recorder {
+    /// What was fetched once is given again, as the recording will. So a
+    /// repository that is slow today is waited for once.
     fn fetch(&self, fetch: &Fetch) -> std::result::Result<(u16, Vec<u8>), EndpointError> {
+        let is_it = |it: &Fetched| it.url == fetch.url && it.body == fetch.body;
+        if let Some(it) = self.copy().fetched.iter().find(|it| is_it(it)) {
+            return Ok((it.status, it.answer.clone().into_bytes()));
+        }
         let (status, answer) = LiveWeb.fetch(fetch)?;
         let mut kept = self.kept.lock().expect("nothing panics with it");
-        let is_it = |it: &Fetched| it.url == fetch.url && it.body == fetch.body;
         if !kept.fetched.iter().any(is_it) {
             kept.fetched.push(Fetched {
                 url: fetch.url.clone(),

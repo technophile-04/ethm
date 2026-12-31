@@ -235,18 +235,22 @@ impl Rule {
         asked
     }
 
-    /// The tokens that those questions were answered with.
+    /// The tokens that those questions were answered with, each with its
+    /// question.
     pub(crate) fn named(
         &self,
         place: &Place<'_>,
         answer: &dyn Fn(&ContractCall) -> Option<Bytes>,
-    ) -> Vec<Address> {
+    ) -> Vec<(ContractCall, Address)> {
         if !self.holds(place) {
             return Vec::new();
         }
         let asked = self.sources().filter_map(|it| place.question(it));
         asked
-            .filter_map(|(call, word)| address_in(&answer(&call)?, word))
+            .filter_map(|(call, word)| {
+                let token = address_in(&answer(&call)?, word)?;
+                Some((call, token))
+            })
             .collect()
     }
 

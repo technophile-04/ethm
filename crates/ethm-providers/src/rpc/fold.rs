@@ -168,7 +168,10 @@ impl Rpc {
     }
 
     /// Reads the answer to an `eth_call`.
-    fn called(&self, said: Result<Box<serde_json::value::RawValue>, RpcError>) -> Answer<Called> {
+    pub(super) fn called(
+        &self,
+        said: Result<Box<serde_json::value::RawValue>, RpcError>,
+    ) -> Answer<Called> {
         match said {
             Ok(said) => self
                 .read_as(METHOD, &said, "a result")

@@ -10,7 +10,7 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{Coverage, Fact, FactStream};
 use ethm_eip8317::{Contradiction, NameGrade, NameGrades, ValueKind};
 use ethm_providers::{BlockRef, ChainId, NodeChoice};
-use ethm_query::Calls;
+use ethm_query::{Calls, NamedView};
 use ethm_registry::{LayoutGrade, SnapshotId};
 use ethm_state::{BlockId, Chain, CodeIdentity, Endpoints, HeadTrust, SourceMatch};
 use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
@@ -75,8 +75,8 @@ pub struct Query {
     pub ens: Option<NodeChoice>,
     /// The block to answer at.
     pub at: BlockRef,
-    /// An ABI the user gave.
-    pub abi: Option<GivenFile>,
+    /// The ABIs the user gave, the first one first.
+    pub abis: Vec<GivenFile>,
     /// The project whose artifacts and deployments are looked at.
     pub project: Option<PathBuf>,
     /// How long the one who asks waits, in milliseconds.
@@ -1005,7 +1005,7 @@ pub enum Thing {
     /// A write: `@wN`.
     Write(#[serde(with = "fact")] Box<Fact>),
     /// A View: `@vN`.
-    View(Box<ViewCall>),
+    View(Box<NamedView>),
 }
 
 /// How a value of another crate crosses the line: as its canonical bytes

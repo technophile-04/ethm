@@ -25,6 +25,9 @@ use crate::{
 const STEPS: usize = 8;
 /// The room for the text of a whole batch, in answers.
 const BATCH_ANSWERS: usize = 4;
+/// The room for the text of one `inspect`, in answers. Its command has no
+/// cap, and a host has to know how much can come.
+const INSPECT_ANSWERS: usize = 4;
 /// The room of the object beside a text, in characters for each character
 /// the text may have. It holds the facts the text shows, and it is what a
 /// host may put before its model too.
@@ -100,19 +103,15 @@ const CORE: [Tool; 7] = [
     Tool {
         command: "show",
         title: "Show an address, transaction or block",
-        about: "What is this? As a node tells it; with writes, the proven storage writes of a transaction or block.",
+        about: "What is this? As a node tells it; with writes, the proven writes of a transaction or block.",
         args: &[
             placed(
                 "target",
                 Kind::Text,
-                "address, ENS name, label, tx hash, block or @handle",
+                "address, ENS name, label, tx, block or @handle",
             ),
             option("writes", Kind::Switch, ""),
-            option(
-                "check_slot",
-                Kind::Texts,
-                "SLOT=NAME: fail if the layout differs",
-            ),
+            option("check_slot", Kind::Texts, "SLOT=NAME: fail if it differs"),
             CHAIN,
             SESSION,
             BLOCK,
@@ -125,7 +124,7 @@ const CORE: [Tool; 7] = [
     Tool {
         command: "call",
         title: "Call a read function",
-        about: "Asks a contract: decoded outputs, or why it reverted.",
+        about: "Decoded outputs, or why it reverted.",
         args: &[
             placed("target", Kind::Text, "contract, label or @v1"),
             placed("function", Kind::Text, "name, or name(types)(returns)"),
@@ -135,6 +134,7 @@ const CORE: [Tool; 7] = [
             CHAIN,
             SESSION,
             BLOCK,
+            STRICT,
             ALL,
         ],
         needs: 1,
@@ -143,7 +143,7 @@ const CORE: [Tool; 7] = [
     Tool {
         command: "diff",
         title: "Diff a contract",
-        about: "What changed in a contract's storage between two blocks? Give range or last.",
+        about: "What changed in a contract between two blocks? Give range or last.",
         args: &[
             placed("target", Kind::Text, "contract or @handle"),
             placed("range", Kind::Text, "AFTER..TO"),
@@ -177,7 +177,7 @@ const CORE: [Tool; 7] = [
     Tool {
         command: "inspect",
         title: "Inspect proven evidence",
-        about: "The proven storage values of a contract, or all behind a handle: whole hashes and proofs.",
+        about: "The proven values of a contract, or all behind a handle: whole hashes and proofs.",
         args: &[
             placed("target", Kind::Text, "contract, tx hash or @handle"),
             DELTA,
@@ -193,7 +193,7 @@ const CORE: [Tool; 7] = [
     Tool {
         command: "source",
         title: "Read verified source",
-        about: "Verified files of the code a contract runs, or the part asked for.",
+        about: "Verified files of the code a contract runs, or a part.",
         args: &[
             placed("contract", Kind::Text, "contract or @handle"),
             option("file", Kind::Text, "path or its end"),
@@ -403,12 +403,17 @@ impl Tool {
 
 type Question = (Reading, Globals);
 
-fn answer((reading, globals): Question) -> (Kept, Result<(), Failure>) {
+fn answer((reading, mut globals): Question) -> (Kept, Result<(), Failure>) {
+    let room = globals.most_chars() * OBJECT;
+    if matches!(reading, Reading::Inspect { .. }) && !globals.all {
+        let whole = globals.usual_chars * INSPECT_ANSWERS;
+        globals.max_chars.get_or_insert(whole);
+    }
     let (mut kept, ended) = Ask::keep(&globals, reading);
     if ended.is_ok() {
         kept.object = object::neutral(kept.object);
         if !globals.all {
-            kept.object = bounded(kept.object, globals.most_chars() * OBJECT);
+            kept.object = bounded(kept.object, room);
         }
     }
     (kept, ended)
@@ -671,7 +676,8 @@ fn steps(given: &Map<String, Value>, server: &Globals) -> Result<Vec<Step>, Fail
         .filter(|steps| (1..=STEPS).contains(&steps.len()))
         .ok_or_else(wrong)?;
     let count = steps.len();
-    let server = server.with_chars(|most| most.min(most * BATCH_ANSWERS / count));
+    let mut server = server.with_chars(|most| most.min(most * BATCH_ANSWERS / count));
+    server.max_chars = Some(server.most_chars());
     steps
         .iter()
         .map(|step| {

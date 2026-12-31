@@ -43,14 +43,14 @@ slot0() @v1
   unlocked                    true
 next     ethm why @v1 · ethm call @v1
 $ ethm call --batch fixtures/calls/quotes.txt --unit amountOut=USDC
-mainnet 3 calls at block 26,750,029 · rpc · label · 2 round trips
-@v2 UniswapV3QuoterV2 quoteExactInputSingle(fee 500, …)  amountOut 16,391.617176 "USDC" · sqrtPriceX96After 1.956e33 · initializedTicksCrossed 1 · gasEstimate 98,770
-@v3 UniswapV3QuoterV2 quoteExactInputSingle(fee 3,000, …)  amountOut 16,324.805485 "USDC" · sqrtPriceX96After 1.958e33 · initializedTicksCrossed 1 · gasEstimate 98,706
-@v4 UniswapV3QuoterV2 quoteExactInputSingle(fee 100, …)  amountOut 16,294.137995 "USDC" · sqrtPriceX96After 1.969e33 · initializedTicksCrossed 7 · gasEstimate 271,938
+mainnet 3 calls at block 26,750,029 · rpc · partial abi · 2 round trips
+@v2 UniswapV3QuoterV2 0x61ff…b21e quoteExactInputSingle(fee 500, …)  amountOut 16,391.617176 "USDC" · sqrtPriceX96After 1.956e33 · initializedTicksCrossed 1 · gasEstimate 98,770
+@v3 UniswapV3QuoterV2 0x61ff…b21e quoteExactInputSingle(fee 3,000, …)  amountOut 16,324.805485 "USDC" · sqrtPriceX96After 1.958e33 · initializedTicksCrossed 1 · gasEstimate 98,706
+@v4 UniswapV3QuoterV2 0x61ff…b21e quoteExactInputSingle(fee 100, …)  amountOut 16,294.137995 "USDC" · sqrtPriceX96After 1.969e33 · initializedTicksCrossed 7 · gasEstimate 271,938
 next     ethm why @v2 · ethm call @v2
 ```
 
-- The first line ends with two claims that are never added up. `rpc` says that a node gave the values and nothing checked them. The second is there when names are weaker than source that compiles to exactly this code: `partial abi`, `local abi`, `given abi`, `label`, `4byte` or `no abi`.
+- The first line ends with two claims that are never added up. `rpc` says that a node gave the values and nothing checked them. The second is there when names are weaker than source that compiles to exactly this code: `local abi`, `partial abi`, `given abi`, `4byte` or `no abi`.
 - A number is scaled only where a rule for that exact function or event, or your `--unit`, says of which token it is an amount. Everything else is printed as it is.
 - Symbols, names and revert reasons are quoted, for anybody can have written them. A symbol never stands for an address: `USDC` above is a label that ships with `ethm`, and the card prints the address it means. Your own labels go in `labels/<chain>.json` in the config directory, and contracts in the `broadcast/` of a Foundry project have theirs.
 - `--strict` exits 3 when a value is not proven. `--verify` proves what can be, and says what could not.
@@ -100,6 +100,11 @@ hoodi 0xd5cb…fe1d @c1 EtnaSignalService at block 4,317,230 · checked · not f
 code    erc1967 → 0x33be…ac66  0x4931…15bb · proxy ERC1967Proxy 0x6932…dab2
 source  EtnaSignalService · exact match · 0.8.30+commit.73712a01
 layout  0x5d56…d843 · the compiler's own for this code
+account     0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d
+code        0x69323f372883332e7c3b736f2ec1969dfc19e449cabd1edb5d95cb7fe6b9dab2
+runs        0x33bea512f3cecd1327fbfdc95e1b96449cbaac66, found by erc1967
+its code    0x4931e287b88116027068c8acf1107bb997414ee52f6269f308d8cebe82a115bb
+layout      0x5d5664be809f9baca951d4c76a70f2230ac8f647c966fbfa44960e02f716d843
 recent  last 4 blocks: 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
 values
   _initialized  1  chain build
@@ -237,8 +242,8 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | --- | --- |
 | `--chain`, `ETHM_CHAIN` | `mainnet`, `base`, `arbitrum`, `optimism`, `sepolia`, `hoodi`, `local`, or a chain id with `--rpc`. `--network` and `ETHM_NETWORK` are older names for the same, and keep working |
 | `--rpc`, `ETHM_RPC_<NETWORK>`, `ETH_RPC_URL` | Your own node, or `fixture:<path>` for a recording. `--rpc-url` is the same, and `ETH_RPC_URL` is used when nothing else names a node |
-| `--timeout` | How long `show` and `call` may take, 10 seconds without it. The exit code is 5 when it was not enough |
-| `--abi <file>` | An ABI for a contract that nobody has verified, for `show` and `call` |
+| `--timeout` | How long the whole command may take, with reading `--batch` and starting the background process. Without it a node has 10 seconds for `show` and `call`. The exit code is 5 when it was not enough |
+| `--abi <file>` | An ABI for a contract that nobody has verified, for `show` and `call`. Repeatable. Each file is for the contract that was asked for, or for one that runs the code in it. In a `--batch` it names only what nobody else describes |
 | `--block finalized` | Read a block that cannot be undone. On mainnet that is 64 blocks or more behind the head, and public nodes take up to half a minute for one proof of state that old, or refuse it. For state more than 40 blocks behind the head, `ethm` gives the default node 0.8 seconds for a request, and one you name 10, and then exits 5: `--rpc` names a node that keeps all state. Newer state, such as for a `tail`, is waited for |
 | `--bal-rpc`, `ETHM_BAL_RPC_<NETWORK>` | Another node for Change Lists, when the first does not serve them |
 | `--beacon`, `ETHM_BEACON_<NETWORK>` | The light client's beacon node, or `none`. Headers are then unverified, and nothing gets `chain`. A node that does not answer has the same effect, and the answer says so. A head that fails a check is an error |
@@ -346,7 +351,7 @@ There is no network switch behind this. Trust is decided per block by what the b
 | `--layout <file>` | Add an [EIP-8317](https://eips.ethereum.org/EIPS/eip-8317) Layout File. Its evidence is read from `<name>.envelope.json` beside it. Repeatable. |
 | `--json` | One typed object with every Fact, never cut. Decoded integers are decimal strings; addresses, hashes, slots and raw words are `0x` hex. |
 | `--max-chars <n>`, `--all` | The text cap (default 1,000 characters, under 400 tokens, and none for `inspect`), or no cap |
-| `--strict[=dark\|unnamed\|unverified]` | Exit 3 when the scope has a Dark Write (`dark`, the default), any write without a proven name, dark or located (`unnamed`), or a value the header does not commit to (`unverified`). Each policy checks only its own question. |
+| `--strict[=unverified\|dark\|unnamed]` | Exit 3 when the scope has a value the header does not commit to (`unverified`, the default), a Dark Write (`dark`), or any write without a proven name, dark or located (`unnamed`). Each policy checks only its own question. |
 
 Exit codes: 0 success, 1 a bug, 2 usage, 3 `--strict` failed, 4 a check failed (a header or who signed it, a Change List, a proof, a layout the chain contradicts, or `--check-slot`), 5 not available (a node, the data, or the daemon itself), 6 a handle that expired or that a reorg dropped.
 

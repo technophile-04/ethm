@@ -16,7 +16,9 @@ use crate::{
     line::{Line, Page, Style},
     scope::Span,
     text::{self, ether, plural, short, standing},
-    words::{address, escaped, grades, grouped, label, path, quoted, raw, typed, word},
+    words::{
+        QUOTE_CHARS, address, escaped, grades, grouped, label, path, quoted, raw, typed, word,
+    },
 };
 
 /// How the last line of a card says to get the values a cap cut.
@@ -260,8 +262,9 @@ pub(crate) fn card(chain: Chain, card: &Card, cap: Option<usize>) -> Vec<Line> {
             None => "source  no verified source for the code it runs".into(),
         });
         page.push(layout(card.layout.as_ref(), card.source.is_some()));
-        // Whole, for one who checks them elsewhere.
-        if cap.is_none() {
+        // Whole, for one who checks them elsewhere, where there is more room
+        // than a card has.
+        if cap.is_none_or(|cap| cap > text::MAX_CHARS) {
             page.push(format!("account     {:#x}", card.account));
             for line in ran(chain, &card.identity) {
                 page.push(line);
@@ -352,14 +355,21 @@ fn said(text: &str) -> String {
     label_of_name(&cut) + more
 }
 
-/// A name with dots in it, such as an ENS name or a compiler version, or a
-/// whole hash.
+/// A name with dots in it, such as an ENS name or a compiler version. Like a
+/// [`label`] it is bare only when it is short and nothing in it can pass for
+/// something else.
 pub(crate) fn label_of_name(name: &str) -> String {
-    let plain = name.len() <= 66
+    let plain = name.len() <= QUOTE_CHARS
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b".-_+".contains(&byte));
     if plain { name.into() } else { quoted(name) }
+}
+
+/// A hash or a slot of a file, whole when it is one.
+fn word_of(text: &str) -> String {
+    let word = text.parse::<B256>();
+    word.map_or_else(|_| label_of_name(text), |it| it.to_string())
 }
 
 fn whole(value: U256) -> String {
@@ -448,7 +458,10 @@ fn evidence(envelope: &[u8]) -> Vec<Line> {
                 "evidence    build: source from {}, {} match for code {}",
                 text(&envelope["build"]["source"]),
                 text(&envelope["build"]["match"]),
-                text(&envelope["code_hash"]),
+                envelope["code_hash"]
+                    .as_str()
+                    .map(word_of)
+                    .unwrap_or_default(),
             )
             .into(),
         );
@@ -863,7 +876,7 @@ pub(crate) fn source(
         SourcePart::Layout(layout) => {
             let entries = layout["storage"].as_array().into_iter().flatten();
             let line = |entry: &Value| {
-                let slot = entry["slot"].as_str().map(label_of_name);
+                let slot = entry["slot"].as_str().map(word_of);
                 format!(
                     "  slot {} +{}  {}  {}",
                     slot.unwrap_or_else(|| "derived".into()),

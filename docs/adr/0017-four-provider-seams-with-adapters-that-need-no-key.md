@@ -15,7 +15,7 @@ A default answer needs more than state: an ABI for the code that runs, a name fo
 
 **Only the node is required, and nothing built in needs a key.** A provider that does not answer takes names or history away from an answer. The answer says what is missing, and is still given. An adapter that needs a key is for whoever has one to plug in, and no key is looked for in the environment.
 
-**The first ABI that is found wins, in a fixed order:** the file that was given, local artifacts, an exact match at Sourcify, a partial one, the signature database. Where it was found is its **Name Origin** ([ADR 0015](0015-the-trust-badge-is-two-claims-and-the-weakest-value-word-wins.md)). A partial match is used and labelled. Refusing it left well-known contracts with no names.
+**The first ABI that is found wins, in a fixed order:** the file that was given, local artifacts, an exact match at Sourcify, a partial one, the signature database. Where it was found is its **Name Origin** ([ADR 0015](0015-the-trust-badge-is-two-claims-and-the-weakest-value-word-wins.md)). A given file is for the contract that the user named, or for one that runs the code in it. In a batch of calls to several contracts it describes only what nobody else does, so it never puts its names on a contract it is not about. A partial match is used and labelled. Refusing it left well-known contracts with no names.
 
 **What a provider may never do:**
 

@@ -33,6 +33,8 @@ pub struct ChainProfile {
     pub fork_time: Option<u64>,
     /// How its transactions run.
     pub rules: EvmRules,
+    /// What its own coin is called. None when nobody said.
+    pub coin: Option<&'static str>,
 }
 
 /// Whose rules the transactions of a chain run by.
@@ -57,6 +59,7 @@ pub static MAINNET: ChainProfile = ChainProfile {
     // Gloas at epoch 505,600: 26 January 2027, 14:40:23 UTC.
     fork_time: Some(1_800_974_423),
     rules: EvmRules::Ethereum,
+    coin: Some("ETH"),
 };
 
 /// The Sepolia testnet.
@@ -68,6 +71,7 @@ pub static SEPOLIA: ChainProfile = ChainProfile {
     // The first header with a commitment is block 11,856,337.
     fork_time: Some(1_791_294_816),
     rules: EvmRules::Ethereum,
+    coin: Some("ETH"),
 };
 
 /// The Hoodi testnet.
@@ -79,6 +83,7 @@ pub static HOODI: ChainProfile = ChainProfile {
     // The first header with a commitment is block 4,219,717.
     fork_time: Some(1_797_361_944),
     rules: EvmRules::Ethereum,
+    coin: Some("ETH"),
 };
 
 /// A chain that another one settles. It has no beacon chain of its own.
@@ -95,6 +100,7 @@ const fn settled(
         beacon_url: None,
         fork_time: None,
         rules,
+        coin: Some("ETH"),
     }
 }
 
@@ -124,6 +130,7 @@ static LOCAL: ChainProfile = ChainProfile {
     beacon_url: None,
     fork_time: None,
     rules: EvmRules::Ethereum,
+    coin: Some("ETH"),
 };
 
 impl ChainProfile {
@@ -146,6 +153,7 @@ impl ChainProfile {
             beacon_url: None,
             fork_time: None,
             rules: EvmRules::Unknown,
+            coin: None,
         })
     }
 }

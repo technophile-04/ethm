@@ -3,4 +3,7 @@ sepolia 0xaece…849b @c1 at block 12,444,754 · checked
 code    erc1967 beacon → unknown: 0x138c…e7ac @c2 names it, and nothing proven says what it answers · proxy 0x6e21…97e7
 source  no verified source for the code it runs
 layout  none: nothing describes this code, so its writes stay dark
+account     0xaece9b65ee4355b942c61ebfdb3ba45e9a34849b
+code        0x6e21374c2eea9e09fb99910110c018e9a2ecd706ea63b6bbbfda4229c17797e7
+runs        unknown: erc1967 beacon asks 0x138c…e7ac
 balance 0.0003 ETH

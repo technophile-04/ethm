@@ -56,7 +56,7 @@ pub(crate) fn key(chain: ChainId, thing: &Thing) -> B256 {
     match thing {
         Thing::Account(account) => account.into_word(),
         Thing::Transaction(hash) => *hash,
-        Thing::View(view) => view.spec.id(chain.0),
+        Thing::View(view) => view.call.spec.id(chain.0),
         Thing::Write(fact) => alloy_primitives::keccak256(
             [
                 fact.at.block_hash.as_slice(),
@@ -91,12 +91,18 @@ impl Table {
         };
         if let Some(number) = self.numbers.get(&key) {
             // A call written without its return types is the same View, and
-            // says nothing against those that are known.
+            // says nothing against those that are known. The word for who named
+            // them stays with them.
             if let Thing::View(view) = &mut held.thing
-                && view.function.outputs.is_empty()
                 && let Some(Thing::View(known)) = self.held.get(number).map(|held| &held.thing)
             {
-                view.function.outputs = known.function.outputs.clone();
+                let outputs = &mut view.call.function.outputs;
+                if outputs.is_empty() {
+                    outputs.clone_from(&known.call.function.outputs);
+                    view.names = known.names;
+                } else if view.names.is_none() && *outputs == known.call.function.outputs {
+                    view.names = known.names;
+                }
             }
             self.held.insert(*number, held);
             return *number;
@@ -426,6 +432,8 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use ethm_providers::NameOrigin;
+
     use super::*;
 
     const HOODI: ChainId = ChainId(560_048);
@@ -482,7 +490,7 @@ mod tests {
         let view = |signature: &str| {
             let function = ethm_views::function(signature, 0, None).unwrap();
             let call = ethm_views::ViewCall::new(Address::ZERO, function, &[]).unwrap();
-            Thing::View(Box::new(call))
+            Thing::View(Box::new(call.into()))
         };
         let (typed, bare) = (view("supply()(uint256)"), view("supply()"));
         let mut session = Session::default();
@@ -494,6 +502,16 @@ mod tests {
         assert_eq!(mint(&bare), bare);
         assert_eq!(mint(&typed), typed);
         assert_eq!(mint(&bare), typed);
+        // Who named what it returns is said for as long as the names are kept.
+        let Thing::View(mut named) = view("supply()(uint256 whole)") else {
+            unreachable!("it is a View");
+        };
+        named.names = Some(NameOrigin::GivenAbi);
+        let named = Thing::View(named);
+        assert_eq!(mint(&named), named);
+        assert_eq!(mint(&bare), named);
+        assert_eq!(mint(&view("supply()(uint256 whole)")), named);
+        assert_eq!(mint(&typed), typed);
         // Other types do replace them.
         let other = view("supply()(address)");
         assert_eq!(mint(&other), other);

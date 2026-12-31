@@ -2,6 +2,8 @@
 
 #![allow(dead_code, reason = "each test file needs a part of it")]
 
+pub(crate) mod node;
+
 use std::{fs, path::Path, sync::Arc};
 
 use ethm_providers::{ReplayRpc, Rpc};

@@ -151,7 +151,7 @@ impl Reader<'_> {
     /// this session last saw it, and otherwise in the block asked about.
     fn viewed(&self, call: ViewCall, resumes: bool) -> Result<Viewed> {
         let to = self.state.find(self.read.block)?;
-        let view = Thing::View(Box::new(call.clone()));
+        let view = Thing::View(Box::new(call.clone().into()));
         let of = format!("{} {}", self.read.chain, key(self.read.chain.into(), &view));
         let seen = self.session().watched(&of).cloned();
         let mut reorg = None;

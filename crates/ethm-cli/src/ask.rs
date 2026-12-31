@@ -1,9 +1,12 @@
 //! From arguments to a question, and from its answer to output.
 
 use std::{
-    env, fs, io,
+    env,
+    error::Error,
+    fs,
+    io::{self, Read as _},
     path::{Path, PathBuf, absolute},
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -15,7 +18,7 @@ use ethm_daemon::{
     GivenLayout, Home, Query, Question, Read, RegistryAt, Reply, Request, Shown, SlotVerdict,
     SourceWant, Tail, Target, Thing, Verb, Why,
 };
-use ethm_providers::{BlockRef, ChainId, MAINNET, NodeChoice};
+use ethm_providers::{BlockRef, ChainId, GivenAbi, MAINNET, NodeChoice};
 use ethm_query::{CallText, Calls, Function};
 use ethm_registry::{Pinned, Registry};
 use ethm_state::{BlockId, Chain, Endpoints};
@@ -40,6 +43,9 @@ const RETRY: Duration = Duration::from_secs(3);
 const RETRIES: u32 = 10;
 /// How long a question to a node may take when nobody says otherwise.
 const TOLD: Duration = Duration::from_secs(10);
+
+/// The largest batch. It has room for the most calls, each with much in it.
+const BATCH: u64 = 4 << 20;
 
 /// One session of a daemon, for one command.
 pub(crate) struct Ask<'a> {
@@ -116,14 +122,21 @@ fn block_ref(block: BlockId) -> BlockRef {
 }
 
 /// The calls of a batch: the lines of a file, or of stdin when it is `-`.
-fn batch(file: &Path) -> Result<Vec<CallText>, Failure> {
-    let read = |file: &Path| match file.as_os_str() == "-" {
-        true => io::read_to_string(io::stdin()),
-        false => fs::read_to_string(file),
+fn batch(file: &Path) -> Result<Vec<Result<CallText, String>>, Failure> {
+    let mut bytes = Vec::new();
+    let read = match file.as_os_str() == "-" {
+        true => io::stdin().take(BATCH + 1).read_to_end(&mut bytes),
+        false => fs::File::open(file).and_then(|it| it.take(BATCH + 1).read_to_end(&mut bytes)),
     };
-    let text =
-        read(file).map_err(|error| Failure::missing(format!("{}: {error}", file.display())))?;
-    let calls = CallText::read_all(&text).map_err(Failure::usage)?;
+    read.map_err(|error| Failure::missing(format!("{}: {error}", file.display())))?;
+    if bytes.len() as u64 > BATCH {
+        return Err(Failure::usage(format!(
+            "the batch is longer than {} MB: ask in several",
+            BATCH >> 20
+        )));
+    }
+    // Bytes that are no text are a problem of the line they are on.
+    let calls = CallText::read_all(&String::from_utf8_lossy(&bytes));
     if calls.is_empty() {
         return Err(Failure::usage(
             "there is no call in the batch: write one on each line, such as `USDC decimals()(uint8)`"
@@ -191,6 +204,21 @@ fn here() -> Result<(Home, Build), Failure> {
     ))
 }
 
+/// The files of `--abi`, as bytes.
+fn abis(files: &[PathBuf]) -> Result<Vec<GivenFile>, Failure> {
+    let read = |file: &PathBuf| {
+        let bytes = GivenAbi::bytes(file).map_err(|error| match error.source() {
+            Some(source) => Failure::missing(format!("{error}: {source}")),
+            None => Failure::usage(error.to_string()),
+        })?;
+        Ok(GivenFile {
+            name: file.display().to_string(),
+            bytes: bytes.into(),
+        })
+    };
+    files.iter().map(read).collect()
+}
+
 /// The files of `--layout`, as bytes.
 fn given(files: &[PathBuf]) -> Result<Vec<GivenLayout>, Failure> {
     let read = |file: &Path| {
@@ -227,6 +255,8 @@ impl<'a> Ask<'a> {
             (None, None) => None,
         };
         let (home, build) = here()?;
+        let until = globals.timeout.map(|within| started + within);
+        let client = Client::connect(home, build, idle, until);
         Ok(Self {
             globals,
             started,
@@ -237,7 +267,7 @@ impl<'a> Ask<'a> {
                 .clone()
                 .or_else(|| variable("ETHM_SESSION"))
                 .unwrap_or_else(|| "default".into()),
-            client: Client::connect(home, build, idle)?,
+            client: client.map_err(|error| failed(error, globals.timeout))?,
             problem: None,
             kept: None,
         })
@@ -271,7 +301,8 @@ impl<'a> Ask<'a> {
                 writes,
                 check_slots: check_slot,
                 layouts: &given.layout,
-                abi: named.abi.as_deref(),
+                abis: &named.abi,
+                is_whole: false,
             }),
             Reading::Call {
                 target,
@@ -283,11 +314,11 @@ impl<'a> Ask<'a> {
                 named,
             } => {
                 let calls = match (target, file) {
-                    (_, Some(file)) => batch(&file)?,
-                    (Some(target), None) => vec![CallText {
+                    (_, Some(file)) => self.within(move || batch(&file))?,
+                    (Some(target), None) => vec![Ok(CallText {
                         target,
                         function: function.map(|signature| Function { signature, args }),
-                    }],
+                    })],
                     (None, None) => return Err(Failure::usage("call what?".into()).into()),
                 };
                 let calls = Calls {
@@ -295,7 +326,7 @@ impl<'a> Ask<'a> {
                     from,
                     units: unit,
                 };
-                self.call(calls, named.abi.as_deref())
+                self.call(calls, &named.abi)
             }
             Reading::Tail {
                 contracts,
@@ -352,10 +383,29 @@ impl<'a> Ask<'a> {
         node.map_err(|error| Failure::usage(error.to_string()))
     }
 
-    /// The time that is left of the command, when it has a limit.
+    /// The time that is left of the command. One that has no limit of its own
+    /// has the `usual` one from now on.
     fn left(&self, usual: Option<Duration>) -> Option<Duration> {
-        let within = self.globals.timeout.or(usual)?;
-        Some(within.saturating_sub(self.started.elapsed()))
+        let within = self.globals.timeout;
+        within.map_or(usual, |it| Some(it.saturating_sub(self.started.elapsed())))
+    }
+
+    /// Does what can take for ever, such as reading a pipe, for as long as the
+    /// command has time.
+    fn within<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+    ) -> Result<T, Failure> {
+        let (send, done) = mpsc::channel();
+        thread::spawn(move || send.send(work()));
+        let done = match self.left(None) {
+            Some(left) => done.recv_timeout(left),
+            None => done.recv().map_err(Into::into),
+        };
+        done.map_err(|error| match (error, self.globals.timeout) {
+            (mpsc::RecvTimeoutError::Timeout, Some(within)) => Failure::late(within),
+            _ => unexpected(),
+        })?
     }
 
     /// Sends a request that has to be answered in the time that is left.
@@ -364,38 +414,37 @@ impl<'a> Ask<'a> {
         match self.client.ask_within(request, left) {
             Ok(Reply::Failed(failed)) => Err(failed.into()),
             Ok(reply) => Ok(reply),
-            Err(ConnectError::Late(_)) if left.is_some() => {
-                let within = self.globals.timeout.or(usual).unwrap_or_default();
-                Err(Failure::late(within))
-            }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(failed(error, self.globals.timeout.or(usual))),
         }
+    }
+
+    /// The handles of things that are printed.
+    fn mint(&mut self, chain: ChainId, things: Vec<Thing>) -> Result<Vec<String>, Failure> {
+        let minted = self.client.mint(&self.session, chain, things);
+        minted.map_err(|error| failed(error, self.globals.timeout))
     }
 
     fn query(
         &mut self,
         question: Question,
         at: BlockId,
-        abi: Option<&Path>,
+        files: &[PathBuf],
     ) -> Result<Told, Failure> {
         let node = self.node()?;
         let is_recorded = node.url().starts_with("fixture:");
         // The node that is asked about any chain says nothing about mainnet.
         let of_mainnet = |name: &str| variable(name).filter(|_| name != "ETH_RPC_URL");
-        let abi = abi.map(|file| {
-            let bytes = fs::read(file)
-                .map_err(|error| Failure::missing(format!("{}: {error}", file.display())))?;
-            Ok::<_, Failure>(GivenFile {
-                name: file.display().to_string(),
-                bytes: bytes.into(),
-            })
-        });
+        let files = files.to_vec();
+        let abis = match files.is_empty() {
+            true => Vec::new(),
+            false => self.within(move || abis(&files))?,
+        };
         let query = Query {
             session: self.session.clone(),
             node,
             ens: NodeChoice::new(Some(ChainId(MAINNET.chain_id)), None, of_mainnet).ok(),
             at: block_ref(at),
-            abi: abi.transpose()?,
+            abis,
             project: project(),
             within_ms: self.left(Some(TOLD)).map(|it| it.as_millis() as u64),
             question,
@@ -423,9 +472,7 @@ impl<'a> Ask<'a> {
             true => told::things(answer),
             false => line::things(&lines),
         };
-        let handles = self
-            .client
-            .mint(&self.session, answer.chain, things.clone())?;
+        let handles = self.mint(answer.chain, things.clone())?;
         let object = || told::object(answer, refusal.as_ref(), &things, &handles);
         if self.kept.is_some() {
             self.kept = Some(Kept {
@@ -445,7 +492,7 @@ impl<'a> Ask<'a> {
         refusal.map_or(Ok(()), |failure| Err(Reported::After(failure)))
     }
 
-    fn call(&mut self, calls: Calls, abi: Option<&Path>) -> Result<(), Reported> {
+    fn call(&mut self, calls: Calls, abis: &[PathBuf]) -> Result<(), Reported> {
         if self.globals.delta {
             return Err(Failure::usage(
                 "`call` compares nothing: `ethm why` with a View says what moved it".into(),
@@ -453,7 +500,7 @@ impl<'a> Ask<'a> {
             .into());
         }
         let at = self.globals.block.unwrap_or(BlockId::Latest);
-        let mut told = self.query(Question::Call(calls), at, abi)?;
+        let mut told = self.query(Question::Call(calls), at, abis)?;
         if self.wants_proof() {
             let note = match Chain::of(told.answer.chain) {
                 Some(_) => "not proven: `ethm why` runs a call on proven state".into(),
@@ -474,7 +521,7 @@ impl<'a> Ask<'a> {
             || showing.writes
             || !showing.check_slots.is_empty()
             || !showing.layouts.is_empty();
-        if only_proven && showing.abi.is_some() {
+        if only_proven && !showing.abis.is_empty() {
             return Err(Failure::usage(
                 "--abi names what a node says, and what is proven is named by --layout".into(),
             )
@@ -502,7 +549,7 @@ impl<'a> Ask<'a> {
             _ => Question::Show(showing.target.into()),
         };
         let at = block.or(self.globals.block).unwrap_or(BlockId::Latest);
-        let mut told = self.query(question, at, showing.abi)?;
+        let mut told = self.query(question, at, showing.abis)?;
         told.answer.trust.notes.extend(note);
         self.tell(&told)
     }
@@ -514,14 +561,16 @@ impl<'a> Ask<'a> {
     // --- What is proven ---
 
     /// The chain to prove something on. A node that was named without its
-    /// chain says which one it is on.
+    /// chain says which one it is on, and so does a recording of one. Only the
+    /// recording of a whole chain does not.
     fn provable(&mut self) -> Result<Chain, Failure> {
         let named = match self.named {
             Some(named) => named,
             None => {
                 let node = self.node()?;
                 let is_given = self.globals.rpc.is_some() || variable("ETH_RPC_URL").is_some();
-                if !is_given || node.url().starts_with("fixture:") {
+                let recorded = node.url().strip_prefix("fixture:");
+                if !is_given || recorded.is_some_and(|it| Path::new(it).is_dir()) {
                     ChainId(MAINNET.chain_id)
                 } else {
                     match self.send(&Request::ChainOf(node), None)? {
@@ -593,6 +642,16 @@ impl<'a> Ask<'a> {
         }
     }
 
+    /// Who inspects something wants to check it, so nothing is left out unless
+    /// they say how long it may be.
+    fn limits_of_whole(&self) -> Limits {
+        let limits = self.limits();
+        Limits {
+            cap: self.globals.max_chars.and(limits.cap),
+            ..limits
+        }
+    }
+
     fn head_note(&self) -> Option<Line> {
         text::head_note(self.problem.as_deref()?).into()
     }
@@ -600,15 +659,13 @@ impl<'a> Ask<'a> {
     /// Prints lines, with a handle for each thing they show.
     fn print(&mut self, lines: &[Line]) -> Result<(), Failure> {
         let things = line::things(lines);
-        let handles = self.client.mint(&self.session, self.chain.into(), things)?;
+        let handles = self.mint(self.chain.into(), things)?;
         emit(&line::write(lines, &handles, self.globals.color.decorate()));
         Ok(())
     }
 
     fn print_json(&mut self, answer: Value, things: Vec<Thing>) -> Result<(), Failure> {
-        let handles = self
-            .client
-            .mint(&self.session, self.chain.into(), things.clone())?;
+        let handles = self.mint(self.chain.into(), things.clone())?;
         let answer = json::with_problem(answer, self.problem.as_deref());
         emit(&json::line(&json::with_refs(
             self.chain.into(),
@@ -637,9 +694,7 @@ impl<'a> Ask<'a> {
         if self.kept.is_some() {
             let lines = with_note(lines(), self.head_note());
             let things = line::things(&lines);
-            let handles = self
-                .client
-                .mint(&self.session, self.chain.into(), things.clone())?;
+            let handles = self.mint(self.chain.into(), things.clone())?;
             let object = json::with_problem(answer(refusal.as_ref()), self.problem.as_deref());
             self.kept = Some(Kept {
                 text: line::write(&lines, &handles, false),
@@ -673,7 +728,11 @@ impl<'a> Ask<'a> {
         let Answer::Shown(shown) = self.prove(verb, block, showing.layouts)? else {
             return Err(unexpected().into());
         };
-        let (chain, strict, limits) = (self.chain, self.globals.strict, self.limits());
+        let (chain, strict) = (self.chain, self.globals.strict);
+        let limits = match showing.is_whole {
+            true => self.limits_of_whole(),
+            false => self.limits(),
+        };
         match shown {
             Shown::Contract(card) => {
                 let mismatch = card
@@ -771,7 +830,8 @@ impl<'a> Ask<'a> {
                 writes: true,
                 check_slots: Vec::new(),
                 layouts: files,
-                abi: None,
+                abis: &[],
+                is_whole: true,
             };
             return self.show_proven(target, None, &showing);
         }
@@ -779,10 +839,7 @@ impl<'a> Ask<'a> {
         let Answer::Inspected(found) = self.prove(verb, None, files)? else {
             return Err(unexpected().into());
         };
-        // Who inspects a line wants to check it, so nothing is left out unless
-        // they say how long it may be.
-        let cap = self.globals.max_chars.and(self.limits().cap);
-        let chain = self.chain;
+        let (chain, cap) = (self.chain, self.limits_of_whole().cap);
         self.finish(
             || cards::inspected(chain, text, &found, cap),
             |refusal| json::inspected(chain, &found, refusal),
@@ -1028,7 +1085,7 @@ impl<'a> Ask<'a> {
             .flat_map(|block| json::named(&block.facts))
             .map(|fact| Thing::Write(Box::new(fact.clone())))
             .collect();
-        let handles = self.client.mint(&self.session, self.chain.into(), writes)?;
+        let handles = self.mint(self.chain.into(), writes)?;
         let lines = json::events(&tail, handles);
         emit(&lines.iter().map(json::line).collect::<String>());
         Ok(())
@@ -1041,7 +1098,9 @@ struct Showing<'a> {
     writes: bool,
     check_slots: Vec<(U256, String)>,
     layouts: &'a [PathBuf],
-    abi: Option<&'a Path>,
+    abis: &'a [PathBuf],
+    /// Whether nothing is left out when nobody says how long it may be.
+    is_whole: bool,
 }
 
 /// An answer that a node gave.
@@ -1132,6 +1191,14 @@ fn tail_things(tail: &Tail) -> Vec<Thing> {
         })
     });
     handled(&facts, by)
+}
+
+/// Why the daemon gave no answer. `within` is the time there was for it.
+fn failed(error: ConnectError, within: Option<Duration>) -> Failure {
+    match (error, within) {
+        (ConnectError::Late(_), Some(within)) => Failure::late(within),
+        (error, _) => error.into(),
+    }
 }
 
 fn unexpected() -> Failure {

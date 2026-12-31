@@ -32,8 +32,14 @@ pub(crate) struct Told {
 }
 
 /// Where a question comes from. What an engine learned from the artifacts of
-/// one project says nothing in another one.
-type Place = (NodeChoice, Option<PathBuf>);
+/// one project says nothing in another one, and each one keeps to the node
+/// that it asks for ENS.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    node: NodeChoice,
+    ens: Option<NodeChoice>,
+    project: Option<PathBuf>,
+}
 
 /// A node on its chain, and how everybody else is reached beside it.
 struct Node {
@@ -127,12 +133,17 @@ impl Told {
     }
 
     fn engine(&self, query: &Query, node: &Node) -> Result<Arc<Engine>, Failed> {
-        let place = (query.node.clone(), query.project.clone());
+        let place = Place {
+            node: query.node.clone(),
+            ens: query.ens.clone(),
+            project: query.project.clone(),
+        };
         // An ABI that was given is for one command, and so is what it names.
-        if let Some(given) = &query.abi {
-            let given = given_abi(given)?;
+        if !query.abis.is_empty() {
+            let given = query.abis.iter().map(given_abi);
+            let given = given.collect::<Result<_, _>>()?;
             let ens = self.ens(query, node);
-            return Ok(Arc::new(self.open(query, node, Some(given), ens)));
+            return Ok(Arc::new(self.open(query, node, given, ens)));
         }
         if let Some(known) = held(&self.engines).get(&place) {
             return Ok(known.clone());
@@ -140,7 +151,7 @@ impl Told {
         let ens = self.ens(query, node);
         // The node for ENS may only be away for a moment.
         let has_all = ens.is_some() || query.ens.is_none();
-        let engine = Arc::new(self.open(query, node, None, ens));
+        let engine = Arc::new(self.open(query, node, Vec::new(), ens));
         if node.rpc.is_public() && has_all {
             let mut engines = held(&self.engines);
             make_room(&mut engines);
@@ -153,7 +164,7 @@ impl Told {
         &self,
         query: &Query,
         node: &Node,
-        given: Option<GivenAbi>,
+        given: Vec<GivenAbi>,
         ens: Option<Arc<dyn NameProvider>>,
     ) -> Engine {
         let project = query.project.as_deref();
@@ -268,5 +279,77 @@ impl From<QueryError> for Failed {
             kind,
             message: error.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ethm_providers::{Recording, ReplayRpc};
+
+    use super::*;
+
+    fn choice(chain_id: u64, url: &str) -> NodeChoice {
+        NodeChoice::new(Some(ChainId(chain_id)), Some(url), |_| None).unwrap()
+    }
+
+    /// A daemon whose live nodes answer from recordings.
+    fn told(nodes: &[(&NodeChoice, &str)]) -> Told {
+        let told = Told::new(Home::at(&std::env::temp_dir().join("ethm-told-test")));
+        for (choice, name) in nodes {
+            let file = format!(
+                "{}/../../fixtures/rpc/{name}.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let recording: Recording =
+                serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            let chain = ChainId(recording.chain_id);
+            let replay = Arc::new(ReplayRpc::new(recording));
+            let node = Node {
+                chain,
+                rpc: Arc::new(Rpc::new(replay.clone(), None)),
+                web: replay,
+                is_recorded: false,
+            };
+            held(&told.nodes).insert((*choice).clone(), Arc::new(node));
+        }
+        told
+    }
+
+    /// Two sessions on one daemon can name another node for ENS each. The one
+    /// that came second is not answered by the first one's.
+    #[test]
+    fn an_engine_keeps_to_the_node_that_it_was_opened_with_for_ens() {
+        let base = choice(8453, "https://base.example");
+        let [one, two] =
+            ["https://one.example", "https://two.example"].map(|url| choice(MAINNET.chain_id, url));
+        let told = told(&[
+            (&base, "base-show"),
+            (&one, "mainnet-names"),
+            (&two, "mainnet-names"),
+        ]);
+        let node = told.node(&base).unwrap();
+        let engine = |ens: Option<&NodeChoice>, project: Option<&str>| {
+            let query = Query {
+                session: "default".into(),
+                node: base.clone(),
+                ens: ens.cloned(),
+                at: ethm_providers::BlockRef::Latest,
+                abis: Vec::new(),
+                project: project.map(PathBuf::from),
+                within_ms: None,
+                question: Question::Block,
+            };
+            told.engine(&query, &node).unwrap()
+        };
+        let first = engine(Some(&one), None);
+        assert!(Arc::ptr_eq(&first, &engine(Some(&one), None)));
+        for other in [
+            engine(Some(&two), None),
+            engine(None, None),
+            engine(Some(&one), Some("/a")),
+        ] {
+            assert!(!Arc::ptr_eq(&first, &other));
+        }
+        assert!(Arc::ptr_eq(&first, &engine(Some(&one), None)));
     }
 }

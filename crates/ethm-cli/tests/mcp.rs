@@ -586,6 +586,53 @@ fn a_tool_says_what_its_command_prints() {
     assert_eq!(budget(&texts).1, Vec::<String>::new());
 }
 
+/// `inspect` has no cap in a terminal. A host still has to know how much can
+/// come, so both forms have one here until somebody asks for all.
+#[test]
+fn both_forms_of_every_answer_have_a_cap() {
+    let user = User::on(HOODI);
+    let block = json!({ "target": "4317229", "writes": true });
+    let contract = json!({ "target": PROXY });
+    for most in [700, 1_000] {
+        let mut client = user.mcp(&["--tools=all", "--max-chars", &most.to_string()]);
+        for (tool, arguments) in [("ethm_show", &block), ("ethm_inspect", &contract)] {
+            let result = client.call(tool, arguments);
+            let (text, object) = (said(&result), &result["structuredContent"]);
+            assert!(text.chars().count() <= most, "{tool} {most}: {text}");
+            assert!(
+                object.to_string().len() <= 4 * most,
+                "{tool} {most}: {object}"
+            );
+        }
+    }
+    let mut client = user.mcp(&["--tools=all"]);
+    let whole = client.call("ethm_inspect", &contract);
+    assert!(said(&whole).chars().count() <= 4_000);
+    assert!(said(&whole).contains(&format!("account     {PROXY}")));
+    assert!(whole["structuredContent"].to_string().len() <= 4_000);
+    // As one of many steps it has what each of them has.
+    let step = json!({ "tool": "ethm_inspect", "arguments": contract });
+    let many = client.call("ethm_batch", &json!({ "steps": vec![step; 8] }));
+    assert_eq!(many["isError"], false, "{many}");
+    let room = said(&many).chars().count();
+    assert!(room <= 4_000 + 8 * "[1/8] ethm_inspect\n".len(), "{room}");
+    assert!(many["structuredContent"].to_string().len() <= 17_000);
+}
+
+/// What the skill lists is what the tool takes.
+#[test]
+fn a_call_can_be_held_to_a_policy() {
+    let user = User::on(("mainnet", "fixtures/rpc/mainnet-commands.json"));
+    let mut arguments = json!({ "target": "USDC", "function": "decimals()(uint8)" });
+    let answer = user.mcp(&[]).call("ethm_call", &arguments);
+    assert_eq!(answer["isError"], false, "{answer}");
+    assert!(answer["structuredContent"].to_string().len() <= 4_000);
+    arguments["strict"] = json!("unverified");
+    let refused = user.mcp(&[]).call("ethm_call", &arguments);
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(said(&refused).ends_with("exit: 3 strict\n"), "{refused}");
+}
+
 /// Every handle in a text is in `refs`, and any later call of the session
 /// takes it: from this server, another one, or the terminal.
 #[test]

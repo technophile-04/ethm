@@ -59,14 +59,17 @@ impl From<Described> for Names {
     }
 }
 
-/// A contract as it was last seen.
+/// A contract as it was last seen. All that says whose code it runs is looked
+/// at again in every block that it is asked at: its code, its slots, what its
+/// beacon says and the code behind it. When any of them is another one, it is
+/// learned again.
 #[derive(Clone, Debug)]
 pub(crate) struct Contract {
     pub(crate) code: CodeCard,
-    /// The slots that can say whose code it runs, with their values. They are
-    /// read again with every question, and a contract with others is learned
-    /// again.
+    /// The slots that can say whose code it runs, with their values.
     pub(crate) slots: Vec<(B256, B256)>,
+    /// The beacon that says whose code it runs, when one does.
+    pub(crate) beacon: Option<Address>,
     pub(crate) running: Option<Running>,
     pub(crate) names: Option<Names>,
 }
@@ -89,36 +92,35 @@ impl CodeCard {
 
 /// What is kept from one command to the next.
 ///
-/// It is found by address alone, so it holds what every session would find
-/// too. Whether a session is shown a name out of it is for the one who asks:
-/// see [`crate::Handles::accounts`].
-pub(crate) struct Memory<T>(Mutex<BTreeMap<Address, T>>);
+/// It holds what every session would find too. Whether a session is shown a
+/// name out of it is for the one who asks: see [`crate::Handles::accounts`].
+pub(crate) struct Memory<K, T>(Mutex<BTreeMap<K, T>>);
 
-impl<T> Default for Memory<T> {
+impl<K, T> Default for Memory<K, T> {
     fn default() -> Self {
         Self(Mutex::default())
     }
 }
 
-impl<T: Clone> Memory<T> {
-    fn held(&self) -> MutexGuard<'_, BTreeMap<Address, T>> {
+impl<K: Ord, T: Clone> Memory<K, T> {
+    fn held(&self) -> MutexGuard<'_, BTreeMap<K, T>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn get(&self, address: Address) -> Option<T> {
-        self.held().get(&address).cloned()
+    pub(crate) fn get(&self, of: &K) -> Option<T> {
+        self.held().get(of).cloned()
     }
 
-    pub(crate) fn keep(&self, address: Address, it: T) {
+    pub(crate) fn keep(&self, of: K, it: T) {
         let mut held = self.held();
         if held.len() >= MOST {
             held.clear();
         }
-        held.insert(address, it);
+        held.insert(of, it);
     }
 
-    pub(crate) fn forget(&self, address: Address) {
-        self.held().remove(&address);
+    pub(crate) fn forget(&self, of: &K) {
+        self.held().remove(of);
     }
 }
 
@@ -153,6 +155,10 @@ impl Questions {
         self.answers = answers;
     }
 
+    pub(crate) fn answer_to(&self, call: &ContractCall) -> Option<&Result<Called, RpcFailure>> {
+        self.answer(self.calls.iter().position(|it| it == call)?)
+    }
+
     pub(crate) fn answer(&self, at: usize) -> Option<&Result<Called, RpcFailure>> {
         self.answers.get(at)
     }
@@ -164,8 +170,7 @@ impl Questions {
 
     /// What a call returned.
     pub(crate) fn returned(&self, call: &ContractCall) -> Option<Bytes> {
-        let at = self.calls.iter().position(|it| it == call)?;
-        match self.answers.get(at)? {
+        match self.answer_to(call)? {
             Ok(Called::Returned(bytes)) => Some(bytes.clone()),
             _ => None,
         }

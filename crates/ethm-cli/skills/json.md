@@ -4,20 +4,20 @@
 
 - `ok` is false when there is an `error` with a `code`, a `message` and a `hint`. A failed `--strict` keeps `data` beside the error. A failed check (exit 4) has no `data`.
 - Decoded integers are decimal strings. Addresses, hashes, slots and raw words are `0x` hex.
-- Text that came from the chain has `"untrusted": true` beside it.
+- Text that came from the chain has `"untrusted": true` beside it, and is cut at 64 characters. Where it was cut, `bytes` has all of a string.
 - `refs` holds the handles. In a block with more than 200 writes only the first 200 get one.
 
 ## What a node says: `show` and `call`
 
-- `chain`, `at` (block, hash, time, whether it is final) and `verb` say what was asked, and `trust` what stands behind it: `values` is `rpc`, `names` is the weakest source of a name or null, and `notes` say what the answer goes without.
+- `chain` (an `id` over 2^53 - 1 is a string), `at` (block, hash, time, whether it is final) and `verb` say what was asked, and `trust` what stands behind it: `values` is `rpc`, `names` is the weakest source of a name or null, and `notes` say what the answer goes without.
 - `data.kind` is `contract`, `wallet`, `block`, `transaction` or `calls`.
-- An amount is `{"raw", "decimals", "scaled", "token", "symbol", "untrusted": true}`. It is there only where a rule or `--unit` says of which token a number is, and the number itself is beside it in `value`.
+- An amount is `{"raw", "decimals", "scaled", "token", "symbol", "untrusted": true}`. It is there only where a rule or `--unit` says of which token a number is, and the number itself is beside it in `value`. `token` is null for the coin of the chain, and `symbol` for one that nobody described.
 - `ended` of a call is `returned`, `reverted` or `no_answer`. A revert is an answer.
 - `next` has commands that go on from here, and `left_out` what was cut, or null.
 
 ## What is proven
 
-The other commands print this form, and so does `show` with `--writes` or `--check-slot`, or where `--verify` could prove it.
+The other commands print this form, and so does `show` with `--writes` or `--check-slot`, or where `--verify` could prove it. A later version prints it in the first form too.
 
 - `grades` lists what is proven about a write or a value: `value` is `chain` or `unverified`, and `name` holds any of `build`, `getter` and `tested`.
 - `checks` holds each standard event against its writes, and `check_counts` has how many ended which way.

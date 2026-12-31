@@ -81,7 +81,8 @@ fn a_proxy_is_shown_with_the_code_it_runs() {
     let (answer, trips) = round_trips(&replay, ask);
     assert_eq!(trips, 3);
     assert_eq!(round_trips(&replay, ask).1, 1);
-    assert_eq!(answer.trust.names, Some(NameWord::Label));
+    // Its Label does not hide how well the source of its functions fits.
+    assert_eq!(answer.trust.names, Some(NameWord::PartialAbi));
     let card = contract(answer);
     let name = card.account.name.unwrap();
     assert_eq!(
@@ -172,8 +173,9 @@ fn a_block_takes_one_round_trip() {
         assert_eq!(at.is_final, Some(false));
         let card = block(answer);
         assert!(card.transactions > 0 && card.gas_used <= card.gas_limit);
-        assert!(card.token_transfers.unwrap() >= card.tokens);
-        assert!(card.busiest.is_sorted_by(|one, other| one.1 >= other.1));
+        let outcome = card.outcome.unwrap();
+        assert!(outcome.token_transfers >= outcome.tokens);
+        assert!(outcome.busiest.is_sorted_by(|one, other| one.1 >= other.1));
         let methods = replay.asked().concat();
         assert!(
             methods
@@ -209,9 +211,10 @@ fn a_block_adds_up() {
         .iter()
         .flat_map(|it| it["logs"].as_array().unwrap());
     let transfers = logs.filter(|it| it["topics"][0] == transfer).count();
-    assert_eq!(card.token_transfers, Some(transfers));
+    let outcome = card.outcome.unwrap();
+    assert_eq!(outcome.token_transfers, transfers);
     let reverted = receipts.iter().filter(|it| it["status"] == "0x0").count();
-    assert_eq!(card.reverted, Some(reverted));
+    assert_eq!(outcome.sent.unwrap().reverted, reverted);
     assert_eq!(card.transactions, receipts.len());
 }
 
@@ -234,8 +237,9 @@ fn a_transaction_says_what_moved() {
         "the transaction, then what its contracts are called"
     );
     let answer = answer.unwrap();
-    // The router has a partial match, and a Label says less of the code.
-    assert_eq!(answer.trust.names, Some(NameWord::Label));
+    // The router has a Label, which does not hide that its source is a partial
+    // match.
+    assert_eq!(answer.trust.names, Some(NameWord::PartialAbi));
     assert!(
         answer.trust.notes[0].contains("in no receipt"),
         "{:?}",

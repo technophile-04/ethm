@@ -36,15 +36,13 @@ impl Command<'_> {
         };
         for token in &tokens {
             questions.ask(held(*token));
-            if self.token(*token).is_none() {
-                questions.ask_token(*token);
-            }
+            self.ask_token(&mut questions, *token);
         }
-        let hints = self.unknown(&[address]);
+        let look = self.look(&[address], &mut questions);
         let query = StateQuery {
             calls: questions.calls.clone(),
             accounts: vec![address],
-            hints: hints.clone(),
+            hints: look.hints.clone(),
             ..StateQuery::default()
         };
         let at = BlockRef::At(self.pin()?.pinned());
@@ -57,14 +55,12 @@ impl Command<'_> {
             (answer, primary.map(|it| it.join()))
         });
         let mut answer = answer?;
-        if !hints.accounts.is_empty() {
-            self.learned(&hints, &answer)?;
-        }
+        questions.hear(std::mem::take(&mut answer.calls));
+        self.looked(&look, &answer, &questions)?;
         let Some(delegate) = self.wallets.get(&address).copied() else {
             return Ok(None);
         };
         let state = answer.accounts.pop().expect("one was asked")?;
-        questions.hear(answer.calls);
         self.hear_tokens(&questions);
         if let Some(failure) = questions.unanswered() {
             self.note(&format!("not every token was read: {failure}"));
@@ -122,7 +118,7 @@ impl Command<'_> {
                 continue;
             };
             if !raw.is_zero() {
-                let of = match self.token(*token).flatten() {
+                let of = match self.token(*token) {
                     Some(token) => Ok(token),
                     None => Err(self.party(*token)),
                 };
@@ -131,7 +127,7 @@ impl Command<'_> {
         }
         if let Some(delegate) = delegate {
             // The code it runs is a contract like any other.
-            self.learn(&[delegate])?;
+            self.settle(&[delegate])?;
             card.delegate = Some(self.party(delegate));
         }
         Ok(Some(card))

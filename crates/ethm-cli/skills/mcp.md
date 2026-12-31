@@ -1,6 +1,6 @@
 # MCP: the same commands as tools
 
-`ethm mcp` serves the commands to a program that speaks MCP, over stdin and stdout. A tool says exactly what its command prints, inside the same cap, and refuses what it refuses. All state is in the daemon, so tools and terminal share sessions and handles.
+`ethm mcp` serves the commands to a program that speaks MCP, over stdin and stdout. A tool says what its command prints, inside the same cap, and refuses what it refuses. `inspect` has the room of four answers. All state is in the daemon, so tools and terminal share sessions and handles.
 
 ## Add it to a host
 
@@ -49,8 +49,8 @@ logs   log 0 Upgraded matched
 
 ## What comes back
 
-- `content` is the text above. Read this.
-- `structuredContent` is the object of `--json`, for a program, with the handles of the text in `refs`. It has at most about four times the characters of the text. A longer one says so in `truncated` or `left_out`: events that matched go first, then the ends of long lists, and beside a list is how many it lost, as in `facts_left_out`. A long `tail` sums up blocks in `folded`. `coverage` and `check_counts` are always of everything. `"all": true` gives both forms whole. Characters that do not show are spelled out, as `\u{1b}`.
+- `content` is the text.
+- `structuredContent` is the object of `--json`, for a program, with the handles in `refs`. It has at most four times the characters of a capped text. A longer one says so in `truncated` or `left_out`: events that matched go first, then the ends of long lists, and beside a list is how many are gone, as in `facts_left_out`. A long `tail` sums up blocks in `folded`. `coverage` and `check_counts` are always of everything. `"all": true` gives both forms whole. Characters that do not show are spelled out.
 - `isError` is true when there is no answer, or one you should not use. Then there is no `structuredContent`, and the last line has the exit code of the command: 2 the question is wrong, 3 `strict` failed, 4 a check failed, 5 not available, 6 the handle is gone.
 
 A policy that fails still shows what it is about:

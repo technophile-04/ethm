@@ -148,6 +148,18 @@ pub struct Receipt {
     pub logs: Vec<Log>,
 }
 
+impl Receipt {
+    /// Whether the transaction succeeded. None when the receipt does not say
+    /// one or the other.
+    pub fn succeeded(&self) -> Option<bool> {
+        match self.status?.to::<u64>() {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+}
+
 /// One log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

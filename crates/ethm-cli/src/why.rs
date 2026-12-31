@@ -273,7 +273,7 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Li
         label(&call.function.name),
         args.join(", ")
     ))
-    .handle(Thing::View(Box::new(call.clone())))
+    .handle(Thing::View(Box::new(call.clone().into())))
     .text("  ")
     .styled(Style::Strong, answer)
     .text("  ")
@@ -398,7 +398,7 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Li
 /// What gets a handle in a JSON answer about a View.
 pub(crate) fn things(found: &Viewed) -> Vec<Thing> {
     let mut things = vec![
-        Thing::View(Box::new(found.call.clone())),
+        Thing::View(Box::new(found.call.clone().into())),
         Thing::Account(found.call.spec.target),
     ];
     let mut add = |thing: Thing| {

@@ -29,18 +29,18 @@ impl ValueWord {
     }
 }
 
-/// Where names came from, the strongest first.
+/// Where names came from, the strongest first. A Label is no word: it names an
+/// address, and says nothing of the code there or of what its functions are
+/// called.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NameWord {
     /// A build artifact on this machine with the same deployed bytecode.
     LocalAbi,
-    /// A file the user gave.
-    GivenAbi,
     /// Source that matches all but its metadata.
     PartialAbi,
-    /// The rules or a user's own files.
-    Label,
+    /// A file the user gave. Nothing was compared with the code.
+    GivenAbi,
     /// A signature database.
     #[serde(rename = "4byte")]
     FourByte,
@@ -49,14 +49,14 @@ pub enum NameWord {
 }
 
 impl NameWord {
-    /// The word for a name from there. Exact source has none.
+    /// The word for a name from there. Exact source has none, and neither has
+    /// a Label. This is the one place that says so.
     pub fn of(origin: NameOrigin) -> Option<Self> {
         match origin {
-            NameOrigin::Exact => None,
+            NameOrigin::Exact | NameOrigin::Label => None,
             NameOrigin::LocalAbi => Some(Self::LocalAbi),
             NameOrigin::GivenAbi => Some(Self::GivenAbi),
             NameOrigin::PartialAbi => Some(Self::PartialAbi),
-            NameOrigin::Label => Some(Self::Label),
             NameOrigin::FourByte => Some(Self::FourByte),
         }
     }
@@ -67,7 +67,6 @@ impl NameWord {
             Self::LocalAbi => "local abi",
             Self::GivenAbi => "given abi",
             Self::PartialAbi => "partial abi",
-            Self::Label => "label",
             Self::FourByte => "4byte",
             Self::NoAbi => "no abi",
         }
@@ -209,13 +208,18 @@ mod tests {
 
     #[test]
     fn the_weakest_name_word_wins_and_exact_source_has_none() {
-        use NameOrigin::{Exact, FourByte, Label, LocalAbi, PartialAbi};
+        use NameOrigin::{Exact, FourByte, GivenAbi, Label, LocalAbi, PartialAbi};
         for (names, word) in [
             (&[][..], None),
             (&[Exact, Exact], None),
             (&[Exact, PartialAbi], Some("partial abi")),
-            (&[LocalAbi, PartialAbi, Label], Some("label")),
-            (&[FourByte, Label], Some("4byte")),
+            // A Label takes nothing from exact source, and hides no caveat.
+            (&[Exact, Label], None),
+            (&[PartialAbi, Label], Some("partial abi")),
+            (&[LocalAbi, PartialAbi], Some("partial abi")),
+            (&[LocalAbi, GivenAbi], Some("given abi")),
+            (&[GivenAbi, PartialAbi], Some("given abi")),
+            (&[FourByte, GivenAbi], Some("4byte")),
         ] {
             let trust = badge(&[], names);
             assert_eq!(trust.names.map(NameWord::word), word, "{names:?}");

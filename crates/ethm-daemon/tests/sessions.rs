@@ -19,8 +19,8 @@ use std::{
 
 use alloy_primitives::{Address, B256, address};
 use ethm_daemon::{
-    Answer, Baseline, Build, Client, Home, Read, Reply, Request, SourceWant, Target, Thing, Verb,
-    Why, serve,
+    Answer, Baseline, Build, Client, ConnectError, Home, Read, Reply, Request, SourceWant, Target,
+    Thing, Verb, Why, serve,
 };
 use ethm_state::{BlockId, Chain, Endpoints, FixtureBackend};
 use serde_json::json;
@@ -165,7 +165,7 @@ struct Reader {
 impl Reader {
     fn new(home: &Home, chain: &Branches, session: String, seed: u64) -> Self {
         Self {
-            client: Client::connect(home.clone(), build(), None).unwrap(),
+            client: Client::connect(home.clone(), build(), None, None).unwrap(),
             session,
             rpc: format!("fixture:{}", chain.dir.display()),
             numbers: Numbers(seed),
@@ -258,7 +258,7 @@ impl Reader {
             Reply::Answer {
                 answer: Answer::Viewed(viewed),
                 ..
-            } => vec![Thing::View(Box::new(viewed.call.clone()))],
+            } => vec![Thing::View(Box::new(viewed.call.clone().into()))],
             _ => Vec::new(),
         };
         let handles = self
@@ -366,11 +366,16 @@ fn connections_over_the_limit_wait_for_a_place() {
             .map(|_| UnixStream::connect(&socket).unwrap())
             .collect();
         let (send, served) = mpsc::channel();
-        let home = home.clone();
+        let (home, hurried) = (home.clone(), home.clone());
         let reader = thread::spawn(move || {
-            let client = Client::connect(home, build(), None);
+            let client = Client::connect(home, build(), None, None);
             send.send(client.is_ok()).unwrap();
         });
+        // One who has no time for that is told so when it is over.
+        let soon = Instant::now() + Duration::from_millis(100);
+        let late = Client::connect(hurried, build(), None, Some(soon));
+        assert!(matches!(late, Err(ConnectError::Late(_))), "{late:?}");
+        assert!(soon.elapsed() < Duration::from_secs(2));
         assert!(served.recv_timeout(Duration::from_millis(300)).is_err());
         silent.pop();
         assert_eq!(served.recv_timeout(Duration::from_secs(9)), Ok(true));

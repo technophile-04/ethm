@@ -10,17 +10,18 @@ This amends [ADR 0004](0004-trust-grades-are-separate-claims.md), which ruled ou
 | `proven` | A trusted header commits to every value shown. |
 | `simulated` | It is the result of a run that was never sent. The word for the state it ran on stands beside it. |
 
-**The name word** is the **Name Origin**.
+**The name word** is the weakest **Name Origin** of the names shown. The words are in this order, the strongest first.
 
 | Word | The claim |
 | --- | --- |
 | none | Source that compiles to exactly this code. |
-| `partial abi` | Source that matches all but its metadata. The names may be those of another version. |
 | `local abi` | A build artifact on this machine with the same deployed bytecode. |
+| `partial abi` | Source that matches all but its metadata. The names may be those of another version. |
 | `given abi` | A file the user gave. Nothing was compared with the code. |
 | `4byte` | A signature database matched the selector. Others may match it too. |
-| `label` | The rules or a user's own files give the address this name. It says nothing about the code there. |
 | `no abi` | Nothing describes it, and raw words are shown. |
+
+**A Label has no word.** It is the name of an address and says nothing of the code there, so it makes the names of functions and outputs neither better nor worse. When it had one, it stood over names of a partial match and hid that. An answer whose only names are Labels has no name word.
 
 **The two are never added up.** Exact source does not make a told value better, and a proof says nothing about a name. There is no word for both.
 

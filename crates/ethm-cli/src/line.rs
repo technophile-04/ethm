@@ -174,6 +174,35 @@ impl Line {
             .sum()
     }
 
+    /// The first `most` characters of it, with a mark for the rest. A handle
+    /// is there whole or not at all.
+    pub(crate) fn cut(self, most: usize) -> Self {
+        if self.width() <= most {
+            return self;
+        }
+        let mut room = most.saturating_sub(1);
+        let mut kept = Self::new();
+        for span in self.0 {
+            match span {
+                Span::Text { text, style, link } => {
+                    let count = text.chars().count();
+                    let text = text.chars().take(room).collect();
+                    kept.0.push(Span::Text { text, style, link });
+                    if count > room {
+                        break;
+                    }
+                    room -= count;
+                }
+                Span::Handle(_) | Span::Again(_) if room < HANDLE => break,
+                handle => {
+                    kept.0.push(handle);
+                    room -= HANDLE;
+                }
+            }
+        }
+        kept.text("…")
+    }
+
     /// Takes the separator off the end of a line whose last piece is empty.
     fn trimmed(mut self) -> Self {
         while let Some(Span::Text { text, .. }) = self.0.last_mut() {

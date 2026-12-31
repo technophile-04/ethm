@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 /// Lists that say something is wrong or has changed. They are cut last, and
 /// never to nothing.
 const WARNINGS: [&str; 4] = ["contradictions", "upgrades", "checks", "slot_checks"];
+/// What describes the code of an account. It goes last of all that is no
+/// warning, the first of these first: `source` and `inspect` have it again.
+const DESCRIPTIONS: [&str; 4] = ["proxy_source", "source", "layout", "code"];
 /// A part of an answer is worth cutting when it has more characters.
 const LONG: usize = 200;
 
@@ -31,7 +34,48 @@ pub(crate) fn bounded(mut answer: Value, room: usize) -> Value {
     while is_over(&answer) && fold(&mut answer["data"], true) {}
     while is_over(&answer) && cut(&mut answer["data"], true) {}
     while is_over(&answer) && fold(&mut answer["data"], false) {}
+    // What an answer says beside its data. The notes on its trust go before
+    // the handles, which a later call can use.
+    if let Some(trust) = answer.get_mut("trust") {
+        let over = trust.to_string().len();
+        let rest = room.saturating_sub(answer.to_string().len() - over);
+        drop_last(&mut answer["trust"], "notes", rest);
+    }
+    for name in DESCRIPTIONS {
+        let is_there = answer["data"].get(name).is_some_and(Value::is_object);
+        if is_there && is_over(&answer) {
+            answer["data"][name] = Value::Null;
+            leave_out(&mut answer["data"], name, 1);
+        }
+    }
+    drop_last(&mut answer, "refs", room);
     answer
+}
+
+/// Takes the last ones out of a list of `holder` until all of it is in `room`.
+fn drop_last(holder: &mut Value, list: &str, room: usize) {
+    while holder.to_string().len() > room {
+        let is_gone = match holder.get_mut(list) {
+            Some(Value::Array(items)) => items.pop().is_some(),
+            Some(Value::Object(entries)) => entries
+                .keys()
+                .max_by_key(|key| {
+                    (
+                        key.trim_start_matches(|it: char| !it.is_ascii_digit())
+                            .len(),
+                        (*key).clone(),
+                    )
+                })
+                .cloned()
+                .and_then(|last| entries.remove(&last))
+                .is_some(),
+            _ => false,
+        };
+        if !is_gone {
+            return;
+        }
+        leave_out(holder, list, 1);
+    }
 }
 
 /// The elements a list has here and those it lost.
@@ -227,6 +271,52 @@ mod tests {
         let cut = bounded(whole, 1_000);
         assert!(cut["left_out"].is_string() && cut.get("truncated").is_none());
         assert_eq!(count(&cut["data"], "calls"), 200);
+    }
+
+    /// A null alone would say that nobody has the source.
+    #[test]
+    fn a_description_that_is_gone_is_said_to_be_gone() {
+        let whole = answer(json!({
+            "source": { "name": "S".repeat(100), "files": 3 },
+            "code": { "hash": "0x01" },
+            "layout": null,
+            "upgrades": [{ "before": "b".repeat(150), "after": "a".repeat(150) }],
+        }));
+        let room = whole.to_string().len() - 50;
+        let cut = bounded(whole, room);
+        assert!(cut.to_string().len() <= room, "{cut}");
+        assert_eq!(cut["data"]["source"], Value::Null);
+        assert_eq!(cut["data"]["source_left_out"], 1);
+        assert_eq!(cut["data"]["code"]["hash"], "0x01");
+        assert!(cut["data"].get("layout_left_out").is_none());
+        assert_eq!(count(&cut["data"], "upgrades"), 1);
+    }
+
+    /// The notes and the handles are no part of the data, and can take more
+    /// room than all of it.
+    #[test]
+    fn what_stands_beside_the_data_is_held_to_the_room_too() {
+        let notes = vec![json!({ "text": "n".repeat(300), "untrusted": true }); 6];
+        let refs: serde_json::Map<String, Value> = (1..=60)
+            .map(|number| (format!("@c{number}"), json!(format!("0x{number:040x}"))))
+            .collect();
+        let whole = json!({
+            "trust": { "values": "rpc", "notes": notes },
+            "data": { "calls": vec!["a call"; 200] },
+            "refs": refs,
+            "left_out": null,
+        });
+        for room in [500, 1_000, 2_000, ROOM] {
+            let cut = bounded(whole.clone(), room);
+            let size = cut.to_string().len();
+            assert!(size <= room, "{size} of {room}: {cut}");
+            assert_eq!(cut["trust"]["values"], "rpc");
+            assert_eq!(count(&cut["trust"], "notes"), 6);
+            let refs = cut["refs"].as_object().unwrap();
+            let gone = cut["refs_left_out"].as_u64().unwrap_or(0);
+            assert_eq!(refs.len() as u64 + gone, 60);
+            assert!(refs.is_empty() || refs.contains_key("@c1"), "{cut}");
+        }
     }
 
     #[test]

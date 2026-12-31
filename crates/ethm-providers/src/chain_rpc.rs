@@ -363,6 +363,40 @@ mod tests {
         }
     }
 
+    /// Calls as a user wrote them, on a node that takes no batch: nobody calls
+    /// them still, and they are of one block.
+    #[test]
+    fn calls_by_themselves_do_not_need_a_batch() {
+        let node = Served::by(|_, body| {
+            let call = serde_json::from_slice::<Value>(body).unwrap();
+            if call.is_array() {
+                return (400, r#"{"message":"no arrays"}"#.into());
+            }
+            let result = match call["method"].as_str().unwrap() {
+                "eth_call" => {
+                    assert_eq!(call["params"][0].get("from"), None);
+                    json!(B256::ZERO)
+                }
+                _ => {
+                    let hash = B256::repeat_byte(1);
+                    json!({ "number": "0x1", "hash": hash, "parentHash": hash, "timestamp": "0x1" })
+                }
+            };
+            (200, json!({ "id": 1, "result": result }).to_string())
+        });
+        let rpc = Rpc::new(Arc::new(LiveRpc::new(&node.url)), None);
+        let query = crate::StateQuery {
+            alone: vec![ContractCall::new(Address::ZERO, vec![1]); 3],
+            ..crate::StateQuery::default()
+        };
+        let answer = rpc.read(BlockRef::Latest, &query).unwrap();
+        assert_eq!(answer.head.hash, B256::repeat_byte(1));
+        let nobody = Called::Returned(B256::ZERO.into());
+        assert_eq!(answer.alone, vec![Ok(nobody); 3]);
+        // The batch that was refused, a head on each side and the three calls.
+        assert_eq!(node.bodies().len(), 6);
+    }
+
     /// Leads every name to one address, as somebody's own name server can.
     struct LeadsTo(std::net::SocketAddr);
 

@@ -45,8 +45,8 @@ mod served;
 mod web;
 
 pub use abi::{
-    AbiLookup, AbiProvider, Code, Described, GivenAbi, GivenAbiError, LocalArtifacts, Looked,
-    NameOrigin, Selector, Sourcify,
+    AbiLookup, AbiProvider, Code, Described, FunctionName, GivenAbi, GivenAbiError, LocalArtifacts,
+    Looked, NameOrigin, Selector, Sourcify, Wanted,
 };
 pub use answers::{Block, BlockRange, BlockRef, Log, Pinned, Receipt, Transaction};
 pub use cache::ToldCache;

@@ -38,20 +38,6 @@ pub enum NameOrigin {
     Label,
 }
 
-impl NameOrigin {
-    /// The word on a Trust Badge. Exact source has none.
-    pub fn word(self) -> Option<&'static str> {
-        match self {
-            Self::Exact => None,
-            Self::GivenAbi => Some("given abi"),
-            Self::LocalAbi => Some("local abi"),
-            Self::PartialAbi => Some("partial abi"),
-            Self::FourByte => Some("4byte"),
-            Self::Label => Some("label"),
-        }
-    }
-}
-
 /// Code with its hash, which is always the hash of these bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Code {
@@ -121,6 +107,38 @@ impl Selector {
     }
 }
 
+/// What a question says of a contract that it is about. A file that the user
+/// gave has no address in it, so this is what says whether it is meant for
+/// the contract.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wanted {
+    /// The functions that are called on it.
+    pub functions: Vec<FunctionName>,
+    /// Whether it is the one contract that the user named.
+    pub is_target: bool,
+}
+
+/// A function as a question names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FunctionName {
+    /// By its name alone.
+    Name(String),
+    /// By its selector.
+    Selector(FixedBytes<4>),
+}
+
+impl Wanted {
+    /// Whether an ABI has one of the functions.
+    fn is_in(&self, abi: &JsonAbi) -> bool {
+        self.functions.iter().any(|wanted| match wanted {
+            FunctionName::Name(name) => abi.function(name).is_some(),
+            FunctionName::Selector(selector) => {
+                abi.functions().any(|it| it.selector() == *selector)
+            }
+        })
+    }
+}
+
 /// ABIs and source for code, and signatures for selectors.
 pub trait AbiProvider: Send + Sync {
     /// Who that is.
@@ -155,12 +173,18 @@ pub struct Looked<T> {
     pub silent: Vec<ProviderError>,
 }
 
-/// Every provider of ABIs, asked in one order: the file that was given, the
+/// Every provider of ABIs, asked in one order: the files that were given, the
 /// artifacts on this machine, then the repositories, where an exact match goes
 /// before a partial one. The first that is found wins. A selector that no ABI
 /// has goes to their signature databases.
+///
+/// A given file is for a contract that runs the code in it, or for the one
+/// contract that the user named. Of several contracts that are asked at once it
+/// describes only those that nobody else does, and only when it has the
+/// function that is called there. So it never names a contract that it is not
+/// about.
 pub struct AbiLookup {
-    given: Option<GivenAbi>,
+    given: Vec<GivenAbi>,
     local: Option<LocalArtifacts>,
     repositories: Vec<Box<dyn AbiProvider>>,
     cache: Option<ToldCache>,
@@ -169,7 +193,7 @@ pub struct AbiLookup {
 impl AbiLookup {
     /// Looks in these. What a repository says of code is kept in `cache`.
     pub fn new(
-        given: Option<GivenAbi>,
+        given: Vec<GivenAbi>,
         local: Option<LocalArtifacts>,
         repositories: Vec<Box<dyn AbiProvider>>,
         cache: Option<ToldCache>,
@@ -188,7 +212,33 @@ impl AbiLookup {
         chain_id: u64,
         address: Address,
         code: &Code,
+        wanted: &Wanted,
     ) -> Looked<Option<Described>> {
+        let of_code = self.given.iter().find(|it| it.is_of(address, code));
+        let with_function = || self.given.iter().find(|it| wanted.is_in(it.abi()));
+        let of_target = || with_function().or(self.given.first());
+        let given = match wanted.is_target {
+            true => of_code.or_else(of_target),
+            false => of_code,
+        };
+        if let Some(given) = given {
+            return Looked {
+                found: Some(given.described()),
+                silent: Vec::new(),
+            };
+        }
+        let mut looked = self.found(chain_id, address, code);
+        let has_it = |it: &Described| wanted.functions.is_empty() || wanted.is_in(&it.abi);
+        if !looked.found.as_ref().is_some_and(has_it)
+            && let Some(given) = with_function()
+        {
+            looked.found = Some(given.described());
+        }
+        looked
+    }
+
+    /// The same by everybody but the files that were given.
+    fn found(&self, chain_id: u64, address: Address, code: &Code) -> Looked<Option<Described>> {
         let mut silent = Vec::new();
         let mut ask = |provider: &dyn AbiProvider| {
             let said = provider.contract(chain_id, address, code);
@@ -197,8 +247,7 @@ impl AbiLookup {
                 None
             })
         };
-        let given = self.given.as_ref().and_then(|given| ask(given));
-        let mut found = given.or_else(|| self.local.as_ref().and_then(|local| ask(local)));
+        let mut found = self.local.as_ref().and_then(|local| ask(local));
         if found.is_none() {
             let kept = self.cache.as_ref().and_then(|it| it.of_code(code.hash()));
             if kept

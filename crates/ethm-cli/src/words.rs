@@ -8,7 +8,7 @@ use ethm_eip8317::{
 };
 
 /// The most characters of outside text printed in one place.
-const QUOTE_CHARS: usize = 64;
+pub(crate) const QUOTE_CHARS: usize = 64;
 /// The most characters of one error message.
 const MESSAGE_CHARS: usize = 400;
 /// The mark of text that was cut.

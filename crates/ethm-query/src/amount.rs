@@ -1,6 +1,7 @@
 //! Amounts of tokens, and the price of one in another.
 
 use alloy_primitives::{Address, U256, U512};
+use ethm_providers::ChainProfile;
 use serde::{Deserialize, Serialize};
 
 /// The most decimals that make sense. A contract can say any number below 256.
@@ -18,12 +19,13 @@ pub struct Token {
 }
 
 impl Token {
-    /// The chain's own coin.
-    pub fn native() -> Self {
+    /// A chain's own coin. It has no symbol when nobody said what it is
+    /// called.
+    pub fn native(chain: &ChainProfile) -> Self {
         Self {
             address: Address::ZERO,
             decimals: 18,
-            symbol: "ETH".into(),
+            symbol: chain.coin.unwrap_or_default().into(),
         }
     }
 

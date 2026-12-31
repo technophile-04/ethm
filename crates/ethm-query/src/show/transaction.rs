@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 
 use alloy_json_abi::Event;
 use alloy_primitives::{Address, B256, U256};
-use ethm_providers::{Log, NameOrigin, Selector, StateQuery};
+use ethm_providers::{
+    BlockRef, FunctionName, Log, NameOrigin, Pinned, Receipt, Selector, StateQuery,
+};
 use ethm_views::Value;
 
 use crate::{
-    amount::Token,
     answer::{Answer, At, CallCard, Data, DecodedEvent, Money, Moved, Shown, TransactionCard},
     decode,
     engine::{Command, QueryError},
@@ -71,7 +72,7 @@ impl Ledger {
 
 impl Command<'_> {
     /// The transaction with its receipt, then what is at the address it
-    /// called and what its tokens are.
+    /// called and what its tokens are, both in its own block.
     pub(super) fn transaction(mut self, hash: B256) -> Result<Answer, QueryError> {
         let sent = self.rpc.transaction(hash)?;
         let (transaction, receipt) = (sent.transaction, sent.receipt);
@@ -84,49 +85,34 @@ impl Command<'_> {
         }));
 
         // All that is asked from here on is what something is called, and that
-        // is no matter of a block.
-        let mut questions = Questions::default();
-        for log in &logs {
-            self.with_event(log, |_, rule, place| {
-                for token in rule.tokens(place) {
-                    if questions.calls.len() < 2 * MOST_TOKENS && self.token_kept(token).is_none() {
-                        questions.ask_token(token);
-                    }
-                }
-                for question in rule.questions(place) {
-                    if questions.calls.len() < 4 * MOST_TOKENS {
-                        questions.ask(question);
-                    }
-                }
+        // is a matter of the block: a token or a proxy can be another one
+        // since.
+        if let Some(receipt) = &receipt {
+            self.at = BlockRef::At(Pinned {
+                number: receipt.block_number.to(),
+                hash: receipt.block_hash,
             });
         }
-        let to: Vec<Address> = transaction.to.into_iter().collect();
-        let hints = self.unknown(&to);
-        if !questions.calls.is_empty() || !hints.accounts.is_empty() {
-            let query = StateQuery {
-                calls: questions.calls.clone(),
-                hints: hints.clone(),
-                ..StateQuery::default()
-            };
-            let mut answer = self.rpc.glance(self.at, &query)?;
-            self.hold(answer.head);
-            questions.hear(std::mem::take(&mut answer.calls));
-            self.hear_tokens(&questions);
-            if !hints.accounts.is_empty() {
-                self.learned(&hints, &answer)?;
-            }
-            let mut named = Vec::new();
-            for log in &logs {
-                self.with_event(log, |_, rule, place| {
-                    named.extend(rule.named(place, &|call| questions.returned(call)));
-                });
-            }
-            self.learn_tokens(&named)?;
+        let selector = decode::selector(&transaction.input).filter(|_| transaction.to.is_some());
+        if let Some(to) = transaction.to {
+            self.wants(to, selector.map(FunctionName::Selector));
         }
+        let named = self.settled(|command| command.names_around(transaction.to, &logs));
+        let questions = match named {
+            Ok(questions) => questions,
+            // What moved is in the receipt still. It is shown as it is there,
+            // and not by what a contract says in another block.
+            Err(QueryError::Node(failure)) => {
+                self.note(&format!(
+                    "what its contracts said in that block is missing: {failure}"
+                ));
+                Questions::default()
+            }
+            Err(error) => return Err(error),
+        };
 
         let called = transaction.to.and_then(|to| self.contract(to));
         let abi = called.as_ref().and_then(|it| it.abi());
-        let selector = decode::selector(&transaction.input).filter(|_| transaction.to.is_some());
         let knows = |selector| {
             abi.is_some_and(|(abi, _)| abi.functions().any(|it| it.selector() == selector))
         };
@@ -159,11 +145,11 @@ impl Command<'_> {
             .map(|log| self.decoded(log, &questions, &signatures));
         let events: Vec<DecodedEvent> = events.collect();
 
-        let succeeded = receipt.as_ref().and_then(|it| Some(!it.status?.is_zero()));
+        let succeeded = receipt.as_ref().and_then(Receipt::succeeded);
         let created = receipt.as_ref().and_then(|it| it.contract_address);
         let mut ledger = Ledger::default();
         let receiver = transaction.to.or(created);
-        if let Some(to) = receiver.filter(|_| receipt.is_some() && succeeded != Some(false)) {
+        if let Some(to) = receiver.filter(|_| succeeded == Some(true)) {
             let coin = Thing::Token(Address::ZERO);
             // A contract can have sent it on, and only a trace says so.
             let to = if call.is_some() { Address::ZERO } else { to };
@@ -176,7 +162,13 @@ impl Command<'_> {
         let mut net = ledger.net();
         net.sort_by_key(|(account, _)| *account != transaction.from);
         if unwraps || (call.is_some() && !transaction.value.is_zero() && succeeded == Some(true)) {
-            self.note("what contracts did with ETH is in no receipt, so it is not in what moved");
+            self.note(&format!(
+                "what contracts did with {} is in no receipt, so it is not in what moved",
+                self.engine.chain.coin.unwrap_or("the chain's own coin")
+            ));
+        }
+        if receipt.is_some() && succeeded.is_none() && !transaction.value.is_zero() {
+            self.note("its receipt does not say whether it succeeded, so what it sent is not in what moved");
         }
         let mut moved = Vec::new();
         for (account, left) in net {
@@ -189,7 +181,7 @@ impl Command<'_> {
                         negative,
                     },
                     Thing::Token(token) => {
-                        let of = self.token(token).flatten();
+                        let of = self.token(token);
                         let of = of.ok_or_else(|| self.party(token));
                         Money::new(of, count, negative)
                     }
@@ -225,10 +217,62 @@ impl Command<'_> {
         Ok(self.finish(Data::Transaction(Box::new(card)), names))
     }
 
+    /// Asks in one round trip what the contracts in a transaction are called:
+    /// the one it calls, those of its logs that the session has met, and the
+    /// tokens that moved. None when one of them changed since it was known.
+    fn names_around(
+        &mut self,
+        to: Option<Address>,
+        logs: &[Log],
+    ) -> Result<Option<Questions>, QueryError> {
+        let mut questions = Questions::default();
+        for log in logs {
+            if questions.calls.len() < 3 * MOST_TOKENS {
+                self.with_event(log, |_, rule, place| {
+                    self.ask_rule(&mut questions, rule, place);
+                });
+            }
+        }
+        // An account that something moved from or to is in the topics.
+        let in_topics = logs.iter().flat_map(|it| it.topics.iter().skip(1));
+        let in_topics = in_topics.filter(|it| it[..12].iter().all(|byte| *byte == 0));
+        let mut around: Vec<Address> = in_topics.map(|it| Address::from_word(*it)).collect();
+        around.extend(logs.iter().map(|it| it.address));
+        let mut about = self.met_before(&around);
+        about.extend(to);
+        let look = self.look(&about, &mut questions);
+        if questions.calls.is_empty() && look.hints.codes.is_empty() {
+            return Ok(Some(questions));
+        }
+        let query = StateQuery {
+            calls: questions.calls.clone(),
+            hints: look.hints.clone(),
+            ..StateQuery::default()
+        };
+        let mut answer = self.rpc.glance(self.at, &query)?;
+        self.hold(answer.head);
+        questions.hear(std::mem::take(&mut answer.calls));
+        if !self.looked(&look, &answer, &questions)? {
+            return Ok(None);
+        }
+        self.hear_tokens(&questions);
+        let mut named = Vec::new();
+        for log in logs {
+            self.with_event(log, |_, rule, place| {
+                named.extend(rule.named(place, &|call| questions.returned(call)));
+            });
+        }
+        self.learn_named(named)?;
+        if let Some(failure) = questions.unanswered() {
+            self.note(&format!("not every token was read: {failure}"));
+        }
+        Ok(Some(questions))
+    }
+
     /// The event that a log is, by the ABI of its emitter when that is known,
     /// or else by a standard.
     fn event(&self, log: &Log) -> Option<(Event, Option<NameOrigin>)> {
-        let met = self.met(log.address);
+        let met = self.contract(log.address);
         let of_abi = met.as_ref().and_then(|it| {
             let (abi, origin) = it.abi()?;
             Some((decode::event_of(abi, log)?.clone(), Some(origin)))
@@ -250,12 +294,8 @@ impl Command<'_> {
             .as_ref()
             .and_then(|(event, _)| decode::fields(event, log));
         if let Some(fields) = &mut fields {
-            let tokens = self.tokens.clone();
-            let token = |address: Address| match address.is_zero() {
-                true => Some(Token::native()),
-                false => tokens.get(&address).cloned().flatten(),
-            };
             self.with_event(log, |_, rule, place| {
+                let token = |address| self.token(address);
                 rule.read(place, fields, &|call| questions.returned(call), &token);
             });
             self.name_accounts(fields);

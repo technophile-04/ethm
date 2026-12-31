@@ -339,32 +339,29 @@ fn a_busy_contract_does_not_narrow_the_question_about_a_quiet_one() {
 
 /// A recorded node whose newest block is one that nothing else was asked at,
 /// as when a block comes in between two answers. What is asked at that block
-/// is answered from another recording.
-struct Later {
-    before: Arc<ReplayRpc>,
-    after: Arc<ReplayRpc>,
-}
+/// by its hash is answered as at the one before.
+struct Later(Arc<ReplayRpc>);
 
 const LATER: B256 = B256::repeat_byte(0x1a);
 
 impl ChainRpc for Later {
     fn name(&self) -> String {
-        self.before.name()
+        self.0.name()
     }
 
     fn is_public(&self) -> bool {
-        self.before.is_public()
+        self.0.is_public()
     }
 
     fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
         if let [call] = calls
             && call.params[1] == json!({ "blockHash": LATER })
         {
-            let at = json!({ "blockHash": self.after.recording().block_hash });
+            let at = json!({ "blockHash": self.0.recording().block_hash });
             let params = json!([call.params[0], at]);
-            return self.after.send(&[RpcCall { params, ..*call }]);
+            return self.0.send(&[RpcCall { params, ..*call }]);
         }
-        let mut answers = self.before.send(calls);
+        let mut answers = self.0.send(calls);
         for (call, answer) in calls.iter().zip(&mut answers) {
             if call.method == "eth_getBlockByNumber" {
                 let head = answer.as_ref().unwrap();
@@ -384,9 +381,9 @@ impl ChainRpc for Later {
 #[test]
 fn a_fold_is_held_to_the_head_that_came_beside_it() {
     let (before, at) = replay("mainnet-commands");
-    let (after, _) = replay("mainnet-calls");
+    let of_usdc = |data| ContractCall::new(questions::USDC, data);
     let query = StateQuery {
-        calls: vec![ContractCall::new(questions::USDC, questions::DECIMALS)],
+        calls: vec![of_usdc(questions::DECIMALS), of_usdc(questions::SYMBOL)],
         ..StateQuery::default()
     };
     let rpc = Rpc::new(before.clone(), None);
@@ -395,11 +392,127 @@ fn a_fold_is_held_to_the_head_that_came_beside_it() {
     assert_eq!(answer.head.pinned(), at);
     assert_eq!(number(answer.calls[0].as_ref().unwrap()), 6);
 
-    let rpc = Rpc::new(Arc::new(Later { before, after }), None);
+    let rpc = Rpc::new(Arc::new(Later(before)), None);
     let answer = rpc.read(BlockRef::Latest, &query).unwrap();
     assert_eq!(answer.head.hash, LATER);
     assert_eq!(number(answer.calls[0].as_ref().unwrap()), 6);
     assert_eq!(rpc.round_trips(), 2, "it is asked again by hash");
+}
+
+/// A node that says who called, and whose newest block is a new one after so
+/// many questions about it.
+struct Callers {
+    heads: std::sync::atomic::AtomicUsize,
+    old_until: usize,
+}
+
+impl Callers {
+    fn asked(old_until: usize) -> Rpc {
+        let heads = Default::default();
+        Rpc::new(Arc::new(Self { heads, old_until }), None)
+    }
+}
+
+impl ChainRpc for Callers {
+    fn name(&self) -> String {
+        "https://node.example".into()
+    }
+
+    fn is_public(&self) -> bool {
+        true
+    }
+
+    fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
+        let answer = |call: &RpcCall| {
+            let is_named = call.params[1] == json!("latest");
+            let said = match call.method {
+                "eth_getBlockByHash" => json!({ "number": "0x1", "hash": call.params[0],
+                    "parentHash": B256::ZERO, "timestamp": "0x1" }),
+                "eth_getBlockByNumber" => {
+                    let order = std::sync::atomic::Ordering::Relaxed;
+                    let is_old = self.heads.fetch_add(1, order) < self.old_until;
+                    let hash = B256::repeat_byte(if is_old { 1 } else { 2 });
+                    json!({ "number": "0x1", "hash": hash, "parentHash": B256::ZERO, "timestamp": "0x1" })
+                }
+                _ => {
+                    let from = call.params[0]["from"].as_str();
+                    let from: Address = from.map_or(Address::ZERO, |it| it.parse().unwrap());
+                    let mut word = from.into_word();
+                    // Whether it was asked by the hash of the block.
+                    word[0] = u8::from(!is_named);
+                    json!(word)
+                }
+            };
+            Ok(to_raw_value(&said).unwrap())
+        };
+        calls.iter().map(answer).collect()
+    }
+}
+
+/// A call as a user wrote it is not one of a fold, where `Multicall3` would be
+/// the caller. It takes one round trip still, between two looks at the head.
+#[test]
+fn a_call_by_itself_has_its_own_caller() {
+    let somebody = Address::repeat_byte(0xab);
+    let mut calls = vec![ContractCall::new(questions::USDC, questions::DECIMALS); 20];
+    calls[1].from = Some(somebody);
+    let query = StateQuery {
+        alone: calls,
+        ..StateQuery::default()
+    };
+    // The word that a call by name gives, and the first byte by hash.
+    let said = |answer: &ethm_providers::StateAnswer, at: usize| {
+        let word = B256::from_slice(returned(answer.alone[at].as_ref().unwrap()));
+        (Address::from_word(word), word[0] == 1)
+    };
+    let rpc = Callers::asked(usize::MAX);
+    let answer = rpc.read(BlockRef::Latest, &query).unwrap();
+    assert_eq!(rpc.round_trips(), 1);
+    assert_eq!(answer.alone.len(), 20);
+    assert_eq!(said(&answer, 0), (Address::ZERO, false));
+    assert_eq!(said(&answer, 1), (somebody, false));
+
+    // A block that comes in at any time between them is noticed.
+    for old_until in [1, 2] {
+        let rpc = Callers::asked(old_until);
+        let answer = rpc.read(BlockRef::Latest, &query).unwrap();
+        assert_eq!(rpc.round_trips(), 2, "they are asked again by hash");
+        assert_eq!(answer.head.hash, B256::repeat_byte(1));
+        assert_eq!(said(&answer, 0), (Address::ZERO, true));
+        assert_eq!(said(&answer, 1), (somebody, true));
+    }
+
+    // A block with a hash needs no such care.
+    let rpc = Callers::asked(usize::MAX);
+    let head = rpc.read(BlockRef::Latest, &query).unwrap().head;
+    let answer = rpc.read(BlockRef::At(head.pinned()), &query).unwrap();
+    assert_eq!(rpc.round_trips(), 2);
+    assert_eq!(said(&answer, 0), (Address::ZERO, true));
+}
+
+/// Each receipt is read as that of the transaction at its place, so receipts
+/// in another order, or of other transactions, are none.
+#[test]
+fn receipts_are_those_of_their_transactions() {
+    let (_, replay, _) = rpc("hoodi-show");
+    let whole = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut recording = replay.recording().clone();
+        for it in &mut recording.exchanges {
+            if it.method == "eth_getBlockReceipts"
+                && let Some(result) = &mut it.result
+            {
+                let mut said = serde_json::from_str(result.get()).unwrap();
+                change(&mut said);
+                *result = to_raw_value(&said).unwrap();
+            }
+        }
+        let rpc = Rpc::new(Arc::new(ReplayRpc::new(recording)), None);
+        rpc.whole_block(BlockRef::Latest).unwrap().receipts
+    };
+    assert!(whole(&|_| {}).is_ok());
+    assert!(whole(&|all| all.as_array_mut().unwrap().swap(0, 1)).is_err());
+    assert!(whole(&|all| all[0]["transactionHash"] = json!(B256::ZERO)).is_err());
+    assert!(whole(&|all| all[0]["transactionIndex"] = json!("0x1")).is_err());
 }
 
 /// The head, the transactions, the receipts and how far the chain is final.

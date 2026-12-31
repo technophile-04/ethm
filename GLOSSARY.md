@@ -115,7 +115,7 @@ A quantity of a token: its whole number, the token's decimals and the token.
 _Avoid_: Value, balance
 
 **Unit Rule**:
-Data that says which token an output of a function, or a field of an event, is an **Amount** of. It is keyed by signature and never by contract. A number that no Unit Rule covers is printed whole.
+Data that says which token an output of a function, or a field of an event, is an **Amount** of. It is keyed by signature, and can be held to one contract where others use the same signature for something else. A number that no Unit Rule covers is printed whole.
 _Avoid_: Formatter, heuristic
 
 ### Output and trust

@@ -178,7 +178,7 @@ pub(crate) fn slot_check(check: &SlotCheck) -> String {
     }
 }
 
-/// Renders the daemon's answer to `show` for an account.
+/// What is proven of a contract: the card of `inspect`.
 pub(crate) fn card(chain: Chain, card: &Card, cap: Option<usize>) -> Vec<Line> {
     // Every value here is proven against the header's state root, which a
     // header from before the fork has too.
@@ -260,6 +260,16 @@ pub(crate) fn card(chain: Chain, card: &Card, cap: Option<usize>) -> Vec<Line> {
             None => "source  no verified source for the code it runs".into(),
         });
         page.push(layout(card.layout.as_ref(), card.source.is_some()));
+        // Whole, for one who checks them elsewhere.
+        if cap.is_none() {
+            page.push(format!("account     {:#x}", card.account));
+            for line in ran(chain, &card.identity) {
+                page.push(line);
+            }
+            if let Some(layout) = &card.layout {
+                page.push(format!("layout      {}", layout.id));
+            }
+        }
     }
     if let Some(token) = &card.token
         && !compared
@@ -344,7 +354,7 @@ fn said(text: &str) -> String {
 
 /// A name with dots in it, such as an ENS name or a compiler version, or a
 /// whole hash.
-fn label_of_name(name: &str) -> String {
+pub(crate) fn label_of_name(name: &str) -> String {
     let plain = name.len() <= 66
         && name
             .bytes()
@@ -598,35 +608,6 @@ pub(crate) fn inspected(
                     rank: 4,
                     lines: evidence(envelope),
                 });
-            }
-        }
-        Inspected::Account {
-            block,
-            identity,
-            source,
-            layout,
-        } => {
-            let source = match source {
-                Some(source) => format!(
-                    "source      {} · {} · {}",
-                    label_of_name(&source.name),
-                    matched(source),
-                    label_of_name(&source.compiler)
-                ),
-                None => "source      none verified".into(),
-            };
-            parts.extend([
-                header(block),
-                part("account", 0, format!("account     {:#x}", identity.account)),
-                Part {
-                    name: "code",
-                    rank: 0,
-                    lines: ran(chain, identity),
-                },
-                part("source", 0, source),
-            ]);
-            if let Some(layout) = layout {
-                parts.push(part("layout", 1, format!("layout      {}", layout.id)));
             }
         }
         Inspected::Transaction {
@@ -970,8 +951,11 @@ pub(crate) fn status(status: &Status) -> Vec<Line> {
             .into(),
         );
     }
-    if status.chains.is_empty() {
+    if status.chains.is_empty() && status.nodes.is_empty() {
         lines.push("networks  none read yet".into());
+    }
+    for node in &status.nodes {
+        lines.push(format!("node      {}  says {}", node.chain, escaped(&node.node)).into());
     }
     for chain in &status.chains {
         lines.push(

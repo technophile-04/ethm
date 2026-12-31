@@ -1,8 +1,59 @@
 # ethm
 
-Reads live Ethereum state as named, graded facts.
+Reads live Ethereum state with names and units, and proves it when you ask.
 
-`ethm` is a working codename. The project is early: it reads contracts, blocks and transactions on mainnet, Sepolia and Hoodi, follows the chain, runs a contract's own read functions on checked state, and proves what it prints. `ethm-registry` makes the shared layouts and keeps the blocks.
+`ethm` is a working codename. The project is early. It says what an account, a transaction or a block is and calls contracts, on mainnet, Base, Arbitrum, Optimism, a local node or any chain with a node of its own. On mainnet, Sepolia and Hoodi it also proves what it prints: it follows the chain, names each storage write and runs a contract's own read functions on checked state. `ethm-registry` makes the shared layouts and keeps the blocks.
+
+## Ask what a node says
+
+Nothing has to be set up, and no key is needed. The examples here run on recorded answers, so you get the same text: `export ETHM_RPC_MAINNET=fixture:fixtures/rpc/mainnet-commands.json`.
+
+**What is this?** `show` takes an address, an ENS name, a label such as `USDC`, a transaction, a block number or `latest`:
+
+```console
+$ ethm show 0x000000000004444c5dc75cB358380D2e3dE08A90
+mainnet PoolManager 0x0000…8a90 @c1 at block 26,750,029 · rpc · partial abi
+code     its own · 0x785f…1293 · 23.4 KB · no proxy
+source   PoolManager · partial match · solc 0.8.26 · 179 files
+holds    36,590.598839 ETH
+reads    owner() 0x1a9c…35bc @c2
+         protocolFeeController() 0x89a5…51db @c3
+next     ethm inspect @c1 · ethm source @c1
+$ ethm show 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045
+mainnet vitalik.eth 0xd8da…6045 @c4 at block 26,750,029 · rpc
+name     its primary name
+account  nonce 5,979 · delegates to AmbireAccount7702 0x5a7f…6f6d @c5 (EIP-7702)
+holds    5.994036 ETH · 55.500364 "USDC" · 362.290488 "USDT" · 2.206368 "WETH" · 14.372082 "DAI" · 43.091714 "sUSDS" · 14 more
+tokens   32 known tokens were checked, and no other
+… not shown: 14 tokens · add --all to list them
+```
+
+**What does this function return?** Arguments can be written as `10ether`, `1e18`, `(a,b)` and `[a,b]`, and a name or a label stands for its address. Everything is asked in one batch at one block:
+
+```console
+$ ethm call 0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640 slot0
+mainnet UniswapV3Pool 0x88e6…5640 @c6 at block 26,750,029 · rpc · partial abi
+slot0() @v1
+  sqrtPriceX96                1,956,148,652,449,202,192,224,978,545,253,898 = 1,640.421519 "USDC" per "WETH"
+  tick                        202,293
+  observationIndex            630
+  observationCardinality      724
+  observationCardinalityNext  724
+  feeProtocol                 68
+  unlocked                    true
+next     ethm why @v1 · ethm call @v1
+$ ethm call --batch fixtures/calls/quotes.txt --unit amountOut=USDC
+mainnet 3 calls at block 26,750,029 · rpc · label · 2 round trips
+@v2 UniswapV3QuoterV2 quoteExactInputSingle(fee 500, …)  amountOut 16,391.617176 "USDC" · sqrtPriceX96After 1.956e33 · initializedTicksCrossed 1 · gasEstimate 98,770
+@v3 UniswapV3QuoterV2 quoteExactInputSingle(fee 3,000, …)  amountOut 16,324.805485 "USDC" · sqrtPriceX96After 1.958e33 · initializedTicksCrossed 1 · gasEstimate 98,706
+@v4 UniswapV3QuoterV2 quoteExactInputSingle(fee 100, …)  amountOut 16,294.137995 "USDC" · sqrtPriceX96After 1.969e33 · initializedTicksCrossed 7 · gasEstimate 271,938
+next     ethm why @v2 · ethm call @v2
+```
+
+- The first line ends with two claims that are never added up. `rpc` says that a node gave the values and nothing checked them. The second is there when names are weaker than source that compiles to exactly this code: `partial abi`, `local abi`, `given abi`, `label`, `4byte` or `no abi`.
+- A number is scaled only where a rule for that exact function or event, or your `--unit`, says of which token it is an amount. Everything else is printed as it is.
+- Symbols, names and revert reasons are quoted, for anybody can have written them. A symbol never stands for an address: `USDC` above is a label that ships with `ethm`, and the card prints the address it means. Your own labels go in `labels/<chain>.json` in the config directory, and contracts in the `broadcast/` of a Foundry project have theirs.
+- `--strict` exits 3 when a value is not proven. `--verify` proves what can be, and says what could not.
 
 ## The problem
 
@@ -28,22 +79,22 @@ Since [EIP-7928](https://eips.ethereum.org/EIPS/eip-7928), every block header co
 
 Every line of output says what backs it. A write that nothing explains is counted and shown as a **Dark Write**, never dropped. [GLOSSARY.md](GLOSSARY.md) defines the terms.
 
-## Read a contract
+## Prove what a contract holds
 
 ```sh
 export ETHM_CHAIN=hoodi   # or sepolia, or mainnet, which is the default
-ethm show <address>
+ethm inspect <address>
 ethm tail <address> --follow
 ```
 
-Nothing has to be set up. The first command starts a process in the background that keeps connections, checked data and your place, and stops after an hour with nothing to do. It reads a public node, and takes no block from it on trust: a light client follows the sync committee's signatures, and every value is checked against a header they signed. What a header does not commit to is printed as `UNVERIFIED`.
+The first command starts a process in the background that keeps connections, checked data and your place, and stops after an hour with nothing to do. It reads a public node, and takes no block from it on trust: a light client follows the sync committee's signatures, and every value is checked against a header they signed. What a header does not commit to is printed as `UNVERIFIED`.
 
-The examples from here on run on a recorded stretch of Hoodi, so you get the same text: `export ETHM_CHAIN=hoodi ETHM_RPC_HOODI=fixture:fixtures/chains/hoodi-upgrade`.
+The examples from here on run on a recorded stretch of Hoodi, so you get the same text: `export ETHM_CHAIN=hoodi ETHM_SESSION=hoodi ETHM_RPC_HOODI=fixture:fixtures/chains/hoodi-upgrade`.
 
-**What is this?** The contract was upgraded one block ago, so that comes first. The values are read with the layout of the code it runs now:
+**What does it hold?** The contract was upgraded one block ago, so that comes first. The values are read with the layout of the code it runs now:
 
 ```console
-$ ethm show 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d
+$ ethm inspect 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d
 hoodi 0xd5cb…fe1d @c1 EtnaSignalService at block 4,317,230 · checked · not final
 !! block 4,317,229 tx 41 @tx1  runs 0x33be…ac66 @c2, before 0x98cb…1437 @c3
 code    erc1967 → 0x33be…ac66  0x4931…15bb · proxy ERC1967Proxy 0x6932…dab2
@@ -84,10 +135,10 @@ hoodi 0xd5cb…fe1d @c1 EtnaSignalService · after block 4,317,225 to 4,317,230 
   @w5  block 4,317,229 tx 41  erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash
 ```
 
-**Why should I believe it?** Every `@` is a handle for the next command. `inspect` prints whole hashes and each step from a key to the slot:
+**Why should I believe it?** `show --writes` has what a transaction or a block wrote. Every `@` is a handle for the next command, and `inspect` prints whole hashes and each step from a key to the slot:
 
 ```console
-$ ethm show 0x07a7e371178afbdd6ad7af680ab388a7602e0485b65537326dc59f8aeffd201a
+$ ethm show 0x07a7e371178afbdd6ad7af680ab388a7602e0485b65537326dc59f8aeffd201a --writes
 hoodi block 4,317,229 tx 40 @tx3 · 2 writes · named 2 (100%) located 0 (0%) dark 0 (0%) · checked · not final
 0x22a1…df1c @c4  EEZ  2 writes
   @w6  tx 40  verificationByRollup[1].lastVerifiedBlock  4,317,222 → 4,317,229  chain hash build
@@ -169,11 +220,12 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 
 | Command | Question |
 | --- | --- |
-| `ethm show <target>` | What is this? An address, an ENS name, a transaction, a block or a handle |
+| `ethm show <target>` | What is this? An address, an ENS name, a label, a transaction, a block or a handle. `--writes` has the proven writes of a block or a transaction |
+| `ethm call <contract> <function> [args...]` | What does this function return? `--batch [file]`, `--from`, `--unit` |
 | `ethm tail [<contract>...]` | What happened since my last look? `--follow` keeps printing |
 | `ethm diff <contract> <after>..<to>` | What is different between two blocks? |
 | `ethm why <contract> <function> [args...]` | What does the contract itself say, and what moved that? Also takes a View or a write by its handle |
-| `ethm inspect <handle>` | What proves this line? |
+| `ethm inspect <contract or handle>` | What does it hold, and what proves this line? |
 | `ethm source <contract>` | What code runs here? `--file`, `--abi`, `--layout` |
 | `ethm skills get core` | What an agent should read first |
 | `ethm mcp` | The same questions, as tools for a program that speaks MCP |
@@ -183,8 +235,10 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 
 | Setting | Effect |
 | --- | --- |
-| `--chain`, `ETHM_CHAIN` | `mainnet`, `sepolia` or `hoodi`. `--network` and `ETHM_NETWORK` are older names for the same, and keep working |
-| `--rpc`, `ETHM_RPC_<NETWORK>` | Your own node, or `fixture:<directory>` for a recorded chain |
+| `--chain`, `ETHM_CHAIN` | `mainnet`, `base`, `arbitrum`, `optimism`, `sepolia`, `hoodi`, `local`, or a chain id with `--rpc`. `--network` and `ETHM_NETWORK` are older names for the same, and keep working |
+| `--rpc`, `ETHM_RPC_<NETWORK>`, `ETH_RPC_URL` | Your own node, or `fixture:<path>` for a recording. `--rpc-url` is the same, and `ETH_RPC_URL` is used when nothing else names a node |
+| `--timeout` | How long `show` and `call` may take, 10 seconds without it. The exit code is 5 when it was not enough |
+| `--abi <file>` | An ABI for a contract that nobody has verified, for `show` and `call` |
 | `--block finalized` | Read a block that cannot be undone. On mainnet that is 64 blocks or more behind the head, and public nodes take up to half a minute for one proof of state that old, or refuse it. For state more than 40 blocks behind the head, `ethm` gives the default node 0.8 seconds for a request, and one you name 10, and then exits 5: `--rpc` names a node that keeps all state. Newer state, such as for a `tail`, is waited for |
 | `--bal-rpc`, `ETHM_BAL_RPC_<NETWORK>` | Another node for Change Lists, when the first does not serve them |
 | `--beacon`, `ETHM_BEACON_<NETWORK>` | The light client's beacon node, or `none`. Headers are then unverified, and nothing gets `chain`. A node that does not answer has the same effect, and the answer says so. A head that fails a check is an error |
@@ -204,7 +258,7 @@ An agent with a shell needs nothing more than `ethm skills get core`. For one th
 { "mcpServers": { "ethm": { "command": "ethm", "args": ["mcp", "--network", "hoodi"] } } }
 ```
 
-There are six tools: `ethm_show`, `ethm_diff`, `ethm_why`, `ethm_inspect`, `ethm_source` and `ethm_tail`. `--tools all` adds several calls in one, the state of the daemon and the skills. A tool gives the text its command prints, inside the same cap, and the object of `--json` beside it. It shares sessions and handles with the terminal, and an answer that fails a check or a `--strict` policy comes back as an error. A call can choose its network, session and block. The node, the light client and the policy are for whoever starts the server. `ethm skills get mcp` has examples.
+There are seven tools: `ethm_show`, `ethm_call`, `ethm_diff`, `ethm_why`, `ethm_inspect`, `ethm_source` and `ethm_tail`. `--tools all` adds several calls in one, the state of the daemon and the skills. A tool gives the text its command prints, inside the same cap, and the object of `--json` beside it. It shares sessions and handles with the terminal, and an answer that fails a check or a `--strict` policy comes back as an error. A call can choose its network, session and block. The node, the light client and the policy are for whoever starts the server. `ethm skills get mcp` has examples.
 
 ## Use it in a wallet
 
@@ -336,8 +390,8 @@ cargo xtask record-rpc --check
 Without one, `ethm` asks Sourcify about each contract you name, and a whole block has no names. When a contract you name is from before compilers gave storage layouts, as USDT and WETH are, `ethm` runs its public getters to see which slot each returns, and names those with the grade `getter`. [ADR 0013](docs/adr/0013-a-contract-nothing-describes-is-asked-for-its-own-getters.md) has the limits. With `--registry` it takes them from a **Registry**: a directory of plain files, on your disk or on any static web server. `ethm` checks every file it takes against one hash, the root of a **Snapshot**.
 
 ```sh
-ethm show latest --registry <directory>
-ethm show latest --registry https://<host> --registry-root <hash>
+ethm show latest --writes --registry <directory>
+ethm show latest --writes --registry https://<host> --registry-root <hash>
 ethm daemon status      # which snapshot is in use, and whether its grades are
 ```
 
@@ -475,7 +529,7 @@ most unnamed writes, 10 of 10
       1  0x9f26DbA920A03F04359D96445e8189ee641Db7F5  code not read
 ```
 
-`ethm show`, `tail` and `diff` use the recipes and the hints of the registry you give them, and mark a place that comes from one with `(hint)`.
+`ethm inspect`, `show --writes`, `tail` and `diff` use the recipes and the hints of the registry you give them, and mark a place that comes from one with `(hint)`.
 
 `gate`, `score` and `check-names` on a block more than a few minutes old read state from then. A public node refuses that, and the job stops at once with exit 5: give it `--rpc <archive-node>`, and `--bal-rpc <bal-node>` when that node serves no Change Lists.
 
@@ -487,8 +541,9 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two.
 
 | Crate | Owns | State |
 | --- | --- | --- |
-| `ethm-cli` | The `ethm` binary: arguments, text, JSON, skills, MCP | `show`, `tail`, `diff`, `why`, `inspect`, `source`, `skills`, `daemon`, `mcp` |
+| `ethm-cli` | The `ethm` binary: arguments, text, JSON, skills, MCP | `show`, `call`, `tail`, `diff`, `why`, `inspect`, `source`, `skills`, `daemon`, `mcp` |
 | `ethm-daemon` | Sessions, handles, baselines, the head and reorg feed | All of it, on a Unix socket |
+| `ethm-query` | What `show` and `call` answer: targets, ABIs, reverts, units, the Trust Badge | Contracts, wallets, blocks, transactions and calls, by what a node says |
 | `ethm-registry` | The registry of layouts, envelopes, recipes, hints, blocks and rows, and the `ethm-registry` binary that makes it | All of it |
 | `ethm-views` | Local runs of read functions, Read Sets, attribution | All of it, and layouts made from getters |
 | `ethm-state` | Backends, trusted headers, the slot journal, code identity | A live and a recorded backend, a light client, six proxy patterns |
@@ -530,7 +585,7 @@ python3 tools/reference-decoder/verify.py   # its README has the two builds and 
 
 `fixtures/chains` holds stretches of live chains that `--rpc fixture:<directory>` reads: a Hoodi proxy from its creation to an upgrade in the middle of a block, seven whole Hoodi blocks in which a token balance moves, a beacon proxy and a Safe on Sepolia, an ENS name on mainnet, four mainnet tokens from before compilers gave storage layouts, and the three blocks around the fork on Hoodi. The Change List of the last block before that fork is the one part no node served: none has it any more, so `cargo xtask record-chain hoodi-fork` rebuilds it from a trace of the block, after the same steps gave every change that a later block's served list has. `fixtures/light-client` holds what a Hoodi beacon node served to a light client.
 
-`fixtures/rpc` holds what nodes, Sourcify, a signature database and an ENS gateway answered to the questions in `crates/ethm-providers/tests/questions`. `fixtures/artifacts` holds one small contract and its library built by Foundry and by Hardhat 2, and a proxy as OpenZeppelin publishes it, with the code each has once deployed.
+`fixtures/rpc` holds what nodes, Sourcify, a signature database and an ENS gateway answered to the questions in `crates/ethm-providers/tests/questions` and `crates/ethm-query/tests/questions`. `--rpc fixture:<file>` answers `show` and `call` from one. `fixtures/artifacts` holds one small contract and its library built by Foundry and by Hardhat 2, and a proxy as OpenZeppelin publishes it, with the code each has once deployed.
 
 `fixtures/proofs` holds two `eth_getProof` answers with their headers: an account with two of its slots, and an account that does not exist.
 

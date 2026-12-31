@@ -1,0 +1,6 @@
+$ ethm show 0x7e6f4a68858fda8f00e712caae57bf5a9960798e9d92e38feadf9894df0b81db
+mainnet tx 0x7e6f…81db @tx2 · block 26,750,029 index 222 · reverted · rpc · not final
+from     0x50bf…99b6 @c21 → MessageTransmitterV2 0x81d4…4b64 @c22
+call     receiveMessage(message 0x0000…486b (376 bytes), attestation 0x2d0b…0f1b (130 bytes))
+paid     0.0000318734 ETH · gas 182,160 of 189,211
+next     ethm show @tx2 --writes · ethm inspect @tx2

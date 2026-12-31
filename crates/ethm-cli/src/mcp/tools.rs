@@ -71,10 +71,12 @@ const fn option(name: &'static str, kind: Kind, about: &'static str) -> Arg {
 }
 
 const NETWORK: Arg = option("network", Kind::OneOf(&["mainnet", "sepolia", "hoodi"]), "");
+/// For what a node tells of any chain.
+const CHAIN: Arg = option("network", Kind::Text, "mainnet, base or a chain id");
 const SESSION: Arg = option("session", Kind::Text, "");
-const BLOCK: Arg = option("block", Kind::Text, "number, latest, finalized or hash");
+const BLOCK: Arg = option("block", Kind::Text, "number, hash, latest or finalized");
 const ALL: Arg = option("all", Kind::Switch, "");
-const DELTA: Arg = option("delta", Kind::Switch, "only what is new since the last one");
+const DELTA: Arg = option("delta", Kind::Switch, "only what is new");
 const STRICT: Arg = option(
     "strict",
     Kind::OneOf(&["dark", "unnamed", "unverified"]),
@@ -89,44 +91,59 @@ struct Tool {
     args: &'static [Arg],
     /// How many of the first arguments have to be there.
     needs: usize,
-    /// What every answer has in `data`.
+    /// What every answer has in `data`. One of `show` depends on what the
+    /// target is.
     data: &'static [&'static str],
-    /// Whether the same call says the same again. `tail` goes on from where
-    /// it was, and so does `why` with a View.
-    is_repeatable: bool,
 }
 
-const CORE: [Tool; 6] = [
+const CORE: [Tool; 7] = [
     Tool {
         command: "show",
-        title: "Show a contract, transaction or block",
-        about: "What is this? Code, verified source, named storage values and recent writes of a contract, or the writes of a transaction or block.",
+        title: "Show an address, transaction or block",
+        about: "What is this? As a node tells it; with writes, the proven storage writes of a transaction or block.",
         args: &[
             placed(
                 "target",
                 Kind::Text,
-                "address, ENS name, tx hash, block or @handle",
+                "address, ENS name, label, tx hash, block or @handle",
             ),
+            option("writes", Kind::Switch, ""),
             option(
                 "check_slot",
                 Kind::Texts,
-                "SLOT=NAME: fail if the deployed layout differs",
+                "SLOT=NAME: fail if the layout differs",
             ),
-            DELTA,
-            NETWORK,
+            CHAIN,
             SESSION,
             BLOCK,
             STRICT,
             ALL,
         ],
         needs: 1,
-        data: &["block"],
-        is_repeatable: true,
+        data: &[],
+    },
+    Tool {
+        command: "call",
+        title: "Call a read function",
+        about: "Asks a contract: decoded outputs, or why it reverted.",
+        args: &[
+            placed("target", Kind::Text, "contract, label or @v1"),
+            placed("function", Kind::Text, "name, or name(types)(returns)"),
+            placed("args", Kind::Texts, "10ether, [1,2], USDC"),
+            option("from", Kind::Text, ""),
+            option("unit", Kind::Texts, "OUTPUT=TOKEN"),
+            CHAIN,
+            SESSION,
+            BLOCK,
+            ALL,
+        ],
+        needs: 1,
+        data: &["calls"],
     },
     Tool {
         command: "diff",
-        title: "Diff a contract between blocks",
-        about: "What did this contract's storage change between two blocks? Give a range or last.",
+        title: "Diff a contract",
+        about: "What changed in a contract's storage between two blocks? Give range or last.",
         args: &[
             placed("target", Kind::Text, "contract or @handle"),
             placed("range", Kind::Text, "AFTER..TO"),
@@ -139,19 +156,14 @@ const CORE: [Tool; 6] = [
         ],
         needs: 1,
         data: &["account", "after", "to", "facts"],
-        is_repeatable: true,
     },
     Tool {
         command: "why",
-        title: "Explain why a value moved",
-        about: "Runs a contract's own view function locally and lists the writes that moved its answer; with a write's handle, the transaction behind it.",
+        title: "Explain a value",
+        about: "Runs a view function locally and lists the writes that moved its answer; with a write's handle, the transaction behind it.",
         args: &[
             placed("target", Kind::Text, "contract, @v1 or @w1"),
-            placed(
-                "function",
-                Kind::Text,
-                "balanceOf(address)(uint256), or its name",
-            ),
+            placed("function", Kind::Text, "name, or name(types)(returns)"),
             placed("args", Kind::Texts, ""),
             NETWORK,
             SESSION,
@@ -161,27 +173,27 @@ const CORE: [Tool; 6] = [
         ],
         needs: 1,
         data: &["block"],
-        is_repeatable: false,
     },
     Tool {
         command: "inspect",
-        title: "Inspect the evidence of a handle",
-        about: "Everything behind a handle: whole hashes and the proof of a slot, step by step.",
+        title: "Inspect proven evidence",
+        about: "The proven storage values of a contract, or all behind a handle: whole hashes and proofs.",
         args: &[
-            placed("handle", Kind::Text, "such as @w1"),
+            placed("target", Kind::Text, "contract, tx hash or @handle"),
+            DELTA,
             NETWORK,
             SESSION,
+            BLOCK,
             STRICT,
             ALL,
         ],
         needs: 1,
         data: &["block"],
-        is_repeatable: true,
     },
     Tool {
         command: "source",
         title: "Read verified source",
-        about: "Verified files of the code a contract runs; with file, abi or layout, that part.",
+        about: "Verified files of the code a contract runs, or the part asked for.",
         args: &[
             placed("contract", Kind::Text, "contract or @handle"),
             option("file", Kind::Text, "path or its end"),
@@ -196,12 +208,11 @@ const CORE: [Tool; 6] = [
         ],
         needs: 1,
         data: &["block", "code", "untrusted"],
-        is_repeatable: true,
     },
     Tool {
         command: "tail",
         title: "Tail new writes",
-        about: "What happened since this session's last tail? Returns at once.",
+        about: "What happened since this session's last tail?",
         args: &[
             placed("contracts", Kind::Texts, "all writes if empty"),
             option("from", Kind::Count, "first block"),
@@ -214,7 +225,6 @@ const CORE: [Tool; 6] = [
         ],
         needs: 0,
         data: &["head", "blocks"],
-        is_repeatable: false,
     },
 ];
 
@@ -222,13 +232,14 @@ const BATCH: &str = "ethm_batch";
 const STATUS: &str = "ethm_status";
 const SKILL: &str = "ethm_skill";
 
-fn annotations(is_repeatable: bool, asks_a_chain: bool) -> Value {
-    json!({
-        "readOnlyHint": true,
-        "destructiveHint": false,
-        "idempotentHint": is_repeatable,
-        "openWorldHint": asks_a_chain,
-    })
+/// The hints that a host would not take for granted. Those about what a tool
+/// destroys are for tools that write, and any tool may ask others unless it
+/// says that it does not.
+fn annotations(asks_a_chain: bool) -> Value {
+    match asks_a_chain {
+        true => json!({ "readOnlyHint": true }),
+        false => json!({ "readOnlyHint": true, "openWorldHint": false }),
+    }
 }
 
 impl Arg {
@@ -312,6 +323,10 @@ impl Tool {
         if !needed.is_empty() {
             input["required"] = required(&needed);
         }
+        let mut data = json!({});
+        if !self.data.is_empty() {
+            data["required"] = required(self.data);
+        }
         json!({
             "name": self.name(),
             "title": self.title,
@@ -319,13 +334,10 @@ impl Tool {
             "inputSchema": input,
             "outputSchema": {
                 "type": "object",
-                "properties": {
-                    "data": { "type": "object", "required": self.data },
-                    "refs": { "type": "object" },
-                },
-                "required": ["network", "trust", "data", "refs", "truncated"],
+                "properties": { "data": data },
+                "required": ["trust", "data", "refs"],
             },
-            "annotations": annotations(self.is_repeatable, true),
+            "annotations": annotations(true),
         })
     }
 
@@ -462,7 +474,7 @@ pub(super) fn list(set: ToolSet) -> Vec<Value> {
             },
             "required": ["steps"],
         },
-        "annotations": annotations(false, true),
+        "annotations": annotations(true),
     }));
     tools.push(json!({
         "name": STATUS,
@@ -479,7 +491,7 @@ pub(super) fn list(set: ToolSet) -> Vec<Value> {
             "required": ["data"],
         },
         // It asks each node in use for its head.
-        "annotations": annotations(true, true),
+        "annotations": annotations(true),
     }));
     tools.push(json!({
         "name": SKILL,
@@ -491,7 +503,7 @@ pub(super) fn list(set: ToolSet) -> Vec<Value> {
             "required": ["topic"],
             "additionalProperties": false,
         },
-        "annotations": annotations(true, false),
+        "annotations": annotations(false),
     }));
     tools
 }

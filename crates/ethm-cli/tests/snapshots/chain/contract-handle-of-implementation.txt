@@ -1,4 +1,4 @@
-$ ethm show @c2
+$ ethm inspect @c2
 hoodi 0x33be…ac66 @c2 EtnaSignalService at block 4,317,230 · checked · not final
 !! block 4,317,228 tx 4 @tx2  runs code 0x4931…15bb, before no code
 code    0x4931…15bb

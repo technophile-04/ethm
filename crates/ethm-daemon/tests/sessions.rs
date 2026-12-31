@@ -211,7 +211,9 @@ impl Reader {
                 let handle = self.handles[self.numbers.next(count + 1)].clone();
                 match asks {
                     7 => Verb::Why(Why::Handle(handle)),
-                    _ => Verb::Inspect { handle },
+                    _ => Verb::Inspect {
+                        target: Target::Handle(handle),
+                    },
                 }
             }
         };
@@ -261,7 +263,7 @@ impl Reader {
         };
         let handles = self
             .client
-            .mint(&self.session, Chain::Hoodi, printed)
+            .mint(&self.session, Chain::Hoodi.into(), printed)
             .unwrap();
         self.told.push(format!(
             "{asked}\n{}\n{handles:?}",

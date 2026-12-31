@@ -9,7 +9,7 @@ use std::{env, io::IsTerminal};
 use alloy_primitives::{Address, B256};
 use clap::ValueEnum;
 use ethm_daemon::Thing;
-use ethm_state::Chain;
+use ethm_providers::ChainId;
 
 use crate::words;
 
@@ -90,6 +90,8 @@ enum Span {
         link: Option<String>,
     },
     Handle(Thing),
+    /// The same handle again, in a command to run next.
+    Again(Thing),
 }
 
 /// One line of an answer.
@@ -129,9 +131,18 @@ impl Line {
         self
     }
 
-    pub(crate) fn account(self, chain: Chain, account: Address, handle: bool) -> Self {
-        let url = format!("{}/address/{account:#x}", explorer(chain));
-        let line = self.linked(words::address(account), url);
+    /// The handle of something that has one in another line, as an argument.
+    pub(crate) fn again(mut self, thing: Thing) -> Self {
+        self.0.push(Span::Again(thing));
+        self
+    }
+
+    pub(crate) fn account(self, chain: impl Into<ChainId>, account: Address, handle: bool) -> Self {
+        let text = words::address(account);
+        let line = match explorer(chain.into()) {
+            Some(site) => self.linked(text, format!("{site}/address/{account:#x}")),
+            None => self.text(text),
+        };
         if handle {
             line.handle(Thing::Account(account))
         } else {
@@ -139,9 +150,12 @@ impl Line {
         }
     }
 
-    pub(crate) fn transaction(self, chain: Chain, text: String, hash: B256) -> Self {
-        let url = format!("{}/tx/{hash:#x}", explorer(chain));
-        self.linked(text, url).handle(Thing::Transaction(hash))
+    pub(crate) fn transaction(self, chain: impl Into<ChainId>, text: String, hash: B256) -> Self {
+        let line = match explorer(chain.into()) {
+            Some(site) => self.linked(text, format!("{site}/tx/{hash:#x}")),
+            None => self.text(text),
+        };
+        line.handle(Thing::Transaction(hash))
     }
 
     pub(crate) fn then(mut self, more: Self) -> Self {
@@ -155,7 +169,7 @@ impl Line {
             .iter()
             .map(|span| match span {
                 Span::Text { text, .. } => text.chars().count(),
-                Span::Handle(_) => HANDLE,
+                Span::Handle(_) | Span::Again(_) => HANDLE,
             })
             .sum()
     }
@@ -179,13 +193,18 @@ impl<T: Into<String>> From<T> for Line {
     }
 }
 
-/// The explorer of a chain, for links.
-fn explorer(chain: Chain) -> &'static str {
-    match chain {
-        Chain::Mainnet => "https://etherscan.io",
-        Chain::Sepolia => "https://sepolia.etherscan.io",
-        Chain::Hoodi => "https://hoodi.etherscan.io",
-    }
+/// The explorer of a chain, for links. None for one that is on somebody's own
+/// machine or that nobody knows.
+fn explorer(chain: ChainId) -> Option<&'static str> {
+    Some(match chain.0 {
+        1 => "https://etherscan.io",
+        10 => "https://optimistic.etherscan.io",
+        8453 => "https://basescan.org",
+        42161 => "https://arbiscan.io",
+        560_048 => "https://hoodi.etherscan.io",
+        11_155_111 => "https://sepolia.etherscan.io",
+        _ => return None,
+    })
 }
 
 /// Lines under a cap. A line that does not fit is for the caller to count,
@@ -267,6 +286,21 @@ fn link(url: &str) -> Option<&str> {
     (!url.is_empty() && url.len() <= MAX_LINK && printable).then_some(url)
 }
 
+/// A line without decoration, in which every handle is one of another answer's
+/// `things`.
+pub(crate) fn argument(line: &Line, things: &[Thing], handles: &[String]) -> String {
+    let piece = |span: &Span| match span {
+        Span::Text { text, .. } => safe(text),
+        Span::Handle(thing) | Span::Again(thing) => {
+            let at = things.iter().position(|known| known == thing);
+            at.and_then(|at| handles.get(at))
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    line.0.iter().map(piece).collect()
+}
+
 /// The lines as text. `handles` belong to [`things`] of the same lines, and
 /// each is printed once, where its thing comes first.
 pub(crate) fn write(lines: &[Line], handles: &[String], decorate: bool) -> String {
@@ -274,7 +308,7 @@ pub(crate) fn write(lines: &[Line], handles: &[String], decorate: bool) -> Strin
     let mut given = vec![false; things.len()];
     let mut out = String::new();
     for line in lines {
-        for span in &line.0 {
+        for (at, span) in line.0.iter().enumerate() {
             match span {
                 Span::Text {
                     text,
@@ -295,17 +329,28 @@ pub(crate) fn write(lines: &[Line], handles: &[String], decorate: bool) -> Strin
                         out += "\u{1b}]8;;\u{1b}\\";
                     }
                 }
+                Span::Again(thing) => {
+                    let position = things.iter().position(|known| known == thing);
+                    if let Some(handle) = position.and_then(|it| handles.get(it)) {
+                        out += &safe(handle);
+                    }
+                }
                 Span::Handle(thing) => {
                     let position = things.iter().position(|known| known == thing);
+                    // At the start of a line it is what the line is called by.
+                    let leads = at == 0;
                     if let Some(position) = position
-                        && !std::mem::replace(&mut given[position], true)
+                        && (!std::mem::replace(&mut given[position], true) || leads)
                         && let Some(handle) = handles.get(position)
                     {
                         let handle = safe(handle);
+                        if !leads {
+                            out.push(' ');
+                        }
                         if decorate {
-                            out += &format!(" \u{1b}[36m{handle}\u{1b}[0m");
+                            out += &format!("\u{1b}[36m{handle}\u{1b}[0m");
                         } else {
-                            out += &format!(" {handle}");
+                            out += &handle;
                         }
                     }
                 }
@@ -318,6 +363,8 @@ pub(crate) fn write(lines: &[Line], handles: &[String], decorate: bool) -> Strin
 
 #[cfg(test)]
 mod tests {
+    use ethm_state::Chain;
+
     use super::*;
 
     /// Strings an outsider could put in a label, a name or a file path.

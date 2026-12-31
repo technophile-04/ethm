@@ -1,0 +1,6 @@
+$ ethm call --batch fixtures/calls/quotes.txt --unit amountOut=USDC
+mainnet 3 calls at block 26,750,029 · rpc · label · 2 round trips
+@v5 UniswapV3QuoterV2 quoteExactInputSingle(fee 500, …)  amountOut 16,391.617176 "USDC" · sqrtPriceX96After 1.956e33 · initializedTicksCrossed 1 · gasEstimate 98,770
+@v6 UniswapV3QuoterV2 quoteExactInputSingle(fee 3,000, …)  amountOut 16,324.805485 "USDC" · sqrtPriceX96After 1.958e33 · initializedTicksCrossed 1 · gasEstimate 98,706
+@v7 UniswapV3QuoterV2 quoteExactInputSingle(fee 100, …)  amountOut 16,294.137995 "USDC" · sqrtPriceX96After 1.969e33 · initializedTicksCrossed 7 · gasEstimate 271,938
+next     ethm why @v5 · ethm call @v5

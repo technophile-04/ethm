@@ -7,7 +7,8 @@ use alloy_primitives::{Address, B256, Bytes, U64, U256};
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Which block a question is about, before anyone looked it up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BlockRef {
     /// The newest one the node has.
     Latest,
@@ -23,7 +24,7 @@ pub enum BlockRef {
 
 /// One block that everything a command asks is asked at. It always has a
 /// hash, so no two questions can be about two blocks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pinned {
     /// Its number.
     pub number: u64,

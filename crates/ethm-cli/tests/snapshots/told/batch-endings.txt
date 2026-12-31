@@ -1,0 +1,10 @@
+$ ethm call --batch fixtures/calls/endings.txt
+mainnet 5 calls at block 26,750,029 · rpc · label · 2 round trips
+@v8 USDC transfer(0x0000…beef, 1)  reverted "ERC20: transfer amount exceeds balance"
+@v9 PoolManager unlock(data 0x)  reverted with no reason
+@v10 PoolManager settle()  reverted ManagerLocked()
+#4 PoolManager no answer: the ABI has no function `nosuch` that takes 1 argument
+@v11 USDC decimals()  6
+next     ethm why @v8 · ethm call @v8
+error: 1 of 5 calls have no answer, the first: the ABI has no function `nosuch` that takes 1 argument
+hint: ethm <command> --help

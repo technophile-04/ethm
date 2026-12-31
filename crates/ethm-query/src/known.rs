@@ -157,6 +157,11 @@ impl Questions {
         self.answers.get(at)
     }
 
+    /// Why the first call that got no answer got none. A revert is an answer.
+    pub(crate) fn unanswered(&self) -> Option<&RpcFailure> {
+        self.answers.iter().find_map(|it| it.as_ref().err())
+    }
+
     /// What a call returned.
     pub(crate) fn returned(&self, call: &ContractCall) -> Option<Bytes> {
         let at = self.calls.iter().position(|it| it == call)?;

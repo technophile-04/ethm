@@ -47,7 +47,7 @@ fn pid(user: &User) -> String {
 #[test]
 fn a_running_daemon_goes_through_the_fork_alone() {
     let (user, chain, registry) = user();
-    let show = |what: &str| user.run(&["show", what, "--registry", &registry]);
+    let show = |what: &str| user.run(&["show", what, "--writes", "--registry", &registry]);
 
     head(&chain, LAST_BEFORE);
     let before = show("latest");
@@ -81,7 +81,7 @@ fn a_running_daemon_goes_through_the_fork_alone() {
 fn a_block_after_the_fork_with_no_commitment_stops_the_answer() {
     let (user, chain, _) = user();
     head(&chain, LAST_BEFORE);
-    user.text(&["show", "latest"]);
+    user.text(&["show", "latest", "--writes"]);
 
     let file = root().join(MUTANT);
     let mutant: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
@@ -94,9 +94,9 @@ fn a_block_after_the_fork_with_no_commitment_stops_the_answer() {
     head(&chain, hash);
     let wanted = "block 4219717 is after the hoodi fork, and its header commits to no change list";
     for args in [
-        &["show", "latest"][..],
+        &["show", "latest", "--writes"][..],
         &["tail"],
-        &["show", "4219717"],
+        &["show", "4219717", "--writes"],
         &["diff", MUTANT],
     ] {
         let ran = user.run(args);
@@ -112,16 +112,16 @@ fn a_block_after_the_fork_with_no_commitment_stops_the_answer() {
 #[test]
 fn a_registry_names_a_block_nobody_asked_a_contract_of() {
     let (user, _, registry) = user();
-    let alone = user.text(&["show", "4219718"]);
+    let alone = user.text(&["show", "4219718", "--writes"]);
     assert!(alone.contains("named 0 (0%)"), "{alone}");
-    let with = user.text(&["show", "4219718", "--registry", &registry]);
+    let with = user.text(&["show", "4219718", "--writes", "--registry", &registry]);
     assert!(with.contains("named 2 (40%)"), "{with}");
     assert!(with.contains("_balances["), "{with}");
     let tail = user.text(&["tail", "--from", "4219716", "--registry", &registry]);
     assert!(tail.contains("named 6 (26%)"), "{tail}");
 
     // The same registry from the environment.
-    let mut command = user.command(&["show", "4219718"]);
+    let mut command = user.command(&["show", "4219718", "--writes"]);
     let output = command.env("ETHM_REGISTRY", &registry).output().unwrap();
     assert!(String::from_utf8_lossy(&output.stdout).contains("named 2 (40%)"));
 
@@ -141,7 +141,7 @@ fn a_registry_from_a_url_has_grades_only_with_its_root() {
     let latest: serde_json::Value = serde_json::from_slice(&latest).unwrap();
     let root = latest["id"].as_str().unwrap();
 
-    let show = ["show", "4219718", "--registry", &url];
+    let show = ["show", "4219718", "--writes", "--registry", &url];
     let alone = user.text(&show);
     assert!(alone.contains("named 0 (0%)"), "{alone}");
     assert!(!alone.contains("build"), "{alone}");
@@ -164,7 +164,7 @@ fn a_registry_from_a_url_has_grades_only_with_its_root() {
         command.env("ETHM_REGISTRY_ROOT", root);
         String::from_utf8(command.output().unwrap().stdout).unwrap()
     };
-    assert!(run(&["show", "4219718"]).contains("named 2 (40%)"));
+    assert!(run(&["show", "4219718", "--writes"]).contains("named 2 (40%)"));
     assert!(run(&show).contains("named 0 (0%)"));
 
     // One it does not have takes the names away, and one alone is a mistake.
@@ -172,11 +172,12 @@ fn a_registry_from_a_url_has_grades_only_with_its_root() {
     let gone = user.text(&[&show[..], &["--registry-root", &other]].concat());
     assert!(gone.contains("named 0 (0%)"), "{gone}");
     assert!(gone.contains("cannot be read: published/0x5555"), "{gone}");
-    let ran = user.run(&["show", "4219718", "--registry-root", root]);
+    let ran = user.run(&["show", "4219718", "--writes", "--registry-root", root]);
     assert_eq!(ran.code, 2, "{}", ran.shown());
     let ran = user.run(&[
         "show",
         "4219718",
+        "--writes",
         "--registry",
         "http://example.com/registry",
     ]);
@@ -188,7 +189,13 @@ fn a_registry_from_a_url_has_grades_only_with_its_root() {
 fn a_registry_that_is_gone_or_damaged() {
     let (user, _, registry) = user();
     let nowhere = user.home.join("nowhere");
-    let ran = user.run(&["show", "4219718", "--registry", nowhere.to_str().unwrap()]);
+    let ran = user.run(&[
+        "show",
+        "4219718",
+        "--writes",
+        "--registry",
+        nowhere.to_str().unwrap(),
+    ]);
     assert_eq!(ran.code, 0, "{}", ran.shown());
     assert!(ran.stdout.contains("named 0 (0%)"), "{}", ran.stdout);
     assert!(ran.stdout.contains("has no snapshot"), "{}", ran.stdout);
@@ -200,7 +207,7 @@ fn a_registry_that_is_gone_or_damaged() {
         let text = fs::read_to_string(&file).unwrap();
         fs::write(&file, text.replacen("_balances", "_balancez", 1)).unwrap();
     }
-    let ran = user.run(&["show", "4219718", "--registry", &registry]);
+    let ran = user.run(&["show", "4219718", "--writes", "--registry", &registry]);
     assert_eq!(ran.code, 4, "{}", ran.shown());
     assert!(ran.stderr.contains("layouts/0x"), "{}", ran.shown());
 }

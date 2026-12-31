@@ -1,19 +1,22 @@
 //! From arguments to a question, and from its answer to output.
 
 use std::{
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf, absolute},
     sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 
-use alloy_primitives::B256;
+use alloy_primitives::{B256, U256};
 use ethm_core::{Class, Fact};
 use ethm_daemon::{
-    Answer, Baseline, Build, Client, Cursor, Failed, FailedKind, GivenLayout, Home, Read,
-    RegistryAt, Reply, Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb, Why,
+    Answer, Baseline, Build, Client, ConnectError, Cursor, Failed, FailedKind, GivenFile,
+    GivenLayout, Home, Query, Question, Read, RegistryAt, Reply, Request, Shown, SlotVerdict,
+    SourceWant, Tail, Target, Thing, Verb, Why,
 };
+use ethm_providers::{BlockRef, ChainId, MAINNET, NodeChoice};
+use ethm_query::{CallText, Calls, Function};
 use ethm_registry::{Pinned, Registry};
 use ethm_state::{BlockId, Chain, Endpoints};
 use serde_json::{Value, json};
@@ -26,7 +29,7 @@ use crate::{
     line::{self, Line},
     scope::{self, Scope},
     text::{self, Limits},
-    why,
+    told, why,
 };
 
 /// How long one question of a followed `tail` waits for a new block.
@@ -35,10 +38,16 @@ const FOLLOW: Duration = Duration::from_secs(30);
 /// row it does before it gives up.
 const RETRY: Duration = Duration::from_secs(3);
 const RETRIES: u32 = 10;
+/// How long a question to a node may take when nobody says otherwise.
+const TOLD: Duration = Duration::from_secs(10);
 
 /// One session of a daemon, for one command.
 pub(crate) struct Ask<'a> {
     globals: &'a Globals,
+    started: Instant,
+    /// The chain that was named. Without one it is the node's.
+    named: Option<ChainId>,
+    /// The chain of what was proven last.
     chain: Chain,
     session: String,
     client: Client,
@@ -64,13 +73,14 @@ fn variable(name: &str) -> Option<String> {
 }
 
 /// The chain in `ETHM_CHAIN`, or in `ETHM_NETWORK`, its older name.
-fn chain_of_environment() -> Result<Chain, Failure> {
+fn chain_of_environment() -> Result<Option<ChainId>, Failure> {
     let named = |name| Some((name, variable(name)?));
     let Some((name, value)) = named("ETHM_CHAIN").or_else(|| named("ETHM_NETWORK")) else {
-        return Ok(Chain::Mainnet);
+        return Ok(None);
     };
-    value
-        .parse()
+    let chain = value.parse();
+    chain
+        .map(Some)
         .map_err(|error| Failure::usage(format!("{name}: {error}")))
 }
 
@@ -78,6 +88,49 @@ fn chain_of_environment() -> Result<Chain, Failure> {
 fn endpoint(flag: Option<&String>, what: &str, chain: Chain) -> Option<String> {
     let name = format!("ETHM_{what}_{}", chain.name().to_uppercase());
     flag.cloned().or_else(|| variable(&name))
+}
+
+/// The project a user is in, if any: the nearest directory with the settings
+/// of Foundry or Hardhat.
+fn project() -> Option<PathBuf> {
+    const SETTINGS: [&str; 5] = [
+        "foundry.toml",
+        "hardhat.config.ts",
+        "hardhat.config.js",
+        "hardhat.config.cjs",
+        "hardhat.config.mjs",
+    ];
+    let here = env::current_dir().ok()?;
+    let has_settings = |dir: &&Path| SETTINGS.iter().any(|file| dir.join(file).is_file());
+    here.ancestors().find(has_settings).map(Path::to_path_buf)
+}
+
+/// The block as the told path names it.
+fn block_ref(block: BlockId) -> BlockRef {
+    match block {
+        BlockId::Latest => BlockRef::Latest,
+        BlockId::Finalized => BlockRef::Finalized,
+        BlockId::Number(number) => BlockRef::Number(number),
+        BlockId::Hash(hash) => BlockRef::Hash(hash),
+    }
+}
+
+/// The calls of a batch: the lines of a file, or of stdin when it is `-`.
+fn batch(file: &Path) -> Result<Vec<CallText>, Failure> {
+    let read = |file: &Path| match file.as_os_str() == "-" {
+        true => io::read_to_string(io::stdin()),
+        false => fs::read_to_string(file),
+    };
+    let text =
+        read(file).map_err(|error| Failure::missing(format!("{}: {error}", file.display())))?;
+    let calls = CallText::read_all(&text).map_err(Failure::usage)?;
+    if calls.is_empty() {
+        return Err(Failure::usage(
+            "there is no call in the batch: write one on each line, such as `USDC decimals()(uint8)`"
+                .into(),
+        ));
+    }
+    Ok(calls)
 }
 
 /// A recording's path from the root: the daemon runs in another directory.
@@ -161,8 +214,9 @@ fn given(files: &[PathBuf]) -> Result<Vec<GivenLayout>, Failure> {
 
 impl<'a> Ask<'a> {
     pub(crate) fn new(globals: &'a Globals) -> Result<Self, Failure> {
-        let chain = match globals.chain {
-            Some(chain) => chain,
+        let started = Instant::now();
+        let named = match globals.chain {
+            Some(chain) => Some(chain),
             None => chain_of_environment()?,
         };
         let idle = match (globals.idle_timeout, variable("ETHM_IDLE_TIMEOUT_MS")) {
@@ -175,7 +229,9 @@ impl<'a> Ask<'a> {
         let (home, build) = here()?;
         Ok(Self {
             globals,
-            chain,
+            started,
+            named,
+            chain: Chain::Mainnet,
             session: globals
                 .session
                 .clone()
@@ -206,9 +262,41 @@ impl<'a> Ask<'a> {
         match reading {
             Reading::Show {
                 target,
+                writes,
                 check_slot,
+                named,
                 given,
-            } => self.show(&target, check_slot, &given.layout),
+            } => self.show(&Showing {
+                target: &target,
+                writes,
+                check_slots: check_slot,
+                layouts: &given.layout,
+                abi: named.abi.as_deref(),
+            }),
+            Reading::Call {
+                target,
+                function,
+                args,
+                from,
+                unit,
+                batch: file,
+                named,
+            } => {
+                let calls = match (target, file) {
+                    (_, Some(file)) => batch(&file)?,
+                    (Some(target), None) => vec![CallText {
+                        target,
+                        function: function.map(|signature| Function { signature, args }),
+                    }],
+                    (None, None) => return Err(Failure::usage("call what?".into()).into()),
+                };
+                let calls = Calls {
+                    calls,
+                    from,
+                    units: unit,
+                };
+                self.call(calls, named.abi.as_deref())
+            }
             Reading::Tail {
                 contracts,
                 from,
@@ -217,7 +305,7 @@ impl<'a> Ask<'a> {
                 given,
             } => self.tail(&contracts, from, only, follow, &given.layout),
             Reading::Diff { tx: Some(_), .. } => Err(Failure::usage(
-                "--tx is for a recorded block; `ethm show <hash>` shows a transaction".into(),
+                "--tx is for a recorded block; `ethm show <hash> --writes` has those of a transaction".into(),
             )
             .into()),
             Reading::Diff {
@@ -227,7 +315,7 @@ impl<'a> Ask<'a> {
                 tx: None,
                 given,
             } => self.diff(&target, range.as_deref(), last, &given.layout),
-            Reading::Inspect { handle, given } => self.inspect(&handle, &given.layout),
+            Reading::Inspect { target, given } => self.inspect(&target, &given.layout),
             Reading::Why {
                 target,
                 function,
@@ -252,15 +340,226 @@ impl<'a> Ask<'a> {
         }
     }
 
+    // --- What is told ---
+
+    /// The node to ask, by the one order for all commands.
+    fn node(&self) -> Result<NodeChoice, Failure> {
+        let from_root = |url: String| recording(url.clone()).unwrap_or(url);
+        let rpc = self.globals.rpc.clone().map(from_root);
+        let node = NodeChoice::new(self.named, rpc.as_deref(), |name| {
+            variable(name).map(from_root)
+        });
+        node.map_err(|error| Failure::usage(error.to_string()))
+    }
+
+    /// The time that is left of the command, when it has a limit.
+    fn left(&self, usual: Option<Duration>) -> Option<Duration> {
+        let within = self.globals.timeout.or(usual)?;
+        Some(within.saturating_sub(self.started.elapsed()))
+    }
+
+    /// Sends a request that has to be answered in the time that is left.
+    fn send(&mut self, request: &Request, usual: Option<Duration>) -> Result<Reply, Failure> {
+        let left = self.left(usual);
+        match self.client.ask_within(request, left) {
+            Ok(Reply::Failed(failed)) => Err(failed.into()),
+            Ok(reply) => Ok(reply),
+            Err(ConnectError::Late(_)) if left.is_some() => {
+                let within = self.globals.timeout.or(usual).unwrap_or_default();
+                Err(Failure::late(within))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn query(
+        &mut self,
+        question: Question,
+        at: BlockId,
+        abi: Option<&Path>,
+    ) -> Result<Told, Failure> {
+        let node = self.node()?;
+        let is_recorded = node.url().starts_with("fixture:");
+        // The node that is asked about any chain says nothing about mainnet.
+        let of_mainnet = |name: &str| variable(name).filter(|_| name != "ETH_RPC_URL");
+        let abi = abi.map(|file| {
+            let bytes = fs::read(file)
+                .map_err(|error| Failure::missing(format!("{}: {error}", file.display())))?;
+            Ok::<_, Failure>(GivenFile {
+                name: file.display().to_string(),
+                bytes: bytes.into(),
+            })
+        });
+        let query = Query {
+            session: self.session.clone(),
+            node,
+            ens: NodeChoice::new(Some(ChainId(MAINNET.chain_id)), None, of_mainnet).ok(),
+            at: block_ref(at),
+            abi: abi.transpose()?,
+            project: project(),
+            within_ms: self.left(Some(TOLD)).map(|it| it.as_millis() as u64),
+            question,
+        };
+        match self.send(&Request::Ask(Box::new(query)), Some(TOLD))? {
+            Reply::Told(answer) => Ok(*answer),
+            _ => Err(unexpected()),
+        }
+        .map(|answer| Told {
+            answer,
+            is_recorded,
+        })
+    }
+
+    /// Prints an answer that a node gave, in the form asked for.
+    fn tell(&mut self, told: &Told) -> Result<(), Reported> {
+        let answer = &told.answer;
+        let asks_proof = self.globals.strict.is_some();
+        let refusal =
+            told::unanswered(answer).or_else(|| told::refusal(answer).filter(|_| asks_proof));
+        let cap = (!self.globals.all).then_some(self.globals.most_chars());
+        let lines = told::card(answer, told.ago(), cap);
+        let is_json = self.globals.json && self.kept.is_none();
+        let things = match is_json {
+            true => told::things(answer),
+            false => line::things(&lines),
+        };
+        let handles = self
+            .client
+            .mint(&self.session, answer.chain, things.clone())?;
+        let object = || told::object(answer, refusal.as_ref(), &things, &handles);
+        if self.kept.is_some() {
+            self.kept = Some(Kept {
+                text: line::write(&lines, &handles, false),
+                object: object(),
+                has_answer: true,
+            });
+        } else if is_json {
+            emit(&json::line(&object()));
+        } else {
+            emit(&line::write(
+                &lines,
+                &handles,
+                self.globals.color.decorate(),
+            ));
+        }
+        refusal.map_or(Ok(()), |failure| Err(Reported::After(failure)))
+    }
+
+    fn call(&mut self, calls: Calls, abi: Option<&Path>) -> Result<(), Reported> {
+        if self.globals.delta {
+            return Err(Failure::usage(
+                "`call` compares nothing: `ethm why` with a View says what moved it".into(),
+            )
+            .into());
+        }
+        let at = self.globals.block.unwrap_or(BlockId::Latest);
+        let mut told = self.query(Question::Call(calls), at, abi)?;
+        if self.wants_proof() {
+            let note = match Chain::of(told.answer.chain) {
+                Some(_) => "not proven: `ethm why` runs a call on proven state".into(),
+                None => Failure::no_proof(told.answer.chain).message,
+            };
+            told.answer.trust.notes.push(note);
+        }
+        self.tell(&told)
+    }
+
+    fn show(&mut self, showing: &Showing<'_>) -> Result<(), Reported> {
+        let (target, block) = args::target(showing.target)?;
+        if let (Some(_), Some(_)) = (block, self.globals.block) {
+            return Err(twice().into());
+        }
+        let is_write = matches!(&target, Target::Handle(handle) if handle.starts_with("@w"));
+        let only_proven = is_write
+            || showing.writes
+            || !showing.check_slots.is_empty()
+            || !showing.layouts.is_empty();
+        if only_proven && showing.abi.is_some() {
+            return Err(Failure::usage(
+                "--abi names what a node says, and what is proven is named by --layout".into(),
+            )
+            .into());
+        }
+        let mut note = None;
+        if only_proven || self.wants_proof() {
+            match self.show_proven(target.clone(), block, showing) {
+                // What cannot be proven is still answered, and it says so.
+                Err(Reported::Before(failure))
+                    if !only_proven && failure.code == "not_available" =>
+                {
+                    note = Some(format!("not proven: {}", failure.message));
+                }
+                ended => return ended,
+            }
+        } else if self.globals.delta {
+            return Err(Failure::usage(
+                "--delta is for what is proven: `ethm inspect <contract> --delta`, or `ethm show <block> --writes --delta`".into(),
+            )
+            .into());
+        }
+        let question = match target {
+            Target::Block => Question::Block,
+            _ => Question::Show(showing.target.into()),
+        };
+        let at = block.or(self.globals.block).unwrap_or(BlockId::Latest);
+        let mut told = self.query(question, at, showing.abi)?;
+        told.answer.trust.notes.extend(note);
+        self.tell(&told)
+    }
+
+    fn wants_proof(&self) -> bool {
+        self.globals.verify || self.globals.strict.is_some()
+    }
+
+    // --- What is proven ---
+
+    /// The chain to prove something on. A node that was named without its
+    /// chain says which one it is on.
+    fn provable(&mut self) -> Result<Chain, Failure> {
+        let named = match self.named {
+            Some(named) => named,
+            None => {
+                let node = self.node()?;
+                let is_given = self.globals.rpc.is_some() || variable("ETH_RPC_URL").is_some();
+                if !is_given || node.url().starts_with("fixture:") {
+                    ChainId(MAINNET.chain_id)
+                } else {
+                    match self.send(&Request::ChainOf(node), None)? {
+                        Reply::ChainOf(chain) => chain,
+                        _ => return Err(unexpected()),
+                    }
+                }
+            }
+        };
+        self.named = Some(named);
+        Chain::of(named).ok_or_else(|| Failure::no_proof(named))
+    }
+
+    fn prove(
+        &mut self,
+        verb: Verb,
+        block: Option<BlockId>,
+        files: &[PathBuf],
+    ) -> Result<Answer, Failure> {
+        self.chain = self.provable()?;
+        let read = self.read(verb, block, files)?;
+        match self.send(&Request::Read(Box::new(read)), None)? {
+            Reply::Answer { answer, problem } => {
+                self.problem = problem;
+                Ok(answer)
+            }
+            _ => Err(unexpected()),
+        }
+    }
+
     fn read(&self, verb: Verb, block: Option<BlockId>, files: &[PathBuf]) -> Result<Read, Failure> {
         let globals = self.globals;
         let rpc = endpoint(globals.rpc.as_ref(), "RPC", self.chain)
+            .or_else(|| variable("ETH_RPC_URL"))
             .map(recording)
             .transpose()?;
         if let (Some(_), Some(_)) = (block, globals.block) {
-            return Err(Failure::usage(
-                "the block is given twice: in the target and in --block".into(),
-            ));
+            return Err(twice());
         }
         Ok(Read {
             session: self.session.clone(),
@@ -283,17 +582,6 @@ impl<'a> Ask<'a> {
         })
     }
 
-    fn ask(&mut self, read: Read) -> Result<Answer, Failure> {
-        match self.client.ask(&Request::Read(Box::new(read)))? {
-            Reply::Failed(failed) => Err(failed.into()),
-            Reply::Answer { answer, problem } => {
-                self.problem = problem;
-                Ok(answer)
-            }
-            _ => Err(unexpected()),
-        }
-    }
-
     /// The limits of the answer that was just given: what is wrong with its
     /// head takes room too.
     fn limits(&self) -> Limits {
@@ -312,7 +600,7 @@ impl<'a> Ask<'a> {
     /// Prints lines, with a handle for each thing they show.
     fn print(&mut self, lines: &[Line]) -> Result<(), Failure> {
         let things = line::things(lines);
-        let handles = self.client.mint(&self.session, self.chain, things)?;
+        let handles = self.client.mint(&self.session, self.chain.into(), things)?;
         emit(&line::write(lines, &handles, self.globals.color.decorate()));
         Ok(())
     }
@@ -320,10 +608,13 @@ impl<'a> Ask<'a> {
     fn print_json(&mut self, answer: Value, things: Vec<Thing>) -> Result<(), Failure> {
         let handles = self
             .client
-            .mint(&self.session, self.chain, things.clone())?;
+            .mint(&self.session, self.chain.into(), things.clone())?;
         let answer = json::with_problem(answer, self.problem.as_deref());
         emit(&json::line(&json::with_refs(
-            self.chain, answer, &things, &handles,
+            self.chain.into(),
+            answer,
+            &things,
+            &handles,
         )));
         Ok(())
     }
@@ -348,11 +639,11 @@ impl<'a> Ask<'a> {
             let things = line::things(&lines);
             let handles = self
                 .client
-                .mint(&self.session, self.chain, things.clone())?;
+                .mint(&self.session, self.chain.into(), things.clone())?;
             let object = json::with_problem(answer(refusal.as_ref()), self.problem.as_deref());
             self.kept = Some(Kept {
                 text: line::write(&lines, &handles, false),
-                object: json::with_refs(self.chain, object, &things, &handles),
+                object: json::with_refs(self.chain.into(), object, &things, &handles),
                 has_answer: true,
             });
         } else if self.globals.json {
@@ -369,18 +660,17 @@ impl<'a> Ask<'a> {
         refusal.map_or(Ok(()), |failure| Err(Reported::After(failure)))
     }
 
-    fn show(
+    fn show_proven(
         &mut self,
-        target: &str,
-        check_slots: Vec<(alloy_primitives::U256, String)>,
-        files: &[PathBuf],
+        target: Target,
+        block: Option<BlockId>,
+        showing: &Showing<'_>,
     ) -> Result<(), Reported> {
-        let (target, block) = args::target(target)?;
         let verb = Verb::Show {
             target,
-            check_slots,
+            check_slots: showing.check_slots.clone(),
         };
-        let Answer::Shown(shown) = self.ask(self.read(verb, block, files)?)? else {
+        let Answer::Shown(shown) = self.prove(verb, block, showing.layouts)? else {
             return Err(unexpected().into());
         };
         let (chain, strict, limits) = (self.chain, self.globals.strict, self.limits());
@@ -438,7 +728,7 @@ impl<'a> Ask<'a> {
         let (contract, block) = args::target(target)?;
         if block.is_some() || matches!(contract, Target::Block | Target::Transaction(_)) {
             return Err(Failure::usage(
-                "`diff` compares a contract at two blocks; `ethm show` shows one block or transaction".into(),
+                "`diff` compares a contract at two blocks; `ethm show <block> --writes` has what one block wrote".into(),
             )
             .into());
         }
@@ -448,7 +738,7 @@ impl<'a> Ask<'a> {
             after,
             last,
         };
-        let Answer::Diff(range) = self.ask(self.read(verb, to, files)?)? else {
+        let Answer::Diff(range) = self.prove(verb, to, files)? else {
             return Err(unexpected().into());
         };
         let (chain, limits) = (self.chain, self.limits());
@@ -462,18 +752,31 @@ impl<'a> Ask<'a> {
         )
     }
 
-    fn inspect(&mut self, handle: &str, files: &[PathBuf]) -> Result<(), Reported> {
-        if !handle.starts_with('@') {
-            return Err(Failure::usage(format!(
-                "{} is not a handle, such as @w1",
-                crate::words::quoted(handle)
-            ))
-            .into());
-        }
-        let verb = Verb::Inspect {
-            handle: handle.into(),
+    fn inspect(&mut self, text: &str, files: &[PathBuf]) -> Result<(), Reported> {
+        let (target, _) = args::target(text)?;
+        let is_contract = match &target {
+            Target::Account(_) | Target::Name(_) | Target::Label(_) => true,
+            Target::Handle(handle) => handle.starts_with("@c"),
+            Target::Transaction(_) => false,
+            Target::Block => {
+                return Err(Failure::usage(
+                    "`inspect` takes a contract, a transaction or a handle, and `ethm show <block> --writes` has what a block wrote".into(),
+                )
+                .into());
+            }
         };
-        let Answer::Inspected(found) = self.ask(self.read(verb, None, files)?)? else {
+        if is_contract {
+            let showing = Showing {
+                target: text,
+                writes: true,
+                check_slots: Vec::new(),
+                layouts: files,
+                abi: None,
+            };
+            return self.show_proven(target, None, &showing);
+        }
+        let verb = Verb::Inspect { target };
+        let Answer::Inspected(found) = self.prove(verb, None, files)? else {
             return Err(unexpected().into());
         };
         // Who inspects a line wants to check it, so nothing is left out unless
@@ -481,7 +784,7 @@ impl<'a> Ask<'a> {
         let cap = self.globals.max_chars.and(self.limits().cap);
         let chain = self.chain;
         self.finish(
-            || cards::inspected(chain, handle, &found, cap),
+            || cards::inspected(chain, text, &found, cap),
             |refusal| json::inspected(chain, &found, refusal),
             Vec::new,
             scope::inspect_refusal(&found, self.globals.strict),
@@ -501,7 +804,7 @@ impl<'a> Ask<'a> {
             );
         }
         let verb = Verb::Source { contract, want };
-        let Answer::Source(found) = self.ask(self.read(verb, None, &[])?)? else {
+        let Answer::Source(found) = self.prove(verb, None, &[])? else {
             return Err(unexpected().into());
         };
         let (chain, cap) = (self.chain, self.limits().cap);
@@ -541,8 +844,10 @@ impl<'a> Ask<'a> {
                 .into());
             }
         };
-        let (chain, strict) = (self.chain, self.globals.strict);
-        match self.ask(self.read(Verb::Why(question), None, files)?)? {
+        let strict = self.globals.strict;
+        let answer = self.prove(Verb::Why(question), None, files)?;
+        let chain = self.chain;
+        match answer {
             Answer::Viewed(viewed) => {
                 let cap = self.limits().cap;
                 self.finish(
@@ -585,6 +890,9 @@ impl<'a> Ask<'a> {
                 )),
             })
             .collect::<Result<_, _>>()?;
+        if follow && self.globals.timeout.is_some() {
+            return Err(Failure::usage("--follow never ends, so not --timeout".into()).into());
+        }
         if follow && self.globals.block.is_some() {
             return Err(Failure::usage("--follow has no last block, so not --block".into()).into());
         }
@@ -595,8 +903,7 @@ impl<'a> Ask<'a> {
             wait_ms: wait.as_millis() as u64,
         };
         let only = only.map(Into::into);
-        let Answer::Tail(first) =
-            self.ask(self.read(question(from, None, Duration::ZERO), None, files)?)?
+        let Answer::Tail(first) = self.prove(question(from, None, Duration::ZERO), None, files)?
         else {
             return Err(unexpected().into());
         };
@@ -625,7 +932,7 @@ impl<'a> Ask<'a> {
             let after = tail.head;
             tail = loop {
                 let before = self.problem.clone();
-                let next = self.ask(self.read(question(None, Some(after), FOLLOW), None, files)?);
+                let next = self.prove(question(None, Some(after), FOLLOW), None, files);
                 self.say_problem(before.as_deref());
                 match next {
                     Ok(Answer::Tail(next)) if next.blocks.is_empty() && next.reorg.is_none() => {
@@ -721,11 +1028,39 @@ impl<'a> Ask<'a> {
             .flat_map(|block| json::named(&block.facts))
             .map(|fact| Thing::Write(Box::new(fact.clone())))
             .collect();
-        let handles = self.client.mint(&self.session, self.chain, writes)?;
+        let handles = self.client.mint(&self.session, self.chain.into(), writes)?;
         let lines = json::events(&tail, handles);
         emit(&lines.iter().map(json::line).collect::<String>());
         Ok(())
     }
+}
+
+/// What `show` was asked for.
+struct Showing<'a> {
+    target: &'a str,
+    writes: bool,
+    check_slots: Vec<(U256, String)>,
+    layouts: &'a [PathBuf],
+    abi: Option<&'a Path>,
+}
+
+/// An answer that a node gave.
+struct Told {
+    answer: ethm_query::Answer,
+    is_recorded: bool,
+}
+
+impl Told {
+    /// How many seconds ago its block was. A recording has no now.
+    fn ago(&self) -> Option<u64> {
+        let time = self.answer.at?.time.filter(|_| !self.is_recorded)?;
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        Some(now.ok()?.as_secs().saturating_sub(time))
+    }
+}
+
+fn twice() -> Failure {
+    Failure::usage("the block is given twice: in the target and in --block".into())
 }
 
 /// The same `tail` as one answer per block, each with its own room, so a

@@ -66,6 +66,9 @@ impl Command<'_> {
         let state = answer.accounts.pop().expect("one was asked")?;
         questions.hear(answer.calls);
         self.hear_tokens(&questions);
+        if let Some(failure) = questions.unanswered() {
+            self.note(&format!("not every token was read: {failure}"));
+        }
 
         let primary = match primary {
             Some(Ok(Ok(mut names))) => Some(names.pop().flatten()),

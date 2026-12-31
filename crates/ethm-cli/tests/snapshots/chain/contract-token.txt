@@ -1,4 +1,4 @@
-$ ethm show 0x79a6e25e15181f8593b6f0c77e63665429d39312
+$ ethm inspect 0x79a6e25e15181f8593b6f0c77e63665429d39312
 hoodi 0x79a6…9312 @c1 ERC20Token at block 4,320,596 · checked · not final
 code    0x17a2…bb92
 source  ERC20Token · exact match · 0.8.30+commit.73712a01

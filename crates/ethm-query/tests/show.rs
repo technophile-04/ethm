@@ -5,7 +5,7 @@ mod common;
 mod questions;
 
 use alloy_primitives::{U256, address, b256, uint};
-use common::{engine, round_trips};
+use common::{changed, engine, round_trips};
 use ethm_providers::NameOrigin;
 use ethm_query::{
     Answer, BlockCard, ContractCard, Data, Money, NameWord, Primary, QueryError, Reading, Shown,
@@ -312,18 +312,47 @@ fn a_transaction_that_reverted_moved_nothing() {
     assert_ne!(card.gas_used, Some(U256::ZERO));
 }
 
-/// `USDC` is a Label. What any other token calls itself is only text.
+/// `USDC` is a Label. What a token calls itself is only text.
 #[test]
 fn a_symbol_stands_for_no_address() {
-    let (engine, _) = engine("mainnet-commands");
-    // By now it has read that the token at this address says `UNI`.
-    questions::show(&engine, "shivbhonde.eth").unwrap();
-    for symbol in ["FiatTokenV2_2", "UniswapV3Pool", "USD Coin", "stables"] {
+    // The token with the Label `SHIB` says that it is `EVIL`.
+    let (engine, _) = changed("mainnet-commands", |text| {
+        assert!(text.contains("53484942"));
+        text.replace("53484942", "4556494c")
+    });
+    let card = wallet(questions::show(&engine, questions::SHOWN[3]).unwrap());
+    let has_said = card.tokens.iter().any(|it| match it {
+        Money::Amount(it) => it.token.symbol == "EVIL",
+        _ => false,
+    });
+    assert!(has_said, "{:?}", card.tokens);
+    for symbol in ["EVIL", "evil", "FiatTokenV2_2", "USD Coin"] {
         let error = questions::show(&engine, symbol).unwrap_err();
         assert!(matches!(error, QueryError::Usage(_)), "{symbol}: {error}");
+        let call = questions::call(symbol, "decimals()(uint8)", &[]);
+        let ended = questions::ask(&engine, &call);
+        assert!(matches!(ended, Err(QueryError::Usage(_))), "{ended:?}");
     }
     let error = questions::show(&engine, "nosuch").unwrap_err().to_string();
     assert!(error.contains("no label on mainnet"), "{error}");
+}
+
+/// Nothing here was held against a header, so no answer can say it was.
+#[test]
+fn what_a_node_says_is_never_proven() {
+    let (engine, replay) = engine("mainnet-commands");
+    let mut answers: Vec<Answer> = questions::SHOWN
+        .iter()
+        .map(|it| questions::show(&engine, it).unwrap())
+        .collect();
+    for hash in recorded_transactions(&replay) {
+        answers.push(questions::show(&engine, &hash).unwrap());
+    }
+    answers.push(questions::ask(&engine, &questions::quotes()).unwrap());
+    for answer in answers {
+        assert_eq!(answer.trust.values, ValueWord::Rpc, "{:?}", answer.data);
+        assert!(!answer.trust.is_strict());
+    }
 }
 
 #[test]

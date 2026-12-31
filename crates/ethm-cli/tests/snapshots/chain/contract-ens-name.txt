@@ -1,4 +1,4 @@
-$ ethm show ens.eth
+$ ethm inspect ens.eth
 mainnet 0xfe89…44b7 @c1 TimelockController at block 26,745,351 · state checked, writes UNVERIFIED: this pre-fork header commits to no Change List
 name    ens.eth · resolved by the node, not checked
 code    0x4b7f…46f2

@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ethm_state::Chain;
+use ethm_providers::ChainId;
 
 use crate::{
     home::Home,
@@ -114,6 +114,16 @@ impl Client {
     /// Sends a request and waits for its reply. A daemon that stopped just
     /// before is started again.
     pub fn ask(&mut self, request: &Request) -> Result<Reply, ConnectError> {
+        self.ask_within(request, None)
+    }
+
+    /// The same, for one who waits only so long. The daemon goes on after it,
+    /// and what it finds is there for the next request.
+    pub fn ask_within(
+        &mut self,
+        request: &Request,
+        within: Option<Duration>,
+    ) -> Result<Reply, ConnectError> {
         let waits = match request {
             Request::Read(read) => match read.verb {
                 Verb::Tail { wait_ms, .. } => Duration::from_millis(wait_ms),
@@ -121,7 +131,7 @@ impl Client {
             },
             _ => Duration::ZERO,
         };
-        let time = ANSWER.saturating_add(waits);
+        let time = within.unwrap_or(ANSWER.saturating_add(waits));
         if let Some(reply) = exchange(&mut self.line, request, time)? {
             return Ok(reply);
         }
@@ -133,7 +143,7 @@ impl Client {
     pub fn mint(
         &mut self,
         session: &str,
-        chain: Chain,
+        chain: ChainId,
         things: Vec<Thing>,
     ) -> Result<Vec<String>, ConnectError> {
         if things.is_empty() {

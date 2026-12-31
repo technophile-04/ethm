@@ -17,8 +17,9 @@ const BEFORE: &str = "0x07a7e371178afbdd6ad7af680ab388a7602e0485b65537326dc59f8a
 const UPGRADE: &str = "0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82";
 const HOLDER: &str = "0x1b4b1811f172ef5c313228a1046f0264bc361c8c";
 
-const CORE: [&str; 6] = [
+const CORE: [&str; 7] = [
     "ethm_show",
+    "ethm_call",
     "ethm_diff",
     "ethm_why",
     "ethm_inspect",
@@ -129,7 +130,7 @@ fn a_client_with_a_handshake_is_served() {
         // A notification has no answer, so the next one is of the ping.
         assert_eq!(client.ask("ping", &json!({}))["result"], json!({}));
         assert_eq!(names(&client.ask("tools/list", &json!({}))), CORE);
-        let shown = client.call("ethm_show", &json!({ "target": PROXY }));
+        let shown = client.call("ethm_inspect", &json!({ "target": PROXY }));
         assert_eq!(shown["isError"], false);
         assert_eq!(client.end(), 0);
     }
@@ -163,7 +164,7 @@ fn a_request_that_names_its_version_needs_no_handshake() {
         assert!(result["ttlMs"].is_u64(), "{method}");
         assert_eq!(result["cacheScope"], "public", "{method}");
     }
-    let params = json!({ "name": "ethm_show", "arguments": { "target": PROXY } });
+    let params = json!({ "name": "ethm_inspect", "arguments": { "target": PROXY } });
     let shown = first("tools/call", params.clone());
     assert_eq!(shown["resultType"], "complete");
     assert_eq!(shown["isError"], false);
@@ -230,7 +231,7 @@ fn a_message_that_is_too_long_is_skipped_and_the_next_one_answered() {
             .contains("1048576")
     );
     // One answer for all of it, and then the next message.
-    let shown = client.call("ethm_show", &json!({ "target": PROXY }));
+    let shown = client.call("ethm_inspect", &json!({ "target": PROXY }));
     assert_eq!(shown["isError"], false);
     assert_eq!(client.end(), 0);
 }
@@ -345,10 +346,13 @@ fn the_core_tools_are_few_and_their_list_is_short() {
         assert!(tool["title"].is_string(), "{name}");
         let hints = &tool["annotations"];
         assert_eq!(hints["readOnlyHint"], true, "{name}");
-        assert_eq!(hints["destructiveHint"], false, "{name}");
-        assert!(hints["idempotentHint"].is_boolean());
-        // All but the manual may ask a node.
-        assert_eq!(hints["openWorldHint"], name != "ethm_skill", "{name}");
+        // MCP reads the hints about what a tool destroys only for one that
+        // writes, so they would be words that say nothing.
+        assert!(hints.get("destructiveHint").is_none() && hints.get("idempotentHint").is_none());
+        // All but the manual may ask a node, which is what a host takes for
+        // granted.
+        let asks_others = hints["openWorldHint"].as_bool().unwrap_or(true);
+        assert_eq!(asks_others, name != "ethm_skill", "{name}");
         assert_eq!(tool["inputSchema"]["type"], "object", "{name}");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");
         assert!(!tool.to_string().contains("$ref"), "{name}");
@@ -428,8 +432,11 @@ fn a_tool_says_what_its_command_prints() {
         (
             HOODI,
             vec![
-                (vec!["show", PROXY], json!({ "target": PROXY })),
-                (vec!["show", "4317229"], json!({ "target": "4317229" })),
+                (vec!["inspect", PROXY], json!({ "target": PROXY })),
+                (
+                    vec!["show", "4317229", "--writes"],
+                    json!({ "target": "4317229", "writes": true }),
+                ),
                 (
                     vec!["show", PROXY, "--check-slot", "51=_owner"],
                     json!({ "target": PROXY, "check_slot": ["51=_owner"] }),
@@ -459,8 +466,8 @@ fn a_tool_says_what_its_command_prints() {
                     vec!["diff", PROXY, "--last", "2"],
                     json!({ "target": PROXY, "last": 2 }),
                 ),
-                (vec!["inspect", "@w1"], json!({ "handle": "@w1" })),
-                (vec!["inspect", "@w900"], json!({ "handle": "@w900" })),
+                (vec!["inspect", "@w1"], json!({ "target": "@w1" })),
+                (vec!["inspect", "@w900"], json!({ "target": "@w900" })),
                 (vec!["source", PROXY], json!({ "contract": PROXY })),
                 (
                     vec![
@@ -481,7 +488,10 @@ fn a_tool_says_what_its_command_prints() {
                     vec!["source", PROXY, "--abi"],
                     json!({ "contract": PROXY, "abi": true }),
                 ),
-                (vec!["show", "4317231"], json!({ "target": "4317231" })),
+                (
+                    vec!["show", "4317231", "--writes"],
+                    json!({ "target": "4317231", "writes": true }),
+                ),
             ],
         ),
         (
@@ -595,7 +605,7 @@ fn a_handle_is_good_for_every_later_call_of_its_session() {
         let handle = handle.trim_end_matches(',');
         assert!(refs.contains_key(handle), "{handle}: {refs:?}");
     }
-    let write = client.call("ethm_inspect", &json!({ "handle": "@w1" }));
+    let write = client.call("ethm_inspect", &json!({ "target": "@w1" }));
     assert!(said(&write).contains(refs["@w1"].as_str().unwrap()));
     assert_eq!(
         client.call("ethm_why", &json!({ "target": "@w1" }))["isError"],
@@ -603,7 +613,7 @@ fn a_handle_is_good_for_every_later_call_of_its_session() {
     );
     assert_eq!(client.end(), 0);
 
-    let again = json!({ "handle": "@w1", "session": "agent" });
+    let again = json!({ "target": "@w1", "session": "agent" });
     assert_eq!(user.mcp(&[]).call("ethm_inspect", &again), write);
     assert_eq!(
         user.text(&["inspect", "@w1", "--session", "agent"]),
@@ -612,7 +622,7 @@ fn a_handle_is_good_for_every_later_call_of_its_session() {
     // Another session has not seen it.
     let other = user
         .mcp(&[])
-        .call("ethm_inspect", &json!({ "handle": "@w1" }));
+        .call("ethm_inspect", &json!({ "target": "@w1" }));
     assert_eq!(other["isError"], true);
 }
 
@@ -648,10 +658,23 @@ fn tampered_data_is_refused_and_nothing_of_it_is_said() {
         assert_ne!(changed, text, "{file}");
         fs::write(&path, changed).unwrap();
 
-        let ran = user.run(&["show", target]);
+        // What a block wrote, and what a contract holds.
+        let (line, tool, arguments) = match target {
+            PROXY => (
+                vec!["inspect", target],
+                "ethm_inspect",
+                json!({ "target": target, "session": "new" }),
+            ),
+            _ => (
+                vec!["show", target, "--writes"],
+                "ethm_show",
+                json!({ "target": target, "writes": true, "session": "new" }),
+            ),
+        };
+        let ran = user.run(&line);
         assert_eq!((ran.code, ran.stdout.as_str()), (4, ""), "{}", ran.stderr);
         let mut client = user.mcp(&[]);
-        let result = client.call("ethm_show", &json!({ "target": target, "session": "new" }));
+        let result = client.call(tool, &arguments);
         assert_eq!(result["isError"], true);
         assert!(result.get("structuredContent").is_none());
         // It made no handles, so no session is named.
@@ -673,24 +696,24 @@ fn tampered_data_is_refused_and_nothing_of_it_is_said() {
 fn a_call_cannot_loosen_the_policy_of_its_server() {
     let user = User::on(HOODI);
     let mut client = user.mcp(&["--strict=dark"]);
-    let block = client.call("ethm_show", &json!({ "target": "4317229" }));
+    let block = client.call("ethm_show", &json!({ "target": "4317229", "writes": true }));
     assert_eq!(block["isError"], true);
     assert!(said(&block).contains("dark writes in scope"), "{block}");
     assert!(said(&block).starts_with("hoodi block 4,317,229"), "{block}");
     let same = client.call(
         "ethm_show",
-        &json!({ "target": "4317229", "strict": "dark" }),
+        &json!({ "target": "4317229", "writes": true, "strict": "dark" }),
     );
     assert_eq!(same, block);
     let other = client.call(
         "ethm_show",
-        &json!({ "target": "4317229", "strict": "unverified" }),
+        &json!({ "target": "4317229", "writes": true, "strict": "unverified" }),
     );
     assert_eq!(other["isError"], true);
     assert!(said(&other).starts_with("error: ") && said(&other).contains("exit: 2"));
 
     let mut blind = user.mcp(&["--beacon", "none", "--strict=unverified"]);
-    let refused = blind.call("ethm_show", &json!({ "target": PROXY }));
+    let refused = blind.call("ethm_inspect", &json!({ "target": PROXY }));
     assert_eq!(refused["isError"], true);
     assert!(said(&refused).contains("UNVERIFIED"), "{refused}");
 
@@ -718,26 +741,26 @@ fn an_argument_is_never_more_than_a_value() {
         ("ethm_show", json!({ "target": 1e30 })),
         ("ethm_show", json!({ "target": [PROXY] })),
         (
-            "ethm_show",
+            "ethm_inspect",
             json!({ "target": PROXY, "rpc": "http://127.0.0.1:1" }),
         ),
         (
-            "ethm_show",
+            "ethm_inspect",
             json!({ "target": PROXY, "layout": ["Cargo.toml"] }),
         ),
         (
-            "ethm_show",
+            "ethm_inspect",
             json!({ "target": PROXY, "block": "5 --beacon=none" }),
         ),
         (
-            "ethm_show",
+            "ethm_inspect",
             json!({ "target": PROXY, "session": "../../x" }),
         ),
         (
-            "ethm_show",
+            "ethm_inspect",
             json!({ "target": PROXY, "network": "nowhere" }),
         ),
-        ("ethm_show", json!({ "target": PROXY, "all": "yes" })),
+        ("ethm_inspect", json!({ "target": PROXY, "all": "yes" })),
         (
             "ethm_show",
             json!({ "target": PROXY, "check_slot": ["owner"] }),
@@ -774,11 +797,11 @@ fn an_argument_is_never_more_than_a_value() {
         ),
         (
             "ethm_batch",
-            json!({ "steps": [{ "tool": "ethm_show", "arguments": { "target": PROXY, "all": true } }] }),
+            json!({ "steps": [{ "tool": "ethm_inspect", "arguments": { "target": PROXY, "all": true } }] }),
         ),
         (
             "ethm_batch",
-            json!({ "steps": [{ "tool": "ethm_show", "arguments": { "target": PROXY, "session": "b" } }] }),
+            json!({ "steps": [{ "tool": "ethm_inspect", "arguments": { "target": PROXY, "session": "b" } }] }),
         ),
         (
             "ethm_batch",
@@ -843,11 +866,11 @@ fn hostile_text_is_neutral_in_both_forms_of_an_answer() {
     let files = files["structuredContent"]["data"]["untrusted"].to_string();
     assert!(files.contains("rm -rf"), "{files}");
     let batch = json!({ "steps": [
-        { "tool": "ethm_show", "arguments": show },
+        { "tool": "ethm_inspect", "arguments": show },
         { "tool": "ethm_source", "arguments": list },
     ] });
     for (tool, arguments) in [
-        ("ethm_show", &show),
+        ("ethm_inspect", &show),
         ("ethm_source", &list),
         ("ethm_batch", &batch),
     ] {
@@ -866,7 +889,7 @@ fn hostile_text_is_neutral_in_both_forms_of_an_answer() {
         // It is shown and not taken out.
         assert!(object.contains(r"\u{1b}[2J"), "{tool}: {object}");
     }
-    let shown = client.call("ethm_show", &show);
+    let shown = client.call("ethm_inspect", &show);
     let name = &shown["structuredContent"]["data"]["source"]["name"];
     assert_eq!(name["untrusted"], true, "{name}");
 }
@@ -909,7 +932,7 @@ fn a_batch_runs_in_order_and_stops_at_the_first_failure() {
     let steps = json!([
         { "tool": "ethm_tail", "arguments": { "contracts": [PROXY], "from": 4317228 } },
         { "tool": "ethm_why", "arguments": { "target": "@w1" } },
-        { "tool": "ethm_inspect", "arguments": { "handle": "@c2" } },
+        { "tool": "ethm_inspect", "arguments": { "target": "@c2" } },
     ]);
     let done = client.call("ethm_batch", &json!({ "session": "one", "steps": steps }));
     assert_eq!(done["isError"], false, "{done}");
@@ -945,22 +968,28 @@ fn a_batch_runs_in_order_and_stops_at_the_first_failure() {
 
     // The second step asks for what is not there, so the third never runs.
     let steps = json!([
-        { "tool": "ethm_show", "arguments": { "target": PROXY } },
-        { "tool": "ethm_inspect", "arguments": { "handle": "@w9" } },
+        { "tool": "ethm_inspect", "arguments": { "target": PROXY } },
+        { "tool": "ethm_inspect", "arguments": { "target": "@w9" } },
         { "tool": "ethm_tail", "arguments": { "from": 4317228 } },
     ]);
     let stopped = client.call("ethm_batch", &json!({ "session": "two", "steps": steps }));
     assert_eq!(stopped["isError"], true);
     assert!(stopped.get("structuredContent").is_none());
     let text = said(&stopped);
-    assert!(text.starts_with("[1/3] ethm_show\nhoodi 0xd5cb"), "{text}");
+    assert!(
+        text.starts_with("[1/3] ethm_inspect\nhoodi 0xd5cb"),
+        "{text}"
+    );
     assert!(
         text.contains("[2/3] ethm_inspect\nerror: ") && !text.contains("[3/3]"),
         "{text}"
     );
 
     // Eight large answers are together not more than the text of four.
-    let steps = vec![json!({ "tool": "ethm_show", "arguments": { "target": "4317229" } }); 8];
+    let steps = vec![
+        json!({ "tool": "ethm_show", "arguments": { "target": "4317229", "writes": true } });
+        8
+    ];
     let many = client.call("ethm_batch", &json!({ "steps": steps }));
     assert_eq!(many["isError"], false);
     let room = said(&many).chars().count();
@@ -973,7 +1002,7 @@ fn a_batch_runs_in_order_and_stops_at_the_first_failure() {
     let mut strict = user.mcp(&["--tools=all", "--strict=unverified"]);
     for second in [
         json!({ "tool": "ethm_show", "arguments": {} }),
-        json!({ "tool": "ethm_show", "arguments": { "target": PROXY, "strict": "dark" } }),
+        json!({ "tool": "ethm_inspect", "arguments": { "target": PROXY, "strict": "dark" } }),
     ] {
         let first = json!({ "tool": "ethm_tail", "arguments": { "from": 4317228 } });
         let batch = json!({ "session": "three", "steps": [first, second] });
@@ -1002,7 +1031,7 @@ fn a_new_session_is_new_each_time() {
     let mut client = user.mcp(&["--tools=all"]);
     let batch = |transaction: &str| {
         json!({ "session": "new", "steps": [
-            { "tool": "ethm_show", "arguments": { "target": transaction } },
+            { "tool": "ethm_show", "arguments": { "target": transaction, "writes": true } },
             { "tool": "ethm_why", "arguments": { "target": "@w1" } },
         ] })
     };
@@ -1035,7 +1064,7 @@ fn a_new_session_is_new_each_time() {
     assert_eq!(failed["isError"], true);
     let name = session_of(&failed);
     assert!(!names.contains(&name));
-    let write = client.call("ethm_inspect", &json!({ "handle": "@w1", "session": name }));
+    let write = client.call("ethm_inspect", &json!({ "target": "@w1", "session": name }));
     assert_eq!(write["isError"], false, "{write}");
 }
 
@@ -1045,8 +1074,8 @@ fn a_new_session_is_new_each_time() {
 fn a_new_session_that_has_no_handles_is_not_named() {
     let user = User::on(HOODI);
     let mut client = user.mcp(&["--tools=all"]);
-    let missing = json!({ "tool": "ethm_inspect", "arguments": { "handle": "@w900" } });
-    let show = json!({ "tool": "ethm_show", "arguments": { "target": "4317229" } });
+    let missing = json!({ "tool": "ethm_inspect", "arguments": { "target": "@w900" } });
+    let show = json!({ "tool": "ethm_show", "arguments": { "target": "4317229", "writes": true } });
     let batch = |steps: &[&Value]| json!({ "session": "new", "steps": steps });
     // Each with its exit code, and whether something was answered.
     for (tool, given, exit, named) in [
@@ -1058,13 +1087,13 @@ fn a_new_session_that_has_no_handles_is_not_named() {
         ),
         (
             "ethm_inspect",
-            json!({ "handle": "@w1", "session": "new" }),
+            json!({ "target": "@w1", "session": "new" }),
             2,
             false,
         ),
         (
             "ethm_show",
-            json!({ "target": "4317229", "color": "red", "session": "new" }),
+            json!({ "target": "4317229", "writes": true, "color": "red", "session": "new" }),
             2,
             false,
         ),
@@ -1079,7 +1108,7 @@ fn a_new_session_that_has_no_handles_is_not_named() {
         ),
         (
             "ethm_show",
-            json!({ "target": "4317229", "strict": "dark", "session": "new" }),
+            json!({ "target": "4317229", "writes": true, "strict": "dark", "session": "new" }),
             3,
             true,
         ),
@@ -1110,7 +1139,7 @@ fn the_name_of_a_new_session_is_within_the_room_of_an_answer() {
             ),
             (
                 "ethm_show",
-                json!({ "target": "4317229", "session": "new" }),
+                json!({ "target": "4317229", "writes": true, "session": "new" }),
             ),
         ] {
             let result = client.call(tool, &given);
@@ -1135,7 +1164,7 @@ fn the_manual_and_the_state_of_the_daemon_start_nothing() {
     let status = client.call("ethm_status", &json!({}));
     assert!(said(&status).starts_with("no daemon runs"), "{status}");
     assert_eq!(status["structuredContent"]["data"]["running"], false);
-    client.call("ethm_show", &json!({ "target": PROXY }));
+    client.call("ethm_inspect", &json!({ "target": PROXY }));
     let status = client.call("ethm_status", &json!({}));
     assert_eq!(status["structuredContent"]["data"]["running"], true);
 }

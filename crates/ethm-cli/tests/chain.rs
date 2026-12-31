@@ -48,14 +48,14 @@ type Recording = (&'static str, &'static str);
 /// code. Words in capitals stand for the constants here. Those of one chain run in this order in
 /// one session, so the later ones use handles of the earlier ones.
 const SNAPSHOTS: [(&str, Recording, &str, i32); 49] = [
-    ("show-proxy", HOODI, "show P", 0),
+    ("contract-proxy", HOODI, "inspect P", 0),
     (
-        "show-before-it-was-created",
+        "contract-before-it-was-created",
         HOODI,
-        "show P --block 4317224",
+        "inspect P --block 4317224",
         0,
     ),
-    ("show-handle-of-implementation", HOODI, "show @c2", 0),
+    ("contract-handle-of-implementation", HOODI, "inspect @c2", 0),
     (
         "show-slot-as-expected",
         HOODI,
@@ -68,10 +68,15 @@ const SNAPSHOTS: [(&str, Recording, &str, i32); 49] = [
         "show P --check-slot 0=_owner",
         4,
     ),
-    ("show-block", HOODI, "show 4317229", 0),
-    ("show-creation", HOODI, "show CREATED", 0),
-    ("show-upgrade", HOODI, "show UPGRADED", 0),
-    ("show-no-trust", HOODI, "show 4317229 --beacon none", 0),
+    ("show-block", HOODI, "show 4317229 --writes", 0),
+    ("show-creation", HOODI, "show CREATED --writes", 0),
+    ("show-upgrade", HOODI, "show UPGRADED --writes", 0),
+    (
+        "show-no-trust",
+        HOODI,
+        "show 4317229 --writes --beacon none",
+        0,
+    ),
     ("tail-contract", HOODI, "tail P --from 4317225", 0),
     ("tail-all", HOODI, "tail --from 4317228", 0),
     ("tail-dark", HOODI, "tail --from 4317229 --only dark", 0),
@@ -97,10 +102,15 @@ const SNAPSHOTS: [(&str, Recording, &str, i32); 49] = [
     ),
     ("source-layout", HOODI, "source P --layout", 0),
     ("source-abi", HOODI, "source P --abi", 0),
-    ("show-block-that-is-not-there", HOODI, "show 4317231", 5),
+    (
+        "show-block-that-is-not-there",
+        HOODI,
+        "show 4317231 --writes",
+        5,
+    ),
     ("why-upgrade", HOODI, "why P impl --block 4317229", 0),
     ("why-upgrade-write", HOODI, "why @w3", 0),
-    ("show-token", VIEWS, "show TOKEN", 0),
+    ("contract-token", VIEWS, "inspect TOKEN", 0),
     (
         "why-balance",
         VIEWS,
@@ -134,23 +144,23 @@ const SNAPSHOTS: [(&str, Recording, &str, i32); 49] = [
         0,
     ),
     (
-        "show-beacon-proxy",
+        "contract-beacon-proxy",
         SEPOLIA,
-        "show 0xaece9b65ee4355b942c61ebfdb3ba45e9a34849b",
+        "inspect 0xaece9b65ee4355b942c61ebfdb3ba45e9a34849b",
         0,
     ),
     (
-        "show-safe",
+        "contract-safe",
         SEPOLIA,
-        "show 0x341d185ab88f56e45ad59f0cb4ceeed0f1fb6582",
+        "inspect 0x341d185ab88f56e45ad59f0cb4ceeed0f1fb6582",
         0,
     ),
-    ("show-ens-name", MAINNET, "show ens.eth", 0),
-    ("show-usdt", GETTERS, "show USDT", 0),
-    ("show-weth", GETTERS, "show WETH", 0),
-    ("show-steth", GETTERS, "show STETH", 0),
-    ("show-version", GETTERS, "show REGISTRY", 0),
-    ("show-mainnet-block", GETTERS, "show latest", 0),
+    ("contract-ens-name", MAINNET, "inspect ens.eth", 0),
+    ("contract-usdt", GETTERS, "inspect USDT", 0),
+    ("contract-weth", GETTERS, "inspect WETH", 0),
+    ("contract-steth", GETTERS, "inspect STETH", 0),
+    ("contract-version", GETTERS, "inspect REGISTRY", 0),
+    ("show-mainnet-block", GETTERS, "show latest --writes", 0),
     (
         "why-computed-balance",
         LEGACY,
@@ -315,7 +325,7 @@ fn decoration_is_for_terminals_and_never_changes_the_text() {
     let user = User::on(HOODI);
     let run = |name: &str, value: &str, args: &[&str]| {
         let output = user
-            .command(&[&["show", "latest"], args].concat())
+            .command(&[&["show", "latest", "--writes"], args].concat())
             .env(name, value)
             .output()
             .unwrap();
@@ -345,9 +355,9 @@ fn hostile_names_reach_no_terminal_and_start_no_line() {
     assert!(changed > 0);
     let mut seen = 0;
     for line in [
-        "show P",
+        "inspect P",
         "show P --check-slot 51=x",
-        "show UPGRADED",
+        "show UPGRADED --writes",
         "tail P --from 4317225",
         "diff P 4317224..4317230",
         "inspect @c1",
@@ -454,8 +464,8 @@ fn writes_of_a_contract_nothing_describes_are_named_by_its_getters() {
 fn a_block_from_before_the_fork_is_told_in_one_way() {
     let user = User::on(GETTERS);
     let lines = [
-        vec!["show", USDT],
-        vec!["show", GETTERS_AT],
+        vec!["inspect", USDT],
+        vec!["show", GETTERS_AT, "--writes"],
         vec!["tail", USDT, "--from", GETTERS_AT],
         vec!["diff", USDT, "--last", "1"],
         vec!["source", USDT],
@@ -547,7 +557,7 @@ fn a_handle_of_a_dropped_block_says_so() {
 fn a_baseline_on_a_dropped_block_starts_over() {
     let moving = Moving::new();
     let user = &moving.user;
-    let delta = || user.run(&["show", PROXY, "--delta", "--json"]).json()["data"].clone();
+    let delta = || user.run(&["inspect", PROXY, "--delta", "--json"]).json()["data"].clone();
     moving.head(moving.child(moving.latest, 7, "one"));
     assert_eq!(delta()["since"]["block"], Value::Null);
     let second = delta();
@@ -785,15 +795,19 @@ fn the_command_for_blocks_that_were_not_read_reads_them() {
 #[test]
 fn a_card_with_its_last_line_is_no_longer_than_it_may_be() {
     let user = User::on(GETTERS);
-    user.text(&["show", USDT]);
-    user.text(&["show", GETTERS_AT]);
+    user.text(&["inspect", USDT]);
+    user.text(&["show", GETTERS_AT, "--writes"]);
     let mut cut = BTreeSet::new();
-    for handle in ["@c1", "@w1"] {
-        // Nothing is left out for one who did not ask for less.
-        let whole = user.text(&["inspect", handle]);
-        assert_eq!(whole, user.text(&["inspect", handle, "--all"]));
+    // The lines that every card of a contract has are never cut.
+    for (handle, least) in [("@c1", 600), ("@w1", 250)] {
+        let whole = user.text(&["inspect", handle, "--all"]);
+        if handle == "@w1" {
+            // Nothing of a proof is left out for one who did not ask for
+            // less.
+            assert_eq!(whole, user.text(&["inspect", handle]));
+        }
         assert!(!whole.contains("not shown"), "{whole}");
-        for most in (250..1_500).step_by(50) {
+        for most in (least..1_500).step_by(50) {
             let line = ["inspect", handle, "--max-chars", &most.to_string()];
             let text = user.text(&line);
             let first = whole.lines().next().unwrap().chars().count();
@@ -937,7 +951,7 @@ fn a_view_is_not_followed_onto_another_branch() {
 #[test]
 fn an_older_session_goes_on() {
     let user = User::on(HOODI);
-    user.text(&["show", PROXY]);
+    user.text(&["inspect", PROXY]);
     user.text(&["daemon", "stop"]);
     let file = user.home.join("state/sessions/default.json");
     let mut kept: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
@@ -990,7 +1004,7 @@ fn a_layout_the_values_show_wrong_names_nothing_on_a_card() {
     let moving = Moving::new();
     moving.contradict();
     let user = &moving.user;
-    let card = user.run(&["show", PROXY]);
+    let card = user.run(&["inspect", PROXY]);
     assert_eq!(card.code, 4, "{}", card.shown());
     assert!(card.stdout.contains("_paused"), "{}", card.stdout);
     assert!(!card.stdout.contains("  _owner  "), "{}", card.stdout);
@@ -998,7 +1012,7 @@ fn a_layout_the_values_show_wrong_names_nothing_on_a_card() {
         let ran = user.run(&["show", PROXY, "--check-slot", expected]);
         assert_eq!(ran.code, 4, "{expected}: {}", ran.shown());
     }
-    let ran = user.run(&["show", PROXY, "--json"]).json();
+    let ran = user.run(&["inspect", PROXY, "--json"]).json();
     assert_eq!(ran["error"]["code"], "layout_contradiction");
     assert_eq!(ran.get("data"), None, "{ran}");
 }
@@ -1013,11 +1027,11 @@ fn unverified_is_refused_wherever_it_is_read() {
             .unwrap(),
     );
     let user = &moving.user;
-    user.text(&["show", UPGRADED]);
+    user.text(&["inspect", UPGRADED]);
     for line in [
-        "show latest",
-        "show 4317229",
-        "show P",
+        "show latest --writes",
+        "show 4317229 --writes",
+        "inspect P",
         "inspect @w1",
         "inspect @tx1",
         "tail P --from 4317230",
@@ -1129,10 +1143,10 @@ fn every_verb_with_delta_says_what_is_new() {
     let user = User::on(HOODI);
     // `@w1` is a write to a mapping. Seen with its block it has no name, and
     // looked at alone it has one, and it is the same write all along.
-    user.text(&["show", "4317229"]);
+    user.text(&["show", "4317229", "--writes"]);
     for target in ["4317229", UPGRADED, "@w1"] {
         let look = |more: &[&str]| {
-            let args = [&["show", target, "--delta", "--json"], more].concat();
+            let args = [&["show", target, "--writes", "--delta", "--json"], more].concat();
             user.run(&args).json()["data"].clone()
         };
         assert_eq!(look(&[])["since"]["block"], Value::Null, "{target}");
@@ -1195,10 +1209,12 @@ fn layout_file(user: &User, name: &str, layout: &Value, evidence: Value) -> Stri
 #[test]
 fn a_transaction_is_read_with_the_layouts_of_its_contracts() {
     let user = User::on(HOODI);
-    let block = user.run(&["show", "4317229", "--json"]).json();
+    let block = user.run(&["show", "4317229", "--writes", "--json"]).json();
     let hash = block["data"]["transactions"][40].clone();
     // The block as a whole asks for no layouts, one transaction does.
-    let shown = user.run(&["show", hash.as_str().unwrap(), "--json"]).json();
+    let shown = user
+        .run(&["show", hash.as_str().unwrap(), "--writes", "--json"])
+        .json();
     assert_eq!(shown["data"]["coverage"]["named"], json!(2), "{shown}");
     let handle = shown["refs"]
         .as_object()
@@ -1244,7 +1260,7 @@ fn a_given_layout_is_found_by_the_code_it_is_for() {
         })
         .collect();
     let both = ["--layout", &files[0], "--layout", &files[1]];
-    for line in ["show P", "show latest", "tail", "tail P"] {
+    for line in ["inspect P", "show latest --writes", "tail", "tail P"] {
         let text = user.text(&[&arguments(line)[..], &both].concat());
         for (name, _) in &parts {
             assert!(text.contains(name), "{line}: {text}");
@@ -1283,7 +1299,7 @@ fn a_layout_for_another_contract_of_the_block_is_refused_by_why() {
     let ask = ["why", TOKEN, "balanceOf", HOLDER];
     let seen = user.run(&[&ask[..], &["--json"]].concat()).json();
     let held = &seen["data"]["reads"]["slots"][TOKEN][0];
-    let other = user.run(&["show", MULTICALL, "--json"]).json();
+    let other = user.run(&["inspect", MULTICALL, "--json"]).json();
     let set = |account: &str, slot: &Value| {
         json!({
             "address": account,
@@ -1312,7 +1328,7 @@ fn a_layout_for_another_contract_of_the_block_is_refused_by_why() {
     fs::write(&file, layout.to_string()).unwrap();
     let given = ["--layout", file.to_str().unwrap()];
     // The file is good, and is for that contract.
-    let card = user.text(&[&["show", MULTICALL][..], &given].concat());
+    let card = user.text(&[&["inspect", MULTICALL][..], &given].concat());
     assert!(card.contains("five?  7"), "{card}");
     let ran = user.run(&[&ask[..], &given].concat());
     assert_eq!(ran.code, 2, "{}", ran.shown());
@@ -1333,7 +1349,7 @@ fn a_card_shows_each_grade_of_a_name() {
         },
     });
     let file = layout_file(&user, "mine", &deployed_layout(&user), evidence);
-    let args = ["show", PROXY, "--layout", &file];
+    let args = ["inspect", PROXY, "--layout", &file];
     let text = user.text(&args);
     let line = |name: &str| text.lines().find(|line| line.contains(name)).unwrap();
     assert!(line("_owner  ").ends_with("chain getter"), "{text}");
@@ -1356,7 +1372,7 @@ fn a_daemon_that_cannot_start_is_exit_5() {
     let user = User::on(HOODI);
     let long = user.home.join("x".repeat(120));
     let output = user
-        .command(&["show", PROXY])
+        .command(&["inspect", PROXY])
         .env("ETHM_HOME", long)
         .output()
         .unwrap();
@@ -1367,7 +1383,7 @@ fn a_daemon_that_cannot_start_is_exit_5() {
 fn a_recording_answers_only_for_its_own_chain() {
     let mut user = User::on(HOODI);
     user.chain = "mainnet".into();
-    let ran = user.run(&["show", "latest", "--json"]);
+    let ran = user.run(&["show", "latest", "--writes", "--json"]);
     assert_eq!(ran.code, 5, "{}", ran.shown());
     assert_eq!(ran.json()["error"]["code"], "not_available");
 }
@@ -1379,7 +1395,7 @@ fn a_recording_answers_only_for_its_own_chain() {
 fn the_chain_is_named_by_its_new_and_its_old_name() {
     let user = User::on(HOODI);
     let asked = |flags: &[&str], variables: &[(&str, &str)]| {
-        let args = [&["show", "latest", "--json"], flags].concat();
+        let args = [&["show", "latest", "--writes", "--json"], flags].concat();
         let mut command = user.command(&args);
         command.env_remove("ETHM_NETWORK").envs(variables.to_vec());
         let output = command.output().unwrap();
@@ -1402,7 +1418,8 @@ fn the_chain_is_named_by_its_new_and_its_old_name() {
     ] {
         assert_eq!(asked(flags, variables), "hoodi", "{flags:?} {variables:?}");
     }
-    let refused = "not one of mainnet, sepolia, hoodi";
+    let refused = "no chain is called \"nowhere\": name one of mainnet, base, arbitrum, \
+                   optimism, sepolia, hoodi, local, or a chain id with --rpc <url>";
     assert_eq!(asked(&[], &[old]), format!("ETHM_NETWORK: {refused}"));
     assert_eq!(
         asked(&[], &[("ETHM_CHAIN", "nowhere")]),
@@ -1422,7 +1439,7 @@ fn many_first_commands_start_one_daemon() {
     let user = User::on(HOODI);
     let running: Vec<_> = (0..10)
         .map(|number| {
-            user.command(&["show", PROXY, "--session", &format!("agent-{number}")])
+            user.command(&["inspect", PROXY, "--session", &format!("agent-{number}")])
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap()
@@ -1447,7 +1464,7 @@ fn many_first_commands_start_one_daemon() {
 #[test]
 fn another_build_takes_over_and_keeps_the_sessions() {
     let mut user = User::on(HOODI);
-    user.text(&["show", PROXY]);
+    user.text(&["inspect", PROXY]);
     let old = pid(&user);
     let newer = user.home.join("ethm-newer");
     // Other programs write the file. A test on another thread may fork while
@@ -1463,7 +1480,7 @@ fn another_build_takes_over_and_keeps_the_sessions() {
         assert!(command.args(args).arg(&newer).status().unwrap().success());
     }
     user.use_program(&newer);
-    let held = user.text(&["inspect", "@c1"]);
+    let held = user.text(&["inspect", "@c1", "--all"]);
     assert!(held.contains(PROXY), "{held}");
     let new = pid(&user);
     assert!(new != 0 && new != old, "{old} {new}");
@@ -1472,14 +1489,14 @@ fn another_build_takes_over_and_keeps_the_sessions() {
 #[test]
 fn an_idle_daemon_stops_and_its_sessions_stay() {
     let user = User::on(HOODI);
-    user.text(&["show", PROXY, "--idle-timeout", "100ms"]);
+    user.text(&["inspect", PROXY, "--idle-timeout", "100ms"]);
     let until = Instant::now() + Duration::from_secs(20);
     while pid(&user) != 0 {
         assert!(Instant::now() < until, "it still runs");
         thread::sleep(Duration::from_millis(150));
     }
     // A handle and a place outlive it.
-    assert!(user.text(&["inspect", "@c1"]).contains(PROXY));
+    assert!(user.text(&["inspect", "@c1", "--all"]).contains(PROXY));
     user.text(&["tail", PROXY]);
     user.text(&["daemon", "stop"]);
     assert!(
@@ -1488,7 +1505,7 @@ fn an_idle_daemon_stops_and_its_sessions_stay() {
     );
 
     // Zero is for ever.
-    user.text(&["show", PROXY, "--idle-timeout", "0"]);
+    user.text(&["inspect", PROXY, "--idle-timeout", "0"]);
     thread::sleep(Duration::from_millis(300));
     assert_ne!(pid(&user), 0);
 }
@@ -1501,10 +1518,10 @@ fn stopping_and_asking_for_status_start_nothing() {
         "no daemon runs · the next command starts one\n"
     );
     assert_eq!(user.text(&["daemon", "stop"]), "no daemon runs\n");
-    user.text(&["show", PROXY]);
+    user.text(&["inspect", PROXY]);
     let status = user.text(&["daemon", "status"]);
     for part in [
-        "protocol 7",
+        "protocol 8",
         "default",
         "hoodi",
         "recording hoodi-upgrade",
@@ -1523,11 +1540,11 @@ fn stopping_and_asking_for_status_start_nothing() {
 #[test]
 fn a_warm_show_takes_less_than_300_ms() {
     let user = User::on(HOODI);
-    user.text(&["show", PROXY]);
+    user.text(&["inspect", PROXY]);
     let mut times: Vec<Duration> = (0..40)
         .map(|_| {
             let start = Instant::now();
-            user.text(&["show", PROXY]);
+            user.text(&["inspect", PROXY]);
             start.elapsed()
         })
         .collect();

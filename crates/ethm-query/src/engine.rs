@@ -61,10 +61,10 @@ pub struct Engine {
     abis: Arc<AbiLookup>,
     pub(crate) labels: Labels,
     pub(crate) ens: Option<Arc<dyn NameProvider>>,
-    pub(crate) units: UnitRules,
-    delegation: DelegationRules,
-    contracts: Memory<Arc<Contract>>,
-    tokens: Memory<Option<Token>>,
+    pub(crate) units: Arc<UnitRules>,
+    delegation: Arc<DelegationRules>,
+    contracts: Arc<Memory<Arc<Contract>>>,
+    tokens: Arc<Memory<Option<Token>>>,
 }
 
 /// What a handle names.
@@ -169,10 +169,27 @@ impl Engine {
             abis,
             labels,
             ens,
-            units: UnitRules::default(),
-            delegation: DelegationRules::default(),
-            contracts: Memory::default(),
-            tokens: Memory::default(),
+            units: Arc::default(),
+            delegation: Arc::default(),
+            contracts: Arc::default(),
+            tokens: Arc::default(),
+        }
+    }
+
+    /// The same engine, with all it knows, under other Labels. A user can
+    /// write one down between two commands.
+    #[must_use]
+    pub fn with_labels(&self, labels: Labels) -> Self {
+        Self {
+            chain: self.chain.clone(),
+            rpc: self.rpc.clone(),
+            abis: self.abis.clone(),
+            labels,
+            ens: self.ens.clone(),
+            units: self.units.clone(),
+            delegation: self.delegation.clone(),
+            contracts: self.contracts.clone(),
+            tokens: self.tokens.clone(),
         }
     }
 
@@ -281,10 +298,9 @@ impl Command<'_> {
             },
             Target::Label(name) => match self.engine.labels.resolve(name, self.at)? {
                 Resolution::Found(found) => Ok(found),
-                Resolution::Nothing(_) => Err(QueryError::Usage(format!(
-                    "`{name}` is no label on {}: give its address. A symbol is not enough, since any token can have it",
-                    self.engine.chain.name
-                ))),
+                Resolution::Nothing(_) => {
+                    Err(QueryError::Usage(no_label(name, &self.engine.chain.name)))
+                }
             },
             Target::Ens(name) => self.ens(name),
             Target::Transaction(_) | Target::Block(_) => Err(QueryError::Usage(
@@ -728,6 +744,13 @@ impl Command<'_> {
             data,
         }
     }
+}
+
+/// What to say of a word that is no Label.
+pub fn no_label(name: &str, chain: &str) -> String {
+    format!(
+        "`{name}` is no label on {chain}: give its address. A symbol is not enough, since any token can have it"
+    )
 }
 
 /// An error by the ABIs in their order, and then by a database.

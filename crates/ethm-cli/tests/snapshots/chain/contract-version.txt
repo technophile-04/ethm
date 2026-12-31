@@ -1,4 +1,4 @@
-$ ethm show 0x23b2c62946350f4246f9f9d027e071f0264fd113
+$ ethm inspect 0x23b2c62946350f4246f9f9d027e071f0264fd113
 mainnet 0x23b2…d113 @c4 at block 26,748,013 · state checked, writes UNVERIFIED: this pre-fork header commits to no Change List
 code    erc1967 → 0xb11b…4165 @c5  0xfe13…cd23 · proxy 0xfa8c…7998
 source  AnchorStateRegistry · partial match, so its names may be another version's · 0.8.15+commit.e14f2714

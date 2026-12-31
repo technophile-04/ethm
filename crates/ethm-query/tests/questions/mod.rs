@@ -26,19 +26,11 @@ pub(crate) const V4_POOL: &str =
     "0x21c67e77068de97969ba93d4aab21826d33ca12bb9f565d8496e8fda8a82ca27";
 
 /// One quote for each of three pools.
-pub(crate) const QUOTES: &str = "\
-    UniswapV3QuoterV2 quoteExactInputSingle (WETH,USDC,10ether,500,0)\n\
-    UniswapV3QuoterV2 quoteExactInputSingle (WETH,USDC,10ether,3000,0)\n\
-    UniswapV3QuoterV2 quoteExactInputSingle (WETH,USDC,10ether,100,0)\n";
+pub(crate) const QUOTES: &str = include_str!("../../../../fixtures/calls/quotes.txt");
 
 /// Calls that end in every other way: a reason, an error of the ABI, an error
 /// that only a database knows, a line that is no call, and a value after all.
-pub(crate) const ENDINGS: &str = "\
-    USDC transfer(address,uint256)(bool) 0x00000000000000000000000000000000deadbeef 1\n\
-    PoolManager unlock 0x\n\
-    PoolManager settle()(uint256)\n\
-    PoolManager nosuch 1\n\
-    USDC decimals()(uint8)\n";
+pub(crate) const ENDINGS: &str = include_str!("../../../../fixtures/calls/endings.txt");
 
 /// An engine over one node, with everything else asked over `web`.
 pub(crate) fn engine(rpc: Rpc, web: Arc<dyn Web>, chain_id: u64) -> Engine {

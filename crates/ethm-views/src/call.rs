@@ -50,6 +50,14 @@ pub enum Value {
     Tuple(Vec<Output>),
 }
 
+fn arguments(count: usize) -> String {
+    match count {
+        0 => "no arguments".into(),
+        1 => "1 argument".into(),
+        _ => format!("{count} arguments"),
+    }
+}
+
 /// Why a signature and its arguments make no call.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CallError {
@@ -58,19 +66,19 @@ pub enum CallError {
         "`{0}` is not a function: write it as `balanceOf(address)(uint256)`, with the types it returns last"
     )]
     Signature(String),
-    /// Only a name was given, and no verified ABI says the rest.
+    /// Only a name was given, and no ABI says the rest.
     #[error(
-        "no verified ABI says what `{0}` takes and returns: write it as `{0}(address)(uint256)`, with its own types"
+        "no ABI says what `{0}` takes and returns: write it as `{0}(address)(uint256)`, with its own types"
     )]
     NoAbi(String),
     /// The ABI has no function like that.
-    #[error("the verified ABI has no function `{0}` that takes {1} arguments")]
+    #[error("the ABI has no function `{}` that takes {}", .0, arguments(*.1))]
     Unknown(String, usize),
     /// The ABI has several.
-    #[error("the verified ABI has more than one: give one of {0}")]
+    #[error("the ABI has more than one: give one of {0}")]
     Several(String),
     /// Not as many arguments as the function takes.
-    #[error("`{signature}` takes {takes} arguments, and {given} were given")]
+    #[error("`{signature}` takes {}, not {given}", arguments(*.takes))]
     Count {
         /// The function.
         signature: String,
@@ -317,7 +325,7 @@ mod tests {
         let short = function("balanceOf(address)", 1, Some(&abi)).unwrap();
         assert_eq!(short, named);
         for (signature, given, problem) in [
-            ("balanceOf", 2, "takes 1 arguments, and 2 were given"),
+            ("balanceOf", 2, "takes 1 argument, not 2"),
             ("supply", 0, "has no function `supply`"),
             ("get", 1, "get(uint8), get(bytes4)"),
             ("balance of", 0, "is not a function"),
@@ -328,7 +336,7 @@ mod tests {
             assert!(error.to_string().contains(problem), "{signature}: {error}");
         }
         let bare = function("balanceOf", 1, None).unwrap_err().to_string();
-        assert!(bare.contains("no verified ABI"), "{bare}");
+        assert!(bare.contains("no ABI says"), "{bare}");
     }
 
     #[test]

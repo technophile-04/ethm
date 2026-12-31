@@ -40,6 +40,8 @@ pub use answer::{
 pub use badge::{NameWord, Trust, ValueWord};
 pub use call::{CallText, Calls, Function};
 pub use decode::panic_words;
-pub use engine::{Asked, Engine, HandleError, Handles, Meant, NoHandles, QueryError, Sources};
+pub use engine::{
+    Asked, Engine, HandleError, Handles, Meant, NoHandles, QueryError, Sources, no_label,
+};
 pub use target::{Target, block_ref};
 pub use units::{UnitRules, UnitRulesError};

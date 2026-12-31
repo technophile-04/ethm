@@ -6,16 +6,18 @@ use alloy_primitives::{Address, B256, U256};
 use clap::{Parser, Subcommand, ValueEnum};
 use ethm_core::Class;
 use ethm_daemon::Target;
-use ethm_state::{BlockId, Chain};
+use ethm_providers::{BlockRef, ChainId};
+use ethm_state::BlockId;
 
 use crate::{Failure, line::Color, scope::Strict, text, words};
 
-/// Reads live Ethereum state as named, graded facts.
+/// Reads Ethereum: contracts, wallets, transactions, blocks and calls, with
+/// names and amounts, and with proof where it is asked for.
 #[derive(Parser)]
 #[command(
     name = "ethm",
     version,
-    after_help = "Start with `ethm skills get core`. A target is an address, an ENS name, a transaction hash, a block number, `latest`, or a handle such as @c1 from an earlier answer."
+    after_help = "Start with `ethm skills get core`. A target is an address, an ENS name, a label such as USDC, a transaction hash, a block number, `latest`, or a handle such as @c1 from an earlier answer."
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -43,7 +45,7 @@ pub(crate) enum Command {
     /// The options given here hold for every call. A call can change the
     /// session, the network and the block, and never the node that is asked.
     Mcp {
-        /// `core` has the six read commands. `all` adds several of them in one
+        /// `core` has the read commands. `all` adds several of them in one
         /// call, the skills and the state of the daemon.
         #[arg(long, value_name = "SET", default_value = "core")]
         tools: ToolSet,
@@ -56,17 +58,51 @@ pub(crate) enum Command {
 /// A question about a chain, answered through the daemon.
 #[derive(Subcommand)]
 pub(crate) enum Reading {
-    /// What is this? A contract, a transaction, a block, or a handle.
+    /// What is this? A contract, a wallet, a transaction or a block, by what
+    /// a node says of it.
     Show {
         /// An address, a hash, a block number, `latest`, `finalized`, an ENS
-        /// name or a handle. `block` is the one in `--block`.
+        /// name, a label or a handle. `block` is the one in `--block`.
         target: String,
+        /// The storage writes of a block, a transaction or a contract, each
+        /// with its proof.
+        #[arg(long)]
+        writes: bool,
         /// Check that the deployed layout has a name at a slot, and exit 4
-        /// when it does not. Repeatable.
+        /// when it does not. It is always proven. Repeatable.
         #[arg(long, value_name = "SLOT=NAME", value_parser = slot_check)]
         check_slot: Vec<(U256, String)>,
         #[command(flatten)]
+        named: Named,
+        #[command(flatten)]
         given: Given,
+    },
+    /// What does this function return? One call, or many at one block.
+    Call {
+        /// The contract, or a View such as @v1 to run it again.
+        #[arg(required_unless_present = "batch", conflicts_with = "batch")]
+        target: Option<String>,
+        /// The function: its name when the contract has an ABI, or
+        /// `name(types)(returns)`.
+        #[arg(value_name = "FUNCTION")]
+        function: Option<String>,
+        /// Its arguments: 5, 0x1f, 1e18, 10ether, 5gwei, (a,b), [a,b], and an
+        /// ENS name, a label or a handle for an address.
+        #[arg(value_name = "ARGUMENT", allow_negative_numbers = true)]
+        args: Vec<String>,
+        /// Who calls. Such a call goes out by itself and gets no handle.
+        #[arg(long, value_name = "ADDRESS")]
+        from: Option<String>,
+        /// An output that is an amount of a token, such as `amountOut=USDC`.
+        /// Repeatable.
+        #[arg(long, value_name = "OUTPUT=TOKEN", value_parser = unit)]
+        unit: Vec<(String, String)>,
+        /// One call on each line of a file, or of stdin: the contract, the
+        /// function and its arguments. All go out together.
+        #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "-")]
+        batch: Option<PathBuf>,
+        #[command(flatten)]
+        named: Named,
     },
     /// What happened since the last look? Each session has its own place.
     Tail {
@@ -100,11 +136,11 @@ pub(crate) enum Reading {
         #[command(flatten)]
         given: Given,
     },
-    /// Everything behind a handle: whole hashes, and the proof of the place
-    /// step by step.
+    /// What is proven of this? The code, the named storage and the recent
+    /// writes of a contract, or everything behind a handle, step by step.
     Inspect {
-        /// A handle, such as @w1.
-        handle: String,
+        /// A contract, or a handle such as @w1.
+        target: String,
         #[command(flatten)]
         given: Given,
     },
@@ -199,14 +235,23 @@ pub(crate) struct Given {
     pub(crate) layout: Vec<PathBuf>,
 }
 
+/// Names a reader brings to a command that shows what a node says.
+#[derive(clap::Args)]
+pub(crate) struct Named {
+    /// Read the names of functions, events and errors from a JSON ABI or a
+    /// build artifact.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) abi: Option<PathBuf>,
+}
+
 /// What every command takes.
 #[derive(Clone, clap::Args)]
 #[command(next_help_heading = "Global options")]
 pub(crate) struct Globals {
-    /// mainnet, sepolia or hoodi. [env: ETHM_CHAIN, or ETHM_NETWORK]
-    /// [default: mainnet]
+    /// mainnet, base, arbitrum, optimism, sepolia, hoodi, local or a chain id.
+    /// [env: ETHM_CHAIN, or ETHM_NETWORK] [default: that of --rpc, or mainnet]
     #[arg(long, visible_alias = "network", global = true, value_name = "NAME")]
-    pub(crate) chain: Option<Chain>,
+    pub(crate) chain: Option<ChainId>,
     /// The session that keeps handles and places. [env: ETHM_SESSION]
     /// [default: default]
     #[arg(long, global = true, value_name = "NAME")]
@@ -220,16 +265,20 @@ pub(crate) struct Globals {
     /// With `--delta`: everything, and look from here next time.
     #[arg(long, global = true, requires = "delta")]
     pub(crate) full: bool,
-    /// Exit 3 when the scope has a Dark Write (`dark`), a write with no
-    /// proven name, dark or located (`unnamed`), or a value the header does
-    /// not commit to (`unverified`). Each policy checks that one thing.
+    /// Prove what can be proven, and say what could not be.
+    #[arg(long, global = true)]
+    pub(crate) verify: bool,
+    /// Exit 3 when the scope has a value that no trusted header commits to
+    /// (`unverified`, the one when none is named), a write with no proven
+    /// name, dark or located (`unnamed`), or a Dark Write (`dark`). Each
+    /// policy checks that one thing. It implies --verify.
     #[arg(
         long,
         global = true,
         value_name = "POLICY",
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = "dark"
+        default_missing_value = "unverified"
     )]
     pub(crate) strict: Option<Strict>,
     /// The block to read at: a number, `latest`, `finalized` or a hash.
@@ -248,10 +297,15 @@ pub(crate) struct Globals {
     /// Colour and links, which never change what the text says.
     #[arg(long, global = true, value_name = "WHEN", default_value = "auto")]
     pub(crate) color: Color,
-    /// The JSON-RPC node, or `fixture:<directory>` for a recorded chain.
-    /// [env: ETHM_RPC_<NETWORK>]
-    #[arg(long, global = true, value_name = "URL")]
+    /// The JSON-RPC node. `fixture:<file>` is what one said once, and
+    /// `fixture:<directory>` a recorded chain for the commands that prove.
+    /// [env: ETHM_RPC_<NETWORK>, then ETH_RPC_URL]
+    #[arg(long, visible_alias = "rpc-url", global = true, value_name = "URL")]
     pub(crate) rpc: Option<String>,
+    /// How long the whole command may take: `500ms`, `10s`, `2m`. `show` and
+    /// `call` take 10s when it is not given, and what proves takes its time.
+    #[arg(long, global = true, value_name = "TIME", value_parser = duration)]
+    pub(crate) timeout: Option<Duration>,
     /// Another node for change lists, when the first one does not serve
     /// them. [env: ETHM_BAL_RPC_<NETWORK>]
     #[arg(long, global = true, value_name = "URL")]
@@ -312,6 +366,7 @@ impl Globals {
             session: call.session.or_else(|| self.session.clone()),
             block: call.block.or(self.block),
             strict: self.strict.or(call.strict),
+            verify: self.verify || call.verify,
             delta: call.delta || self.delta,
             all: call.all || self.all,
             ..self.clone()
@@ -332,6 +387,15 @@ fn slot_check(text: &str) -> Result<(U256, String), String> {
     Ok((slot, name.into()))
 }
 
+fn unit(text: &str) -> Result<(String, String), String> {
+    let parts = text.split_once('=');
+    let (output, token) = parts.ok_or("write it as <output>=<token>, such as amountOut=USDC")?;
+    if output.is_empty() || token.is_empty() {
+        return Err("an output and a token are both needed".into());
+    }
+    Ok((output.into(), token.into()))
+}
+
 fn lines(text: &str) -> Result<(usize, usize), String> {
     text.split_once('-')
         .and_then(|(from, to)| Some((from.parse().ok()?, to.parse().ok()?)))
@@ -343,13 +407,13 @@ fn block_id(text: &str) -> Result<BlockId, String> {
     match text {
         "latest" => Ok(BlockId::Latest),
         "finalized" => Ok(BlockId::Finalized),
-        _ => match text.parse() {
-            Ok(number) => Ok(BlockId::Number(number)),
-            Err(_) if text.len() == 66 => text
+        _ => match ethm_query::block_ref(text) {
+            Some(BlockRef::Number(number)) => Ok(BlockId::Number(number)),
+            _ if text.len() == 66 => text
                 .parse()
                 .map(BlockId::Hash)
                 .map_err(|_| "not a block hash".into()),
-            Err(_) => Err("a block is a number, `latest`, `finalized` or a 0x hash".into()),
+            _ => Err("a block is a number, `latest`, `finalized` or a 0x hash".into()),
         },
     }
 }
@@ -403,10 +467,19 @@ pub(crate) fn target(text: &str) -> Result<(Target, Option<BlockId>), Failure> {
     if is_name(text) {
         return Ok((Target::Name(text.to_ascii_lowercase()), None));
     }
+    if is_label(text) {
+        return Ok((Target::Label(text.into()), None));
+    }
     Err(Failure::usage(format!(
-        "{} is not an address, a hash, a block, an ENS name or a handle",
+        "{} is not an address, a hash, a block, an ENS name, a label or a handle",
         words::quoted(text)
     )))
+}
+
+/// Whether text has the form of a Label: one word.
+fn is_label(text: &str) -> bool {
+    let is_word = |it: char| it.is_ascii_alphanumeric() || it == '-' || it == '_';
+    text.starts_with(|it: char| it.is_ascii_alphanumeric()) && text.chars().all(is_word)
 }
 
 /// Whether text has the form of an ENS name, and not that of a file. Names
@@ -469,10 +542,11 @@ mod tests {
             read("vitalik.eth"),
             Some((Target::Name("vitalik.eth".into()), None))
         );
+        assert_eq!(read("USDC"), Some((Target::Label("USDC".into()), None)));
         for bad in [
             "",
             "0x12",
-            "owner",
+            "a b",
             "-1",
             "a/b.eth",
             "x.json",
@@ -495,6 +569,9 @@ mod tests {
         assert_eq!(slot_check("5=owner"), Ok((U256::from(5), "owner".into())));
         assert_eq!(slot_check("0x10=a=b"), Ok((U256::from(16), "a=b".into())));
         assert!(slot_check("owner").is_err() && slot_check("5=").is_err());
+        let is_usdc = |found: (String, String)| found == ("amountOut".into(), "USDC".into());
+        assert!(unit("amountOut=USDC").is_ok_and(is_usdc));
+        assert!(unit("amountOut").is_err() && unit("=USDC").is_err() && unit("a=").is_err());
         assert_eq!(duration("90s"), Ok(Duration::from_secs(90)));
         assert_eq!(duration("0"), Ok(Duration::ZERO));
         for bad in ["90", "s", "1d", "18446744073709551615h"] {

@@ -1,20 +1,33 @@
 # JSON, exit codes and events
 
-`--json` prints one object. It is never cut, whatever `--max-chars` says.
+`--json` prints one object. It is never cut, whatever `--max-chars` says. `show` and `call` have the first of these forms, and what is proven has the second. In both:
 
 - `ok` is false when there is an `error` with a `code`, a `message` and a `hint`. A failed `--strict` keeps `data` beside the error. A failed check (exit 4) has no `data`.
 - Decoded integers are decimal strings. Addresses, hashes, slots and raw words are `0x` hex.
 - Text that came from the chain has `"untrusted": true` beside it.
+- `refs` holds the handles. In a block with more than 200 writes only the first 200 get one.
+
+## What a node says: `show` and `call`
+
+- `chain`, `at` (block, hash, time, whether it is final) and `verb` say what was asked, and `trust` what stands behind it: `values` is `rpc`, `names` is the weakest source of a name or null, and `notes` say what the answer goes without.
+- `data.kind` is `contract`, `wallet`, `block`, `transaction` or `calls`.
+- An amount is `{"raw", "decimals", "scaled", "token", "symbol", "untrusted": true}`. It is there only where a rule or `--unit` says of which token a number is, and the number itself is beside it in `value`.
+- `ended` of a call is `returned`, `reverted` or `no_answer`. A revert is an answer.
+- `next` has commands that go on from here, and `left_out` what was cut, or null.
+
+## What is proven
+
+The other commands print this form, and so does `show` with `--writes` or `--check-slot`, or where `--verify` could prove it.
+
 - `grades` lists what is proven about a write or a value: `value` is `chain` or `unverified`, and `name` holds any of `build`, `getter` and `tested`.
 - `checks` holds each standard event against its writes, and `check_counts` has how many ended which way.
 - `trust.problem` is there when no newer head could be trusted, and says why.
 - With `--delta`, `since` is where your last look was: `block` is null on the first one, and `reorged` says that its block was undone.
 - `transactions` of a block in `tail` is null when the block did nothing to the contracts you named.
-- `refs` holds the handles. In a block with more than 200 writes only the first 200 get one.
 
 ```console
 $ ethm inspect @w900 --json
-{"error":{"code":"usage","hint":"ethm <command> --help","message":"no handle @w900 in this session: show, tail, diff and why print the ones there are"},"ok":false}
+{"error":{"code":"usage","hint":"ethm <command> --help","message":"no handle @w900 in this session: show, call, tail, diff and why print the ones there are"},"ok":false}
 ```
 
 ## Views

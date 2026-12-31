@@ -1,0 +1,3 @@
+$ ethm show nosuch
+error: `nosuch` is no label on mainnet: give its address. A symbol is not enough, since any token can have it
+hint: ethm <command> --help

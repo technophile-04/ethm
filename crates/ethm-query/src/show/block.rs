@@ -11,8 +11,9 @@ use crate::{
     engine::{Command, QueryError},
 };
 
-/// How many contracts are told apart by how much they emitted.
-const BUSIEST: usize = 10;
+/// How many contracts are named by how much they emitted. A card shows all of
+/// them, so that the badge speaks of no name that is not there.
+const BUSIEST: usize = 3;
 
 impl Command<'_> {
     /// One round trip. Names come from Labels and from what the session has

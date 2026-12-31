@@ -1,4 +1,4 @@
-$ ethm show 0x341d185ab88f56e45ad59f0cb4ceeed0f1fb6582
+$ ethm inspect 0x341d185ab88f56e45ad59f0cb4ceeed0f1fb6582
 sepolia 0x341d…6582 @c3 SafeL2 at block 12,444,754 · checked
 code    safe → 0x29fc…c762 @c4  0xb1f9…81ff · proxy SafeProxy 0xd7d4…fb4c
 source  SafeL2 · exact match · 0.7.6+commit.7338295f

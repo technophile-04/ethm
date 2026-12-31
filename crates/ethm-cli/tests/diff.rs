@@ -369,18 +369,22 @@ fn strict_fails_on_what_its_policy_names_and_only_then() {
     let whole = diff(&[SEPOLIA]);
     assert!(whole.stdout.lines().next().unwrap().contains("dark 77"));
     assert!(whole.stdout.lines().next().unwrap().ends_with("· checked"));
-    for policy in ["--strict", "--strict=dark", "--strict=unnamed"] {
+    for policy in ["--strict=dark", "--strict=unnamed"] {
         let ran = diff(&[SEPOLIA, policy]);
         assert_eq!(ran.code, 3, "{policy}");
         assert!(ran.stderr.contains("77 dark"), "{policy}: {}", ran.stderr);
     }
-    let unverified = diff(&[SEPOLIA, "--strict=unverified"]);
-    assert_eq!(unverified.code, 0, "{}", unverified.stderr);
-    assert!(unverified.stderr.is_empty());
-    assert_eq!(unverified.stdout, whole.stdout);
+    // Without a word it is `unverified`.
+    for policy in ["--strict", "--strict=unverified"] {
+        let ran = diff(&[SEPOLIA, policy]);
+        assert_eq!(ran.code, 0, "{policy}: {}", ran.stderr);
+        assert!(ran.stderr.is_empty());
+        assert_eq!(ran.stdout, whole.stdout);
+    }
 
     // Mainnet transaction 0 has no dark write and no committed value.
-    assert_eq!(diff(&[MAINNET, "--tx", "0", "--strict"]).code, 0);
+    assert_eq!(diff(&[MAINNET, "--tx", "0", "--strict=dark"]).code, 0);
+    assert_eq!(diff(&[MAINNET, "--tx", "0", "--strict"]).code, 3);
     let before_the_fork = diff(&[MAINNET, "--tx", "0", "--strict=unverified"]);
     assert_eq!(before_the_fork.code, 3);
     assert!(
@@ -406,7 +410,7 @@ fn json_carries_the_error_when_the_exit_code_is_3_or_4() {
     assert_eq!(whole["ok"], true);
     assert!(whole.get("error").is_none());
 
-    let strict = diff(&[SEPOLIA, "--strict", "--json"]);
+    let strict = diff(&[SEPOLIA, "--strict=dark", "--json"]);
     assert_eq!(strict.code, 3);
     assert!(strict.stderr.is_empty(), "{}", strict.stderr);
     assert_eq!(strict.stdout.lines().count(), 1);

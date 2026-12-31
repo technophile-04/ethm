@@ -2,7 +2,7 @@
 //!
 //! A `console` block holds commands after `$ ` and what they printed. The
 //! blocks of one document run in order in one session, on the recording that
-//! the document tells its reader to use. An `mcp` block holds calls after `> `,
+//! the document says to use. Where it names another one, a new session starts. An `mcp` block holds calls after `> `,
 //! a tool and its arguments, and the text it gave. Set `ETHM_UPDATE_EXAMPLES=1`
 //! to write the output again after a change to the text, then read the diff.
 
@@ -24,29 +24,33 @@ fn documents() -> Vec<PathBuf> {
     documents
 }
 
-/// The recording a document names, as `fixture:<path>`, or the first one there
-/// was.
-fn recording(text: &str) -> (&str, &str) {
-    let Some((_, path)) = text.split_once("=fixture:") else {
-        return HOODI;
-    };
+/// The recording a line tells to use, as `ETHM_RPC_<CHAIN>=fixture:<path>`.
+fn recording(line: &str) -> Option<(&str, &str)> {
+    let (_, path) = line.split_once("=fixture:")?;
     let end = path.find(|c: char| c == '`' || c.is_whitespace());
     let path = &path[..end.unwrap_or(path.len())];
     let name = path.rsplit('/').next().unwrap();
-    (name.split('-').next().unwrap(), path)
+    Some((name.split('-').next().unwrap(), path))
 }
 
 /// The document with what its commands print now, and how many it runs.
 /// Commands of other programs keep their block as it is.
 fn run_again(text: &str) -> (String, usize) {
-    let user = User::on(recording(text));
+    let on = |recording| {
+        let user = User::on(recording);
+        let client = user.mcp(&["--tools", "all"]);
+        (user, client)
+    };
+    let (mut user, mut client) = on(HOODI);
     let mut out = String::new();
     let mut commands = 0;
-    let mut client = user.mcp(&["--tools", "all"]);
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         out += line;
         out.push('\n');
+        if let Some(recording) = recording(line) {
+            (user, client) = on(recording);
+        }
         if line == "```mcp" {
             for line in lines.by_ref().take_while(|line| *line != "```") {
                 if let Some(call) = line.strip_prefix("> ") {

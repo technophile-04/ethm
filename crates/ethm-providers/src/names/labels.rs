@@ -64,7 +64,7 @@ struct File {
 /// A name that two files have is the user's, then the one that comes with
 /// `ethm`, then the project's. A project can be somebody else's, and must not
 /// say what `USDC` is, or `usdc`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Labels(Vec<Label>);
 
 impl Labels {

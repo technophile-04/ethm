@@ -125,6 +125,9 @@ impl Command<'_> {
         }
         self.learn_tokens(&named)?;
 
+        if let Some(failure) = questions.unanswered() {
+            self.note(&format!("not every function was read: {failure}"));
+        }
         let mut said = Vec::new();
         for ((function, spec), at) in reads.iter().zip(&specs).zip(0..) {
             let Some(Ok(Called::Returned(bytes))) = questions.answer(at) else {

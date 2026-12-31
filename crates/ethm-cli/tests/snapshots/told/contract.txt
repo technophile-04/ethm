@@ -1,0 +1,8 @@
+$ ethm show 0x000000000004444c5dc75cB358380D2e3dE08A90
+mainnet PoolManager 0x0000…8a90 @c3 at block 26,750,029 · rpc · partial abi
+code     its own · 0x785f…1293 · 23.4 KB · no proxy
+source   PoolManager · partial match · solc 0.8.26 · 179 files
+holds    36,590.598839 ETH
+reads    owner() 0x1a9c…35bc @c4
+         protocolFeeController() 0x89a5…51db @c5
+next     ethm inspect @c3 · ethm source @c3

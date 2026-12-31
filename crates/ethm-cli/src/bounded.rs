@@ -3,7 +3,8 @@
 //! What goes first is detail, and what stays longest is what a reader must
 //! not miss: counts, then what is wrong, then how much there is of it. Every
 //! cut is said where it was made. A list `x` that lost elements has their
-//! number beside it, in `x_left_out`, and `truncated` is true.
+//! number beside it, in `x_left_out`, and the answer says so: `truncated` is
+//! true, or `left_out` has words where an answer has that member.
 
 use serde_json::{Value, json};
 
@@ -21,7 +22,10 @@ pub(crate) fn bounded(mut answer: Value, room: usize) -> Value {
     if !is_over(&answer) {
         return answer;
     }
-    answer["truncated"] = json!(true);
+    match answer.get_mut("left_out") {
+        Some(left_out) => *left_out = json!("parts of data: ask with all for the whole of it"),
+        None => answer["truncated"] = json!(true),
+    }
     drop_matched(&mut answer["data"]);
     while is_over(&answer) && cut(&mut answer["data"], false) {}
     while is_over(&answer) && fold(&mut answer["data"], true) {}
@@ -213,6 +217,16 @@ mod tests {
 
     fn answer(data: Value) -> Value {
         json!({ "data": data, "truncated": false })
+    }
+
+    /// An answer of the told path has a member of its own for what is not
+    /// there.
+    #[test]
+    fn an_answer_says_that_it_was_cut_where_it_says_such_things() {
+        let whole = json!({ "data": { "calls": vec!["a call"; 200] }, "left_out": null });
+        let cut = bounded(whole, 1_000);
+        assert!(cut["left_out"].is_string() && cut.get("truncated").is_none());
+        assert_eq!(count(&cut["data"], "calls"), 200);
     }
 
     #[test]

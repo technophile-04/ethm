@@ -23,7 +23,7 @@ fn block_number(number: u64) -> String {
 }
 
 /// One value a function returned or was given.
-fn value(value: &Value) -> String {
+pub(crate) fn value(value: &Value) -> String {
     match value {
         Value::Uint(number) => words::number(*number),
         Value::Int(number) => typed(&number.into_raw().to_be_bytes::<32>(), ValueKind::Int, 256),

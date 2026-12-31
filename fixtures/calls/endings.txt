@@ -1,0 +1,5 @@
+USDC transfer(address,uint256)(bool) 0x00000000000000000000000000000000deadbeef 1
+PoolManager unlock 0x
+PoolManager settle()(uint256)
+PoolManager nosuch 1
+USDC decimals()(uint8)

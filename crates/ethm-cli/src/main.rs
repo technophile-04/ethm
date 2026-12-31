@@ -19,6 +19,7 @@ mod mcp;
 mod scope;
 mod skills;
 mod text;
+mod told;
 mod why;
 mod words;
 

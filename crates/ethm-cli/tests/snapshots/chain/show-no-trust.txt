@@ -1,4 +1,4 @@
-$ ethm show 4317229 --beacon none
+$ ethm show 4317229 --writes --beacon none
 hoodi block 4,317,229 · 6 writes · named 0 (0%) located 3 (50%) dark 3 (50%) · UNVERIFIED: nothing vouches for this header, so no value has the chain grade · not final
 dark  0x000f…ac02 @c4  2 writes  dark
 dark  0x0000…2935 @c5  1 write  dark

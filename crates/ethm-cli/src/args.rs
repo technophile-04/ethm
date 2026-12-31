@@ -235,7 +235,7 @@ pub(crate) struct Given {
     pub(crate) layout: Vec<PathBuf>,
 }
 
-/// Names a reader brings to a command that shows what a node says.
+/// Names given to a command that shows what a node says.
 #[derive(clap::Args)]
 pub(crate) struct Named {
     /// Read the names of functions, events and errors from a JSON ABI or a

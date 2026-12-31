@@ -8,7 +8,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -28,6 +28,9 @@ use crate::{
 };
 
 type Answer<T> = Result<T, RpcFailure>;
+
+/// The result of a call as it was served.
+type Said = Result<Box<RawValue>, RpcError>;
 
 /// A call of a contract that changes nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +96,9 @@ const OPTIONAL: [&str; 3] = [
     "eth_simulateV1",
 ];
 
+/// The code of JSON-RPC for parameters that a method does not take.
+const BAD_PARAMS: i64 = -32602;
+
 /// The address `eth_simulateV1` gives ETH that moves.
 pub const ETH: Address = Address::repeat_byte(0xee);
 
@@ -122,6 +128,8 @@ pub struct Rpc {
     unsupported: Arc<Mutex<BTreeSet<&'static str>>>,
     widths: Arc<logs::Widths>,
     folds: Arc<fold::Folds>,
+    /// Whether the node was seen to take no hash for the block of its state.
+    takes_no_hash: Arc<AtomicBool>,
     round_trips: AtomicUsize,
 }
 
@@ -140,6 +148,7 @@ impl Rpc {
             unsupported: Arc::default(),
             widths: Arc::default(),
             folds: Arc::default(),
+            takes_no_hash: Arc::default(),
             round_trips: AtomicUsize::new(0),
         }
     }
@@ -153,6 +162,7 @@ impl Rpc {
             unsupported: self.unsupported.clone(),
             widths: self.widths.clone(),
             folds: self.folds.clone(),
+            takes_no_hash: self.takes_no_hash.clone(),
             round_trips: AtomicUsize::new(0),
         }
     }
@@ -341,9 +351,62 @@ impl Rpc {
         answer.map_err(|error| self.failed(method, &error))
     }
 
+    /// Sends calls in one round trip. A node that takes no hash for the block
+    /// of its state is asked by the number instead: see [`Rpc::by_number`].
+    fn send(&self, calls: Vec<RpcCall>) -> Vec<Result<Box<RawValue>, RpcError>> {
+        let Some(hash) = calls.iter().find_map(block_of_state) else {
+            return self.send_as_is(&calls);
+        };
+        if self.takes_no_hash.load(Ordering::Relaxed)
+            && let Some(said) = self.by_number(&calls, hash)
+        {
+            return said;
+        }
+        let said = self.send_as_is(&calls);
+        if !refuses_its_block(&calls, &said) {
+            return said;
+        }
+        match self.by_number(&calls, hash) {
+            Some(by_number) => {
+                self.takes_no_hash.store(true, Ordering::Relaxed);
+                by_number
+            }
+            None => said,
+        }
+    }
+
+    /// Asks calls that name a block by its hash by its number, for a node from
+    /// before EIP-1898. The number can stand for another block at any time, so
+    /// it is looked at again after all of them were answered. None when it does
+    /// not stand for this block, or when that did not help.
+    fn by_number(&self, calls: &[RpcCall], hash: B256) -> Option<Vec<Said>> {
+        #[derive(Deserialize)]
+        struct Head {
+            number: U64,
+            hash: B256,
+        }
+        let head = |method, id: Value| -> Option<Head> {
+            let params = json!([id, false]);
+            let said = self.send_as_is(&[RpcCall { method, params }]).pop()?;
+            serde_json::from_str(said.ok()?.get()).ok()
+        };
+        let number = head("eth_getBlockByHash", json!(hash))?.number;
+        let mut asked = calls.to_vec();
+        for call in &mut asked {
+            if block_of_state(call).is_some()
+                && let Some(block) = call.params.as_array_mut().and_then(|it| it.last_mut())
+            {
+                *block = json!(number);
+            }
+        }
+        let said = self.send_as_is(&asked);
+        let after = head("eth_getBlockByNumber", json!(number))?;
+        (after.hash == hash && !refuses_its_block(calls, &said)).then_some(said)
+    }
+
     /// Sends calls in one round trip. A method that the node was seen not to
     /// have is not sent again.
-    fn send(&self, calls: Vec<RpcCall>) -> Vec<Result<Box<RawValue>, RpcError>> {
+    fn send_as_is(&self, calls: &[RpcCall]) -> Vec<Said> {
         let lacks = held(&self.unsupported).clone();
         let has = |call: &&RpcCall| !lacks.contains(call.method);
         let sent: Vec<RpcCall> = calls.iter().filter(has).cloned().collect();
@@ -457,6 +520,23 @@ impl ContractCall {
 /// The block parameter of [EIP-1898](https://eips.ethereum.org/EIPS/eip-1898).
 fn by_hash(at: Pinned) -> Value {
     json!({ "blockHash": at.hash })
+}
+
+/// The hash that a question about state names its block by.
+fn block_of_state(call: &RpcCall) -> Option<B256> {
+    let block = call.params.as_array()?.last()?.as_object()?;
+    let hash = block.get("blockHash").filter(|_| block.len() == 1)?;
+    serde_json::from_value(hash.clone()).ok()
+}
+
+/// Whether a node refused how all of these that are about state name their
+/// block. When it took one of them, it was something else that was wrong.
+fn refuses_its_block(calls: &[RpcCall], said: &[Said]) -> bool {
+    let mut of_state = calls.iter().zip(said);
+    of_state.all(|(call, said)| {
+        block_of_state(call).is_none()
+            || matches!(said, Err(RpcError::Refused { code, .. }) if *code == BAD_PARAMS)
+    })
 }
 
 fn block_id(at: BlockRef) -> (&'static str, Value) {

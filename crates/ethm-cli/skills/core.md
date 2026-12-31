@@ -1,6 +1,6 @@
 # ethm: read live Ethereum state
 
-`ethm` answers in two ways. `show` and `call` say what a node says, in one or two round trips, on any chain. `inspect`, `tail`, `diff` and `why` prove what they print against a signed header, on mainnet, Sepolia and Hoodi. It needs no key and no setup.
+`ethm` answers in two ways. `show` and `call` say what a node says, in a few round trips, on any chain. `inspect`, `tail`, `diff` and `why` prove what they print against a signed header, on mainnet, Sepolia and Hoodi. It needs no key and no setup.
 
 Pick a chain with `--chain base`, or once with `ETHM_CHAIN=base`. The default is mainnet. Give each agent its own `ETHM_SESSION=<name>`: handles, `--delta` and the place of `tail` belong to a session.
 

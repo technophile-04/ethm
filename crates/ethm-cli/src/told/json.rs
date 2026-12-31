@@ -212,7 +212,8 @@ fn contract(chain: ChainId, it: &ContractCard) -> Value {
         "code": code(&it.code),
         "proxy": it.proxy.as_ref().map(|proxy| json!({
             "pattern": proxy.pattern,
-            "implementation": party(&proxy.implementation),
+            "beacon": proxy.beacon.as_ref().map(party),
+            "implementation": proxy.implementation.as_ref().map(party),
             "code": proxy.code.as_ref().map(code),
         })),
         "source": it.source.as_ref().map(|source| json!({
@@ -274,8 +275,8 @@ fn block(chain: ChainId, it: &BlockCard) -> Value {
         "base_fee": it.base_fee.map(decimal),
         "sent": sent.map(|it| coin(chain, it.sum)),
         "senders": sent.map(|it| it.senders),
-        "token_transfers": outcome.map(|it| it.token_transfers),
-        "tokens": outcome.map(|it| it.tokens),
+        "token_transfers": sent.map(|it| it.token_transfers),
+        "tokens": sent.map(|it| it.tokens),
         "busiest": outcome.map(|it| it.busiest.iter().map(|(contract, events)| json!({
             "contract": party(contract),
             "events": events,

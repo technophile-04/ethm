@@ -1,5 +1,6 @@
 //! `call`: what functions of contracts return, all at one block.
 
+use alloy_json_abi::Param;
 use alloy_primitives::{Address, B256};
 use ethm_providers::{
     Called as Said, ContractCall, FunctionName, NameOrigin, RpcFailure, StateQuery,
@@ -162,6 +163,18 @@ impl Meaning {
     }
 }
 
+/// Takes out the names of what a function takes and returns.
+fn unnamed(function: &mut Abi) {
+    fn clear(all: &mut [Param]) {
+        for it in all {
+            it.name.clear();
+            clear(&mut it.components);
+        }
+    }
+    clear(&mut function.inputs);
+    clear(&mut function.outputs);
+}
+
 fn wrong(problem: impl ToString) -> Wrong {
     Wrong {
         is_usage: true,
@@ -305,6 +318,13 @@ impl Command<'_> {
                 Ok((contract, meaning)) => Pending {
                     contract: Some(*contract),
                     made: match self.view(*contract, meaning) {
+                        // What is known of the contract does not fit the
+                        // question, and may be of another block.
+                        Err(QueryError::Usage(_)) if !self.is_settled(*contract) => {
+                            self.pin()?;
+                            self.settle(contracts)?;
+                            return Ok(None);
+                        }
                         Err(error) => Err(error.of_one(meant.len())?),
                         Ok((view, origin)) => {
                             let mut call = ContractCall::new(*contract, view.spec.call.clone());
@@ -440,16 +460,34 @@ impl Command<'_> {
 
     /// A signature has the types of what a function returns, and the ABI also
     /// has the names. They are taken when the two agree on the types.
+    ///
+    /// What a kept View says by the names of some code is only as good as that
+    /// code. The contract can run another one by now, so its ABI has to say all
+    /// of it again. What a user gave with `--abi` stays.
     fn name_outputs(&self, made: &mut Made) {
         let types = |it: &Abi| -> Vec<String> {
             let types = it.outputs.iter();
             types.map(|it| it.selector_type().into_owned()).collect()
         };
         let known = self.contract(made.view.spec.target);
-        let Some((abi, origin)) = known.as_ref().and_then(|it| it.abi()) else {
+        let abi = known.as_ref().and_then(|it| it.abi());
+        let function = &mut made.view.function;
+        if made.origin.is_some_and(|it| it != NameOrigin::GivenAbi) {
+            let now = abi.and_then(|(abi, origin)| {
+                let mut all = abi.functions();
+                let now = all.find(|it| it.selector() == function.selector())?;
+                Some((now.clone(), origin))
+            });
+            made.origin = now.as_ref().map(|(_, origin)| *origin);
+            match now {
+                Some((now, _)) => *function = now,
+                None => unnamed(function),
+            }
+            return;
+        }
+        let Some((abi, origin)) = abi else {
             return;
         };
-        let function = &mut made.view.function;
         let has_names = |it: &Abi| it.outputs.iter().any(|it| !it.name.is_empty());
         let same = |it: &&Abi| it.selector() == function.selector() && types(it) == types(function);
         let Some(known) = abi.functions().find(same).filter(|it| has_names(it)) else {

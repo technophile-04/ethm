@@ -3,7 +3,7 @@
 //! `Multicall3` runs them all in one `eth_call`, so they see one state and take
 //! one round trip, and each can fail by itself.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloy_primitives::{Address, address};
 use alloy_sol_types::{SolCall, sol};
@@ -21,7 +21,7 @@ pub const MULTICALL3: Address = address!("cA11bde05977b3631167028862bE2a173976CA
 
 /// The most calls in one. They share the gas a node gives to one `eth_call`,
 /// so more of them are several folds in the same request.
-pub(super) const FOLD: usize = 100;
+const FOLD: usize = 100;
 
 const METHOD: &str = "eth_call";
 
@@ -36,20 +36,6 @@ sol! {
 pub(super) struct Folds {
     /// `Multicall3` is not there up to this block. A later one can have it.
     missing_until: AtomicU64,
-    /// A contract sees another number than that of the block it runs in.
-    other_numbers: AtomicBool,
-}
-
-impl Folds {
-    /// Whether a fold can say which block it runs in.
-    pub(super) fn name_their_block(&self) -> bool {
-        self.missing_until.load(Ordering::Relaxed) == 0
-            && !self.other_numbers.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn cannot_name_their_block(&self) {
-        self.other_numbers.store(true, Ordering::Relaxed);
-    }
 }
 
 /// How several calls go out together.
@@ -126,7 +112,7 @@ impl Rpc {
 
     /// Reads what a fold of `count` calls gave. `None` is a call that has to
     /// be asked by itself.
-    pub(super) fn unfold(
+    fn unfold(
         &self,
         count: usize,
         said: Result<Box<serde_json::value::RawValue>, RpcError>,
@@ -193,7 +179,7 @@ impl ContractCall {
     }
 }
 
-pub(super) fn fold(calls: &[ContractCall]) -> ContractCall {
+fn fold(calls: &[ContractCall]) -> ContractCall {
     let calls = calls.iter().map(|call| Call3 {
         target: call.to,
         allowFailure: true,

@@ -5,16 +5,27 @@
 mod common;
 mod questions;
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 use alloy_primitives::{Address, B256, U256, address, keccak256};
 use common::node::{Chain, Contract, Sources as Names, hash_of};
-use ethm_providers::{AbiLookup, BlockRef, ChainId, ChainRpc, Labels, NameOrigin, Rpc, RpcCall};
+use ethm_providers::{
+    AbiLookup, AbiProvider, BlockRef, ChainId, ChainRpc, Code, Described, Labels, NameOrigin,
+    ProviderError, Rpc, RpcCall,
+};
 use ethm_query::{
     Answer, Asked, BlockCard, CallText, Called, Calls, Data, Engine, HandleError, Handles, Meant,
     Money, NamedView, NoHandles, OutputSelector, QueryError, Reading, Returned, Shown, Sources,
     Target, TransactionCard,
 };
+use ethm_state::ProxyPattern;
 use ethm_views::Value;
 use serde_json::json;
 
@@ -51,7 +62,8 @@ fn named(chain: &Arc<Chain>, origin: NameOrigin) -> Engine {
         (
             OF_NEW.into(),
             "New",
-            "function kept() view returns (uint256 since)",
+            "function kept() view returns (uint256 since); \
+                function added() view returns (uint256 count)",
             origin,
         ),
     ]);
@@ -166,7 +178,8 @@ fn a_proxy_that_was_upgraded_is_read_by_the_code_it_runs_now() {
     let warm = engine(&chain);
     for call in [format!("{PROXY} kept"), format!("{PROXY} kept()(uint256)")] {
         assert_eq!(output(&warm, &chain, &call).0, "before");
-        assert_eq!(output(&warm, &chain, &call), ("before".into(), 1));
+        // The head, and then all the rest at its hash.
+        assert_eq!(output(&warm, &chain, &call), ("before".into(), 2));
     }
     chain.next([(PROXY, proxy(NEW))]);
     let other_session = warm.with_labels(Labels::open(1, None, None).unwrap());
@@ -197,9 +210,99 @@ fn a_beacon_that_was_upgraded_is_asked_again() {
     let warm = engine(&chain);
     let call = format!("{PROXY} kept");
     assert_eq!(output(&warm, &chain, &call).0, "before");
-    assert_eq!(output(&warm, &chain, &call), ("before".into(), 1));
+    assert_eq!(output(&warm, &chain, &call), ("before".into(), 2));
     chain.next([(BEACON, beacon(NEW))]);
     assert_eq!(output(&warm, &chain, &call).0, "since");
+
+    // One that reverts now leaves a proxy that nobody has the code of. It is
+    // no contract without a proxy.
+    let silent = Contract::new(b"beacon").tells("implementation()", |_| None);
+    let nothing = Contract::new(b"beacon").gives("implementation()", Address::ZERO);
+    for beacon in [silent, nothing] {
+        chain.next([(BEACON, beacon)]);
+        for engine in [&engine(&chain), &warm, &warm] {
+            let answer = engine.show(&Target::Account(PROXY), &asked_at(BlockRef::Latest));
+            let Data::Contract(card) = answer.unwrap().data else {
+                panic!("a wallet");
+            };
+            let proxy = card.proxy.unwrap();
+            assert_eq!(proxy.pattern, ProxyPattern::Beacon);
+            assert_eq!(proxy.beacon.unwrap().address, BEACON);
+            assert_eq!((proxy.implementation, proxy.code), (None, None));
+        }
+    }
+}
+
+/// The supply is the same in both blocks and its decimals are not, so a number
+/// of one block with the decimals of the other is wrong a thousand times over.
+#[test]
+fn an_answer_is_of_one_block_in_whatever_order_a_batch_runs() {
+    let chain = Chain::new([(TOKEN, Contract::token(OF_TOKEN, 6))]);
+    chain.next([(
+        TOKEN,
+        Contract::token(b"other", 9).gives("totalSupply()", U256::from(7_000_000_000_u64)),
+    )]);
+    chain.is_out_of_order.store(true, Ordering::Relaxed);
+    let warm = engine(&chain);
+    let call = format!("{TOKEN} totalSupply()(uint256)");
+    for _ in 0..6 {
+        for engine in [&engine(&chain), &warm] {
+            let answer = engine.call(&lines(&call), &asked_at(BlockRef::Latest));
+            let answer = answer.unwrap();
+            let at = answer.at.unwrap().number;
+            let is = ["5000 TOK", "7 TOK"][usize::try_from(at).unwrap()];
+            assert_eq!(scaled(first(&called(answer)[0])), is, "block {at}");
+
+            let answer = engine.show(&Target::Account(TOKEN), &asked_at(BlockRef::Latest));
+            let answer = answer.unwrap();
+            let at = answer.at.unwrap().number;
+            let Data::Contract(card) = answer.data else {
+                panic!("a wallet");
+            };
+            // Only the code of block 0 has a source.
+            assert_eq!(card.source.is_some(), at == 0, "block {at}");
+            assert_eq!(card.reads.len(), if at == 0 { 2 } else { 0 });
+        }
+    }
+}
+
+/// An ABI that was kept does not say that a contract has no such function.
+#[test]
+fn a_function_that_an_upgrade_added_is_found() {
+    let chain = Chain::new([
+        (PROXY, proxy(OLD)),
+        (OLD, Contract::new(OF_OLD)),
+        (NEW, Contract::new(OF_NEW)),
+    ]);
+    let warm = engine(&chain);
+    assert_eq!(output(&warm, &chain, &format!("{PROXY} kept")).0, "before");
+    chain.next([(PROXY, proxy(NEW).gives("added()", U256::ONE))]);
+    let other_session = warm.with_labels(Labels::open(1, None, None).unwrap());
+    let alone = format!("{PROXY} added");
+    assert_eq!(output(&other_session, &chain, &alone).0, "count");
+    // Beside another call too, where one that fails does not stop the rest.
+    let both = format!("{PROXY} added\n{PROXY} kept");
+    assert_eq!(output(&warm, &chain, &both).0, "count");
+    let answer = warm.call(
+        &lines(&format!("{PROXY} missing")),
+        &asked_at(BlockRef::Latest),
+    );
+    assert!(matches!(answer, Err(QueryError::Usage(_))), "{answer:?}");
+
+    // Nor does what was a wallet stay one.
+    let made = format!("{OLD} kept");
+    chain.next([(OLD, Contract::default())]);
+    let answer = warm.call(&lines(&made), &asked_at(BlockRef::Latest));
+    assert!(matches!(answer, Err(QueryError::Usage(_))), "{answer:?}");
+    chain.next([(OLD, Contract::new(OF_OLD).gives("kept()", U256::ONE))]);
+    chain.is_out_of_order.store(true, Ordering::Relaxed);
+    for _ in 0..4 {
+        let answer = warm.call(&lines(&made), &asked_at(BlockRef::Latest));
+        match answer {
+            Ok(answer) => assert_eq!(answer.at.unwrap().number, 3),
+            Err(error) => assert!(matches!(error, QueryError::Usage(_)), "{error}"),
+        }
+    }
 }
 
 /// A slot that nobody answered for may hold another address by now.
@@ -284,6 +387,41 @@ fn an_old_transaction_is_read_as_its_own_block_was() {
     assert!(notes.iter().any(|it| it.contains(says)), "{notes:?}");
 }
 
+/// What an engine keeps of a contract is what it was when it was last asked.
+#[test]
+fn an_old_transaction_has_no_name_that_came_later() {
+    let chain = Chain::new([
+        (TOKEN, Contract::token(OF_TOKEN, 6)),
+        (NEW, Contract::new(OF_OLD)),
+    ]);
+    send(&chain, Some("0x1"));
+    let now = Contract::new(OF_NEW).gives("kept()", U256::ONE);
+    chain.next([(NEW, now)]);
+    let warm = engine(&chain);
+    assert_eq!(output(&warm, &chain, &format!("{NEW} kept")).0, "since");
+    let name = |card: &TransactionCard| {
+        let name = card.to.as_ref().and_then(|it| it.name.as_ref());
+        name.map(|it| it.text.clone())
+    };
+    assert_eq!(name(&sent(&warm).0).as_deref(), Some("Old"));
+
+    assert_eq!(output(&warm, &chain, &format!("{NEW} kept")).0, "since");
+    // The state of that block, or not even its head.
+    let losses: [fn(&RpcCall) -> bool; 2] = [
+        |call| matches!(call.method, "eth_call" | "eth_getCode" | "eth_getStorageAt"),
+        |call| call.method == "eth_getBlockByHash",
+    ];
+    for loss in losses {
+        *chain.silent.lock().unwrap() = None;
+        assert_eq!(output(&warm, &chain, &format!("{NEW} kept")).0, "since");
+        *chain.silent.lock().unwrap() = Some(loss);
+        let (card, notes) = sent(&warm);
+        assert_eq!(name(&card), None);
+        let says = "what its contracts said in that block is missing";
+        assert!(notes.iter().any(|it| it.contains(says)), "{notes:?}");
+    }
+}
+
 fn block(engine: &Engine) -> (BlockCard, Vec<String>) {
     let target = Target::Block(BlockRef::Hash(hash_of(0)));
     let answer = engine.show(&target, &asked_at(BlockRef::Latest)).unwrap();
@@ -305,7 +443,11 @@ fn what_nobody_says_succeeded_moved_nothing() {
     let (card, _) = block(&engine(&with(Some("0x1"))));
     let whole = card.outcome.unwrap().sent.unwrap();
     assert_eq!((whole.sum, whole.senders, whole.reverted), (two, 1, 0));
-    let (card, _) = block(&engine(&with(Some("0x0"))));
+    assert_eq!((whole.token_transfers, whole.tokens), (1, 1));
+    let reverted = with(Some("0x0"));
+    change(&reverted, |receipt| receipt["logs"] = json!([]));
+    assert_eq!(sent(&engine(&reverted)).0.moved, Vec::new());
+    let (card, _) = block(&engine(&reverted));
     let whole = card.outcome.unwrap().sent.unwrap();
     assert_eq!(
         (whole.sum, whole.senders, whole.reverted),
@@ -318,10 +460,8 @@ fn what_nobody_says_succeeded_moved_nothing() {
         assert_eq!(card.outcome.unwrap().sent, None);
         assert!(notes[0].contains("do not say which"), "{notes:?}");
         let (card, notes) = sent(&engine(&chain));
-        assert_eq!(
-            (card.succeeded, lost(&card)),
-            (None, vec!["-5000 TOK".into()])
-        );
+        assert_eq!((card.succeeded, card.moved), (None, Vec::new()));
+        assert_eq!(card.events.len(), 1);
         assert!(notes[0].contains("does not say whether"), "{notes:?}");
     }
 
@@ -332,22 +472,33 @@ fn what_nobody_says_succeeded_moved_nothing() {
     assert!(notes[0].contains("what came of it is missing"), "{notes:?}");
 }
 
-/// Receipts of another transaction say nothing of this one.
+fn change(chain: &Chain, with: impl Fn(&mut serde_json::Value)) {
+    with(&mut chain.sent.lock().unwrap().get_mut(&SENT).unwrap().1);
+}
+
+/// Receipts of another transaction say nothing of this one, and nor do logs of
+/// another one, or any of one that reverted.
 #[test]
 fn a_receipt_is_read_only_for_its_own_transaction() {
-    let chain = Chain::new([(TOKEN, Contract::token(OF_TOKEN, 6))]);
-    send(&chain, Some("0x1"));
-    let mut all = chain.sent.lock().unwrap();
-    all.get_mut(&SENT).unwrap().1["transactionHash"] = json!(B256::ZERO);
-    drop(all);
-    let (card, notes) = block(&engine(&chain));
-    assert_eq!(card.outcome, None);
-    assert!(
-        notes[0].contains("not those of its transactions"),
-        "{notes:?}"
-    );
-    let answer = engine(&chain).show(&Target::Transaction(SENT), &asked_at(BlockRef::Latest));
-    assert!(matches!(answer, Err(QueryError::Node(_))), "{answer:?}");
+    let changes: [fn(&mut serde_json::Value); 4] = [
+        |receipt| receipt["transactionHash"] = json!(B256::ZERO),
+        |receipt| receipt["logs"][0]["transactionHash"] = json!(B256::ZERO),
+        |receipt| receipt["logs"][0]["blockHash"] = json!(B256::ZERO),
+        |receipt| receipt["status"] = json!("0x0"),
+    ];
+    for with in changes {
+        let chain = Chain::new([(TOKEN, Contract::token(OF_TOKEN, 6))]);
+        send(&chain, Some("0x1"));
+        change(&chain, with);
+        let (card, notes) = block(&engine(&chain));
+        assert_eq!(card.outcome, None);
+        assert!(
+            notes[0].contains("not those of its transactions"),
+            "{notes:?}"
+        );
+        let answer = engine(&chain).show(&Target::Transaction(SENT), &asked_at(BlockRef::Latest));
+        assert!(matches!(answer, Err(QueryError::Node(_))), "{answer:?}");
+    }
 }
 
 /// A fold would call from the address of `Multicall3`.
@@ -363,7 +514,8 @@ fn a_call_has_the_same_caller_however_it_is_asked() {
         let before = chain.round_trips();
         let answer = engine(&chain).call(&calls, &asked_at(at)).unwrap();
         if chain.folds.load(Ordering::Relaxed) {
-            assert_eq!(chain.round_trips() - before, 1);
+            let is_named = matches!(at, BlockRef::Hash(_));
+            assert_eq!(chain.round_trips() - before, 2 - usize::from(is_named));
         }
         let all = called(answer).into_iter();
         let all = all.filter(|it| it.contract.as_ref().unwrap().address == NEW);
@@ -474,4 +626,97 @@ fn a_view_that_runs_again_says_who_named_it() {
         .unwrap();
     assert_eq!(answer.trust.names, word);
     assert_eq!(first(&called(answer)[0]).name, "supply");
+}
+
+/// Names that came from code are as good as that code, and those that a user
+/// gave stay as they are.
+#[test]
+fn a_view_that_runs_again_after_an_upgrade_is_named_by_the_new_code() {
+    let chain = Chain::new([
+        (PROXY, proxy(OLD)),
+        (OLD, Contract::new(OF_OLD)),
+        (NEW, Contract::new(OF_NEW)),
+    ]);
+    let run = |engine: &Engine, saved: &Saved| {
+        let asked = Asked {
+            handles: saved,
+            ..asked_at(BlockRef::Latest)
+        };
+        let answer = engine.call(&lines("@v1"), &asked).unwrap();
+        let one = called(answer).remove(0);
+        (first(&one).name.clone(), one.names)
+    };
+    let save = |engine: &Engine| {
+        let call = lines(&format!("{PROXY} kept"));
+        let answer = engine.call(&call, &asked_at(BlockRef::Latest)).unwrap();
+        let one = called(answer).remove(0);
+        Saved(NamedView {
+            call: one.view.unwrap(),
+            names: one.names,
+        })
+    };
+    let warm = engine(&chain);
+    let given = named(&chain, NameOrigin::GivenAbi);
+    let (of_code, of_user) = (save(&warm), save(&given));
+    let exact = Some(NameOrigin::Exact);
+    assert_eq!(run(&warm, &of_code), ("before".into(), exact));
+
+    chain.next([(PROXY, proxy(NEW))]);
+    for engine in [&warm, &engine(&chain)] {
+        assert_eq!(run(engine, &of_code), ("since".into(), exact));
+        let by_user = ("before".into(), Some(NameOrigin::GivenAbi));
+        assert_eq!(run(engine, &of_user), by_user);
+    }
+    // Nobody has the source of this one.
+    chain.next([(NEW, Contract::new(b"closed"))]);
+    for engine in [&warm, &engine(&chain)] {
+        assert_eq!(run(engine, &of_code), (String::new(), None));
+    }
+}
+
+/// Takes its time for each contract, and counts them.
+struct Slow(Arc<AtomicUsize>);
+
+impl AbiProvider for Slow {
+    fn name(&self) -> &str {
+        "a slow source"
+    }
+
+    fn contract(&self, _: u64, _: Address, _: &Code) -> Result<Option<Described>, ProviderError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(200));
+        Ok(None)
+    }
+}
+
+#[test]
+fn no_lookup_begins_once_nobody_waits_for_it() {
+    const ALL: u8 = 40;
+    let contract = |at: u8| (Address::with_last_byte(at), Contract::token(&[at], 6));
+    let chain = Chain::new((1..=ALL).map(contract));
+    let calls = (1..=ALL).map(|at| format!("{} decimals()(uint8)", Address::with_last_byte(at)));
+    let calls: Vec<String> = calls.collect();
+    let begun = Arc::new(AtomicUsize::new(0));
+    let engine = over(&chain, vec![Box::new(Slow(begun.clone()))]);
+    let asked = Asked {
+        // Two seconds of it are kept for the node.
+        until: Some(Instant::now() + Duration::from_millis(2_300)),
+        ..asked_at(BlockRef::Latest)
+    };
+    let answer = engine.call(&lines(&calls.join("\n")), &asked).unwrap();
+    let notes = answer.trust.notes.clone();
+    assert!(
+        notes.iter().any(|it| it.contains("not there in time")),
+        "{notes:?}"
+    );
+    let six = U256::from(6);
+    assert!(
+        called(answer)
+            .iter()
+            .all(|it| first(it).value == Value::Uint(six))
+    );
+    thread::sleep(Duration::from_millis(600));
+    let begun = begun.load(Ordering::Relaxed);
+    // Six at a time, and each of them can begin twice in that time.
+    assert!((1..=12).contains(&begun), "{begun}");
 }

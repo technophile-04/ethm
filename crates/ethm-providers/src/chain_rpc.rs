@@ -393,8 +393,8 @@ mod tests {
         assert_eq!(answer.head.hash, B256::repeat_byte(1));
         let nobody = Called::Returned(B256::ZERO.into());
         assert_eq!(answer.alone, vec![Ok(nobody); 3]);
-        // The batch that was refused, a head on each side and the three calls.
-        assert_eq!(node.bodies().len(), 6);
+        // The head, the batch that was refused and the three calls.
+        assert_eq!(node.bodies().len(), 5);
     }
 
     /// Leads every name to one address, as somebody's own name server can.

@@ -141,8 +141,10 @@ pub struct CodeCard {
 pub struct ProxyCard {
     /// How it names that code.
     pub pattern: ProxyPattern,
-    /// Where the code is.
-    pub implementation: Party,
+    /// The beacon that is asked where the code is, when one is.
+    pub beacon: Option<Party>,
+    /// Where the code is. None when the beacon names nothing.
+    pub implementation: Option<Party>,
     /// The code. None when there is none.
     pub code: Option<CodeCard>,
 }
@@ -262,25 +264,26 @@ pub struct BlockOutcome {
     /// What the transactions did that succeeded. None when a receipt does not
     /// say whether its transaction did, as before 2017.
     pub sent: Option<Sent>,
-    /// How many times tokens moved.
-    pub token_transfers: usize,
-    /// How many tokens did.
-    pub tokens: usize,
     /// The contracts that emitted the most, with how many events.
     pub busiest: Vec<(Party, usize)>,
     /// How many contracts emitted something.
     pub emitters: usize,
 }
 
-/// What the transactions of a block sent of the chain's own coin.
+/// What the transactions of a block moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sent {
     /// How many reverted, so that what they sent stayed where it was.
     pub reverted: usize,
-    /// The sum of the others, in wei. What contracts sent on is not in it.
+    /// What the others sent of the chain's own coin, in wei. What contracts
+    /// sent on is not in it.
     pub sum: U256,
     /// How many transactions sent any.
     pub senders: usize,
+    /// How many times tokens moved.
+    pub token_transfers: usize,
+    /// How many tokens did.
+    pub tokens: usize,
 }
 
 /// What a transaction calls.

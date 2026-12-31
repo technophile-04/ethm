@@ -14,11 +14,23 @@ const WARNINGS: [&str; 4] = ["contradictions", "upgrades", "checks", "slot_check
 /// What describes the code of an account. It goes last of all that is no
 /// warning, the first of these first: `source` and `inspect` have it again.
 const DESCRIPTIONS: [&str; 4] = ["proxy_source", "source", "layout", "code"];
+/// What says how much there is, and of what kind an answer is.
+/// Each of `blocks` has counts of its own.
+const COUNTS: [&str; 6] = [
+    "kind",
+    "coverage",
+    "check_counts",
+    "folded",
+    "block",
+    "blocks",
+];
+/// The characters of `null` and of `"_left_out":1,`.
+const MARK: usize = 20;
 /// A part of an answer is worth cutting when it has more characters.
 const LONG: usize = 200;
 
-/// `answer` in at most `room` characters, where its counts and one of each
-/// warning fit in that. A Fact is there whole or not at all, and a long
+/// `answer` in at most `room` characters, where its counts and what it is an
+/// answer of fit in that. A command in `next` has its handles in `refs`. A Fact is there whole or not at all, and a long
 /// string is there whole or null.
 pub(crate) fn bounded(mut answer: Value, room: usize) -> Value {
     let is_over = |answer: &Value| answer.to_string().len() > room;
@@ -48,8 +60,71 @@ pub(crate) fn bounded(mut answer: Value, room: usize) -> Value {
             leave_out(&mut answer["data"], name, 1);
         }
     }
-    drop_last(&mut answer, "refs", room);
+    // A next command goes with its handles, and no sooner than the handles
+    // that none of them has.
+    while is_over(&answer) {
+        let of_next = handles_of_next(&answer);
+        if !pop_ref(&mut answer, &of_next) && !pop_next(&mut answer) {
+            break;
+        }
+    }
+    // Then a part of the data at a time, the longest first. How much there is
+    // of what is wrong or dark stays in any room.
+    while is_over(&answer) && blank(&mut answer["data"]) {}
     answer
+}
+
+/// The handles in the commands that go on from an answer.
+fn handles_of_next(answer: &Value) -> Vec<String> {
+    let next = answer.get("next").and_then(Value::as_array);
+    let commands = next.into_iter().flatten().filter_map(Value::as_str);
+    let words = commands.flat_map(str::split_whitespace);
+    let handles = words.filter(|word| word.starts_with('@'));
+    handles.map(str::to_owned).collect()
+}
+
+/// Takes the last handle out of `refs` that is not one of these.
+fn pop_ref(answer: &mut Value, but: &[String]) -> bool {
+    let Some(refs) = answer.get_mut("refs").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let number = |key: &str| {
+        key.trim_start_matches(|it: char| !it.is_ascii_digit())
+            .len()
+    };
+    let last = refs.keys().filter(|key| !but.contains(key));
+    let last = last
+        .max_by_key(|key| (number(key), (*key).clone()))
+        .cloned();
+    let is_gone = last.is_some_and(|last| refs.remove(&last).is_some());
+    leave_out(answer, "refs", usize::from(is_gone));
+    is_gone
+}
+
+fn pop_next(answer: &mut Value) -> bool {
+    let next = answer.get_mut("next").and_then(Value::as_array_mut);
+    next.is_some_and(|next| next.pop().is_some())
+}
+
+/// Takes the longest member out of an object whose lists were all cut before.
+/// Its counts stay.
+fn blank(data: &mut Value) -> bool {
+    let Some(members) = data.as_object() else {
+        return false;
+    };
+    // The number beside it takes some room too.
+    let gains = |(name, value): &(&String, &Value)| {
+        let is_count = name.ends_with("_left_out") || COUNTS.contains(&name.as_str());
+        let size = value.to_string().len();
+        (!is_count && size > name.len() + MARK).then(|| (size, (*name).clone()))
+    };
+    let Some((_, name)) = members.iter().filter_map(|it| gains(&it)).max() else {
+        return false;
+    };
+    let number = data[&name].as_array().map_or(1, Vec::len);
+    data[&name] = Value::Null;
+    leave_out(data, &name, number);
+    true
 }
 
 /// Takes the last ones out of a list of `holder` until all of it is in `room`.
@@ -57,18 +132,6 @@ fn drop_last(holder: &mut Value, list: &str, room: usize) {
     while holder.to_string().len() > room {
         let is_gone = match holder.get_mut(list) {
             Some(Value::Array(items)) => items.pop().is_some(),
-            Some(Value::Object(entries)) => entries
-                .keys()
-                .max_by_key(|key| {
-                    (
-                        key.trim_start_matches(|it: char| !it.is_ascii_digit())
-                            .len(),
-                        (*key).clone(),
-                    )
-                })
-                .cloned()
-                .and_then(|last| entries.remove(&last))
-                .is_some(),
             _ => false,
         };
         if !is_gone {
@@ -317,6 +380,41 @@ mod tests {
             assert_eq!(refs.len() as u64 + gone, 60);
             assert!(refs.is_empty() || refs.contains_key("@c1"), "{cut}");
         }
+    }
+
+    /// A command whose handle names nothing is no use to anybody.
+    #[test]
+    fn a_next_command_goes_with_its_handles() {
+        let refs: serde_json::Map<String, Value> = (1..=12)
+            .map(|number| (format!("@c{number}"), json!(format!("0x{number:040x}"))))
+            .collect();
+        let whole = json!({
+            "data": {
+                "kind": "transaction",
+                "coverage": { "writes": 20, "dark": 3 },
+                "contradictions": ["a", "b"],
+                "from": { "address": "0x".to_owned() + &"1".repeat(40), "name": null },
+                "call": { "data": "d".repeat(150), "function": null },
+                "hash": "0x".to_owned() + &"2".repeat(64),
+            },
+            "refs": refs,
+            "next": ["ethm show @c12 --writes", "ethm inspect @c11"],
+            "left_out": null,
+        });
+        let mut had_next = [false; 3];
+        for room in (330..1_500).step_by(10) {
+            let cut = bounded(whole.clone(), room);
+            assert!(cut.to_string().len() <= room, "{room}: {cut}");
+            let next = cut["next"].as_array().unwrap();
+            had_next[next.len()] = true;
+            for handle in next.iter().zip(["@c12", "@c11"]) {
+                assert!(cut["refs"][handle.1].is_string(), "{room}: {cut}");
+            }
+            assert_eq!(cut["data"]["coverage"]["dark"], 3);
+            assert_eq!(cut["data"]["kind"], "transaction");
+            assert_eq!(count(&cut["data"], "contradictions"), 2);
+        }
+        assert_eq!(had_next, [true; 3]);
     }
 
     #[test]

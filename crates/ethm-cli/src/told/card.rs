@@ -225,11 +225,33 @@ impl Card {
         let all = widths(&whole) + widths(&notes) + after;
         let mut cut = 0;
         let mut is_cut = false;
+        let mut has_next = true;
+        // How many lines went that a card always has where there is room.
+        let mut gone = 0;
         if let Some(cap) = self.cap.filter(|cap| all > *cap) {
             // What a card always has goes before its rows, and is cut only
             // where it takes all the room there is. The first line is whole
             // in any room: it says how far to trust the rest.
-            let room = cap.saturating_sub(after + LAST);
+            let mut room = cap.saturating_sub(after + LAST);
+            // In a small room the next commands go first, then the last lines,
+            // then the notes: each line has some characters or is not there.
+            let least = |lines: &[Line], notes: &[Line]| {
+                let rest = lines.iter().skip(1).chain(notes);
+                let rest = rest.map(|it| it.width().min(SHORTEST) + 1);
+                widths(&lines[..lines.len().min(1)]) + rest.sum::<usize>()
+            };
+            if least(&lines, &notes) > room {
+                has_next = false;
+                room = cap.saturating_sub(widths(&last) + LAST);
+            }
+            while least(&lines, &notes) > room {
+                if lines.len() > 1 {
+                    lines.pop();
+                } else if notes.pop().is_none() {
+                    break;
+                }
+                gone += 1;
+            }
             let count = lines.len();
             lines.append(&mut notes);
             if let Some((first, rest)) = lines.split_first_mut() {
@@ -240,7 +262,7 @@ impl Card {
             for row in self.rows {
                 // One that comes after a row that was cut would look like the
                 // next one.
-                if cut > 0 || !page.offer(vec![row]) {
+                if cut + gone > 0 || !page.offer(vec![row]) {
                     cut += 1;
                 }
             }
@@ -248,15 +270,16 @@ impl Card {
         } else {
             lines.append(&mut self.rows);
         }
-        let next = next(&lines);
+        let next = next(&lines).filter(|_| has_next);
         let mut page = Page::new(None);
         for line in lines.into_iter().chain(notes).chain(next).chain(last) {
             page.push(line);
         }
-        let left_out = match (cut, is_cut) {
-            (0, false) => None,
-            (0, true) => Some("the ends of some lines".into()),
-            (cut, _) => Some(plural(cut, self.what)),
+        let left_out = match (gone, cut, is_cut) {
+            (0, 0, false) => None,
+            (0, 0, true) => Some("the ends of some lines".into()),
+            (0, cut, _) => Some(plural(cut, self.what)),
+            (gone, cut, _) => Some(plural(gone + cut, "line")),
         };
         if let Some(what) = left_out {
             page.push(Line::new().styled(Style::Faint, format!("… not shown: {what} · {RERUN}")));
@@ -281,11 +304,17 @@ impl Card {
             None => line.text(format!("its own · {} · no proxy", code(&it.code))),
             Some(proxy) => {
                 let line = line.text(format!("{} proxy → ", proxy.pattern.name()));
-                let line = party(chain, line, &proxy.implementation);
-                line.text(match &proxy.code {
-                    Some(behind) => format!(" · {}", code(behind)),
-                    None => " · no code there".into(),
-                })
+                match (&proxy.implementation, &proxy.beacon) {
+                    (Some(to), _) => party(chain, line, to).text(match &proxy.code {
+                        Some(behind) => format!(" · {}", code(behind)),
+                        None => " · no code there".into(),
+                    }),
+                    (None, Some(beacon)) => {
+                        let line = party(chain, line.text("unresolved: the beacon "), beacon);
+                        line.text(" names no code")
+                    }
+                    (None, None) => line.text("unresolved"),
+                }
             }
         });
         self.page.push(match &it.source {
@@ -322,11 +351,16 @@ impl Card {
 
     fn wallet(&mut self, answer: &Answer, it: &WalletCard) {
         let chain = self.chain;
+        // A name that the user wrote is theirs. One that the chain gave for
+        // the address can be any text.
+        let is_told = it.ens.as_ref().is_some_and(|it| it.resolver.is_none());
+        let written = if is_told { quoted } else { label_of_name };
         let header = match &it.ens_name {
-            Some(name) => self
-                .header()
-                .text(format!("{} ", label_of_name(name)))
-                .account(chain, it.account.address, true),
+            Some(name) => self.header().text(format!("{} ", written(name))).account(
+                chain,
+                it.account.address,
+                true,
+            ),
             None => party(chain, self.header(), &it.account),
         };
         self.page.push(badge(header.text(place(answer.at)), answer));
@@ -385,7 +419,7 @@ impl Card {
         let line = match &it.gateways[..] {
             [] => line,
             hosts => {
-                let hosts: Vec<String> = hosts.iter().map(|it| label_of_name(it)).collect();
+                let hosts: Vec<String> = hosts.iter().map(|it| quoted(it)).collect();
                 line.text(format!("asked {} · ", hosts.join(", ")))
             }
         };
@@ -434,20 +468,15 @@ impl Card {
         self.page.push(title("txs").text(txs));
         // Only receipts say what came of the transactions.
         let Some(outcome) = outcome else { return };
-        let mut moved = Vec::new();
         if let Some(sent) = sent {
-            moved.push(format!(
-                "{} sent by {}",
+            self.page.push(title("moved").text(format!(
+                "{} sent by {} · {} of {}",
                 native(chain, sent.sum),
-                plural(sent.senders as u64, "transaction")
-            ));
+                plural(sent.senders as u64, "transaction"),
+                plural(sent.token_transfers as u64, "token transfer"),
+                plural(sent.tokens as u64, "token")
+            )));
         }
-        moved.push(format!(
-            "{} of {}",
-            plural(outcome.token_transfers as u64, "token transfer"),
-            plural(outcome.tokens as u64, "token")
-        ));
-        self.page.push(title("moved").text(moved.join(" · ")));
         let mut busiest = title("busiest");
         for (at, (contract, events)) in outcome.busiest.iter().enumerate() {
             if at > 0 {

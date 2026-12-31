@@ -1,43 +1,17 @@
 //! Several questions about state as one.
 //!
-//! Everything that comes back is of one block. A question that names it by its
-//! hash is of no other. A question about the newest block would take a round
-//! trip only to learn that hash, so calls go out before it is known. They are
-//! held to the head that comes beside them:
-//!
-//! - A fold asks `Multicall3` which block it runs in. The number, the time and
-//!   the hash of the one before have to be those of that head.
-//! - A call by itself cannot say so. The head is asked for before such calls,
-//!   between them and after them, and has to be the same each time.
-//!
-//! If they are not, the calls are asked again by hash.
+//! Everything that comes back is of one block, and only its hash names one. A
+//! node is free to run the calls of a batch in any order, and a new block can
+//! come in between any two of them, so nothing that is asked at `latest` can be
+//! held to a head that came beside it. The head is asked first, and everything
+//! else by its hash.
 
 use alloy_primitives::{Address, B256, Bytes, U64, U256};
-use alloy_sol_types::{SolCall, sol};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
-use super::{
-    Answer, Called, ContractCall, MULTICALL3, Rpc, RpcCall, RpcError, block_id, by_hash, fold::FOLD,
-};
+use super::{Answer, Called, ContractCall, Rpc, RpcCall, RpcError, block_id, by_hash};
 use crate::answers::{Block, BlockRef, Pinned, Receipt, Transaction};
-
-/// How far the number that a fold sees can be from the head beside it when only
-/// time went by. Arbitrum gives contracts the number of a block of Ethereum.
-const NEAR: u64 = 64;
-
-sol! {
-    function getBlockNumber() returns (uint256 number);
-    function getLastBlockHash() returns (bytes32 hash);
-    function getCurrentBlockTimestamp() returns (uint256 time);
-}
-
-/// How many calls say which block a fold runs in.
-const NAMING: usize = 3;
-
-/// How many calls go out by themselves before the head is asked for again. A
-/// request to a node has room for more than these.
-const HELD: usize = 16;
 
 /// The head of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +49,7 @@ pub struct StateQuery {
     pub accounts: Vec<Address>,
     /// Storage slots.
     pub slots: Vec<(Address, B256)>,
-    /// What only says what to ask next. It need not be of the same block.
+    /// What only says what to ask next.
     pub hints: Hints,
 }
 
@@ -141,22 +115,16 @@ pub struct SentTransaction {
 }
 
 impl Rpc {
-    /// Asks about state, all at one block and in one round trip where that can
-    /// be. See the top of this module.
+    /// Asks about state, all at one block. That takes one round trip, and one
+    /// before it for a block that is not named by its hash.
     pub fn read(&self, at: BlockRef, query: &StateQuery) -> Answer<StateAnswer> {
-        if let BlockRef::At(Pinned { hash, .. }) | BlockRef::Hash(hash) = at {
-            return self.state(Err(at), query, &json!({ "blockHash": hash }));
+        match at {
+            BlockRef::Hash(_) | BlockRef::At(_) => self.glance(at, query),
+            _ => {
+                let head = self.head(at)?;
+                self.state(Ok(head), query, &by_hash(head.pinned()))
+            }
         }
-        let only_calls = query.accounts.is_empty()
-            && query.slots.is_empty()
-            && query.calls.iter().all(|call| call.from.is_none());
-        let has_calls = !(query.calls.is_empty() && query.alone.is_empty());
-        let can_fold = query.calls.is_empty() || self.folds.name_their_block();
-        if only_calls && has_calls && can_fold {
-            return self.read_by_name(at, query);
-        }
-        let head = self.head(at)?;
-        self.state(Ok(head), query, &by_hash(head.pinned()))
     }
 
     /// What there is at about this block, with its head, always in one round
@@ -274,6 +242,9 @@ impl Rpc {
                 &format!("asked of transaction {hash}, it answered of {other}"),
             ));
         }
+        if receipt.as_ref().is_some_and(|it| !it.has_its_own_logs()) {
+            return Err(self.odd(RECEIPT, "its logs are not those of that transaction"));
+        }
         let last_final = last_final
             .ok()
             .and_then(|said| self.heard_head(BY_HASH, BlockRef::Finalized, &said).ok());
@@ -316,114 +287,6 @@ impl Rpc {
         let calls = self.heard_together(&query.calls, &asked, together, head.pinned());
         let alone = alone.into_iter().map(|said| self.called(said)).collect();
         Ok(self.heard_others(query, said).answer(head, calls, alone))
-    }
-
-    /// Asks calls at a block that is not named by a hash, and holds them to the
-    /// head beside them.
-    fn read_by_name(&self, at: BlockRef, query: &StateQuery) -> Answer<StateAnswer> {
-        let calls = &query.calls;
-        let head = block_head(at);
-        let (method, tag) = (head.method, block_id(at).1);
-        let naming = [
-            getBlockNumberCall {}.abi_encode(),
-            getLastBlockHashCall {}.abi_encode(),
-            getCurrentBlockTimestampCall {}.abi_encode(),
-        ];
-        let naming = naming.map(|data| ContractCall::new(MULTICALL3, data));
-        let folds = calls
-            .chunks(FOLD - NAMING)
-            .map(|some| super::fold::fold(&[&naming[..], some].concat()).at(&tag));
-        let mut asked = vec![head.clone()];
-        asked.extend(query.others(&tag));
-        let before = asked.len();
-        asked.extend(folds);
-        let folded = asked.len() - before;
-        for some in query.alone.chunks(HELD) {
-            asked.extend(some.iter().map(|call| call.at(&tag)));
-            asked.push(head.clone());
-        }
-        let mut others = self.send(asked);
-        let mut said = others.split_off(before);
-        let alone = said.split_off(folded);
-        let head = others.remove(0);
-        let head = head.map_err(|error| self.failed(method, &error))?;
-        let head = self.heard_head(method, at, &head)?;
-        let pinned = head.pinned();
-
-        let mut answers = Vec::with_capacity(calls.len());
-        for (some, said) in calls.chunks(FOLD - NAMING).zip(said) {
-            let mut fold = self.unfold(some.len() + NAMING, said, pinned);
-            let answers_of = fold.split_off(NAMING);
-            answers.extend(match self.ran_in(&head, &fold) {
-                true => answers_of,
-                false => vec![None; some.len()],
-            });
-        }
-        // Only a block with its hash is left to ask, whatever the fold saw.
-        let left =
-            |(call, answer): (&ContractCall, &Option<_>)| answer.is_none().then(|| call.clone());
-        let left: Vec<ContractCall> = calls.iter().zip(&answers).filter_map(left).collect();
-        let mut again = match left.is_empty() {
-            true => Vec::new(),
-            false if left.len() == calls.len() => self.call_batch(&left, pinned),
-            false => self.each(&left, pinned),
-        }
-        .into_iter();
-        let answer = |answer: Option<_>| answer.or_else(|| again.next());
-        let answers = answers.into_iter().filter_map(answer).collect();
-        let alone = match self.held_to(&head, method, at, alone) {
-            Some(alone) => alone,
-            None => self.each(&query.alone, pinned),
-        };
-        Ok(self
-            .heard_others(query, others)
-            .answer(head, answers, alone))
-    }
-
-    /// What came of calls by themselves, when every head between them is this
-    /// one. None when a block came in while they ran.
-    fn held_to(
-        &self,
-        head: &Head,
-        method: &'static str,
-        at: BlockRef,
-        said: Vec<Result<Box<RawValue>, RpcError>>,
-    ) -> Option<Vec<Answer<Called>>> {
-        let count = said.len();
-        let mut calls = Vec::with_capacity(count);
-        for (place, said) in said.into_iter().enumerate() {
-            let is_head = place % (HELD + 1) == HELD || place + 1 == count;
-            if !is_head {
-                calls.push(self.called(said));
-                continue;
-            }
-            let again = said.ok().map(|said| self.heard_head(method, at, &said));
-            if again != Some(Ok(*head)) {
-                return None;
-            }
-        }
-        Some(calls)
-    }
-
-    /// Whether the block that a fold saw is the one with this head.
-    fn ran_in(&self, head: &Head, named: &[Option<Answer<Called>>]) -> bool {
-        let words: Vec<B256> = named
-            .iter()
-            .filter_map(|it| match it {
-                Some(Ok(Called::Returned(word))) => B256::try_from(&word[..]).ok(),
-                _ => None,
-            })
-            .collect();
-        let [number, parent, time] = words[..] else {
-            return false;
-        };
-        let number = U256::from_be_bytes(number.0);
-        if number.abs_diff(U256::from(head.number)) > U256::from(NEAR) {
-            self.folds.cannot_name_their_block();
-        }
-        number == U256::from(head.number)
-            && parent == head.parent_hash
-            && U256::from_be_bytes(time.0) == U256::from(head.timestamp)
     }
 
     fn heard_head(&self, method: &'static str, at: BlockRef, said: &RawValue) -> Answer<Head> {
@@ -549,12 +412,13 @@ impl Others {
 }
 
 /// Whether these are the receipts of a block, each at the place of its own
-/// transaction.
+/// transaction and with its own logs.
 fn are_of(receipts: &[Receipt], block: &Block) -> bool {
     let is_its = |(at, (receipt, sent)): (usize, (&Receipt, &Transaction))| {
         receipt.block_hash == block.hash
             && receipt.transaction_hash == sent.hash
             && receipt.transaction_index == U64::from(at)
+            && receipt.has_its_own_logs()
     };
     receipts.len() == block.transactions.len()
         && receipts

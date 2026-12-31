@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -28,9 +28,6 @@ sol! {
     struct Result3 { bool success; bytes returnData; }
     function aggregate3(Call3[] calls) returns (Result3[] results);
     function getEthBalance(address account) returns (uint256);
-    function getBlockNumber() returns (uint256);
-    function getLastBlockHash() returns (bytes32);
-    function getCurrentBlockTimestamp() returns (uint256);
 }
 
 /// What a function gives to somebody. None reverts.
@@ -96,6 +93,11 @@ pub(crate) struct Chain {
     asked: Mutex<Vec<Vec<RpcCall>>>,
     /// Whether `Multicall3` is there.
     pub(crate) folds: AtomicBool,
+    /// Whether it runs the calls of a batch in an order of its own while its
+    /// newest block comes in: what is asked at `latest` is of that block or of
+    /// the one before, in turns.
+    pub(crate) is_out_of_order: AtomicBool,
+    turns: AtomicUsize,
     /// What a node that has lost it does not answer.
     pub(crate) silent: Mutex<Option<Lost>>,
 }
@@ -138,13 +140,9 @@ impl Chain {
     }
 
     fn multicall(&self, at: usize, data: &[u8]) -> Option<Bytes> {
-        let word = |it: U256| Some(Bytes::from(it.abi_encode()));
         let selector: [u8; 4] = data[..4].try_into().unwrap();
         match selector {
-            getBlockNumberCall::SELECTOR => word(U256::from(at)),
-            getCurrentBlockTimestampCall::SELECTOR => word(U256::from(at * 12)),
-            getLastBlockHashCall::SELECTOR => Some(parent(at).abi_encode().into()),
-            getEthBalanceCall::SELECTOR => word(U256::ZERO),
+            getEthBalanceCall::SELECTOR => Some(U256::ZERO.abi_encode().into()),
             aggregate3Call::SELECTOR => {
                 let calls = aggregate3Call::abi_decode(data).unwrap().calls;
                 let one = |it: Call3| {
@@ -166,6 +164,9 @@ impl Chain {
         let last = self.blocks.lock().unwrap().len() - 1;
         let hash = named.get("blockHash").unwrap_or(named).as_str()?;
         match hash {
+            "latest" if self.is_out_of_order.load(Ordering::Relaxed) => {
+                Some(last - self.turns.fetch_add(1, Ordering::Relaxed) % 2)
+            }
             "latest" => Some(last),
             "finalized" => Some(0),
             hash => (0..=last).find(|at| hash_of(*at).to_string() == hash),

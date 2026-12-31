@@ -1,5 +1,5 @@
 $ ethm call --batch fixtures/calls/endings.txt
-mainnet 5 calls at block 26,750,029 · rpc · partial abi · 1 round trip
+mainnet 5 calls at block 26,750,029 · rpc · partial abi · 3 round trips
 @v8 USDC 0xa0b8…eb48 transfer(0x0000…beef, 1)  reverted "ERC20: transfer from the zero address"
 @v9 PoolManager 0x0000…8a90 unlock(data 0x)  reverted with no reason
 @v10 PoolManager 0x0000…8a90 settle()  reverted ManagerLocked()

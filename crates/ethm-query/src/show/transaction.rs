@@ -106,6 +106,7 @@ impl Command<'_> {
                 self.note(&format!(
                     "what its contracts said in that block is missing: {failure}"
                 ));
+                self.drop_unsettled();
                 Questions::default()
             }
             Err(error) => return Err(error),
@@ -156,7 +157,8 @@ impl Command<'_> {
             ledger.moves(transaction.from, to, coin, transaction.value);
         }
         let mut unwraps = false;
-        for (log, event) in logs.iter().zip(&events) {
+        let that_count = logs.iter().zip(&events);
+        for (log, event) in that_count.filter(|_| succeeded == Some(true)) {
             unwraps |= self.enter(&mut ledger, log, event);
         }
         let mut net = ledger.net();
@@ -167,8 +169,8 @@ impl Command<'_> {
                 self.engine.chain.coin.unwrap_or("the chain's own coin")
             ));
         }
-        if receipt.is_some() && succeeded.is_none() && !transaction.value.is_zero() {
-            self.note("its receipt does not say whether it succeeded, so what it sent is not in what moved");
+        if receipt.is_some() && succeeded.is_none() {
+            self.note("its receipt does not say whether it succeeded, so what moved is not known");
         }
         let mut moved = Vec::new();
         for (account, left) in net {
@@ -249,7 +251,7 @@ impl Command<'_> {
             hints: look.hints.clone(),
             ..StateQuery::default()
         };
-        let mut answer = self.rpc.glance(self.at, &query)?;
+        let mut answer = self.rpc.read(self.at, &query)?;
         self.hold(answer.head);
         questions.hear(std::mem::take(&mut answer.calls));
         if !self.looked(&look, &answer, &questions)? {

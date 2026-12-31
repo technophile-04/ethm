@@ -48,11 +48,11 @@ fn a_batch_is_one_question_at_one_block() {
     let (cold, trips) = round_trips(&replay, ask);
     assert_eq!(trips, 2, "the ABI of the quoter, then all quotes");
     let (warm, trips) = round_trips(&replay, ask);
-    assert_eq!(trips, 1);
+    assert_eq!(trips, 2, "the head, then everything at its hash");
     let Data::Calls { round_trips, .. } = &warm.data else {
         panic!("{warm:?}");
     };
-    assert_eq!(*round_trips, Some(1));
+    assert_eq!(*round_trips, Some(2));
     assert_eq!(warm.at.unwrap().hash, cold.at.unwrap().hash);
 
     let calls = calls(warm);
@@ -110,7 +110,7 @@ fn a_pool_gives_its_price_in_its_own_tokens() {
     let v3 = questions::call(questions::V3_POOL, "slot0", &[]);
     questions::ask(&engine, &v3).unwrap();
     let (answer, trips) = round_trips(&replay, || questions::ask(&engine, &v3));
-    assert_eq!(trips, 1);
+    assert_eq!(trips, 2);
     let answer = calls(answer.unwrap());
     let slot0 = values(&answer[0]);
     assert_eq!(slot0[0].name, "sqrtPriceX96");
@@ -150,8 +150,8 @@ fn a_whole_signature_needs_no_abi_first() {
     let (engine, replay) = engine("mainnet-commands");
     let balance = questions::call("USDC", "balanceOf(address)(uint256)", &["PoolManager"]);
     let (answer, _) = round_trips(&replay, || questions::ask(&engine, &balance).unwrap());
-    // The first round trip has the call in it.
-    let first = &replay.asked()[0];
+    // The first round trip after the head has the call in it.
+    let first = &replay.asked()[1];
     assert!(first.iter().any(|it| it.method == "eth_call"), "{first:?}");
     // A Label named the contract, and that is no claim about its code.
     assert_eq!(answer.trust.names, None);
@@ -163,7 +163,7 @@ fn a_whole_signature_needs_no_abi_first() {
 
     let decimals = questions::call("USDC", "decimals()(uint8)", &[]);
     let (answer, trips) = round_trips(&replay, || questions::ask(&engine, &decimals).unwrap());
-    assert_eq!(trips, 1);
+    assert_eq!(trips, 2);
     assert_eq!(values(&self::calls(answer)[0])[0].reading, None);
 }
 

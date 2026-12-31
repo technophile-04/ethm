@@ -6,6 +6,7 @@ use alloy_sol_types::{SolCall, sol};
 use ethm_providers::{
     BlockRef, Called, ContractCall, MULTICALL3, Resolved, ResolvedBy, StateQuery,
 };
+use ethm_state::ProxyPattern;
 use ethm_views::{ViewSpec, decoded};
 
 use crate::{
@@ -55,8 +56,9 @@ sol! {
 }
 
 impl Command<'_> {
-    /// One round trip, in which the contract is looked at again. None when it
-    /// runs other code than what was known of it.
+    /// One round trip, and one before it when nobody has asked for the head yet.
+    /// The contract is looked at again in it. None when it runs other code than
+    /// what was known of it.
     pub(super) fn contract_card(
         &mut self,
         resolved: &Resolved,
@@ -132,10 +134,15 @@ impl Command<'_> {
             // A chain without `Multicall3`.
             None => self.balance(address)?,
         };
-        let proxy = contract.running.as_ref().map(|it| ProxyCard {
-            pattern: it.pattern,
-            implementation: self.party(it.address),
-            code: it.code.clone(),
+        let running = contract.running.as_ref();
+        // A proxy stays one when its beacon names no code.
+        let of_beacon = contract.beacon.map(|_| ProxyPattern::Beacon);
+        let pattern = running.map(|it| it.pattern).or(of_beacon);
+        let proxy = pattern.map(|pattern| ProxyCard {
+            pattern,
+            beacon: contract.beacon.map(|it| self.party(it)),
+            implementation: running.map(|it| self.party(it.address)),
+            code: running.and_then(|it| it.code.clone()),
         });
         Ok(Some(ContractCard {
             account: self.party(address),

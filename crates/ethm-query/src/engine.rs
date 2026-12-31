@@ -253,7 +253,8 @@ pub(crate) struct Look {
     /// Those that were known before.
     known: Vec<Address>,
     pub(crate) hints: Hints,
-    /// Whether the block has a hash, so that all of it is of that block.
+    /// Whether the block has a hash, so that all of it is of that block. What
+    /// is seen without one only says what to ask, and is looked at again.
     is_exact: bool,
 }
 
@@ -461,7 +462,7 @@ impl Command<'_> {
         let slots = self.slots();
         let addresses: BTreeSet<Address> = addresses.iter().copied().collect();
         for address in addresses {
-            if self.wallets.contains_key(&address) || self.settled.contains(&address) {
+            if self.settled.contains(&address) {
                 continue;
             }
             let mut codes = vec![address];
@@ -498,12 +499,12 @@ impl Command<'_> {
         let mut is_same = true;
         for address in &look.known {
             let known = self.contract(*address);
-            if known.is_some_and(|it| is_still(*address, &it, look, answer, questions)) {
-                self.settled.insert(*address);
-            } else {
+            if !known.is_some_and(|it| is_still(*address, &it, look, answer, questions)) {
                 is_same = false;
                 self.contracts.remove(address);
                 self.engine.contracts.forget(address);
+            } else if look.is_exact {
+                self.settled.insert(*address);
             }
         }
         self.learned(look, answer)?;
@@ -517,11 +518,25 @@ impl Command<'_> {
     /// asked when something is known of all of them.
     pub(crate) fn learn(&mut self, addresses: &[Address]) -> Result<(), QueryError> {
         let mut fresh = addresses.to_vec();
-        fresh.retain(|it| self.recall(*it).is_none());
+        fresh.retain(|it| self.recall(*it).is_none() && !self.wallets.contains_key(it));
         self.settle(&fresh)
     }
 
-    /// Learns what is at addresses in the block of the answer.
+    /// Whether nothing is known of an address that was not seen in the block of
+    /// the answer.
+    pub(crate) fn is_settled(&self, address: Address) -> bool {
+        self.settled.contains(&address)
+            || !(self.contracts.contains_key(&address) || self.wallets.contains_key(&address))
+    }
+
+    /// Drops what is known of contracts and was not seen in the block of the
+    /// answer, for an answer that goes on without it.
+    pub(crate) fn drop_unsettled(&mut self) {
+        self.contracts.retain(|it, _| self.settled.contains(it));
+    }
+
+    /// Learns what is at addresses, in the block of the answer once that has a
+    /// hash.
     pub(crate) fn settle(&mut self, addresses: &[Address]) -> Result<(), QueryError> {
         self.settled(|command| {
             let mut questions = Questions::default();
@@ -555,9 +570,7 @@ impl Command<'_> {
     pub(crate) fn meet(&mut self, addresses: &[Address]) {
         let met = self.met_before(addresses);
         if let Err(error) = self.settle(&met) {
-            for address in met {
-                self.contracts.remove(&address);
-            }
+            self.drop_unsettled();
             self.note(&format!("some names are missing: {error}"));
         }
     }
@@ -580,6 +593,7 @@ impl Command<'_> {
                 self.wallets.insert(*address, delegate.map(|(_, to)| to));
                 continue;
             }
+            self.wallets.remove(address);
             let pointers = self.engine.delegation.pointers(code.hash());
             let value = |slot: B256| slots.iter().find(|it| it.0 == slot).map(|it| it.1);
             let values = pointers.iter().map(|(_, slot)| value(B256::from(*slot)));
@@ -648,7 +662,7 @@ impl Command<'_> {
             let Some(beacon) = it.beacon else { continue };
             let said = questions.answer_to(&ContractCall::new(beacon, IMPLEMENTATION));
             let said = said.expect("each was asked").clone()?;
-            // One that names nothing runs nothing.
+            // One that names nothing leaves a proxy that runs nothing.
             it.runs = implementation(&said).map(|to| (ProxyPattern::Beacon, to));
         }
         Ok(())
@@ -695,9 +709,14 @@ impl Command<'_> {
         for _ in 0..waiting.min(LOOKUPS) {
             let (abis, chain_id) = (self.engine.abis.clone(), self.engine.chain.chain_id);
             let (send, work) = (send.clone(), work.clone());
-            // One that comes too late is still kept for the next command.
+            let until = self.names_until;
+            // One that comes too late is still kept for the next command, and
+            // none is begun once nobody waits for it.
             thread::spawn(move || {
-                let next = || work.lock().unwrap_or_else(PoisonError::into_inner).next();
+                let next = || {
+                    let next = work.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    next.filter(|_| Instant::now() < until)
+                };
                 while let Some((at, (address, code, wanted))) = next() {
                     let looked = abis.contract(chain_id, address, &code, &wanted);
                     let _ = send.send((at, looked));
@@ -964,7 +983,7 @@ fn is_still(
 /// The address that a beacon gives.
 fn implementation(said: &Called) -> Option<Address> {
     match said {
-        Called::Returned(bytes) => crate::units::address_in(bytes, 0),
+        Called::Returned(bytes) => crate::units::address_in(bytes, 0).filter(|it| !it.is_zero()),
         Called::Reverted(_) => None,
     }
 }

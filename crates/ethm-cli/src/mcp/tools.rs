@@ -416,7 +416,34 @@ fn answer((reading, mut globals): Question) -> (Kept, Result<(), Failure>) {
             kept.object = bounded(kept.object, room);
         }
     }
+    if let Err(failure) = &ended
+        && !globals.all
+    {
+        // What is wrong with an answer is said in the same room.
+        let taken = refused("", failure.clone()).chars().count();
+        kept.text = fitted(&kept.text, globals.most_chars().saturating_sub(taken));
+    }
     (kept, ended)
+}
+
+/// The first lines of an answer, with a word for the rest. The very first one
+/// is always there: it says how far to trust the others.
+fn fitted(text: &str, room: usize) -> String {
+    const REST: &str = "… not shown: the rest of the answer\n";
+    if text.chars().count() <= room {
+        return text.into();
+    }
+    let mut left = room.saturating_sub(REST.chars().count());
+    let mut kept = String::new();
+    for line in text.split_inclusive('\n') {
+        let count = line.chars().count();
+        if count > left && !kept.is_empty() {
+            break;
+        }
+        left = left.saturating_sub(count);
+        kept += line;
+    }
+    kept + REST
 }
 
 /// No answer, and why.

@@ -301,7 +301,7 @@ fn a_batch_is_read_from_stdin_and_is_one_round_trip() {
     // The first one also looks at the code of the contract.
     ask();
     let answer = ask();
-    assert_eq!(answer["data"]["round_trips"], 1);
+    assert_eq!(answer["data"]["round_trips"], 2);
     // What `cast call` gives for the first of them at that block.
     let amount = &answer["data"]["calls"][0]["outputs"][0]["amount"];
     assert_eq!(amount["raw"], "16391617176");
@@ -591,13 +591,13 @@ fn a_question_that_is_too_large_is_refused() {
 
     let abi = user.home.join("abi.json");
     let file = fs::File::create(&abi).unwrap();
-    file.set_len(33 << 20).unwrap();
-    let ran = user.run(&[
-        "call",
-        V3_POOL,
-        "slot0",
-        "--abi",
-        &abi.display().to_string(),
-    ]);
-    assert_eq!((ran.code, ran.stdout.as_str()), (2, ""), "{}", ran.stderr);
+    let abi = abi.display().to_string();
+    // One that is too large, and three that are when they are taken together.
+    for (megabytes, times) in [(33, 1), (11, 3)] {
+        file.set_len(megabytes << 20).unwrap();
+        let given = ["--abi", &abi].repeat(times);
+        let ran = user.run(&[&["call", V3_POOL, "slot0"], &given[..]].concat());
+        assert_eq!((ran.code, ran.stdout.as_str()), (2, ""), "{}", ran.stderr);
+        assert!(ran.stderr.contains("is the most"), "{}", ran.stderr);
+    }
 }

@@ -9,6 +9,7 @@ use ethm_state::Chain;
 use crate::words;
 
 /// A failure, with the exit code that says which kind.
+#[derive(Clone)]
 pub(crate) struct Failure {
     pub(crate) exit: u8,
     pub(crate) code: &'static str,

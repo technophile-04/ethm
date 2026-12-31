@@ -20,7 +20,7 @@ reads    owner() 0x1a9c…35bc @c2
          protocolFeeController() 0x89a5…51db @c3
 next     ethm inspect @c1 · ethm source @c1
 $ ethm show 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045
-mainnet vitalik.eth 0xd8da…6045 @c4 at block 26,750,029 · rpc
+mainnet "vitalik.eth" 0xd8da…6045 @c4 at block 26,750,029 · rpc
 name     its primary name
 account  nonce 5,979 · delegates to AmbireAccount7702 0x5a7f…6f6d @c5 (EIP-7702)
 holds    5.994036 ETH · 55.500364 "USDC" · 362.290488 "USDT" · 2.206368 "WETH" · 14.372082 "DAI" · 43.091714 "sUSDS" · 14 more

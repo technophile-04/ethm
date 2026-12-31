@@ -206,17 +206,15 @@ fn here() -> Result<(Home, Build), Failure> {
 
 /// The files of `--abi`, as bytes.
 fn abis(files: &[PathBuf]) -> Result<Vec<GivenFile>, Failure> {
-    let read = |file: &PathBuf| {
-        let bytes = GivenAbi::bytes(file).map_err(|error| match error.source() {
-            Some(source) => Failure::missing(format!("{error}: {source}")),
-            None => Failure::usage(error.to_string()),
-        })?;
-        Ok(GivenFile {
-            name: file.display().to_string(),
-            bytes: bytes.into(),
-        })
-    };
-    files.iter().map(read).collect()
+    let all = GivenAbi::bytes(files).map_err(|error| match error.source() {
+        Some(source) => Failure::missing(format!("{error}: {source}")),
+        None => Failure::usage(error.to_string()),
+    })?;
+    let given = files.iter().zip(all).map(|(file, bytes)| GivenFile {
+        name: file.display().to_string(),
+        bytes: bytes.into(),
+    });
+    Ok(given.collect())
 }
 
 /// The files of `--layout`, as bytes.

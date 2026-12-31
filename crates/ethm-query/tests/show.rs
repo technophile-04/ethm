@@ -57,7 +57,10 @@ fn a_contract_is_named_by_the_best_source_there_is() {
     let (cold, trips) = round_trips(&replay, ask);
     assert_eq!(trips, 2, "what is there, and what it says");
     let (warm, trips) = round_trips(&replay, ask);
-    assert_eq!(trips, 1, "both at once when the first is known");
+    assert_eq!(
+        trips, 2,
+        "the head, and both at once when the first is known"
+    );
     assert_eq!(warm, cold);
 
     assert_eq!(cold.at.unwrap().number, replay.recording().block);
@@ -80,7 +83,7 @@ fn a_proxy_is_shown_with_the_code_it_runs() {
     let ask = || questions::show(&engine, "USDC").unwrap();
     let (answer, trips) = round_trips(&replay, ask);
     assert_eq!(trips, 3);
-    assert_eq!(round_trips(&replay, ask).1, 1);
+    assert_eq!(round_trips(&replay, ask).1, 2);
     // Its Label does not hide how well the source of its functions fits.
     assert_eq!(answer.trust.names, Some(NameWord::PartialAbi));
     let card = contract(answer);
@@ -92,7 +95,7 @@ fn a_proxy_is_shown_with_the_code_it_runs() {
     let proxy = card.proxy.unwrap();
     assert_eq!(proxy.pattern, ProxyPattern::ZeppelinOs);
     assert_eq!(
-        proxy.implementation.address,
+        proxy.implementation.unwrap().address,
         address!("43506849D7C04F9138D1A2050bbF3A0c054402dd")
     );
     assert_eq!(card.source.unwrap().name, "FiatTokenV2_2");
@@ -153,7 +156,7 @@ fn a_proxy_that_asks_a_beacon_is_followed() {
     let proxy = card.proxy.unwrap();
     assert_eq!(proxy.pattern, ProxyPattern::Beacon);
     assert_eq!(
-        proxy.implementation.address,
+        proxy.implementation.unwrap().address,
         address!("b71dB550d089d494053e9967401c04AB34B568CC")
     );
     assert_eq!(card.source.unwrap().name, "TopUpV2");
@@ -174,7 +177,8 @@ fn a_block_takes_one_round_trip() {
         let card = block(answer);
         assert!(card.transactions > 0 && card.gas_used <= card.gas_limit);
         let outcome = card.outcome.unwrap();
-        assert!(outcome.token_transfers >= outcome.tokens);
+        let sent = outcome.sent.unwrap();
+        assert!(sent.token_transfers >= sent.tokens);
         assert!(outcome.busiest.is_sorted_by(|one, other| one.1 >= other.1));
         let methods = replay.asked().concat();
         assert!(
@@ -212,7 +216,7 @@ fn a_block_adds_up() {
         .flat_map(|it| it["logs"].as_array().unwrap());
     let transfers = logs.filter(|it| it["topics"][0] == transfer).count();
     let outcome = card.outcome.unwrap();
-    assert_eq!(outcome.token_transfers, transfers);
+    assert_eq!(outcome.sent.unwrap().token_transfers, transfers);
     let reverted = receipts.iter().filter(|it| it["status"] == "0x0").count();
     assert_eq!(outcome.sent.unwrap().reverted, reverted);
     assert_eq!(card.transactions, receipts.len());

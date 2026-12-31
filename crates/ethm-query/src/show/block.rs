@@ -1,6 +1,6 @@
 //! A block, from its header and its receipts alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, U256};
 use ethm_providers::{Block, BlockRef, Head, Receipt};
@@ -54,13 +54,8 @@ impl Command<'_> {
 
     fn outcome(&mut self, block: &Block, receipts: &[Receipt]) -> BlockOutcome {
         let mut emitted: BTreeMap<Address, usize> = BTreeMap::new();
-        let mut moved: BTreeMap<Address, usize> = BTreeMap::new();
         for log in receipts.iter().flat_map(|it| &it.logs) {
             *emitted.entry(log.address).or_default() += 1;
-            let of_standard = self.engine.units.of_event(&log.topics);
-            if of_standard.is_some_and(|(event, _)| event.name == "Transfer") {
-                *moved.entry(log.address).or_default() += 1;
-            }
         }
         let emitters = emitted.len();
         let mut busiest: Vec<(Address, usize)> = emitted.into_iter().collect();
@@ -69,37 +64,49 @@ impl Command<'_> {
         let accounts: Vec<Address> = busiest.iter().map(|(address, _)| *address).collect();
         self.meet(&accounts);
         let busiest = busiest.into_iter();
-        let sent = sent(block, receipts);
+        let sent = self.sent(block, receipts);
         if sent.is_none() {
             self.note("its receipts do not say which transactions succeeded");
         }
         BlockOutcome {
             sent,
-            token_transfers: moved.values().sum(),
-            tokens: moved.len(),
             busiest: busiest
                 .map(|(address, count)| (self.party(address), count))
                 .collect(),
             emitters,
         }
     }
-}
 
-/// What the transactions sent that say that they succeeded. What one that
-/// reverted would have sent stayed where it was. None when any does not say.
-fn sent(block: &Block, receipts: &[Receipt]) -> Option<Sent> {
-    let mut sent = Sent {
-        reverted: 0,
-        sum: U256::ZERO,
-        senders: 0,
-    };
-    for (transaction, receipt) in block.transactions.iter().zip(receipts) {
-        if !receipt.succeeded()? {
-            sent.reverted += 1;
-        } else if !transaction.value.is_zero() {
-            sent.senders += 1;
-            sent.sum = sent.sum.saturating_add(transaction.value);
+    /// What the transactions moved that say that they succeeded. What one that
+    /// reverted would have moved stayed where it was. None when any does not
+    /// say.
+    fn sent(&self, block: &Block, receipts: &[Receipt]) -> Option<Sent> {
+        let mut sent = Sent {
+            reverted: 0,
+            sum: U256::ZERO,
+            senders: 0,
+            token_transfers: 0,
+            tokens: 0,
+        };
+        let mut tokens = BTreeSet::new();
+        for (transaction, receipt) in block.transactions.iter().zip(receipts) {
+            if !receipt.succeeded()? {
+                sent.reverted += 1;
+                continue;
+            }
+            if !transaction.value.is_zero() {
+                sent.senders += 1;
+                sent.sum = sent.sum.saturating_add(transaction.value);
+            }
+            for log in &receipt.logs {
+                let of_standard = self.engine.units.of_event(&log.topics);
+                if of_standard.is_some_and(|(event, _)| event.name == "Transfer") {
+                    sent.token_transfers += 1;
+                    tokens.insert(log.address);
+                }
+            }
         }
+        sent.tokens = tokens.len();
+        Some(sent)
     }
-    Some(sent)
 }

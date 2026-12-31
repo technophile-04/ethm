@@ -619,6 +619,57 @@ fn both_forms_of_every_answer_have_a_cap() {
     assert!(many["structuredContent"].to_string().len() <= 17_000);
 }
 
+/// The commands that an answer names next are of handles that it has, however
+/// little of it there is.
+#[test]
+fn a_tight_cap_holds_both_forms_of_what_a_node_told() {
+    const TX: &str = "0xbc92464e9ee7bbbb60a60f02212681e045810eeb7f3b88397d082379bca2838f";
+    let user = User::on(("mainnet", "fixtures/rpc/mainnet-commands.json"));
+    let quote = json!({ "target": "USDC", "function": "decimals()(uint8)" });
+    let calls = [
+        ("ethm_show", json!({ "target": TX })),
+        ("ethm_show", json!({ "target": "USDC" })),
+        (
+            "ethm_show",
+            json!({ "target": "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045" }),
+        ),
+        ("ethm_call", quote.clone()),
+        (
+            "ethm_call",
+            json!({ "target": "USDC", "function": "decimals()(uint8)", "strict": "unverified" }),
+        ),
+    ];
+    for most in [250, 400, 700] {
+        let mut client = user.mcp(&["--max-chars", &most.to_string()]);
+        for (tool, arguments) in &calls {
+            let result = client.call(tool, arguments);
+            let (text, object) = (said(&result), &result["structuredContent"]);
+            assert!(text.chars().count() <= most, "{most} {arguments}: {text}");
+            assert!(text.starts_with("mainnet"), "{text}");
+            if result["isError"] == true {
+                assert!(text.ends_with("exit: 3 strict\n"), "{text}");
+                continue;
+            }
+            assert!(
+                object.to_string().len() <= 4 * most,
+                "{most} {arguments}: {object}"
+            );
+            let next = object["next"].as_array().unwrap().iter();
+            let next = next.flat_map(|it| it.as_str().unwrap().split(' '));
+            for handle in next.filter(|it| it.starts_with('@')) {
+                assert!(object["refs"][handle].is_string(), "{object}");
+            }
+            let of_text = text.lines().filter(|it| it.starts_with("next"));
+            let of_text = of_text
+                .flat_map(|it| it.split(' '))
+                .filter(|it| it.starts_with('@'));
+            for handle in of_text {
+                assert!(text.matches(handle).count() > 1, "{text}");
+            }
+        }
+    }
+}
+
 /// What the skill lists is what the tool takes.
 #[test]
 fn a_call_can_be_held_to_a_policy() {

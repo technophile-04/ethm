@@ -17,9 +17,9 @@ pub struct GivenAbi {
     built: Option<Arc<Built>>,
 }
 
-/// The largest file that is read. An artifact with the whole syntax tree of a
-/// contract is a few megabytes.
-const MOST_ABI: usize = 32 << 20;
+/// The most that is read of all files of a command. An artifact with the whole
+/// syntax tree of a contract is a few megabytes.
+const MOST_ABI: u64 = 32 << 20;
 
 /// A file that has no ABI in it.
 #[derive(Debug, thiserror::Error)]
@@ -32,12 +32,12 @@ pub enum GivenAbiError {
         /// Why.
         source: std::io::Error,
     },
-    /// It is larger than any ABI.
-    #[error("{file} is {bytes} bytes, and {MOST_ABI} is the most")]
+    /// It is larger than any ABI, or all of them together are.
+    #[error("with {file} the ABI files have {bytes} bytes, and {MOST_ABI} is the most")]
     TooLong {
-        /// The file.
+        /// The file that was too much.
         file: String,
-        /// Its size.
+        /// The size of the files up to it.
         bytes: u64,
     },
     /// It is something else.
@@ -61,36 +61,45 @@ struct Artifact {
 impl GivenAbi {
     /// Reads a list of ABI entries, or an artifact of Foundry or Hardhat.
     pub fn open(file: &Path) -> Result<Self, GivenAbiError> {
-        let bytes = Self::bytes(file)?;
+        let bytes = Self::bytes(&[file])?.concat();
         Self::read(&file.display().to_string(), &bytes)
     }
 
-    /// The bytes of a file that can have an ABI in it. Its size is looked at
-    /// before anything is read.
-    pub fn bytes(file: &Path) -> Result<Vec<u8>, GivenAbiError> {
-        let name = file.display().to_string();
-        let failed = |source| GivenAbiError::File {
-            file: name.clone(),
+    /// The bytes of files that can have an ABI in them. All of them together
+    /// have one limit, and their sizes are looked at before anything is read.
+    pub fn bytes(files: &[impl AsRef<Path>]) -> Result<Vec<Vec<u8>>, GivenAbiError> {
+        let failed = |file: &Path, source| GivenAbiError::File {
+            file: file.display().to_string(),
             source,
         };
-        let mut open = fs::File::open(file).map_err(failed)?;
-        let bytes = open.metadata().map_err(failed)?.len();
-        if bytes > MOST_ABI as u64 {
-            return Err(GivenAbiError::TooLong { file: name, bytes });
+        let too_long = |file: &Path, bytes| GivenAbiError::TooLong {
+            file: file.display().to_string(),
+            bytes,
+        };
+        let mut all = 0_u64;
+        for file in files.iter().map(AsRef::as_ref) {
+            let size = fs::metadata(file).map_err(|source| failed(file, source))?;
+            all = all.saturating_add(size.len());
+            if all > MOST_ABI {
+                return Err(too_long(file, all));
+            }
         }
-        let mut read = Vec::new();
         // A pipe has no size, and a file can grow.
-        let limit = MOST_ABI as u64 + 1;
-        Read::take(&mut open, limit)
-            .read_to_end(&mut read)
-            .map_err(failed)?;
-        match read.len() > MOST_ABI {
-            true => Err(GivenAbiError::TooLong {
-                file: name,
-                bytes: read.len() as u64,
-            }),
-            false => Ok(read),
+        let mut left = MOST_ABI;
+        let mut every = Vec::new();
+        for file in files.iter().map(AsRef::as_ref) {
+            let mut read = Vec::new();
+            let open = fs::File::open(file).map_err(|source| failed(file, source))?;
+            let limit = left + 1;
+            let read_all = open.take(limit).read_to_end(&mut read);
+            let count = read_all.map_err(|source| failed(file, source))? as u64;
+            if count > left {
+                return Err(too_long(file, MOST_ABI - left + count));
+            }
+            left -= count;
+            every.push(read);
         }
+        Ok(every)
     }
 
     /// The same from the bytes of a file that is called `name`.

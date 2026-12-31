@@ -158,6 +158,15 @@ impl Receipt {
             _ => None,
         }
     }
+
+    /// Whether its logs can be its own: each names its transaction and its
+    /// block, and one that reverted has none.
+    pub(crate) fn has_its_own_logs(&self) -> bool {
+        let is_its = |log: &Log| {
+            log.transaction_hash == self.transaction_hash && log.block_hash == self.block_hash
+        };
+        self.logs.iter().all(is_its) && (self.logs.is_empty() || self.succeeded() != Some(false))
+    }
 }
 
 /// One log.

@@ -21,6 +21,7 @@ mod layout;
 mod reads;
 mod record;
 mod run;
+mod trial;
 mod why;
 
 pub use alloy_json_abi::{Function, JsonAbi};

@@ -8,7 +8,7 @@ use std::{
 use alloy_primitives::{Address, B256};
 use ethm_core::{Fact, Header, ValueGrade, Verdict};
 use ethm_eip8317::Contradiction;
-use ethm_state::{BlockId, CodeIdentity, ProofBudget, StatePoint, in_parallel};
+use ethm_state::{BlockId, CodeIdentity, StatePoint, in_parallel};
 use ethm_views::{
     BlockEnv, CallError, Cause, JsonAbi, ReadSet, Value, ViewCall, ViewDelta, ViewError, ViewEval,
     called, eval, eval_at, follow, function, probe_getter,
@@ -308,23 +308,24 @@ impl Reader<'_> {
                 from.number()
             )));
         }
-        let blocks = self.state.blocks(&chain[1..])?;
+        let blocks = self.state.lists(&chain[1..])?;
         let mut decoded: Vec<Fact> = Vec::new();
         let followed = follow(self.state, &call.spec, prev, &blocks, |block, accounts| {
             let accounts: Vec<Address> = accounts.iter().copied().collect();
             let described = self.with_given(block, &accounts)?;
             let layouts = self.layouts.assign(block, &described, &[])?;
-            let stream = self.decode(block, &layouts, &accounts, ProofBudget::ASKED)?;
-            let holds = |fact: &Fact| accounts.contains(&fact.account);
+            let block = self.state.block(block.header.hash())?;
+            let said = self.decode_for(&block, &layouts, &accounts)?;
             if self.given_describes(&layouts, &accounts) {
                 naming.given.set(true);
             }
-            naming
-                .wrong
-                .borrow_mut()
-                .extend(used_and_wrong(&stream, &layouts, holds));
-            decoded.extend(stream.facts.iter().filter(|fact| holds(fact)).cloned());
-            Ok::<_, Failed>(stream)
+            naming.wrong.borrow_mut().extend(used_and_wrong(
+                &layouts,
+                &said.contradictions,
+                &said.facts,
+            ));
+            decoded.extend(said.facts.iter().cloned());
+            Ok::<_, Failed>(said.facts)
         })?;
         let numbers: BTreeMap<B256, u64> = chain
             .iter()
@@ -338,22 +339,28 @@ impl Reader<'_> {
             .deltas
             .into_iter()
             .map(|delta| {
-                let block = blocks
+                let listed = blocks
                     .iter()
                     .find(|block| block.header.hash() == delta.to.block);
                 let mut cited: BTreeSet<B256> = BTreeSet::new();
                 let mut transactions = BTreeMap::new();
+                let block = match &delta.steps {
+                    Some(steps) if !steps.is_empty() => Some(self.state.block(delta.to.block)?),
+                    _ => None,
+                };
                 for step in delta.steps.iter().flatten() {
                     if let Cause::Writes { idx, facts } = &step.cause {
                         cited.extend(facts);
-                        let by = block.and_then(|it| transaction_at(&it.transactions, *idx));
+                        let by = block
+                            .as_ref()
+                            .and_then(|it| transaction_at(&it.transactions, *idx));
                         transactions.extend(by.map(|hash| (*idx, hash)));
                     }
                 }
-                Moved {
+                Ok(Moved {
                     after: place(delta.from),
                     block: place(delta.to),
-                    committed: block.is_some_and(|block| block.committed),
+                    committed: listed.is_some_and(|block| block.committed),
                     facts: decoded
                         .iter()
                         .filter(|fact| cited.contains(&fact.id()))
@@ -361,9 +368,9 @@ impl Reader<'_> {
                         .collect(),
                     transactions,
                     delta,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(Path {
             last: followed.last,
             moves,

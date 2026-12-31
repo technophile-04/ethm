@@ -6,11 +6,11 @@
 //! the View is run there. Each step is the View's true value at a real point,
 //! so the steps cannot add up to anything but the whole change.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 use alloy_primitives::{Address, B256};
-use ethm_core::FactStream;
-use ethm_state::{Block, State, StatePoint};
+use ethm_core::Fact;
+use ethm_state::{Listed, State, StatePoint};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -77,19 +77,20 @@ pub struct Followed {
 /// Takes a View from the end of one block to the end of the next, and says
 /// what moved it.
 ///
-/// `facts` decodes the block with the accounts whose writes are to be named.
-/// It is asked once, and only when a write moved the View.
+/// `facts` gives the Facts of the block about the accounts whose writes are to
+/// be named. It is asked once, and only when a write moved the View, so only
+/// then does the block have to be read whole.
 pub fn advance<E: From<ViewError>>(
     state: &State,
     spec: &ViewSpec,
     prev: &ViewEval,
-    block: &Block,
-    facts: impl FnOnce(&BTreeSet<Address>) -> Result<FactStream, E>,
+    block: &Listed,
+    facts: impl FnOnce(&BTreeSet<Address>) -> Result<Vec<Fact>, E>,
 ) -> Result<(ViewEval, ViewDelta), E> {
     let from = StatePoint::end(block.header.parent_hash());
     let to = StatePoint::end(block.header.hash());
     debug_assert_eq!(prev.at, from, "a View goes one block at a time");
-    let env = BlockEnv::of(state, &block.header)?;
+    let env = BlockEnv::new(state.network(), &block.header, block.trusted);
     let before = state.at(from).map_err(ViewError::from)?;
     let inside = state.at(to).map_err(ViewError::from)?;
     // It mostly reads what it read last time.
@@ -107,7 +108,7 @@ pub fn advance<E: From<ViewError>>(
     }
     // Then the state after each index that touches what the View reads by
     // then. A write can send it down another path that reads other things.
-    let list = block.input.change_list();
+    let list = &block.change_list;
     let mut done = None;
     let mut moved: Vec<(usize, u32, ReadSet)> = Vec::new();
     while let Some(idx) = now
@@ -145,10 +146,9 @@ pub fn advance<E: From<ViewError>>(
             .iter()
             .flat_map(|(_, _, reads)| reads.touched_accounts(list))
             .collect();
-        let stream = facts(&accounts)?;
+        let facts = facts(&accounts)?;
         for (step, idx, reads) in moved {
-            let cited = stream
-                .facts
+            let cited = facts
                 .iter()
                 .filter(|fact| fact.at.idx == idx && reads.holds(fact))
                 .map(|fact| fact.id())
@@ -175,8 +175,8 @@ pub fn follow<E: From<ViewError>>(
     state: &State,
     spec: &ViewSpec,
     prev: ViewEval,
-    blocks: &[Arc<Block>],
-    mut facts: impl FnMut(&Block, &BTreeSet<Address>) -> Result<FactStream, E>,
+    blocks: &[Listed],
+    mut facts: impl FnMut(&Listed, &BTreeSet<Address>) -> Result<Vec<Fact>, E>,
 ) -> Result<Followed, E> {
     let mut followed = Followed {
         last: prev,
@@ -188,15 +188,16 @@ pub fn follow<E: From<ViewError>>(
     let mut unproven: Option<StatePoint> = None;
     let mut rules = None;
     for block in blocks {
-        let env = BlockEnv::of(state, &block.header)?;
-        let same_rules = match rules.replace(env.clone()) {
-            Some(before) => env.same_rules(&before),
+        let env = BlockEnv::new(state.network(), &block.header, block.trusted);
+        let same_rules = match &rules {
+            Some(before) => env.same_rules(before),
             None => {
                 let before = state.header(block.header.parent_hash());
                 let before = before.map_err(ViewError::from)?;
-                env.same_rules(&BlockEnv::of(state, &before)?)
+                env.same_rules(&BlockEnv::new(state.network(), &before, block.trusted))
             }
         };
+        rules = Some(env);
         if same_rules && staleness(&followed.last.reads, block) == Staleness::Fresh {
             if !block.committed {
                 unproven.get_or_insert(followed.last.at);

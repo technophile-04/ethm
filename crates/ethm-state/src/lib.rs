@@ -10,6 +10,10 @@
 //! [`ethm_core::verify`] first. The one exception is an ENS name, which only
 //! a node can resolve here, and [`State::resolve_name`] says so.
 //!
+//! A block comes in two tiers: [`Listed`], its header and what it changed, and
+//! [`Block`], all of it. A reader takes the first until it needs the second,
+//! see ADR 0010.
+//!
 //! Everything blocks. A reader that waits on the network waits in its own
 //! thread, see ADR 0007.
 
@@ -21,6 +25,7 @@ mod endpoints;
 mod fixture;
 mod identity;
 mod journal;
+mod known;
 mod network;
 mod private;
 mod reader;
@@ -33,7 +38,7 @@ mod state;
 mod store;
 mod trust;
 
-pub use backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend};
+pub use backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want};
 pub use beacon::BeaconLightClient;
 pub use endpoints::{Endpoints, OpenError, Opened};
 pub use fixture::FixtureBackend;
@@ -44,7 +49,7 @@ pub use private::{private_dir, write_private};
 pub use reader::StateReader;
 pub use recorded::{HeaderFrom, RecordedBlock, RecordedError};
 pub use rpc::{Endpoint, VerifiedRpc};
-pub use source::{Source, SourceMatch, SourceRepo, Sourcify};
-pub use state::{Block, HeadView, ProofBudget, State, StateError, StatePoint, in_parallel};
+pub use source::{Fetched, Source, SourceMatch, SourceRepo, Sourcify};
+pub use state::{Block, HeadView, Listed, ProofBudget, State, StateError, StatePoint, in_parallel};
 pub use store::Store;
 pub use trust::{Anchor, HeadTrust, RecordedHead, RpcUntrusted, TrustError, TrustedHead};

@@ -11,9 +11,9 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, U256, address, keccak256};
-use ethm_core::{ChangeList, FactStream, HintSet, LayoutSet, Prestate, prepare, wire};
+use ethm_core::{ChangeList, Fact, HintSet, LayoutSet, Prestate, prepare_for, wire};
 use ethm_state::{
-    Block, BlockId, DelegationRules, FixtureBackend, Journal, Network, ProofBudget, RecordedHead,
+    BlockId, DelegationRules, FixtureBackend, Journal, Listed, Network, ProofBudget, RecordedHead,
     State, StateError, StatePoint, Store,
 };
 use ethm_views::{
@@ -119,13 +119,14 @@ fn probes() -> Result {
 /// Decodes a block for the writes of some accounts, as the daemon does.
 fn facts(
     state: &State,
-    block: &Block,
+    block: &Listed,
     asked: &[Address],
-) -> std::result::Result<FactStream, StateError> {
+) -> std::result::Result<Vec<Fact>, StateError> {
     let (layouts, hints) = (LayoutSet::empty(), HintSet::default());
-    let prepared = prepare(&block.input, &layouts, &hints);
-    let prestate = state.prestate(block, &prepared.needs(), asked, ProofBudget::ASKED)?;
-    Ok(prepared.decode(&prestate))
+    let block = state.block(block.header.hash())?;
+    let prepared = prepare_for(&block.input, &layouts, &hints, asked);
+    let prestate = state.prestate(&block, &prepared.needs(), asked, ProofBudget::ASKED)?;
+    Ok(prepared.decode(&prestate).facts)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -142,7 +143,7 @@ fn views() -> Result {
     let chain = state.range(last.number() - 7, &last)?;
     let tokens = call(TOKEN, &format!("balanceOf(address)(uint256) {HOLDER}"))?;
     let first = eval_at(&state, &chain[0], &tokens.spec)?;
-    let blocks = state.blocks(&chain[1..])?;
+    let blocks = state.lists(&chain[1..])?;
     let (took, said) = median(101, || {
         let followed = follow(
             &state,
@@ -162,16 +163,12 @@ fn views() -> Result {
         .iter()
         .find(|block| block.header.number() == MOVED)
         .ok_or("the block is not recorded")?;
+    let moved = state.block(moved.header.hash())?;
     let (took, count) = median(101, || {
         let (layouts, hints) = (LayoutSet::empty(), HintSet::default());
-        let stream = prepare(&moved.input, &layouts, &hints).decode(&Prestate::empty());
-        let of_token = |fact: &&ethm_core::Fact| fact.account == TOKEN;
-        let ids: Vec<B256> = stream
-            .facts
-            .iter()
-            .filter(of_token)
-            .map(|it| it.id())
-            .collect();
+        let said = prepare_for(&moved.input, &layouts, &hints, &[TOKEN]);
+        let said = said.decode(&Prestate::empty());
+        let ids: Vec<B256> = said.facts.iter().map(Fact::id).collect();
         Ok(keccak256(ids.concat()))
     })?;
     print("decode, one contract of a block", took, count);

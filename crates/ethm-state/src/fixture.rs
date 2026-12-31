@@ -173,11 +173,17 @@ impl StateBackend for FixtureBackend {
             .ok_or_else(|| missing(&format!("the change list of block {hash}")))
     }
 
+    fn change_list(&self, hash: B256) -> Result<Vec<u8>, BackendError> {
+        self.store
+            .change_list(hash)
+            .ok_or_else(|| missing(&format!("the change list of block {hash}")))
+    }
+
     fn proof(&self, account: Address, slots: &[U256], at: B256) -> Result<Vec<u8>, BackendError> {
         // An empty block has its parent's state, and so its parent's proofs.
         let mut at = at;
         loop {
-            if let Some(proof) = self.store.whole_proof(account, slots, at) {
+            if let Some(proof) = self.store.proof(account, slots, at) {
                 return Ok(proof);
             }
             let (_, header) = self.read(at)?;

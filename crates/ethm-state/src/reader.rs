@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::ValueGrade;
 
-use crate::state::{State, StateError, StatePoint, in_parallel};
+use crate::state::{State, StateError, StatePoint};
 
 /// Reads the state at one point of the chain.
 ///
@@ -98,10 +98,6 @@ impl<'a> StateReader<'a> {
         for (account, slot) in slots {
             wanted.entry(*account).or_default().push(*slot);
         }
-        let wanted: Vec<_> = wanted.into_iter().collect();
-        in_parallel(&wanted, |(account, slots)| {
-            let _ = self.state.slots(*account, slots, self.at);
-            let _ = self.state.code_hash(*account, self.at);
-        });
+        self.state.fetch_ahead(wanted, self.at);
     }
 }

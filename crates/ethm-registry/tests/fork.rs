@@ -236,7 +236,10 @@ fn a_block_that_was_read_before_does_not_stand_in() {
             fork.chain.clone(),
             if kept { store } else { store.without_blocks() },
         );
+        let listed = state.listed(LAST_BEFORE).unwrap();
         let block = state.block(LAST_BEFORE).unwrap();
+        // The Change List alone is from where the block is.
+        assert_eq!(listed.change_list.hash(), block.input.change_list().hash());
         block.input.change_list().accounts().len()
     };
     let nothing = |_, mut block: ServedBlock| {

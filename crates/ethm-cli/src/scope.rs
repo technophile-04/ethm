@@ -160,7 +160,7 @@ impl<'a> Scope<'a> {
         Self {
             network,
             block: block.block,
-            span: Span::Block(&block.transactions),
+            span: Span::Block(block.transactions.as_deref().unwrap_or_default()),
             tx: None,
             facts: block.facts.iter().collect(),
             checks: Vec::new(),

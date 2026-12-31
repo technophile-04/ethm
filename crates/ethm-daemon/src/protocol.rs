@@ -562,8 +562,10 @@ pub struct Reorg {
 pub struct TailBlock {
     /// The block.
     pub block: BlockLine,
-    /// The hash of each of its transactions.
-    pub transactions: Vec<B256>,
+    /// The hash of each of its transactions. `None` when the block does
+    /// nothing to the contracts asked about: its header and Change List say
+    /// so, and no more of it was read.
+    pub transactions: Option<Vec<B256>>,
     /// The writes in scope by class.
     #[serde(with = "coverage")]
     pub coverage: Coverage,

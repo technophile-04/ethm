@@ -1,0 +1,9 @@
+{
+  "about": "What was proven at the head before its block was read does not reach the blocks before it, so a node is asked for old state that nothing needs.",
+  "file": "crates/ethm-state/src/known.rs",
+  "find": "run.observe(*account, *field, block, *value);",
+  "replace": "let _ = (account, field, value);",
+  "package": "ethm-state",
+  "test": "state",
+  "caught_by": "what_is_proven_at_the_head_is_not_asked_for_again_some_blocks_before"
+}

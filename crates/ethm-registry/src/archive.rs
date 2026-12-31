@@ -16,7 +16,7 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{BlockInput, Header, HintSet, KeyHint, LayoutSet, Prestate, prepare, verify};
 use ethm_state::{
     BackendError, BlockId, Capabilities, HeaderFrom, Network, RecordedBlock, ServedBlock, Sourcify,
-    State, StateBackend, StateError, Store, TrustedHead, in_parallel,
+    State, StateBackend, StateError, Store, TrustedHead, Want, in_parallel,
 };
 use serde::{Deserialize, Serialize};
 
@@ -199,6 +199,10 @@ impl StateBackend for Nodes {
         self.ask(|node| node.block(hash))
     }
 
+    fn change_list(&self, hash: B256) -> Result<Vec<u8>, BackendError> {
+        self.ask(|node| node.change_list(hash))
+    }
+
     fn proof(&self, account: Address, slots: &[U256], at: B256) -> Result<Vec<u8>, BackendError> {
         self.ask(|node| node.proof(account, slots, at))
     }
@@ -217,6 +221,20 @@ impl StateBackend for Nodes {
 
     fn subscribe(&self, after: B256, wait: Duration) -> Result<B256, BackendError> {
         self.ask(|node| node.subscribe(after, wait))
+    }
+
+    fn fetch_batch(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
+        let none = BackendError::NotFound("no node was given".into());
+        let mut answers = vec![Err(none); wants.len()];
+        for node in &self.0 {
+            let missing = |place: &usize| answers[*place].is_err();
+            let places: Vec<usize> = (0..wants.len()).filter(missing).collect();
+            let left: Vec<Want> = places.iter().map(|place| wants[*place].clone()).collect();
+            for (place, answer) in places.into_iter().zip(node.fetch_batch(&left)) {
+                answers[place] = answer;
+            }
+        }
+        answers
     }
 }
 
@@ -706,6 +724,13 @@ impl StateBackend for Archived {
         }
     }
 
+    fn change_list(&self, hash: B256) -> Result<Vec<u8>, BackendError> {
+        match self.kept(hash) {
+            Some(block) => Ok(block.change_list),
+            None => self.node.change_list(hash),
+        }
+    }
+
     fn proof(&self, account: Address, slots: &[U256], at: B256) -> Result<Vec<u8>, BackendError> {
         self.node.proof(account, slots, at)
     }
@@ -724,5 +749,17 @@ impl StateBackend for Archived {
 
     fn subscribe(&self, after: B256, wait: Duration) -> Result<B256, BackendError> {
         self.node.subscribe(after, wait)
+    }
+
+    fn fetch_batch(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
+        let mut answers = self.node.fetch_batch(wants);
+        for (want, answer) in wants.iter().zip(&mut answers) {
+            if let Want::ChangeList(hash) = want
+                && let Some(block) = self.kept(*hash)
+            {
+                *answer = Ok(block.change_list.into());
+            }
+        }
+        answers
     }
 }

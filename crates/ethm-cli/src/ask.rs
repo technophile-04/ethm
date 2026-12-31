@@ -768,8 +768,8 @@ fn tail_things(tail: &Tail) -> Vec<Thing> {
     let facts: Vec<&Fact> = tail.blocks.iter().flat_map(|block| &block.facts).collect();
     let by = tail.blocks.iter().flat_map(|block| {
         block.facts.iter().map(|fact| {
-            block
-                .transactions
+            let transactions = block.transactions.as_ref()?;
+            transactions
                 .get(fact.at.idx.checked_sub(1)? as usize)
                 .copied()
         })

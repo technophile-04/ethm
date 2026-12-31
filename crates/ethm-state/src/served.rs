@@ -9,10 +9,13 @@ use std::{
 
 type Answer = dyn Fn(&str, &[u8]) -> (u16, String) + Send + Sync;
 
+/// A request: its path and its body.
+type Asked = (String, Vec<u8>);
+
 /// A server on this machine that remembers what it was asked.
 pub(crate) struct Served {
     pub(crate) url: String,
-    asked: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    asked: Arc<Mutex<Vec<Asked>>>,
 }
 
 impl Served {
@@ -23,7 +26,7 @@ impl Served {
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let asked: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::default();
+        let asked: Arc<Mutex<Vec<Asked>>> = Arc::default();
         let (answer, seen): (Arc<Answer>, _) = (Arc::new(answer), asked.clone());
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {

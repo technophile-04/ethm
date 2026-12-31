@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Reverse,
+    collections::BTreeMap,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -9,8 +10,8 @@ use alloy_primitives::{Address, B256};
 use ethm_core::LayoutSet;
 use ethm_eip8317::{ComposeError, Layout, LayoutEnvelope, LayoutPart, PartRole, Strength};
 use ethm_state::{
-    Block, CodeIdentity, DelegationRules, Source, SourceMatch, State, StateError, StatePoint,
-    in_parallel,
+    Block, CodeIdentity, DelegationRules, Listed, Source, SourceMatch, State, StateError,
+    StatePoint, in_parallel,
 };
 use serde_json::json;
 
@@ -19,6 +20,10 @@ use crate::{
     solc::from_source,
     tree::RegistryError,
 };
+
+/// Layouts kept that were made from source. A source can be some megabytes,
+/// and is held with each.
+const MADE_MOST: usize = 64;
 
 /// A Layout File a reader supplied, with its evidence when there was any.
 #[derive(Clone, Debug)]
@@ -138,7 +143,7 @@ impl<'a> Layouts<'a> {
     pub fn timeline(
         &self,
         account: Address,
-        block: &Block,
+        block: &Listed,
     ) -> Result<Vec<(u32, CodeIdentity)>, StateError> {
         self.state.code_timeline(account, block, &self.rules)
     }
@@ -201,9 +206,9 @@ impl<'a> Layouts<'a> {
     /// A file that is bound to code by `codeHashes` can be for any of them,
     /// so the code of each is looked up, which takes some requests for each.
     /// One whose state is not served is left out.
-    pub fn given_in(&self, block: &Block) -> Result<Vec<Address>, StateError> {
+    pub fn given_in(&self, block: &Listed) -> Result<Vec<Address>, StateError> {
         let chain_id = self.state.network().chain_id();
-        let wrote = block.input.change_list().accounts().iter();
+        let wrote = block.change_list.accounts().iter();
         let accounts: Vec<Address> = wrote
             .filter(|changed| !changed.storage_changes.is_empty())
             .map(|changed| changed.address)
@@ -366,14 +371,7 @@ impl<'a> Layouts<'a> {
         let Some(source) = self.source_of(address, code_hash)? else {
             return Ok(None);
         };
-        Ok(from_source(&source).ok().map(|converted| Described {
-            layout: converted.layout,
-            envelopes: vec![converted.envelope],
-            grade: match source.matched {
-                SourceMatch::Exact => LayoutGrade::Build,
-                SourceMatch::Partial => LayoutGrade::PartialSource,
-            },
-        }))
+        Ok(of_source(&source))
     }
 
     /// The registry's layout for the code that `holder` has.
@@ -446,7 +444,7 @@ impl<'a> Layouts<'a> {
     /// given file or the registry describes them.
     pub fn assign(
         &self,
-        block: &Block,
+        block: &Listed,
         accounts: &[Address],
         others: &[Address],
     ) -> Result<LayoutSet, ChooseError> {
@@ -473,23 +471,18 @@ impl<'a> Layouts<'a> {
         let mut set = LayoutSet::empty();
         for step in in_parallel(&accounts, |(account, reach)| steps(*account, *reach)) {
             for step in step? {
-                let nothing = nothing(step.code_hash);
-                let bare = set
-                    .clone()
-                    .assign(step.account, step.from_idx, nothing, [])
-                    .unwrap_or_else(|_| set.clone());
+                let assign = |layout, envelopes: Vec<LayoutEnvelope>| {
+                    let set = set.clone();
+                    set.assign(step.account, step.from_idx, layout, envelopes)
+                };
                 // Evidence that is not for its file is refused, and then the
                 // file is not used.
-                set = match step.described {
-                    Some(described) => set
-                        .assign(
-                            step.account,
-                            step.from_idx,
-                            described.layout,
-                            described.envelopes,
-                        )
-                        .unwrap_or(bare),
-                    None => bare,
+                let described = step
+                    .described
+                    .and_then(|it| assign(it.layout, it.envelopes).ok());
+                set = match described {
+                    Some(described) => described,
+                    None => assign(nothing(step.code_hash), Vec::new()).unwrap_or(set),
                 };
             }
         }
@@ -504,6 +497,37 @@ impl<'a> Layouts<'a> {
             .filter(|source| source.matched == SourceMatch::Exact && !source.name.is_empty())
             .map(|source| source.name.clone()))
     }
+}
+
+/// The compiler's layout for some source. `None` when there is none to read.
+///
+/// Every answer about a contract needs this, and to parse a compiler's output
+/// takes longer than to read the block. So the last ones are kept, by the
+/// hash of the code and only as long as the source is the same one.
+fn of_source(source: &Arc<Source>) -> Option<Described> {
+    type Made = (Arc<Source>, Option<Described>);
+    static MADE: Mutex<BTreeMap<B256, Made>> = Mutex::new(BTreeMap::new());
+    let made = || MADE.lock().unwrap_or_else(PoisonError::into_inner);
+
+    if let Some((from, described)) = made().get(&source.code_hash)
+        && Arc::ptr_eq(from, source)
+    {
+        return described.clone();
+    }
+    let described = from_source(source).ok().map(|converted| Described {
+        layout: converted.layout,
+        envelopes: vec![converted.envelope],
+        grade: match source.matched {
+            SourceMatch::Exact => LayoutGrade::Build,
+            SourceMatch::Partial => LayoutGrade::PartialSource,
+        },
+    });
+    let mut made = made();
+    if made.len() >= MADE_MOST {
+        made.clear();
+    }
+    made.insert(source.code_hash, (source.clone(), described.clone()));
+    described
 }
 
 /// Where a layout may be looked up.
@@ -542,4 +566,46 @@ fn nothing(code_hash: B256) -> Layout {
         "types": {},
     });
     Layout::parse(file.to_string().as_bytes()).expect("a file with no entries is valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(name: &str, matched: SourceMatch) -> Arc<Source> {
+        let storage = json!([
+            { "label": name, "slot": "0", "offset": 0, "type": "t_uint256" }
+        ]);
+        let types = json!({
+            "t_uint256": { "encoding": "inplace", "label": "uint256", "numberOfBytes": "32" }
+        });
+        Arc::new(Source {
+            code_hash: B256::repeat_byte(7),
+            matched,
+            name: "Token".into(),
+            language: "Solidity".into(),
+            compiler: "0.8.30".into(),
+            abi: json!([]),
+            storage_layout: Some(json!({ "storage": storage, "types": types })),
+            files: BTreeMap::new(),
+        })
+    }
+
+    /// Somebody can verify the same code again, this time with the metadata.
+    /// The names are other ones then, and the hash of the code is not.
+    #[test]
+    fn a_layout_is_kept_for_its_source_and_not_for_its_code() {
+        let partial = source("a", SourceMatch::Partial);
+        let exact = source("b", SourceMatch::Exact);
+        for (source, label, grade) in [
+            (&partial, "a", LayoutGrade::PartialSource),
+            (&partial, "a", LayoutGrade::PartialSource),
+            (&exact, "b", LayoutGrade::Build),
+            (&partial, "a", LayoutGrade::PartialSource),
+        ] {
+            let described = of_source(source).unwrap();
+            let named = described.layout.label_at(alloy_primitives::U256::ZERO);
+            assert_eq!((named, described.grade), (Some(label), grade));
+        }
+    }
 }

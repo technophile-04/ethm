@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     env::BlockEnv,
     reads::ReadSet,
-    record::{Assumed, Recorded, Unread, Watch, Within},
+    record::{Recorded, Unread, Watch},
 };
 
 /// Who every View is called by. Code can read it, so it is part of what a
@@ -129,27 +129,7 @@ pub fn eval(
     env: &BlockEnv,
     spec: &ViewSpec,
 ) -> Result<ViewEval, ViewError> {
-    Ok(run(state, env, spec, &Assumed::default())?)
-}
-
-/// How a run ends with some slots read as other values than they have, or
-/// `None` when that sends it to an account that is not `within`.
-pub(crate) fn trial(
-    state: StateReader<'_>,
-    env: &BlockEnv,
-    spec: &ViewSpec,
-    slots: BTreeMap<(Address, U256), U256>,
-    within: &Within<'_>,
-) -> Result<Option<Outcome>, ViewError> {
-    let assumed = Assumed {
-        slots,
-        within: Some(within),
-    };
-    match run(state, env, spec, &assumed) {
-        Ok(eval) => Ok(Some(eval.outcome)),
-        Err(EVMError::Database(Unread::Outside)) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    Ok(run(state, env, spec)?)
 }
 
 impl From<EVMError<Unread>> for ViewError {
@@ -164,35 +144,44 @@ impl From<EVMError<Unread>> for ViewError {
     }
 }
 
-fn run(
-    state: StateReader<'_>,
-    env: &BlockEnv,
-    spec: &ViewSpec,
-    assumed: &Assumed<'_>,
-) -> Result<ViewEval, EVMError<Unread>> {
-    let tx = TxEnv {
+impl From<ExecutionResult> for Outcome {
+    fn from(result: ExecutionResult) -> Self {
+        match result {
+            ExecutionResult::Success { output, .. } => Self::Returned(output.into_data()),
+            ExecutionResult::Revert { output, .. } => Self::Reverted(output),
+            ExecutionResult::Halt { reason, .. } => Self::Halted(format!("{reason:?}")),
+        }
+    }
+}
+
+/// A View as the EVM takes it.
+pub(crate) fn transaction(spec: &ViewSpec) -> TxEnv {
+    TxEnv {
         caller: FROM,
         kind: TxKind::Call(spec.target),
         data: spec.call.clone(),
         gas_limit: GAS,
         chain_id: None,
         ..TxEnv::default()
-    };
+    }
+}
+
+fn run(
+    state: StateReader<'_>,
+    env: &BlockEnv,
+    spec: &ViewSpec,
+) -> Result<ViewEval, EVMError<Unread>> {
     let mut evm = Context::mainnet()
-        .with_db(Recorded::new(state, env, assumed))
+        .with_db(Recorded::new(state, env))
         .with_block(env.evm.block_env.clone())
         .with_cfg(env.evm.cfg_env.clone())
-        .with_tx(tx)
+        .with_tx(transaction(spec))
         .build_mainnet_with_inspector(Watch::default());
     // A transaction also pays for itself: it loads its sender and the
     // block's beneficiary. A View is only the call, so it takes the way of a
     // system call and reads nothing that its code does not ask for.
     let ran = MainnetHandler::<_, EVMError<Unread>, _>::default().inspect_run_system_call(&mut evm);
-    let outcome = match ran? {
-        ExecutionResult::Success { output, .. } => Outcome::Returned(output.into_data()),
-        ExecutionResult::Revert { output, .. } => Outcome::Reverted(output),
-        ExecutionResult::Halt { reason, .. } => Outcome::Halted(format!("{reason:?}")),
-    };
+    let outcome = ran?.into();
     let watch = evm.inspector;
     let reads = evm.ctx.journaled_state.database.reads(&watch);
     // The block's own facts only count when the run asked for one.

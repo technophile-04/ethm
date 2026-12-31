@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use alloy_eips::eip7928::AccountChanges;
 use alloy_primitives::{Address, U256};
 use ethm_core::{ChangeList, Fact, FactKind};
-use ethm_state::Block;
+use ethm_state::Listed;
 use revm::bytecode::opcode;
 use serde::{Deserialize, Serialize};
 
@@ -136,6 +136,12 @@ impl ReadSet {
         changed.flat_map(|one| self.touched_by(one)).collect()
     }
 
+    /// Whether a list changes anything here.
+    pub fn is_touched(&self, list: &ChangeList) -> bool {
+        let mut changed = list.accounts().iter();
+        changed.any(|one| self.touched_by(one).next().is_some())
+    }
+
     /// The accounts in a list that have something here changed.
     pub fn touched_accounts(&self, list: &ChangeList) -> BTreeSet<Address> {
         list.accounts()
@@ -184,12 +190,12 @@ pub enum Staleness {
 
 /// Whether a run that read `reads` has to be made again after `block`, which
 /// comes right after the block it was made at.
-pub fn staleness(reads: &ReadSet, block: &Block) -> Staleness {
+pub fn staleness(reads: &ReadSet, block: &Listed) -> Staleness {
     if !reads.env.is_empty() {
         Staleness::Volatile
-    } else if reads.touched_at(block.input.change_list()).is_empty() {
-        Staleness::Fresh
-    } else {
+    } else if reads.is_touched(&block.change_list) {
         Staleness::Touched
+    } else {
+        Staleness::Fresh
     }
 }

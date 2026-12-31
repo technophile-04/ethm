@@ -13,10 +13,10 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::Decodable;
-use ethm_core::{FactStream, Header, HintSet, LayoutSet, ValueGrade, prepare};
+use ethm_core::{Fact, Header, HintSet, LayoutSet, ValueGrade, prepare};
 use ethm_state::{
-    BackendError, Block, BlockId, Capabilities, FixtureBackend, Network, ProofBudget, RpcUntrusted,
-    ServedBlock, State, StateBackend, StatePoint,
+    BackendError, BlockId, Capabilities, FixtureBackend, Listed, Network, ProofBudget,
+    RpcUntrusted, ServedBlock, State, StateBackend, StatePoint,
 };
 use ethm_views::{
     BlockEnv, Cause, CauseStep, EnvReads, Outcome, Staleness, Value, ViewCall, ViewDelta,
@@ -170,13 +170,13 @@ struct Chains {
 }
 
 impl Chains {
-    /// Makes one of the two the chain everybody is on, and gives its blocks
-    /// after the first.
-    fn switch(&self, to: &[Header]) -> Vec<Arc<Block>> {
+    /// Makes one of the two the chain everybody is on, and gives the lists of
+    /// its blocks after the first.
+    fn switch(&self, to: &[Header]) -> Vec<Listed> {
         let (latest, finalized) = (to.last().unwrap(), &to[0]);
         self.backend.set_heads(latest.hash(), finalized.hash());
         assert_eq!(self.state.head().unwrap().latest.hash(), latest.hash());
-        self.state.blocks(&to[1..]).unwrap()
+        self.state.lists(&to[1..]).unwrap()
     }
 }
 
@@ -240,14 +240,15 @@ fn chains(test: &str) -> Chains {
 
 fn facts(
     state: &State,
-    block: &Block,
+    block: &Listed,
     accounts: &BTreeSet<Address>,
-) -> Result<FactStream, ViewError> {
+) -> Result<Vec<Fact>, ViewError> {
     let (layouts, hints) = (LayoutSet::default(), HintSet::default());
     let asked: Vec<Address> = accounts.iter().copied().collect();
-    let prepared = prepare(&block.input, &layouts, &hints);
+    let whole = state.block(block.header.hash())?;
+    let prepared = prepare(&whole.input, &layouts, &hints);
     let prestate = state.prestate(block, &prepared.needs(), &asked, ProofBudget::ASKED)?;
-    Ok(prepared.decode(&prestate))
+    Ok(prepared.decode(&prestate).facts)
 }
 
 fn number(outcome: &Outcome) -> U256 {
@@ -463,7 +464,7 @@ fn p9_steps_join_up_and_each_is_a_run_at_its_own_point() {
 fn joined_steps(
     state: &State,
     parent: &Header,
-    block: &Block,
+    block: &Listed,
     view: &ViewCall,
     what: &str,
 ) -> Vec<CauseStep> {
@@ -487,7 +488,8 @@ fn joined_steps(
     if now != prev.outcome {
         expected.push((None, now.clone()));
     }
-    for idx in 0..=block.transactions.len() as u32 + 1 {
+    let whole = state.block(block.header.hash()).unwrap();
+    for idx in 0..=whole.transactions.len() as u32 + 1 {
         let next = eval(inside.after(idx), &env, spec).unwrap().outcome;
         if next != now {
             expected.push((Some(idx), next.clone()));
@@ -505,16 +507,15 @@ fn joined_steps(
 
     // Each cause names something that the View reads: of the block, or a
     // Fact at that index. What these Views read is the same all through.
-    let list = block.input.change_list().accounts();
+    let list = block.change_list.accounts();
     let changed = |one: &Address| list.iter().any(|account| account.address == *one);
     let accounts = begin.reads.accounts().into_iter().filter(changed).collect();
-    let stream = facts(state, block, &accounts).unwrap();
+    let all = facts(state, block, &accounts).unwrap();
     for step in &steps {
         match &step.cause {
             Cause::Env(reads) => assert!(!reads.is_empty(), "{what}"),
             Cause::Writes { idx, facts } => {
-                let expected: Vec<B256> = stream
-                    .facts
+                let expected: Vec<B256> = all
                     .iter()
                     .filter(|fact| fact.at.idx == *idx && begin.reads.holds(fact))
                     .map(|fact| fact.id())
@@ -535,7 +536,7 @@ fn a_value_that_moves_and_comes_back_in_one_block_is_told() {
     let (one, two) = (&chains.branch[4], &chains.branch[5]);
     let view = tokens();
     let prev = eval_at(state, one, &view.spec).unwrap();
-    let block = state.block(two.hash()).unwrap();
+    let block = state.listed(two.hash()).unwrap();
     let followed = follow(state, &view.spec, prev, &[block], |block, accounts| {
         facts(state, block, accounts)
     })
@@ -653,7 +654,7 @@ fn over(list: serde_json::Value, old: u64) -> (Vec<ViewDelta>, ViewEval) {
     let (chain, hash) = (backend.chain.clone(), backend.hash);
     let trust = Arc::new(RpcUntrusted);
     let state = state(&chain, Network::Mainnet, Arc::new(backend), trust);
-    let block = state.block(hash).unwrap();
+    let block = state.listed(hash).unwrap();
     assert!(!block.committed);
     let parent = state.header(block.header.parent_hash()).unwrap();
     let view = call(USDT, "balanceOf(address)(uint256)", &[WHALE]);

@@ -16,7 +16,7 @@ use super::Fault;
 use crate::{
     args::{Cli, Command, Globals, Reading, ToolSet},
     ask::{self, Ask, Kept},
-    bounded::bounded,
+    bounded::{bounded, without_lost},
     failure::Failure,
     json as object, skills, words,
 };
@@ -413,37 +413,49 @@ fn answer((reading, mut globals): Question) -> (Kept, Result<(), Failure>) {
     if ended.is_ok() {
         kept.object = object::neutral(kept.object);
         if !globals.all {
-            kept.object = bounded(kept.object, room);
+            let cut = bounded(kept.object.clone(), room, &kept.text);
+            kept.text = without_lost(&kept.text, &kept.object, &cut);
+            kept.object = cut;
         }
     }
-    if let Err(failure) = &ended
-        && !globals.all
-    {
+    if !globals.all {
         // What is wrong with an answer is said in the same room.
-        let taken = refused("", failure.clone()).chars().count();
-        kept.text = fitted(&kept.text, globals.most_chars().saturating_sub(taken));
+        let most = globals.most_chars();
+        let taken = ended.as_ref().err().map(|it| wrong(it.clone(), most));
+        let taken = taken.map_or(0, |it| it.chars().count());
+        kept.text = fitted(&kept.text, most.saturating_sub(taken));
     }
     (kept, ended)
 }
 
-/// The first lines of an answer, with a word for the rest. The very first one
-/// is always there: it says how far to trust the others.
+/// The first lines of an answer that take no more than `room` characters, with
+/// a word for the rest. The very first line says how far to trust the others,
+/// so what there is of it is there.
 fn fitted(text: &str, room: usize) -> String {
     const REST: &str = "… not shown: the rest of the answer\n";
-    if text.chars().count() <= room {
+    const CUT: &str = "…\n";
+    let count = |text: &str| text.chars().count();
+    if count(text) <= room {
         return text.into();
     }
-    let mut left = room.saturating_sub(REST.chars().count());
-    let mut kept = String::new();
-    for line in text.split_inclusive('\n') {
-        let count = line.chars().count();
-        if count > left && !kept.is_empty() {
-            break;
-        }
-        left = left.saturating_sub(count);
-        kept += line;
+    let lines = first_of(text.split_inclusive('\n'), room.saturating_sub(count(REST)));
+    if !lines.is_empty() {
+        return lines + REST;
     }
-    kept + REST
+    if room < count(CUT) {
+        return String::new();
+    }
+    first_of(text.split_inclusive([' ', '\n']), room - count(CUT)) + CUT
+}
+
+/// The first pieces of a text, as far as `left` characters go.
+fn first_of<'a>(pieces: impl Iterator<Item = &'a str>, mut left: usize) -> String {
+    let fits = |piece: &&str| {
+        let rest = left.checked_sub(piece.chars().count());
+        left = rest.unwrap_or(0);
+        rest.is_some()
+    };
+    pieces.take_while(fits).collect()
 }
 
 /// No answer, and why.
@@ -603,7 +615,7 @@ pub(super) fn call(set: ToolSet, globals: &Globals, params: &Value) -> Result<Va
         // A program gets no object it could take for an answer. The text
         // says what a terminal would show: the answer when there is one, then
         // what is wrong with it.
-        Err(failure) => said(&refused(&kept.text, failure), true),
+        Err(failure) => said(&(kept.text + &wrong(failure, globals.most_chars())), true),
     };
     // Beside the answer and not in it: that is what the command prints. An
     // answer that a policy failed made handles too.
@@ -634,14 +646,12 @@ fn said(text: &str, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
 }
 
-fn refused(answer: &str, failure: Failure) -> String {
+/// What is wrong, in at most `most` characters where its code fits in that.
+fn wrong(failure: Failure, most: usize) -> String {
     let failure = failure.for_tool();
-    format!(
-        "{answer}{}\nexit: {} {}\n",
-        failure.text(),
-        failure.exit,
-        failure.code
-    )
+    let code = format!("exit: {} {}\n", failure.exit, failure.code);
+    let text = failure.text() + "\n";
+    fitted(&text, most.saturating_sub(code.chars().count())) + &code
 }
 
 /// Refuses an argument that is not one of these.
@@ -663,7 +673,7 @@ fn skill(given: &Map<String, Value>) -> Value {
     });
     match text {
         Ok(text) => said(&text, false),
-        Err(failure) => said(&refused("", failure), true),
+        Err(failure) => said(&wrong(failure, crate::text::MAX_CHARS), true),
     }
 }
 

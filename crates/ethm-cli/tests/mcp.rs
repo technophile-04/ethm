@@ -619,53 +619,47 @@ fn both_forms_of_every_answer_have_a_cap() {
     assert!(many["structuredContent"].to_string().len() <= 17_000);
 }
 
-/// The commands that an answer names next are of handles that it has, however
-/// little of it there is.
+/// However little there is of an answer, it stays in its room, also with what
+/// is wrong with it, and each handle in its text is one that its object has.
 #[test]
 fn a_tight_cap_holds_both_forms_of_what_a_node_told() {
-    const TX: &str = "0xbc92464e9ee7bbbb60a60f02212681e045810eeb7f3b88397d082379bca2838f";
+    const SWAP: &str = "0xbc92464e9ee7bbbb60a60f02212681e045810eeb7f3b88397d082379bca2838f";
+    const REVERTED: &str = "0x7e6f4a68858fda8f00e712caae57bf5a9960798e9d92e38feadf9894df0b81db";
+    const WALLET: &str = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
     let user = User::on(("mainnet", "fixtures/rpc/mainnet-commands.json"));
-    let quote = json!({ "target": "USDC", "function": "decimals()(uint8)" });
-    let calls = [
-        ("ethm_show", json!({ "target": TX })),
-        ("ethm_show", json!({ "target": "USDC" })),
-        (
-            "ethm_show",
-            json!({ "target": "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045" }),
-        ),
-        ("ethm_call", quote.clone()),
-        (
-            "ethm_call",
-            json!({ "target": "USDC", "function": "decimals()(uint8)", "strict": "unverified" }),
-        ),
-    ];
-    for most in [250, 400, 700] {
+    let shown = [SWAP, REVERTED, WALLET, "USDC"].map(|it| ("ethm_show", json!({ "target": it })));
+    let call = json!({ "target": "USDC", "function": "decimals()(uint8)" });
+    let calls = [&shown[..], &[("ethm_call", call)]].concat();
+    for most in [250, 350, 400, 700, 1_000] {
         let mut client = user.mcp(&["--max-chars", &most.to_string()]);
         for (tool, arguments) in &calls {
             let result = client.call(tool, arguments);
             let (text, object) = (said(&result), &result["structuredContent"]);
-            assert!(text.chars().count() <= most, "{most} {arguments}: {text}");
+            assert_eq!(result["isError"], false, "{text}");
             assert!(text.starts_with("mainnet"), "{text}");
-            if result["isError"] == true {
-                assert!(text.ends_with("exit: 3 strict\n"), "{text}");
-                continue;
-            }
-            assert!(
-                object.to_string().len() <= 4 * most,
-                "{most} {arguments}: {object}"
-            );
+            assert!(text.chars().count() <= most, "{most} {arguments}: {text}");
+            let size = object.to_string().len();
+            assert!(size <= 4 * most, "{most} {arguments}: {size} {object}");
             let next = object["next"].as_array().unwrap().iter();
-            let next = next.flat_map(|it| it.as_str().unwrap().split(' '));
-            for handle in next.filter(|it| it.starts_with('@')) {
-                assert!(object["refs"][handle].is_string(), "{object}");
+            let next: Vec<&str> = next.map(|it| it.as_str().unwrap()).collect();
+            let in_both = format!("{text} {}", next.join(" "));
+            for handle in in_both.split(|it: char| !(it == '@' || it.is_ascii_alphanumeric())) {
+                if handle.starts_with('@') {
+                    let has_it = object["refs"][handle].is_string();
+                    assert!(has_it, "{most} {handle}: {text}{object}");
+                }
             }
-            let of_text = text.lines().filter(|it| it.starts_with("next"));
-            let of_text = of_text
-                .flat_map(|it| it.split(' '))
-                .filter(|it| it.starts_with('@'));
-            for handle in of_text {
-                assert!(text.matches(handle).count() > 1, "{text}");
-            }
+        }
+    }
+    for most in [100, 250, 350, 1_000] {
+        let mut client = user.mcp(&["--strict=unverified", "--max-chars", &most.to_string()]);
+        for (tool, arguments) in &calls {
+            let result = client.call(tool, arguments);
+            let text = said(&result);
+            assert_eq!(result["isError"], true, "{text}");
+            assert!(text.chars().count() <= most, "{most} {arguments}: {text}");
+            assert!(text.ends_with("exit: 3 strict\n"), "{text}");
+            assert!(most < 200 || text.starts_with("mainnet"), "{text}");
         }
     }
 }

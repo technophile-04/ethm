@@ -30,9 +30,10 @@ const MARK: usize = 20;
 const LONG: usize = 200;
 
 /// `answer` in at most `room` characters, where its counts and what it is an
-/// answer of fit in that. A command in `next` has its handles in `refs`. A Fact is there whole or not at all, and a long
-/// string is there whole or null.
-pub(crate) fn bounded(mut answer: Value, room: usize) -> Value {
+/// answer of fit in that. A command in `next` has its handles in `refs`, and
+/// the handles that `text` shows go last of all. A Fact is there whole or not
+/// at all, and a long string is there whole or null.
+pub(crate) fn bounded(mut answer: Value, room: usize, text: &str) -> Value {
     let is_over = |answer: &Value| answer.to_string().len() > room;
     if !is_over(&answer) {
         return answer;
@@ -63,24 +64,63 @@ pub(crate) fn bounded(mut answer: Value, room: usize) -> Value {
     // A next command goes with its handles, and no sooner than the handles
     // that none of them has.
     while is_over(&answer) {
-        let of_next = handles_of_next(&answer);
-        if !pop_ref(&mut answer, &of_next) && !pop_next(&mut answer) {
+        let shown = [&handles_of_next(&answer)[..], &handles(text)].concat();
+        if !pop_ref(&mut answer, &shown) && !pop_next(&mut answer) {
             break;
         }
     }
     // Then a part of the data at a time, the longest first. How much there is
     // of what is wrong or dark stays in any room.
     while is_over(&answer) && blank(&mut answer["data"]) {}
+    while is_over(&answer) && pop_ref(&mut answer, &[]) {}
     answer
+}
+
+/// The text of an answer without the handles that its object lost when it was
+/// cut from `whole`, and without the next commands that need one.
+pub(crate) fn without_lost(text: &str, whole: &Value, cut: &Value) -> String {
+    let is_gone = |handle: &String| {
+        let has_it = |answer: &Value| answer["refs"].get(handle).is_some();
+        has_it(whole) && !has_it(cut)
+    };
+    let gone: Vec<String> = handles(text).into_iter().filter(is_gone).collect();
+    if gone.is_empty() {
+        return text.into();
+    }
+    let mut kept = String::new();
+    for line in text.lines() {
+        if let Some(commands) = line.strip_prefix("next ") {
+            let has_all = |it: &&str| !handles(it).iter().any(|it| gone.contains(it));
+            let commands: Vec<&str> = commands.trim().split(" · ").filter(has_all).collect();
+            if !commands.is_empty() {
+                kept += &format!("next     {}\n", commands.join(" · "));
+            }
+            continue;
+        }
+        let words = line.split(' ');
+        let words = words.filter(|word| !handles(word).iter().any(|it| gone.contains(it)));
+        kept += &words.collect::<Vec<_>>().join(" ");
+        kept.push('\n');
+    }
+    kept
+}
+
+/// The handles in some text, such as `@c1`.
+fn handles(text: &str) -> Vec<String> {
+    let after = text.split('@').skip(1).filter_map(|after| {
+        let name = after.split(|it: char| !it.is_ascii_alphanumeric()).next()?;
+        let digits = name.trim_start_matches(|it: char| it.is_ascii_alphabetic());
+        let is_handle = digits.len() < name.len() && digits.parse::<u64>().is_ok();
+        is_handle.then(|| format!("@{name}"))
+    });
+    after.collect()
 }
 
 /// The handles in the commands that go on from an answer.
 fn handles_of_next(answer: &Value) -> Vec<String> {
     let next = answer.get("next").and_then(Value::as_array);
     let commands = next.into_iter().flatten().filter_map(Value::as_str);
-    let words = commands.flat_map(str::split_whitespace);
-    let handles = words.filter(|word| word.starts_with('@'));
-    handles.map(str::to_owned).collect()
+    commands.flat_map(handles).collect()
 }
 
 /// Takes the last handle out of `refs` that is not one of these.
@@ -331,7 +371,7 @@ mod tests {
     #[test]
     fn an_answer_says_that_it_was_cut_where_it_says_such_things() {
         let whole = json!({ "data": { "calls": vec!["a call"; 200] }, "left_out": null });
-        let cut = bounded(whole, 1_000);
+        let cut = bounded(whole, 1_000, "");
         assert!(cut["left_out"].is_string() && cut.get("truncated").is_none());
         assert_eq!(count(&cut["data"], "calls"), 200);
     }
@@ -346,7 +386,7 @@ mod tests {
             "upgrades": [{ "before": "b".repeat(150), "after": "a".repeat(150) }],
         }));
         let room = whole.to_string().len() - 50;
-        let cut = bounded(whole, room);
+        let cut = bounded(whole, room, "");
         assert!(cut.to_string().len() <= room, "{cut}");
         assert_eq!(cut["data"]["source"], Value::Null);
         assert_eq!(cut["data"]["source_left_out"], 1);
@@ -370,7 +410,7 @@ mod tests {
             "left_out": null,
         });
         for room in [500, 1_000, 2_000, ROOM] {
-            let cut = bounded(whole.clone(), room);
+            let cut = bounded(whole.clone(), room, "");
             let size = cut.to_string().len();
             assert!(size <= room, "{size} of {room}: {cut}");
             assert_eq!(cut["trust"]["values"], "rpc");
@@ -403,7 +443,7 @@ mod tests {
         });
         let mut had_next = [false; 3];
         for room in (330..1_500).step_by(10) {
-            let cut = bounded(whole.clone(), room);
+            let cut = bounded(whole.clone(), room, "");
             assert!(cut.to_string().len() <= room, "{room}: {cut}");
             let next = cut["next"].as_array().unwrap();
             had_next[next.len()] = true;
@@ -417,10 +457,29 @@ mod tests {
         assert_eq!(had_next, [true; 3]);
     }
 
+    /// The two forms of an answer have the same handles.
+    #[test]
+    fn a_text_loses_the_handles_that_its_object_lost() {
+        let text = "mainnet Pool 0x01…02 @c1 at block 5\n@v2 f()  1 @c12, 2\n\
+                    next     ethm show @c1 · ethm why @v2\n";
+        assert_eq!(handles(text), ["@c1", "@v2", "@c12", "@c1", "@v2"]);
+        assert!(handles("a@b.c @ @1 @c").is_empty());
+        let refs = |refs: Value| json!({ "refs": refs });
+        let all = refs(json!({ "@c1": "", "@v2": "", "@c12": "" }));
+        assert_eq!(without_lost(text, &all, &all), text);
+        // One that the whole object did not have is no loss.
+        let none = refs(json!({}));
+        assert_eq!(without_lost(text, &none, &none), text);
+        let one = without_lost(text, &all, &refs(json!({ "@c1": "" })));
+        let of_one = "mainnet Pool 0x01…02 @c1 at block 5\nf()  1 2\nnext     ethm show @c1\n";
+        assert_eq!(one, of_one);
+        assert!(!without_lost(text, &all, &refs(json!({}))).contains(['@', '·']));
+    }
+
     #[test]
     fn a_small_answer_is_untouched() {
         let small = answer(json!({ "facts": [1, 2], "checks": [{ "verdict": "matched" }] }));
-        assert_eq!(bounded(small.clone(), 1_000), small);
+        assert_eq!(bounded(small.clone(), 1_000, ""), small);
     }
 
     /// 686 writes, and 126 events that matched them, which alone are eight
@@ -443,7 +502,7 @@ mod tests {
         let whole = json::recorded(&scope, stream.hash(), None);
         assert!(whole["data"]["checks"].to_string().len() > 6 * ROOM);
 
-        let mut cut = bounded(whole.clone(), ROOM);
+        let mut cut = bounded(whole.clone(), ROOM, "");
         let size = cut.to_string().len();
         assert!(size <= ROOM, "{size}");
         assert_eq!(cut["truncated"], true);
@@ -465,7 +524,7 @@ mod tests {
         // One event with no write stays when all that matched are gone.
         let mut wrong = whole;
         wrong["data"]["checks"][77]["verdict"] = json!("log_without_write");
-        cut = bounded(wrong.clone(), ROOM);
+        cut = bounded(wrong.clone(), ROOM, "");
         assert!(cut.to_string().len() <= ROOM);
         assert_eq!(cut["data"]["checks"], json!([wrong["data"]["checks"][77]]));
     }
@@ -489,7 +548,7 @@ mod tests {
                 })
             })
             .collect();
-        let cut = bounded(answer(json!({ "blocks": blocks })), ROOM);
+        let cut = bounded(answer(json!({ "blocks": blocks })), ROOM, "");
         assert!(cut.to_string().len() <= ROOM, "{cut}");
         let left = cut["data"]["blocks"].as_array().unwrap();
         let numbers: Vec<u64> = left
@@ -528,6 +587,7 @@ mod tests {
                 "names": { "0x01": "a".repeat(150), "0x02": "b".repeat(150) },
             })),
             ROOM,
+            "",
         );
         assert!(cut.to_string().len() <= ROOM);
         assert_eq!(cut["data"]["facts"], json!([]));
@@ -542,7 +602,7 @@ mod tests {
             })
         };
         let blocks: Vec<Value> = (0..32).map(block).collect();
-        let cut = bounded(answer(json!({ "blocks": blocks })), 1_500);
+        let cut = bounded(answer(json!({ "blocks": blocks })), 1_500, "");
         assert!(cut.to_string().len() <= 1_500, "{cut}");
         let left = cut["data"]["blocks"].as_array().unwrap();
         let upgrades: u64 = left.iter().map(|one| count(one, "upgrades")).sum();
@@ -559,13 +619,14 @@ mod tests {
         let cut = bounded(
             answer(json!({ "types": { "t_struct(a/b~1)": { "members": vec!["m"; 900] } } })),
             1_000,
+            "",
         );
         assert!(cut.to_string().len() <= 1_000, "{cut}");
         assert_eq!(
             count(&cut["data"]["types"]["t_struct(a/b~1)"], "members"),
             900
         );
-        let cut = bounded(answer(json!({ "a/b~1": vec!["m"; 900] })), 1_000);
+        let cut = bounded(answer(json!({ "a/b~1": vec!["m"; 900] })), 1_000, "");
         assert_eq!(count(&cut["data"], "a/b~1"), 900);
         // What an answer did not have it does not get.
         let members: Vec<&String> = cut["data"].as_object().unwrap().keys().collect();

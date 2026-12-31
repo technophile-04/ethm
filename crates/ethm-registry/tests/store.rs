@@ -541,7 +541,7 @@ fn a_key_hint_is_checked_against_its_slot() {
     let found = |slots: &[U256]| {
         let input = wrote(HOLDER, slots);
         pinned
-            .hints(&prepare(&input, &layouts, &none).unplaced())
+            .supplied(&prepare(&input, &layouts, &none).unplaced())
             .unwrap()
     };
     assert_eq!(found(&[slot, slot + U256::from(1)]), set);

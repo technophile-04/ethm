@@ -150,7 +150,7 @@ fn a_path_is_put_together_from_the_hashes_of_a_run() {
     let pinned = scratch.read().unwrap();
     let (layouts, none) = (LayoutSet::empty(), HintSet::default());
     let kept = pinned
-        .hints(&prepare(&input, &layouts, &none).unplaced())
+        .supplied(&prepare(&input, &layouts, &none).unplaced())
         .unwrap();
     for (slot, path) in slots.iter().zip(&paths) {
         assert_eq!(kept.path(*slot), Some(path));
@@ -158,7 +158,7 @@ fn a_path_is_put_together_from_the_hashes_of_a_run() {
     // Any later block that writes the slot has the hint too.
     let later = wrote(Address::repeat_byte(0x33), &slots[..1]);
     let kept = pinned
-        .hints(&prepare(&later, &layouts, &none).unplaced())
+        .supplied(&prepare(&later, &layouts, &none).unplaced())
         .unwrap();
     assert_eq!(kept.path(slots[0]), Some(&paths[0]));
 }

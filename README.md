@@ -75,6 +75,15 @@ block 4,317,229 · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
   @w5  tx 41  erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash
 ```
 
+**What is different between two blocks?** `diff` compares the state after one block with the state after another, whatever happened in between:
+
+```console
+$ ethm diff 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d 4317225..4317230
+hoodi 0xd5cb…fe1d @c1 EtnaSignalService · after block 4,317,225 to 4,317,230 · 1 write, 1 place changed: named 0 located 1 dark 0 · checked · not final
+!! block 4,317,229 tx 41 @tx1  runs 0x33be…ac66 @c2, before 0x98cb…1437 @c3
+  @w5  block 4,317,229 tx 41  erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash
+```
+
 **Why should I believe it?** Every `@` is a handle for the next command. `inspect` prints whole hashes and each step from a key to the slot:
 
 ```console
@@ -129,6 +138,17 @@ logs   log 0 Upgraded matched
 ```
 
 A function that reads the clock moves with no write at all, and `why` says so. `ethm skills get views` has examples of both.
+
+**What code is that?** `source` lists the verified files of the code that runs, which for a proxy is the implementation's. `--file <path>` prints one of them:
+
+```console
+$ ethm source 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --max-chars 400
+hoodi 0xd5cb…fe1d @c1 runs 0x33be…ac66 @c2 at block 4,317,230 · code 0x4931…15bb · EtnaSignalService · exact match · checked · not final
+26 files · compiled with 0.8.30+commit.73712a01
+  contracts/shared/common/EssentialContract.sol  9120 bytes
+  contracts/shared/common/IResolver.sol  816 bytes
+… not shown: 24 files · add --all to list them
+```
 
 **Is the layout in my repo the one that is deployed?** A slot constant in a script or a test is a guess about the chain. This checks it, and exits 4 when it is wrong:
 
@@ -280,7 +300,7 @@ A layout entry that a write or a live value shows wrong is taken out of the answ
 
 A write takes the place its account's own layout leads to, and else the one a hint gives. Failing both, the key search places it by hashing keys the block itself shows. On twelve mainnet blocks (12,913 storage writes) with no layout, 72.1% of writes get a place behind a checked hash, 21.4% sit at a fixed slot, and 6.6% get no place. With no layout and no hint, the twelve blocks take 1.9 s on one thread of an Apple M4 Pro and 0.33 s on all twelve cores. `cargo xtask bench` repeats the measurement.
 
-The bounds of the search are counts, never time, so the same block gives the same bytes on every machine. [docs/format-v1.md](docs/format-v1.md) lists every bound, tie-break and byte, so a second decoder can be written from that page and give the same Stream hash.
+The bounds of the search are counts, never time, so the same block gives the same bytes on every machine. [docs/format-v1.md](docs/format-v1.md) lists every bound, tie-break and byte, so a second decoder can be written from that page and give the same Stream hash. [tools/reference-decoder](tools/reference-decoder/README.md) is one, in Python and with no code from here: its own RLP, tries, key search and layout walk. CI compares every byte of the two on each block that is recorded whole.
 
 ### Recording a block
 
@@ -479,6 +499,7 @@ cargo build --locked -p ethm-eip8317 -p ethm-core --target thumbv7em-none-eabihf
 cargo xtask wasm-size
 cargo xtask wasm-test
 cargo xtask guardrails
+python3 tools/reference-decoder/verify.py   # its README has the two builds and the packages it needs
 ```
 
 `cargo xtask wasm-size` fails when the module grows over its limit, raw or gzipped. `cargo xtask wasm-test` needs Node, and fails when the module gives one byte that the native build does not.

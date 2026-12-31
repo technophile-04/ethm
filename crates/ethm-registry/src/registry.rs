@@ -228,6 +228,15 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The places a snapshot knows for writes a block leaves without one. No slot
+/// is in both.
+pub(crate) struct Supplied {
+    /// Those a recipe computes.
+    pub(crate) computed: HintSet,
+    /// Those a Key Hint has.
+    pub(crate) kept: HintSet,
+}
+
 /// A registry as one snapshot has it. Every file it gives hashes to what the
 /// snapshot says, whoever served it.
 pub struct Pinned {
@@ -347,7 +356,7 @@ impl Pinned {
 
     /// The recipes of the snapshot. Nobody has to vouch for one: what it
     /// finds is checked by its own hash.
-    pub fn recipes(&self) -> Result<Arc<Recipes>, RegistryError> {
+    fn recipes(&self) -> Result<Arc<Recipes>, RegistryError> {
         if let Some(known) = &*lock(&self.recipes) {
             return Ok(known.clone());
         }
@@ -390,12 +399,8 @@ impl Pinned {
         {
             return Ok(known.clone());
         }
-        let computed = open.recipe_hints(&*self.recipes()?);
-        let slots = open.slots().iter().map(|(_, slot)| *slot);
-        let slots = slots
-            .filter(|slot| computed.path(*slot).is_none())
-            .collect();
-        let supplied = computed.with(self.kept(open.input(), &slots)?);
+        let Supplied { computed, kept } = self.supplied_by(open)?;
+        let supplied = computed.with(kept);
         if let Some(key) = key {
             let mut places = lock(&self.places);
             if places.len() >= BLOCKS {
@@ -406,14 +411,21 @@ impl Pinned {
         Ok(supplied)
     }
 
-    /// The Key Hints for the writes a block leaves without a place: those a
-    /// run of the block gave, those that came with it, and those any other
-    /// block showed. Each is checked by its own hash when it is read.
-    pub fn hints(&self, open: &Unplaced<'_>) -> Result<HintSet, RegistryError> {
+    /// [`supplied`](Self::supplied) by where each place is from. A Key Hint is
+    /// only looked for where no recipe computes a place.
+    pub(crate) fn supplied_by(&self, open: &Unplaced<'_>) -> Result<Supplied, RegistryError> {
+        let computed = open.recipe_hints(&*self.recipes()?);
         let slots = open.slots().iter().map(|(_, slot)| *slot);
-        self.kept(open.input(), &slots.collect())
+        let slots = slots
+            .filter(|slot| computed.path(*slot).is_none())
+            .collect();
+        let kept = self.kept(open.input(), &slots)?;
+        Ok(Supplied { computed, kept })
     }
 
+    /// The Key Hints for `slots`: those a run of the block gave, those that
+    /// came with it, and those any other block showed. Each is checked by its
+    /// own hash when it is read.
     fn kept(&self, block: &BlockInput, slots: &BTreeSet<U256>) -> Result<HintSet, RegistryError> {
         if slots.is_empty() {
             return Ok(HintSet::default());

@@ -752,14 +752,21 @@ impl StateBackend for Archived {
     }
 
     fn fetch_batch(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
-        let mut answers = self.node.fetch_batch(wants);
-        for (want, answer) in wants.iter().zip(&mut answers) {
-            if let Want::ChangeList(hash) = want
-                && let Some(block) = self.kept(*hash)
-            {
-                *answer = Ok(block.change_list.into());
-            }
-        }
-        answers
+        let kept = in_parallel(wants, |want| match want {
+            Want::ChangeList(hash) => self.kept(*hash),
+            _ => None,
+        });
+        let left = wants.iter().zip(&kept).filter(|(_, kept)| kept.is_none());
+        let left: Vec<Want> = left.map(|(want, _)| want.clone()).collect();
+        let mut answers = self.node.fetch_batch(&left).into_iter();
+        kept.into_iter()
+            .map(|kept| match kept {
+                Some(block) => Ok(block.change_list.into()),
+                None => answers.next().unwrap_or_else(|| {
+                    let none = "the node left out an answer of a batch";
+                    Err(BackendError::NotFound(none.into()))
+                }),
+            })
+            .collect()
     }
 }

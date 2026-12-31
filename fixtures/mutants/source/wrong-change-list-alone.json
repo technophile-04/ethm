@@ -1,0 +1,9 @@
+{
+  "about": "A Change List that was read without its block and has another hash than the header says is used as one that nothing proves.",
+  "file": "crates/ethm-state/src/state.rs",
+  "find": "Ok(verify::change_list(&rlp, header)?)",
+  "replace": "verify::change_list(&rlp, header).or_else(|_| ChangeList::unverified(&rlp)).map_err(BlockError::ChangeList)",
+  "package": "ethm-state",
+  "test": "state",
+  "caught_by": "a_wrong_change_list_alone_is_refused"
+}

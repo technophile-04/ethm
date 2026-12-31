@@ -284,6 +284,35 @@ fn no_lie_of_a_backend_is_believed() {
     }
 }
 
+/// A Change List is also read without its block, by itself and in a batch.
+/// The header has its hash, so a wrong one is refused there too.
+#[test]
+fn a_wrong_change_list_alone_is_refused() {
+    let honest = recording("hoodi-upgrade");
+    let lying = |lie| {
+        let liar = Liar {
+            honest: honest.clone(),
+            lie,
+        };
+        state(Network::Hoodi, Arc::new(liar), &honest)
+    };
+    // One that lies about something else, so what is refused is the list.
+    let other = lying(Lie::BlockOfAnother);
+    let upgrade = other.find(BlockId::Number(4_317_229)).unwrap();
+    let hash = upgrade.hash();
+    assert!(other.listed(hash).unwrap().committed);
+
+    let alone = lying(Lie::ChangedValue).listed(hash);
+    let batch = lying(Lie::ChangedValue).lists(&[upgrade]);
+    for error in [alone.unwrap_err(), batch.unwrap_err()] {
+        let StateError::Block { block, .. } = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(*block, hash);
+        assert!(!error.is_missing(), "{error}");
+    }
+}
+
 // --- What a backend is asked for ---
 
 /// An honest backend that remembers what it was asked for.

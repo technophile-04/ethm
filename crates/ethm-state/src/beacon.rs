@@ -354,9 +354,6 @@ impl BeaconLightClient {
 
     fn saved(&self) -> Option<Saved> {
         let mut saved = self.store.checkpoint()?;
-        let slot = saved["slot"].as_u64()?;
-        let recent = self.slot_now().saturating_sub(slot) < MAX_SAVED_AGE;
-        recent.then_some(())?;
         Some(Saved {
             root: saved["root"].as_str()?.parse().ok()?,
             from: saved["from"].as_str()?.into(),
@@ -407,14 +404,15 @@ impl BeaconLightClient {
             };
         }
         if let Some(saved) = saved {
-            if let Some(synced) = from_disk(&saved) {
-                return Ok(synced);
-            }
-            match fetched(saved.root, saved.from) {
-                // The node has no such committee any more, or is away, which
-                // the next request will tell.
-                Err(TrustError::Backend(_)) => {}
-                started => return started,
+            // How old it is, the block says that the root is of. The slot in
+            // the file is for a reader of the file.
+            let recent = |slot| self.slot_now().saturating_sub(slot) < MAX_SAVED_AGE;
+            match from_disk(&saved).map_or_else(|| fetched(saved.root, saved.from), Ok) {
+                Ok(synced) if recent(synced.kept) => return Ok(synced),
+                // It is too old. Or the node has no such committee any more,
+                // or is away, which the next request will tell.
+                Ok(_) | Err(TrustError::Backend(_)) => {}
+                refused => return refused,
             }
         }
         let status = self.get(&self.checkpoints, "/checkpointz/v1/status")?;
@@ -454,7 +452,7 @@ impl BeaconLightClient {
             let finality = scope.spawn(|| self.light("finality_update"));
             let head = scope.spawn(|| self.light("optimistic_update"));
             let periods = self.next_periods(&mut synced.signed, slot);
-            let died = |_| Err(self.beacon.failed("the request stopped").into());
+            let died = |panic| std::panic::resume_unwind(panic);
             (
                 periods,
                 finality.join().unwrap_or_else(died),
@@ -854,6 +852,24 @@ mod tests {
         assert_eq!(asked(&node, "checkpointz"), 1);
         // And the next start has a committee.
         assert!(dir.store().checkpoint().unwrap()["bootstrap"].is_object());
+    }
+
+    /// The file says that it is of today, and the block it names is older
+    /// than a checkpoint may be.
+    #[test]
+    fn a_saved_checkpoint_is_as_old_as_its_block() {
+        let dir = Scratch::new("old");
+        started(&node().url, &dir).anchor().unwrap();
+        let mut saved = dir.store().checkpoint().unwrap();
+        saved["slot"] = json!(NOW + MAX_SAVED_AGE);
+        dir.store().keep_checkpoint(&saved);
+        let node = node();
+        let client = BeaconLightClient {
+            clock: || then() + Duration::from_secs(MAX_SAVED_AGE * 12),
+            ..started(&node.url, &dir)
+        };
+        let _ = client.anchor();
+        assert_eq!(asked(&node, "checkpointz"), 1);
     }
 
     /// Nothing on disk is trusted for more than the block root in it.

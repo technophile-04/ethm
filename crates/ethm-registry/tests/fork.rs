@@ -7,7 +7,7 @@ mod common;
 use std::{fs, sync::Arc};
 
 use alloy_consensus::Header;
-use alloy_primitives::{B256, keccak256};
+use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_rlp::Decodable;
 use common::{FIRST_AFTER, Fork, LAST_BEFORE, NEXT, Partly, Scratch, fixtures};
 use ethm_core::verify;
@@ -16,8 +16,8 @@ use ethm_registry::{
     verify as whole,
 };
 use ethm_state::{
-    BlockId, Network, RecordedBlock, RecordedHead, ServedBlock, State, StateBackend, StateError,
-    Store,
+    BackendError, BlockId, Network, RecordedBlock, RecordedHead, ServedBlock, State, StateBackend,
+    StateError, Store, Want,
 };
 use serde_json::{Value, json};
 
@@ -73,6 +73,49 @@ fn the_label_changes_with_the_first_committed_block_and_nothing_else() {
     let again = fork.state(Arc::new(node));
     let block = again.block(NEXT).unwrap();
     assert_eq!(score(&again, Some(&pinned), &block).unwrap(), after);
+}
+
+/// In a batch, a node is asked for what the snapshot does not have and for
+/// nothing else. Each answer is in the place of its question.
+#[test]
+fn a_batch_asks_the_node_only_for_what_the_snapshot_lacks() {
+    let fork = Fork::at(FIRST_AFTER);
+    let (scratch, tree) = registry();
+    let archive = fork.archive(&tree, vec![fork.chain.clone()]);
+    archive.round(None, None).unwrap();
+    seal(&tree).unwrap();
+    let node = Partly {
+        node: fork.chain.clone(),
+        name: "node",
+        serves: |hash, block| {
+            assert_ne!(hash, FIRST_AFTER, "the snapshot has this one");
+            Some(block)
+        },
+        says: None,
+        live: false,
+    };
+    let archived = Archived::new(scratch.read().unwrap(), Network::Hoodi, Arc::new(node));
+    let list = |hash| Ok(fork.chain.block(hash).unwrap().change_list.into());
+    let header = |hash| fork.chain.header(BlockId::Hash(hash));
+    let wants = [
+        Want::Header(BlockId::Hash(NEXT)),
+        Want::ChangeList(FIRST_AFTER),
+        Want::ChangeList(NEXT),
+        Want::Header(BlockId::Hash(FIRST_AFTER)),
+    ];
+    let canonical = |answers: Vec<Result<Bytes, _>>| -> Vec<Result<Value, BackendError>> {
+        let read = |bytes: Bytes| serde_json::from_slice(&bytes).unwrap_or(json!(bytes));
+        answers.into_iter().map(|it| it.map(read)).collect()
+    };
+    assert_eq!(
+        canonical(archived.fetch_batch(&wants)),
+        canonical(vec![
+            header(NEXT),
+            list(FIRST_AFTER),
+            list(NEXT),
+            header(FIRST_AFTER)
+        ])
+    );
 }
 
 /// The block at the fork as a chain would have it that did not fork: the same

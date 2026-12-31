@@ -344,9 +344,12 @@ impl Reader<'_> {
                     .find(|block| block.header.hash() == delta.to.block);
                 let mut cited: BTreeSet<B256> = BTreeSet::new();
                 let mut transactions = BTreeMap::new();
-                let block = match &delta.steps {
-                    Some(steps) if !steps.is_empty() => Some(self.state.block(delta.to.block)?),
-                    _ => None,
+                // A step of the clock has no transaction to name.
+                let mut steps = delta.steps.iter().flatten();
+                let block = if steps.any(|step| matches!(step.cause, Cause::Writes { .. })) {
+                    Some(self.state.block(delta.to.block)?)
+                } else {
+                    None
                 };
                 for step in delta.steps.iter().flatten() {
                     if let Cause::Writes { idx, facts } = &step.cause {

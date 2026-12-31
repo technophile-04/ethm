@@ -15,7 +15,7 @@ use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
 use serde::{Deserialize, Serialize};
 
 /// The version of the shapes below.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 
 /// One request of the CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]

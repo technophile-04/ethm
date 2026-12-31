@@ -11,11 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use alloy_primitives::{Address, B256, U256, keccak256};
 use ethm_core::{BlockInput, Fact, HintSet, LayoutSet, NeedSet, Prestate, prepare};
 use ethm_eip8317::{
-    Contradiction, Finding, Layout, LayoutEnvelope, NameGrade, Observation, PartRole, Root, Seen,
-    Status, Step, TESTED_BLOCKS, TESTED_WRITES,
+    Contradiction, Declared, Finding, Layout, LayoutEnvelope, NameGrade, Observation, PartRole,
+    Root, Seen, Status, Step, TESTED_BLOCKS, TESTED_WRITES,
 };
 use ethm_state::{Block, DelegationRules, ProofBudget, State, StateError};
-use serde_json::Value;
 
 use crate::{
     choose::{ChooseError, nothing},
@@ -155,12 +154,13 @@ impl Proposal {
     ///
     /// The error is why it cannot be tried at all.
     pub fn read(file: &[u8], envelope: Option<&[u8]>) -> Result<Self, Reason> {
-        let layout = Layout::parse(file).map_err(|error| Reason::Layout(error.to_string()))?;
+        let (layout, declared) =
+            Layout::parse_declared(file).map_err(|error| Reason::Layout(error.to_string()))?;
         let code_hash = match layout.code_hashes() {
             Some([one]) => *one,
             codes => return Err(Reason::Codes(codes.map_or(0, <[B256]>::len))),
         };
-        let mut against = said(file);
+        let mut against = said(declared);
         if let Some(envelope) = envelope {
             let wrong = |error: &dyn ToString| Reason::Envelope(error.to_string());
             let envelope = LayoutEnvelope::parse(envelope).map_err(|error| wrong(&error))?;
@@ -203,40 +203,25 @@ fn before(envelope: &LayoutEnvelope) -> Vec<Reason> {
     all
 }
 
-/// What the text of a valid file has against it.
-fn said(file: &[u8]) -> Vec<Reason> {
-    let file: Value = serde_json::from_slice(file).unwrap_or_default();
-    let types = &file["types"];
-    let label = |of: &Value| of["label"].as_str().unwrap_or_default().to_owned();
-    let list = |of: &Value| of.as_array().cloned().unwrap_or_default();
-    let of = |entry: &Value| types[entry["type"].as_str().unwrap_or_default()].clone();
-    // The parts of a value have names of their own, and then its name may be
-    // as short as `slot0`.
-    let has_parts = |ty: &Value| ty["members"].is_array() || ty["bitranges"].is_array();
-    let mut named: Vec<(String, Value)> = Vec::new();
-    for entry in list(&file["storage"]) {
-        named.push((label(&entry), of(&entry)));
-    }
-    for ty in types.as_object().into_iter().flat_map(|all| all.values()) {
-        for part in list(&ty["members"]).iter().chain(&list(&ty["bitranges"])) {
-            named.push((label(part), of(part)));
-        }
-    }
+/// What the labels of a file have against it.
+fn said(declared: Vec<Declared>) -> Vec<Reason> {
     let mut all = Vec::new();
-    for (label, ty) in named {
-        if is_filler(&label) && !has_parts(&ty) {
+    for Declared {
+        label,
+        has_parts,
+        plain,
+    } in declared
+    {
+        // The parts of a value have names of their own, and then its name may
+        // be as short as `slot0`.
+        if is_filler(&label) && !has_parts {
             all.push(Reason::Filler(label.clone()));
         }
-        // An array of arrays is as long as all of them.
-        let (mut elements, mut inner) = (1u64, ty);
-        while let Some(length) = inner["length"].as_u64() {
-            elements = elements.saturating_mul(length);
-            let of = inner["value"].as_str().unwrap_or_default();
-            inner = types[of].clone();
-        }
-        let is_plain = matches!(inner["decodeAs"].as_str(), Some("uint" | "int" | "bytes"));
-        if elements > MOST_PLAIN && is_plain && !has_parts(&inner) {
-            all.push(Reason::Range { label, elements });
+        if plain > MOST_PLAIN {
+            all.push(Reason::Range {
+                label,
+                elements: plain,
+            });
         }
     }
     all.dedup();

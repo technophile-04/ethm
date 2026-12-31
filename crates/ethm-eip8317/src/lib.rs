@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+mod declared;
 mod envelope;
 mod file;
 mod jcs;
@@ -28,6 +29,7 @@ mod locate;
 mod path;
 mod place;
 
+pub use declared::Declared;
 pub use envelope::{
     Contradiction, ContradictionKind, EnvelopeError, Finding, LayoutEnvelope, NameGrade,
     NameGrades, Observation, Seen, Standing, Status, Strength, TESTED_BLOCKS, TESTED_WRITES,

@@ -9,6 +9,7 @@
 
 use std::{
     sync::{Mutex, PoisonError},
+    thread,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -35,7 +36,8 @@ use crate::{
     trust::{Anchor, HeadTrust, TrustError, TrustedHead},
 };
 
-/// How long an anchor is used before asking again. A slot is 12 seconds.
+/// How long an anchor is used before asking again, and how long a start that
+/// failed is not tried again. A slot is 12 seconds.
 const FRESH: Duration = Duration::from_secs(4);
 /// The most sync periods one request asks for.
 const MAX_PERIODS: u64 = 128;
@@ -265,25 +267,56 @@ impl Signed {
 
 struct Synced {
     signed: Signed,
-    checkpoint: String,
+    /// Who named the checkpoint.
+    from: String,
+    /// The slot of the checkpoint on disk, or 0 when there is none.
+    kept: u64,
     asked: Instant,
     /// Why the last update did not come.
     missed: Option<TrustError>,
 }
 
+/// What came of following the committees so far.
+#[derive(Default)]
+enum Held {
+    /// Nobody asked yet.
+    #[default]
+    Nothing,
+    /// There was no committee to start from. One question of a reader asks
+    /// for the head many times, and a node that is away is asked once.
+    Failed { why: TrustError, at: Instant },
+    /// The committees are followed from a checkpoint.
+    Following(Box<Synced>),
+}
+
+/// The checkpoint an earlier run left on disk.
+struct Saved {
+    root: B256,
+    from: String,
+    /// Its committee as a beacon node served it. Builds before this one kept
+    /// none.
+    bootstrap: Value,
+}
+
 /// Trust that follows the sync committees from a checkpoint.
 ///
-/// The checkpoint is, in this order: the one the user gave, the final block
-/// of the last run when it is under 14 days old, or the one a checkpoint
-/// service names. That last one is used only when the beacon node, which
-/// someone else runs, knows the same block and has its committee.
+/// The checkpoint is, in this order: the one the user gave, the one of the
+/// last run when it is under 14 days old, or the one a checkpoint service
+/// names. That last one is used only when the beacon node, which someone else
+/// runs, knows the same block and has its committee.
+///
+/// A checkpoint is kept with its committee, so the next run starts from it
+/// with no request: the committee is checked against the block root again,
+/// and nothing on disk is trusted for more than that root. Beacon nodes
+/// forget old committees, and a root alone would then lead nowhere.
 pub struct BeaconLightClient {
     network: Network,
     beacon: Endpoint,
     checkpoints: Endpoint,
     given: Option<B256>,
     store: Store,
-    synced: Mutex<Option<Synced>>,
+    clock: fn() -> SystemTime,
+    held: Mutex<Held>,
 }
 
 impl BeaconLightClient {
@@ -296,7 +329,8 @@ impl BeaconLightClient {
             checkpoints: Endpoint::new(network.config().checkpoint_url),
             given: checkpoint,
             store,
-            synced: Mutex::default(),
+            clock: SystemTime::now,
+            held: Mutex::default(),
         }
     }
 
@@ -315,97 +349,183 @@ impl BeaconLightClient {
     }
 
     fn slot_now(&self) -> u64 {
-        expected_current_slot(SystemTime::now(), self.network.config().genesis_time)
+        expected_current_slot((self.clock)(), self.network.config().genesis_time)
     }
 
-    fn saved(&self) -> Option<(B256, String)> {
-        let saved = self.store.checkpoint()?;
+    fn saved(&self) -> Option<Saved> {
+        let mut saved = self.store.checkpoint()?;
         let slot = saved["slot"].as_u64()?;
         let recent = self.slot_now().saturating_sub(slot) < MAX_SAVED_AGE;
-        let from = saved["from"].as_str()?;
-        recent.then(|| Some((saved["root"].as_str()?.parse().ok()?, from.into())))?
+        recent.then_some(())?;
+        Some(Saved {
+            root: saved["root"].as_str()?.parse().ok()?,
+            from: saved["from"].as_str()?.into(),
+            bootstrap: saved["bootstrap"].take(),
+        })
+    }
+
+    /// Puts a checkpoint on disk with its committee, and gives its slot.
+    fn keep(&self, root: B256, from: &str, signed: &Signed, bootstrap: &Value) -> u64 {
+        let slot = signed.finalized_slot();
+        self.store.keep_checkpoint(&json!({
+            "root": root,
+            "slot": slot,
+            "from": from,
+            "bootstrap": bootstrap,
+        }));
+        slot
     }
 
     fn start(&self) -> Result<Synced, TrustError> {
-        let (checkpoint, from) = match (self.given, self.saved()) {
-            (Some(given), _) => (given, "given by the user".into()),
-            (None, Some(saved)) => saved,
-            (None, None) => {
-                let status = self.get(&self.checkpoints, "/checkpointz/v1/status")?;
-                let root = status["data"]["finality"]["finalized"]["root"]
-                    .as_str()
-                    .and_then(|root| root.parse().ok())
-                    .ok_or_else(|| self.checkpoints.failed("names no finalized block"))?;
-                let from = format!("{} and {}", self.checkpoints.name(), self.beacon.name());
-                (root, from)
-            }
-        };
-        let bootstrap = self.light(&format!("bootstrap/{checkpoint}"))?;
-        Ok(Synced {
-            signed: Signed::start(self.network, checkpoint, &bootstrap["data"])?,
-            checkpoint: from,
+        let synced = |signed, from, kept| Synced {
+            signed,
+            from,
+            kept,
             asked: Instant::now(),
             missed: None,
-        })
+        };
+        let fetched = |root: B256, from: String| -> Result<Synced, TrustError> {
+            let bootstrap = self.light(&format!("bootstrap/{root}"))?;
+            let signed = Signed::start(self.network, root, &bootstrap["data"])?;
+            let kept = self.keep(root, &from, &signed, &bootstrap["data"]);
+            Ok(synced(signed, from, kept))
+        };
+        let saved = self.saved();
+        // A changed file is a failed check, and then it is as if it had held
+        // the root alone.
+        let from_disk = |saved: &Saved| {
+            let signed = Signed::start(self.network, saved.root, &saved.bootstrap).ok()?;
+            let slot = signed.finalized_slot();
+            Some(synced(signed, saved.from.clone(), slot))
+        };
+        if let Some(given) = self.given {
+            let from = "given by the user".to_owned();
+            let same = saved.filter(|saved| saved.root == given);
+            return match same.as_ref().and_then(from_disk) {
+                Some(synced) => Ok(Synced { from, ..synced }),
+                None => fetched(given, from),
+            };
+        }
+        if let Some(saved) = saved {
+            if let Some(synced) = from_disk(&saved) {
+                return Ok(synced);
+            }
+            match fetched(saved.root, saved.from) {
+                // The node has no such committee any more, or is away, which
+                // the next request will tell.
+                Err(TrustError::Backend(_)) => {}
+                started => return started,
+            }
+        }
+        let status = self.get(&self.checkpoints, "/checkpointz/v1/status")?;
+        let root = status["data"]["finality"]["finalized"]["root"]
+            .as_str()
+            .and_then(|root| root.parse().ok())
+            .ok_or_else(|| self.checkpoints.failed("names no finalized block"))?;
+        let from = format!("{} and {}", self.checkpoints.name(), self.beacon.name());
+        fetched(root, from)
+    }
+
+    /// Follows the committees that signed since, one sync period at a time.
+    fn next_periods(&self, signed: &mut Signed, slot: u64) -> Result<(), TrustError> {
+        let period = calc_sync_period::<Spec>;
+        while period(signed.finalized_slot()) < period(slot) {
+            let from = period(signed.finalized_slot());
+            let count = (period(slot) - from + 1).min(MAX_PERIODS);
+            let updates = self.light(&format!("updates?start_period={from}&count={count}"))?;
+            for update in updates.as_array().into_iter().flatten() {
+                signed.next_period(&update["data"], slot)?;
+            }
+            // The committee of a new period signs before anything in that
+            // period is final, and then there is nothing more to get.
+            if period(signed.finalized_slot()) == from {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn advance(&self, synced: &mut Synced) -> Result<(), TrustError> {
         let slot = self.slot_now();
-        let period = calc_sync_period::<Spec>;
-        while period(synced.signed.finalized_slot()) < period(slot) {
-            let from = period(synced.signed.finalized_slot());
-            let count = (period(slot) - from + 1).min(MAX_PERIODS);
-            let updates = self.light(&format!("updates?start_period={from}&count={count}"))?;
-            for update in updates.as_array().into_iter().flatten() {
-                synced.signed.next_period(&update["data"], slot)?;
-            }
-            // The committee of a new period signs before anything in that
-            // period is final, and then there is nothing more to get.
-            if period(synced.signed.finalized_slot()) == from {
-                break;
-            }
-        }
         let before = synced.signed.finalized_slot();
-        let finality = self.light("finality_update")?;
-        synced.signed.finality(&finality["data"], slot)?;
-        let head = self.light("optimistic_update")?;
-        synced.signed.head(&head["data"], slot)?;
+        // The three do not depend on each other. They are taken in the order
+        // the protocol has them.
+        let (periods, finality, head) = thread::scope(|scope| {
+            let finality = scope.spawn(|| self.light("finality_update"));
+            let head = scope.spawn(|| self.light("optimistic_update"));
+            let periods = self.next_periods(&mut synced.signed, slot);
+            let died = |_| Err(self.beacon.failed("the request stopped").into());
+            (
+                periods,
+                finality.join().unwrap_or_else(died),
+                head.join().unwrap_or_else(died),
+            )
+        });
+        periods?;
+        synced.signed.finality(&finality?["data"], slot)?;
+        synced.signed.head(&head?["data"], slot)?;
         if synced.signed.finalized_slot() > before {
-            let root = synced
-                .signed
-                .store
-                .finalized_header
-                .beacon()
-                .tree_hash_root();
-            self.store.keep_checkpoint(&json!({
-                "root": root,
-                "slot": synced.signed.finalized_slot(),
-                "from": synced.checkpoint,
-            }));
+            self.renew(synced);
         }
         Ok(())
+    }
+
+    /// Moves the checkpoint on disk to the final block once a sync period, so
+    /// that it does not get too old to start from. A node that does not have
+    /// the committee of that block is asked again with the next final one,
+    /// and the older checkpoint stays.
+    fn renew(&self, synced: &mut Synced) {
+        let period = calc_sync_period::<Spec>;
+        if period(synced.signed.finalized_slot()) <= period(synced.kept) {
+            return;
+        }
+        let header = &synced.signed.store.finalized_header;
+        let root = header.beacon().tree_hash_root();
+        let Ok(bootstrap) = self.light(&format!("bootstrap/{root}")) else {
+            return;
+        };
+        if let Ok(signed) = Signed::start(self.network, root, &bootstrap["data"]) {
+            synced.kept = self.keep(root, &synced.from, &signed, &bootstrap["data"]);
+        }
+    }
+
+    /// The committees as they are known now, asked for again when that was
+    /// some seconds ago.
+    fn followed<'a>(&self, held: &'a mut Held) -> Result<&'a Synced, TrustError> {
+        let at = match held {
+            Held::Nothing => None,
+            Held::Failed { at, .. } => Some(*at),
+            Held::Following(synced) => Some(synced.asked),
+        };
+        if at.is_none_or(|at| at.elapsed() >= FRESH) {
+            if !matches!(held, Held::Following(_)) {
+                *held = match self.start() {
+                    Ok(synced) => Held::Following(Box::new(synced)),
+                    Err(why) => Held::Failed {
+                        why,
+                        at: Instant::now(),
+                    },
+                };
+            }
+            if let Held::Following(synced) = held {
+                // A missed update leaves the older head, which is still
+                // signed.
+                synced.missed = self.advance(synced).err();
+                synced.asked = Instant::now();
+            }
+        }
+        match held {
+            Held::Following(synced) => Ok(synced),
+            Held::Failed { why, .. } => Err(why.clone()),
+            Held::Nothing => unreachable!("it was started above"),
+        }
     }
 }
 
 impl TrustedHead for BeaconLightClient {
     fn anchor(&self) -> Result<Option<Anchor>, TrustError> {
-        let mut held = self.synced.lock().unwrap_or_else(PoisonError::into_inner);
-        let fresh = held
-            .as_ref()
-            .is_some_and(|synced| synced.asked.elapsed() < FRESH);
-        if !fresh {
-            let mut synced = match held.take() {
-                Some(synced) => synced,
-                None => self.start()?,
-            };
-            // A missed update leaves the older head, which is still signed.
-            synced.missed = self.advance(&mut synced).err();
-            synced.asked = Instant::now();
-            *held = Some(synced);
-        }
-        let Some(synced) = held.as_ref() else {
-            return Ok(None);
-        };
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let synced = self.followed(&mut held)?;
         // An older head that is still signed does not make up for a forged
         // one. For a beacon node that is away for a moment it does.
         if let Some(refused @ TrustError::Refused { .. }) = &synced.missed {
@@ -422,21 +542,25 @@ impl TrustedHead for BeaconLightClient {
     }
 
     fn trust(&self) -> HeadTrust {
-        let held = self.synced.lock().unwrap_or_else(PoisonError::into_inner);
-        held.as_ref()
-            .map_or(HeadTrust::Unchecked, |synced| HeadTrust::SyncCommittee {
-                checkpoint: synced.checkpoint.clone(),
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*held {
+            Held::Following(synced) => HeadTrust::SyncCommittee {
+                checkpoint: synced.from.clone(),
                 slot: synced.signed.latest_slot(),
-            })
+            },
+            Held::Nothing | Held::Failed { .. } => HeadTrust::Unchecked,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use alloy_primitives::b256;
 
     use super::*;
-    use crate::BackendError;
+    use crate::{BackendError, served::Served};
 
     /// What a Hoodi beacon node served for one checkpoint. The hashes below
     /// are what an execution node has at those two slots.
@@ -571,12 +695,13 @@ mod tests {
             None,
             Store::new(std::env::temp_dir().join("ethm-no-store")),
         );
-        *client.synced.lock().unwrap() = Some(Synced {
+        *client.held.lock().unwrap() = Held::Following(Box::new(Synced {
             signed: follow(messages).unwrap(),
-            checkpoint: "a test".into(),
+            from: "a test".into(),
+            kept: 0,
             asked: Instant::now(),
             missed,
-        });
+        }));
         client
     }
 
@@ -616,13 +741,184 @@ mod tests {
         for (missed, stands) in [(None, true), (Some(away), true), (Some(forged), false)] {
             let client = client(&recorded(), missed);
             let now = client.slot_now();
-            if let Some(synced) = client.synced.lock().unwrap().as_mut() {
+            if let Held::Following(synced) = &mut *client.held.lock().unwrap() {
                 // The recording is old, and an old head is refused for that.
                 let store = &mut synced.signed.store;
                 store.optimistic_header.beacon_mut().slot = now;
                 store.finalized_header.beacon_mut().slot = now;
             }
             assert_eq!(client.anchor().is_ok(), stands, "{:?}", client.anchor());
+        }
+    }
+
+    // --- Starting, and starting again ---
+
+    /// The time at which the messages were recorded.
+    fn then() -> SystemTime {
+        let genesis = Network::Hoodi.config().genesis_time;
+        SystemTime::UNIX_EPOCH + Duration::from_secs(genesis + NOW * 12)
+    }
+
+    /// A directory that goes when it is dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(test: &str) -> Self {
+            let name = format!("ethm-beacon-{test}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+
+        fn store(&self) -> Store {
+            Store::new(&self.0)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The recorded beacon node, and the checkpoint service beside it. It
+    /// has the committee of the recorded checkpoint and of no other block.
+    fn node() -> Served {
+        let recorded = recorded();
+        Served::by(move |path, _| {
+            let data = |value: &Value| (200, json!({ "data": value }).to_string());
+            let checkpoint = recorded["checkpoint"].as_str().unwrap();
+            match path.rsplit('/').next().unwrap() {
+                "status" => data(&json!({ "finality": { "finalized": { "root": checkpoint } } })),
+                "finality_update" => data(&recorded["finality_update"]),
+                "optimistic_update" => data(&recorded["optimistic_update"]),
+                root if root == checkpoint => data(&recorded["bootstrap"]),
+                _ => (404, String::new()),
+            }
+        })
+    }
+
+    /// A new process with what is on disk.
+    fn started(url: &str, dir: &Scratch) -> BeaconLightClient {
+        BeaconLightClient {
+            checkpoints: Endpoint::new(url),
+            clock: then,
+            ..BeaconLightClient::new(Network::Hoodi, url, None, dir.store())
+        }
+    }
+
+    fn asked(node: &Served, what: &str) -> usize {
+        node.paths()
+            .iter()
+            .filter(|path| path.contains(what))
+            .count()
+    }
+
+    const ANCHOR: Anchor = Anchor {
+        latest: LATEST,
+        finalized: FINALIZED,
+    };
+
+    #[test]
+    fn a_restart_asks_nobody_for_a_checkpoint_or_its_committee() {
+        let dir = Scratch::new("restart");
+        let first = node();
+        let client = started(&first.url, &dir);
+        assert_eq!(client.anchor(), Ok(Some(ANCHOR)));
+        assert_eq!(asked(&first, "checkpointz"), 1);
+        assert_eq!(asked(&first, "bootstrap"), 1);
+
+        let second = node();
+        let again = started(&second.url, &dir);
+        assert_eq!(again.anchor(), Ok(Some(ANCHOR)));
+        let mut paths = second.paths();
+        paths.sort_unstable();
+        let light = |message| format!("/eth/v1/beacon/light_client/{message}");
+        assert_eq!(
+            paths,
+            [light("finality_update"), light("optimistic_update")]
+        );
+        assert_eq!(client.trust(), again.trust());
+    }
+
+    /// What a build before this one left: a root alone, which the node has
+    /// forgotten the committee of.
+    #[test]
+    fn a_saved_checkpoint_that_leads_nowhere_is_given_up() {
+        let dir = Scratch::new("forgotten");
+        let old = json!({ "root": B256::repeat_byte(1), "slot": NOW - 9_000, "from": "before" });
+        dir.store().keep_checkpoint(&old);
+        let node = node();
+        let client = started(&node.url, &dir);
+        assert_eq!(client.anchor(), Ok(Some(ANCHOR)));
+        assert_eq!(asked(&node, "checkpointz"), 1);
+        // And the next start has a committee.
+        assert!(dir.store().checkpoint().unwrap()["bootstrap"].is_object());
+    }
+
+    /// Nothing on disk is trusted for more than the block root in it.
+    #[test]
+    fn a_saved_committee_that_was_changed_is_asked_for_again() {
+        let dir = Scratch::new("changed");
+        started(&node().url, &dir).anchor().unwrap();
+        let mut saved = dir.store().checkpoint().unwrap();
+        let keys = &mut saved["bootstrap"]["current_sync_committee"]["pubkeys"];
+        keys[0] = keys[1].clone();
+        dir.store().keep_checkpoint(&saved);
+        let node = node();
+        assert_eq!(started(&node.url, &dir).anchor(), Ok(Some(ANCHOR)));
+        assert_eq!(asked(&node, "bootstrap"), 1);
+        assert_eq!(asked(&node, "checkpointz"), 0);
+    }
+
+    /// One command asks for the head about nine times. A request is tried
+    /// twice, so a node that is away is asked twice and not eighteen times.
+    #[test]
+    fn a_node_that_is_away_is_asked_once_in_a_while() {
+        let dir = Scratch::new("away");
+        let node = Served::by(|_, _| (503, String::new()));
+        let client = started(&node.url, &dir);
+        let first = client.anchor().unwrap_err();
+        assert!(matches!(first, TrustError::Backend(_)), "{first}");
+        for _ in 0..8 {
+            assert_eq!(client.anchor(), Err(first.clone()));
+        }
+        assert_eq!(node.paths().len(), 2);
+        // It is asked again once that is some seconds ago.
+        if let Held::Failed { at, .. } = &mut *client.held.lock().unwrap() {
+            *at -= FRESH;
+        }
+        client.anchor().unwrap_err();
+        assert_eq!(node.paths().len(), 4);
+    }
+
+    /// A node often has no committee for a final block. The older checkpoint
+    /// then stays, and it is replaced once a node has one.
+    #[test]
+    fn the_checkpoint_moves_on_when_a_node_has_the_next_committee() {
+        let dir = Scratch::new("renewed");
+        let with = node();
+        let client = started(&with.url, &dir);
+        client.anchor().unwrap();
+        let kept = dir.store().checkpoint().unwrap();
+        let mut older = kept.clone();
+        older["slot"] = json!(0);
+        dir.store().keep_checkpoint(&older);
+
+        let without = Served::by(|_, _| (404, String::new()));
+        for (node, slot) in [(&without, json!(0)), (&with, kept["slot"].clone())] {
+            let client = started(&node.url, &dir);
+            // As if what is on disk were from an earlier sync period.
+            let mut synced = Synced {
+                signed: follow(&recorded()).unwrap(),
+                from: "a test".into(),
+                kept: 0,
+                asked: Instant::now(),
+                missed: None,
+            };
+            client.renew(&mut synced);
+            assert_eq!(json!(synced.kept), slot);
+            assert_eq!(dir.store().checkpoint().unwrap()["slot"], slot);
         }
     }
 }

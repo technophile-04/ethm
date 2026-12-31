@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod bench_state;
 mod chain;
 mod guardrails;
 mod mutants;
@@ -42,6 +43,8 @@ enum Task {
     Probe(probe::Args),
     /// Measure the key search on recorded blocks kept outside the repo.
     Bench(bench::Args),
+    /// Measure the work of a warm daemon on the recorded chains.
+    BenchState,
 }
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -55,6 +58,7 @@ fn main() -> ExitCode {
         Task::RecordChain(args) => chain::run(&args),
         Task::Probe(args) => probe::run(&args),
         Task::Bench(args) => bench::run(&args),
+        Task::BenchState => bench_state::run(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

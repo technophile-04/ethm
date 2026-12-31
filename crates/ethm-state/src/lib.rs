@@ -26,6 +26,8 @@ mod private;
 mod reader;
 mod recorded;
 mod rpc;
+#[cfg(test)]
+mod served;
 mod source;
 mod state;
 mod store;

@@ -400,7 +400,7 @@ impl Reader<'_> {
                 && slot.is_some_and(|slot| check.slots.contains(&slot))
         });
         Ok(Written {
-            block: line(&self.state.head()?, &block.header, block.trusted),
+            block: line(&self.head()?, &block.header, block.trusted),
             logs: checks
                 .map(|check| LogCheck {
                     event: check.event.name().into(),

@@ -118,13 +118,14 @@ impl Endpoint {
     }
 
     /// Sends one request, a `POST` when there is a body. A connection that
-    /// fails and an answer that says to come back are tried once more.
-    fn send(&self, path: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>), BackendError> {
+    /// fails and an answer that says to come back are tried once more. An
+    /// answer that is longer than what is read is `None`.
+    fn send(&self, path: &str, body: Option<&Value>) -> Result<Option<Served>, BackendError> {
         let url = format!("{}{path}", self.url);
         // An answer cannot send a reader on to a server that anyone in
         // between can speak for.
         let tls = url.starts_with("https://");
-        let once = || -> Result<(u16, Vec<u8>), ureq::Error> {
+        let once = || -> Result<Served, ureq::Error> {
             let response = match body {
                 Some(body) => agent()
                     .post(&url)
@@ -153,12 +154,9 @@ impl Endpoint {
         };
         // A part of an answer is not one. The rest would not come the second
         // time, so it is not asked for again.
-        let whole = |answer: Result<(u16, Vec<u8>), ureq::Error>| match answer {
-            Ok((_, bytes)) if bytes.len() as u64 > self.most => Err(self.failed(format!(
-                "the answer is over {} MB, which is the most that is read",
-                self.most >> 20
-            ))),
-            answer => answer.map_err(|error| self.failed(error)),
+        let whole = |answer: Result<Served, ureq::Error>| match answer {
+            Ok((_, bytes)) if bytes.len() as u64 > self.most => Ok(None),
+            answer => answer.map(Some).map_err(|error| self.failed(error)),
         };
         let first = once();
         let again = match &first {
@@ -172,9 +170,19 @@ impl Endpoint {
         whole(once())
     }
 
+    /// The same for one question, whose answer has to fit.
+    fn send_one(&self, path: &str, body: Option<&Value>) -> Result<Served, BackendError> {
+        self.send(path, body)?.ok_or_else(|| {
+            self.failed(format!(
+                "the answer is over {} MB, which is the most that is read",
+                self.most >> 20
+            ))
+        })
+    }
+
     /// `GET`s a path. `None` is an answer of 404.
     pub fn get(&self, path: &str) -> Result<Option<Vec<u8>>, BackendError> {
-        match self.send(path, None)? {
+        match self.send_one(path, None)? {
             (200, body) => Ok(Some(body)),
             (404, _) => Ok(None),
             (status, _) => Err(self.failed(format!("answered {status}"))),
@@ -206,6 +214,9 @@ impl Endpoint {
         )))
     }
 }
+
+/// The status and the body of an answer.
+type Served = (u16, Vec<u8>);
 
 /// JSON as it was served.
 type Json = Box<RawValue>;
@@ -339,7 +350,9 @@ impl Node {
             requests.push(Call::chain_id().request(calls.len()));
         }
         let (status, body) = match self.endpoint.send("", Some(&Value::Array(requests))) {
-            Ok(answered) => answered,
+            Ok(Some(answered)) => answered,
+            // Each answer can still be short enough by itself.
+            Ok(None) => return self.each(calls),
             Err(error) => return failed(error),
         };
         let Ok(answers) = serde_json::from_slice::<Vec<Answer<'_>>>(&body) else {
@@ -402,7 +415,7 @@ impl Node {
     }
 
     fn alone(&self, call: &Call) -> Result<Json, BackendError> {
-        let (status, body) = self.endpoint.send("", Some(&call.request(1)))?;
+        let (status, body) = self.endpoint.send_one("", Some(&call.request(1)))?;
         let answer = serde_json::from_slice(&body).map_err(|_| {
             let method = call.method;
             self.endpoint
@@ -713,6 +726,29 @@ mod tests {
         assert!(right(&rpc.fetch_batch(&codes(5))));
         assert_eq!(sizes(&node).iter().filter(|size| **size > 0).count(), 1);
         assert_eq!(node.bodies().len(), 12);
+    }
+
+    /// Answers that are too long together can each be short enough. One that
+    /// is too long by itself is refused, and the node is not to blame for it.
+    #[test]
+    fn a_batch_whose_answers_are_too_long_together_is_asked_one_by_one() {
+        let node = Served::by(|_, body| {
+            let said = match serde_json::from_slice(body).unwrap() {
+                Value::Array(calls) => json!(calls.iter().map(answer).collect::<Vec<_>>()),
+                call => answer(&call),
+            };
+            (200, said.to_string())
+        });
+        let mut rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        let one = answer(&Call::of(&codes(1)[0]).request(1)).to_string().len();
+        rpc.rpc.endpoint.most = one as u64;
+        assert!(right(&rpc.fetch_batch(&codes(5))));
+
+        rpc.rpc.endpoint.most -= 1;
+        for answer in rpc.fetch_batch(&codes(5)) {
+            let error = answer.unwrap_err().to_string();
+            assert!(error.contains("the answer is over"), "{error}");
+        }
     }
 
     /// One question of a batch is refused for the size of the others, one

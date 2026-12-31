@@ -86,6 +86,15 @@ fn missing(message: String) -> Failed {
     }
 }
 
+/// An answer that is ready.
+pub(crate) struct Answered {
+    pub(crate) answer: Answer,
+    /// What was wrong with the head it was held against.
+    pub(crate) problem: Option<String>,
+    /// What the session is to remember once the answer is on its way.
+    pub(crate) notes: Vec<Note>,
+}
+
 /// One request being answered.
 pub(crate) struct Reader<'a> {
     state: &'a State,
@@ -97,6 +106,8 @@ pub(crate) struct Reader<'a> {
     no_registry: Option<String>,
     /// What the session is to remember when the answer is on its way.
     notes: Mutex<Vec<Note>>,
+    /// What was wrong with the head this answer was last held against.
+    head_problem: Mutex<Option<String>>,
 }
 
 /// What a handle, an address or a name was resolved to.
@@ -143,11 +154,12 @@ impl<'a> Reader<'a> {
             layouts: Layouts::new(state, given, registry),
             no_registry,
             notes: Mutex::default(),
+            head_problem: Mutex::default(),
         })
     }
 
     /// The answer, and what the session is to remember with it.
-    pub(crate) fn answer(self) -> Result<(Answer, Vec<Note>)> {
+    pub(crate) fn answer(self) -> Result<Answered> {
         let answer = match &self.read.verb {
             Verb::Show {
                 target,
@@ -209,7 +221,24 @@ impl<'a> Reader<'a> {
             Verb::Why(why) => self.why(why)?,
         };
         let notes = self.notes.into_inner();
-        Ok((answer, notes.unwrap_or_else(PoisonError::into_inner)))
+        let problem = self.head_problem.into_inner();
+        Ok(Answered {
+            answer,
+            problem: problem.unwrap_or_else(PoisonError::into_inner),
+            notes: notes.unwrap_or_else(PoisonError::into_inner),
+        })
+    }
+
+    /// The head, whose trouble is told with the answer. Others read the same
+    /// network at the same time, so it is kept here and not with the network.
+    fn head(&self) -> Result<HeadView> {
+        Ok(self.used(self.state.head()?))
+    }
+
+    fn used(&self, head: HeadView) -> HeadView {
+        let problem = self.head_problem.lock();
+        *problem.unwrap_or_else(PoisonError::into_inner) = head.problem.clone();
+        head
     }
 
     fn note(&self, note: Note) {
@@ -283,7 +312,7 @@ impl<'a> Reader<'a> {
     }
 
     fn line(&self, header: &Header) -> Result<BlockLine> {
-        let head = self.state.head()?;
+        let head = self.head()?;
         Ok(line(&head, header, self.state.is_trusted(header)?))
     }
 
@@ -882,12 +911,12 @@ impl<'a> Reader<'a> {
             resumes.then(|| self.session().cursor(&of)).flatten()
         });
 
-        let mut head = self.state.head()?;
+        let mut head = self.head()?;
         if from.is_none()
             && let Some(cursor) = cursor
             && !wait.is_zero()
         {
-            head = self.state.wait_head(cursor.number, cursor.hash, wait)?;
+            head = self.used(self.state.wait_head(cursor.number, cursor.hash, wait)?);
         }
         let last = match self.read.block {
             BlockId::Latest => head.latest.clone(),

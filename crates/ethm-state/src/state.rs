@@ -285,8 +285,6 @@ struct Memory {
     unserved: Vec<B256>,
     /// The head by a live node's own word, and when it said so.
     said: Option<(Instant, HeadView)>,
-    /// What was wrong with the head when it was last looked at.
-    problem: Option<String>,
 }
 
 /// One network's chain data, checked.
@@ -473,8 +471,10 @@ impl State {
     /// of them is read.
     pub(crate) fn fetch_ahead(&self, places: BTreeMap<Address, Vec<U256>>, at: StatePoint) {
         if let Ok(at) = self.state_before(at) {
-            let proof = |(account, slots)| Want::Proof { account, slots, at };
-            self.gather(&places.into_iter().map(proof).collect::<Vec<_>>());
+            let proofs = places
+                .iter()
+                .flat_map(|(account, slots)| proofs(*account, slots, at));
+            self.gather(&proofs.collect::<Vec<_>>());
         }
     }
 
@@ -504,45 +504,6 @@ impl State {
     /// cannot be reached, the head is what the backend says and is not
     /// trusted. A source that served something forged is an error.
     pub fn head(&self) -> Result<HeadView> {
-        let head = self.look()?;
-        self.memory().problem.clone_from(&head.problem);
-        Ok(head)
-    }
-
-    /// The problem that the head had when it was last looked at. An answer
-    /// that was read just now is told with the trouble it had, and nobody is
-    /// asked for another head to say it.
-    pub fn head_problem(&self) -> Option<String> {
-        self.memory().problem.clone()
-    }
-
-    /// The head by the backend's own word.
-    fn said(&self, problem: Option<String>) -> Result<HeadView> {
-        let said = self.memory().said.clone();
-        // One command asks for the head many times.
-        if let Some((_, head)) = said.filter(|(at, _)| at.elapsed() < POLL) {
-            return Ok(HeadView { problem, ..head });
-        }
-        let ids = [BlockId::Latest, BlockId::Finalized];
-        let mut heads = Vec::new();
-        for rlp in self.backend.fetch_batch(&ids.map(Want::Header)) {
-            let rlp = rlp?;
-            heads.push(self.take_header(keccak256(&rlp), &rlp)?);
-        }
-        let [latest, finalized] = <[Header; 2]>::try_from(heads).expect("each want has an answer");
-        let head = HeadView {
-            latest,
-            finalized,
-            trusted: false,
-            problem,
-        };
-        if self.is_live() {
-            self.memory().said = Some((Instant::now(), head.clone()));
-        }
-        Ok(head)
-    }
-
-    fn look(&self) -> Result<HeadView> {
         let known = self.memory().head.clone();
         let anchor = if self.is_live() && known.is_none() {
             // The node mostly has the signed blocks as its own head, so on
@@ -591,6 +552,32 @@ impl State {
         self.vouch(&view, &view.latest);
         self.vouch(&view, &view.finalized);
         Ok(view)
+    }
+
+    /// The head by the backend's own word.
+    fn said(&self, problem: Option<String>) -> Result<HeadView> {
+        let said = self.memory().said.clone();
+        // One command asks for the head many times.
+        if let Some((_, head)) = said.filter(|(at, _)| at.elapsed() < POLL) {
+            return Ok(HeadView { problem, ..head });
+        }
+        let ids = [BlockId::Latest, BlockId::Finalized];
+        let mut heads = Vec::new();
+        for rlp in self.backend.fetch_batch(&ids.map(Want::Header)) {
+            let rlp = rlp?;
+            heads.push(self.take_header(keccak256(&rlp), &rlp)?);
+        }
+        let [latest, finalized] = <[Header; 2]>::try_from(heads).expect("each want has an answer");
+        let head = HeadView {
+            latest,
+            finalized,
+            trusted: false,
+            problem,
+        };
+        if self.is_live() {
+            self.memory().said = Some((Instant::now(), head.clone()));
+        }
+        Ok(head)
     }
 
     /// The head to use when the node does not have the signed one. A
@@ -1268,12 +1255,7 @@ impl State {
             found.extend(missing.iter().copied().zip(values));
         } else {
             if missing.len() > SLOTS_PER_PROOF {
-                let proof = |slots: &[U256]| Want::Proof {
-                    account,
-                    slots: slots.to_vec(),
-                    at: at.block,
-                };
-                let wants: Vec<Want> = missing.chunks(SLOTS_PER_PROOF).map(proof).collect();
+                let wants: Vec<Want> = proofs(account, &missing, at.block).collect();
                 self.gather(&wants).into_iter().collect::<Result<()>>()?;
                 self.find_known(account, &missing, at, &mut found);
                 missing.retain(|slot| !found.contains_key(slot));
@@ -1440,6 +1422,25 @@ impl State {
         hash.map(B256::from)
     }
 
+    /// The code at a point, when nobody has to be asked for it.
+    fn recalled_code(&self, account: Address, at: StatePoint) -> Option<Bytes> {
+        let at_end = |at: B256| {
+            let slots = Vec::new();
+            self.recalls(&Want::Proof { account, slots, at })
+                .then(|| self.known_code_hash(account, at))?
+        };
+        let hash = if at.after == u32::MAX {
+            at_end(at.block)?
+        } else {
+            let list = self.known_list(at.block)?;
+            match Self::written(&list, account, Field::CodeHash, at.after) {
+                Some(hash) => B256::from(hash),
+                None => at_end(self.known_header(at.block)?.parent_hash())?,
+            }
+        };
+        self.known_code(hash)
+    }
+
     /// The code with this hash, when it was read before.
     fn known_code(&self, hash: B256) -> Option<Bytes> {
         if hash == KECCAK256_EMPTY || hash.is_zero() {
@@ -1484,7 +1485,8 @@ impl State {
     /// are needed for `asked`, and for the other accounts as many as the
     /// budget allows, in the order of the block.
     ///
-    /// A value the backend does not have is left out.
+    /// A value that is not known and that the backend does not have is left
+    /// out.
     pub fn prestate(
         &self,
         block: &Listed,
@@ -1519,17 +1521,7 @@ impl State {
             .collect();
         let mut wants: Vec<Want> = Vec::new();
         for (account, slots) in &wanted {
-            let mut proof = |slots: &[U256]| {
-                wants.push(Want::Proof {
-                    account: *account,
-                    slots: slots.to_vec(),
-                    at: before.block,
-                });
-            };
-            if slots.is_empty() {
-                proof(&[]);
-            }
-            slots.chunks(SLOTS_PER_PROOF).for_each(&mut proof);
+            wants.extend(proofs(*account, slots, before.block));
             if needs.codes.contains(account) {
                 wants.push(Want::Code {
                     holder: *account,
@@ -1550,12 +1542,19 @@ impl State {
             .collect();
         let mut prestate = Prestate::empty();
         for (account, slots) in &wanted {
-            if !gone.contains(account)
-                && let Some(values) = present(self.slots(*account, slots, before))?
-            {
-                for (slot, value) in slots.iter().zip(values) {
-                    prestate = prestate.with_slot(*account, *slot, value);
-                }
+            let values = if gone.contains(account) {
+                None
+            } else {
+                present(self.slots(*account, slots, before))?
+            };
+            let mut found = BTreeMap::new();
+            match values {
+                Some(values) => found.extend(slots.iter().copied().zip(values)),
+                // One of them is not served. The others can be known.
+                None => self.find_known(*account, slots, before, &mut found),
+            }
+            for (slot, value) in found {
+                prestate = prestate.with_slot(*account, slot, value);
             }
             if needs.codes.contains(account)
                 && let Some(code) = present(self.code(*account, before))?
@@ -1580,7 +1579,12 @@ impl State {
     ) -> Result<CodeIdentity> {
         let named = identity::proxy_slots();
         let mut slots: Vec<U256> = named.iter().map(|(_, slot)| *slot).collect();
-        self.look_ahead(account, slots.clone(), at)?;
+        // Code that is known can decide by itself. A node that is away then
+        // does not matter, for its slots are not needed.
+        let decides = |code: Bytes| code.is_empty() || identity::in_code(&code).is_some();
+        if !self.recalled_code(account, at).is_some_and(decides) {
+            self.look_ahead(account, slots.clone(), at)?;
+        }
         let code_hash = self.code_hash(account, at)?;
         let identity = |delegate| CodeIdentity {
             account,
@@ -1862,6 +1866,18 @@ fn remember<K: Eq + Hash, V>(known: &mut HashMap<K, V>, most: usize, key: K, val
         known.clear();
     }
     known.insert(key, value);
+}
+
+/// The proofs that together have these slots of an account at the end of a
+/// block, and one of the account alone when there are none.
+fn proofs(account: Address, slots: &[U256], at: B256) -> impl Iterator<Item = Want> {
+    let alone = slots.is_empty().then_some(slots);
+    let some = alone.into_iter().chain(slots.chunks(SLOTS_PER_PROOF));
+    some.map(move |slots| Want::Proof {
+        account,
+        slots: slots.to_vec(),
+        at,
+    })
 }
 
 /// An answer, or `None` when the backend does not have it. An unreachable

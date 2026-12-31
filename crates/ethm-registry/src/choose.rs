@@ -574,7 +574,7 @@ struct Step {
 
 /// A layout that describes nothing, for code nothing describes. It ends the
 /// reach of the layout before it.
-fn nothing(code_hash: B256) -> Layout {
+pub(crate) fn nothing(code_hash: B256) -> Layout {
     let file = json!({
         "compiler": { "language": "manual" },
         "context": { "codeHashes": [code_hash] },

@@ -19,10 +19,12 @@ use serde_json::{Value, json};
 use crate::{
     jcs,
     layout::{Layout, LayoutId, PartRole},
-    locate::{Decoded, EntryPath, Located, ones},
+    locate::{Decoded, EntryPath, Hit, Located, ValueKind, ones},
+    path::Step,
 };
 
-/// Writes with a known old value that an entry must explain to earn `tested`.
+/// Telling writes with a known old value that an entry must explain to earn
+/// `tested`: see [`Finding::Explained`].
 pub const TESTED_WRITES: u64 = 20;
 /// Distinct blocks those writes must come from.
 pub const TESTED_BLOCKS: u64 = 5;
@@ -34,7 +36,8 @@ pub enum NameGrade {
     Build,
     /// Name from a public read function that returns this one slot.
     Getter,
-    /// Structure that agrees with every live write seen.
+    /// Structure that agrees with every live write seen, among them enough
+    /// that could have shown it wrong.
     Tested,
 }
 
@@ -184,8 +187,12 @@ pub enum Finding {
     Explained {
         /// The names of the values at the slot.
         entries: Vec<String>,
-        /// Whether the old slot value was known. Only such writes count
-        /// toward `tested`.
+        /// Those among them that another write of this kind could have shown
+        /// wrong. A plain number or raw bytes agree with whatever is written,
+        /// so a file of nothing else would explain every bit and say nothing.
+        telling: Vec<String>,
+        /// Whether the old slot value was known. Only telling writes with one
+        /// count toward `tested`.
         old_known: bool,
     },
     /// The layout is wrong about the slot.
@@ -215,6 +222,60 @@ impl Decoded {
     }
 }
 
+impl Decoded {
+    /// The names whose type the write could have shown wrong and did not.
+    ///
+    /// Either an address or text is the key of the value, or the value has a
+    /// form that few words have and it changed: an address, a `bool`, or
+    /// text. A number below 2^64 passes for an address, so it does not count
+    /// as one.
+    fn telling(&self, located: &Located) -> Vec<String> {
+        let keys: Vec<&[u8]> = located
+            .path
+            .iter()
+            .flat_map(|path| path.steps())
+            .filter_map(|step| match step {
+                Step::Key { key, .. } => Some(&key[..]),
+                _ => None,
+            })
+            .collect();
+        let tells = |hit: &&Hit| {
+            let keyed = hit.keys.iter().zip(&keys).any(|(kind, key)| match kind {
+                ValueKind::Address => is_wide(key),
+                ValueKind::String | ValueKind::Bytes => key.len() != 32,
+                _ => false,
+            });
+            let value = self
+                .values
+                .iter()
+                .find(|value| value.lo == hit.lo && value.label == hit.label);
+            keyed
+                || value.is_some_and(|value| {
+                    let either = |of: fn(&[u8]) -> bool| {
+                        of(&value.new) || value.old.as_ref().is_some_and(|old| of(old))
+                    };
+                    value.changed == Some(true)
+                        && match value.kind {
+                            ValueKind::Bool => true,
+                            ValueKind::Address => either(is_wide),
+                            ValueKind::String | ValueKind::Bytes => {
+                                hit.is_text() && either(|text| text.len() > 8)
+                            }
+                            _ => false,
+                        }
+                })
+        };
+        let hits = located.hits.iter().filter(tells);
+        hits.map(Hit::name).collect()
+    }
+}
+
+/// Whether a big-endian number needs more than 64 bits.
+fn is_wide(bytes: &[u8]) -> bool {
+    let end = bytes.len().saturating_sub(8);
+    bytes[..end].iter().any(|byte| *byte != 0)
+}
+
 impl Observation {
     /// Holds a layout's reading of one write against the write itself.
     ///
@@ -230,7 +291,11 @@ impl Observation {
                 entries,
                 mask,
             },
-            None => Finding::Explained { entries, old_known },
+            None => Finding::Explained {
+                telling: decoded.telling(located),
+                entries,
+                old_known,
+            },
         };
         Self { at, finding }
     }
@@ -383,6 +448,12 @@ impl LayoutEnvelope {
         Self::empty(self.layout, self.code_hash, self.part)
     }
 
+    /// The same evidence, for this part of an account.
+    #[must_use]
+    pub fn with_part(self, part: PartRole) -> Self {
+        Self { part, ..self }
+    }
+
     /// Parses an envelope file.
     pub fn parse(json: &[u8]) -> Result<Self, EnvelopeError> {
         let raw: RawEnvelope =
@@ -466,6 +537,34 @@ impl LayoutEnvelope {
             best,
             named: live.named,
         })
+    }
+
+    /// The same evidence with the live writes of `run` in place of those it
+    /// had, for they can be the same writes. What was ever shown wrong stays.
+    pub fn retested(mut self, run: &Self) -> Self {
+        for evidence in self.entries.values_mut() {
+            *evidence = EntryEvidence {
+                getter: evidence.getter.take(),
+                contradictions: evidence.contradictions,
+                ..EntryEvidence::default()
+            };
+        }
+        for (name, new) in &run.entries {
+            let evidence = self.entries.entry(name.clone()).or_default();
+            evidence.writes = new.writes;
+            evidence.blocks = new.blocks;
+            evidence.last_block = new.last_block;
+            evidence.contradictions = evidence.contradictions.max(new.contradictions);
+        }
+        self.live = run.live;
+        for new in &run.contradictions {
+            let is_known =
+                |known: &Contradiction| known.kind == new.kind && known.entry == new.entry;
+            if !self.contradictions.iter().any(is_known) {
+                self.contradictions.push(new.clone());
+            }
+        }
+        self
     }
 
     /// Checks that the envelope belongs to `layout`, or to one of the files
@@ -560,8 +659,10 @@ impl LayoutEnvelope {
         }
         match &seen.finding {
             Finding::Uncovered => {}
-            Finding::Explained { entries, old_known } => {
-                for entry in entries.iter().filter(|_| *old_known) {
+            Finding::Explained {
+                telling, old_known, ..
+            } => {
+                for entry in telling.iter().filter(|_| *old_known) {
                     let evidence = self.entries.entry(entry.clone()).or_default();
                     evidence.writes += 1;
                     if evidence.last_block != Some(at.block) {

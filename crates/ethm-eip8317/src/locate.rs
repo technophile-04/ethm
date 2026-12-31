@@ -156,6 +156,12 @@ impl Hit {
     pub fn name(&self) -> String {
         self.label.join(".")
     }
+
+    /// Whether the value is the start of a Solidity `string` or `bytes`,
+    /// whose length and content have to fit each other.
+    pub(crate) fn is_text(&self) -> bool {
+        self.read == Read::SolidityHead
+    }
 }
 
 /// The values of one slot write.

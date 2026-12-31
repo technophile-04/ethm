@@ -13,7 +13,11 @@
 mod archive;
 mod choose;
 #[cfg(feature = "ops")]
+mod gate;
+#[cfg(feature = "ops")]
 mod ingest;
+#[cfg(feature = "ops")]
+mod names;
 #[cfg(feature = "ops")]
 mod probe;
 #[cfg(feature = "ops")]
@@ -35,7 +39,11 @@ mod tree;
 pub use archive::{Archive, ArchiveError, Archived, Compared, Kept, Round, compare};
 pub use choose::{ChooseError, Described, Given, InRegistry, LayoutGrade, Layouts};
 #[cfg(feature = "ops")]
+pub use gate::{Gate, Judged, Proposal, Reason, Untested};
+#[cfg(feature = "ops")]
 pub use ingest::{IngestError, Ingested, ingest_answers, ingest_export};
+#[cfg(feature = "ops")]
+pub use names::{NameCheck, Said, check_names, note_names};
 #[cfg(feature = "ops")]
 pub use probe::{ProbeFailed, Probed, plan, probe};
 #[cfg(feature = "ops")]

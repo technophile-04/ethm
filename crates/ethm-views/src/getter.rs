@@ -114,7 +114,7 @@ pub fn probe_told(
     probe(state, env, call)
 }
 
-fn probe(
+pub(crate) fn probe(
     state: &impl Source,
     env: &BlockEnv,
     call: &ViewSpec,

@@ -34,7 +34,7 @@ pub use argument::{Names, split};
 pub use call::{CallError, Output, Value, ViewCall, called, decoded, function, written};
 pub use env::BlockEnv;
 pub use getter::{GetterProbe, GetterSlot, NotGetter, probe_getter, probe_told};
-pub use layout::{LeftOut, ProbeError, ProbedLayout, probe_layout};
+pub use layout::{LeftOut, ProbeError, ProbedLayout, probe_layout, probe_layout_told};
 pub use reads::{EnvReads, ReadSet, Staleness, staleness};
 pub use run::{Outcome, RunError, ViewError, ViewEval, ViewSpec, eval, eval_at, eval_told};
 pub use sim::{Basis, Frame, FrameKind, NotSent, Ran, Simulation, SlotWrite, simulate};

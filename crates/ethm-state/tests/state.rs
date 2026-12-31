@@ -17,10 +17,10 @@ use alloy_primitives::{Address, B256, Bytes, U256, address, b256, keccak256};
 use alloy_rlp::Decodable;
 use ethm_core::{HintSet, LayoutSet, NeedSet, ValueGrade, prepare};
 use ethm_state::{
-    Anchor, BackendError, BlockId, Capabilities, CodeIdentity, Delegate, DelegationRules,
-    FixtureBackend, HeadTrust, HeaderFrom, Network, ProofBudget, ProxyPattern, RecordedBlock,
-    RecordedHead, RpcUntrusted, ServedBlock, SourceRepo, State, StateBackend, StateError,
-    StatePoint, Store, TrustError, TrustedHead, Want,
+    Anchor, BackendError, BlockId, Capabilities, Chain, CodeIdentity, Delegate, DelegationRules,
+    FixtureBackend, HeadTrust, HeaderFrom, ProofBudget, ProxyPattern, RecordedBlock, RecordedHead,
+    RpcUntrusted, ServedBlock, SourceRepo, State, StateBackend, StateError, StatePoint, Store,
+    TrustError, TrustedHead, Want,
 };
 use serde_json::Value;
 
@@ -44,8 +44,8 @@ const UPGRADE: B256 = b256!("7da8d4842e295897609c9565d1c01620bc8bd68049719b06473
 const IMPLEMENTATION: B256 =
     b256!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
 
-/// The network a recording is of.
-fn network(name: &str) -> Network {
+/// The chain a recording is of.
+fn chain(name: &str) -> Chain {
     name.split('-').next().unwrap().parse().unwrap()
 }
 
@@ -54,7 +54,7 @@ fn recording(name: &str) -> Arc<FixtureBackend> {
         "{}/../../fixtures/chains/{name}",
         env!("CARGO_MANIFEST_DIR")
     );
-    Arc::new(FixtureBackend::open(dir, network(name)).unwrap())
+    Arc::new(FixtureBackend::open(dir, chain(name)).unwrap())
 }
 
 /// A copy of a recording that a test may add blocks to.
@@ -79,37 +79,26 @@ fn copy(name: &str, test: &str) -> Arc<FixtureBackend> {
             }
         }
     }
-    Arc::new(FixtureBackend::open(to, network(name)).unwrap())
+    Arc::new(FixtureBackend::open(to, chain(name)).unwrap())
 }
 
-fn state(network: Network, backend: Arc<dyn StateBackend>, chain: &Arc<FixtureBackend>) -> State {
-    over(
-        network,
-        backend,
-        chain,
-        Arc::new(RecordedHead(chain.clone())),
-    )
+fn state(of: Chain, backend: Arc<dyn StateBackend>, chain: &Arc<FixtureBackend>) -> State {
+    over(of, backend, chain, Arc::new(RecordedHead(chain.clone())))
 }
 
 fn over(
-    network: Network,
+    of: Chain,
     backend: Arc<dyn StateBackend>,
     chain: &Arc<FixtureBackend>,
     trust: Arc<dyn TrustedHead>,
 ) -> State {
     // A recording is not live, so nothing is written here.
-    State::new(
-        network,
-        backend,
-        trust,
-        chain.clone(),
-        Store::new("/nowhere"),
-    )
+    State::new(of, backend, trust, chain.clone(), Store::new("/nowhere"))
 }
 
 fn hoodi() -> State {
     let chain = recording("hoodi-upgrade");
-    state(Network::Hoodi, chain.clone(), &chain)
+    state(Chain::Hoodi, chain.clone(), &chain)
 }
 
 /// The end of a block, as a point.
@@ -266,7 +255,7 @@ fn read_all(state: &State) -> Result<(), StateError> {
 #[test]
 fn no_lie_of_a_backend_is_believed() {
     let honest = recording("hoodi-upgrade");
-    read_all(&state(Network::Hoodi, honest.clone(), &honest)).unwrap();
+    read_all(&state(Chain::Hoodi, honest.clone(), &honest)).unwrap();
     for lie in [
         Lie::HeaderByte,
         Lie::AnotherHeader,
@@ -285,7 +274,7 @@ fn no_lie_of_a_backend_is_believed() {
             honest: honest.clone(),
             lie,
         });
-        let error = read_all(&state(Network::Hoodi, liar, &honest)).expect_err(&format!("{lie:?}"));
+        let error = read_all(&state(Chain::Hoodi, liar, &honest)).expect_err(&format!("{lie:?}"));
         println!("{lie:?}: {error}");
         assert!(!error.is_missing(), "{lie:?}: {error}");
     }
@@ -301,7 +290,7 @@ fn a_wrong_change_list_alone_is_refused() {
             honest: honest.clone(),
             lie,
         };
-        state(Network::Hoodi, Arc::new(liar), &honest)
+        state(Chain::Hoodi, Arc::new(liar), &honest)
     };
     // One that lies about something else, so what is refused is the list.
     let other = lying(Lie::BlockOfAnother);
@@ -404,7 +393,7 @@ impl StateBackend for Asked {
 fn what_is_proven_at_the_head_is_not_asked_for_again_some_blocks_before() {
     let chain = recording("hoodi-views");
     let asked = Asked::of(&chain, false);
-    let state = state(Network::Hoodi, asked.clone(), &chain);
+    let state = state(Chain::Hoodi, asked.clone(), &chain);
     let head = state.find(BlockId::Latest).unwrap();
     let identity = state
         .code_identity(TOKEN, StatePoint::end(head.hash()), &rules())
@@ -429,7 +418,7 @@ fn what_is_proven_at_the_head_is_not_asked_for_again_some_blocks_before() {
 fn what_is_read_ahead_is_asked_for_in_proofs_a_node_gives() {
     let chain = recording("hoodi-upgrade");
     let asked = Asked::of(&chain, false);
-    let state = state(Network::Hoodi, asked.clone(), &chain);
+    let state = state(Chain::Hoodi, asked.clone(), &chain);
     let places = (0..201).map(|slot| (PROXY, U256::from(slot))).collect();
     let reader = state.at(end(&state, 4_317_230)).unwrap();
     reader.fetch_ahead(&places, &BTreeSet::from([FIRST]));
@@ -442,7 +431,7 @@ fn what_is_read_ahead_is_asked_for_in_proofs_a_node_gives() {
 #[test]
 fn a_change_list_alone_is_the_one_of_the_whole_block() {
     let chain = recording("hoodi-upgrade");
-    let state = state(Network::Hoodi, chain.clone(), &chain);
+    let state = state(Chain::Hoodi, chain.clone(), &chain);
     let head = state.find(BlockId::Latest).unwrap();
     for listed in state.recent(&head, 4).unwrap() {
         let block = state.block(listed.header.hash()).unwrap();
@@ -476,18 +465,13 @@ fn a_change_list_alone_is_the_one_of_the_whole_block() {
 fn nothing_is_graded_chain_under_a_header_nobody_vouches_for() {
     let chain = recording("hoodi-upgrade");
     let hash = chain.head().unwrap();
-    let trusted = state(Network::Hoodi, chain.clone(), &chain)
+    let trusted = state(Chain::Hoodi, chain.clone(), &chain)
         .block(hash)
         .unwrap();
     assert!(trusted.trusted && trusted.committed);
     assert_eq!(trusted.input.value(), ValueGrade::Chain);
 
-    let state = over(
-        Network::Hoodi,
-        chain.clone(),
-        &chain,
-        Arc::new(RpcUntrusted),
-    );
+    let state = over(Chain::Hoodi, chain.clone(), &chain, Arc::new(RpcUntrusted));
     assert!(!state.head().unwrap().trusted);
     let block = state.block(hash).unwrap();
     assert!(!block.trusted && block.committed);
@@ -573,16 +557,16 @@ fn a_header_after_the_fork_without_the_commitment_is_refused() {
     let chain = recording("hoodi-upgrade");
     // Mainnet's fork: epoch 505,600 of 384 seconds after genesis.
     let fork = 1_606_824_023 + 505_600 * 384;
-    for (network, at, taken) in [
-        (Network::Mainnet, fork - 1, true),
-        (Network::Mainnet, fork, false),
-        (Network::Hoodi, 1_797_361_944, false),
-        (Network::Sepolia, 1_791_294_816, false),
+    for (of, at, taken) in [
+        (Chain::Mainnet, fork - 1, true),
+        (Chain::Mainnet, fork, false),
+        (Chain::Hoodi, 1_797_361_944, false),
+        (Chain::Sepolia, 1_791_294_816, false),
     ] {
         let backend = Arc::new(Without(chain.clone(), at));
-        let state = over(network, backend, &chain, Arc::new(RpcUntrusted));
+        let state = over(of, backend, &chain, Arc::new(RpcUntrusted));
         let header = state.find(BlockId::Latest);
-        assert_eq!(header.is_ok(), taken, "{network} at {at}");
+        assert_eq!(header.is_ok(), taken, "{of} at {at}");
         if let Err(error) = header {
             assert!(matches!(error, StateError::NoCommitment { .. }), "{error}");
         }
@@ -644,12 +628,12 @@ fn an_answer_left_out_of_a_batch_is_a_failed_request() {
         ];
         for trust in trusts {
             let backend = Arc::new(Short(chain.clone(), gives));
-            let state = over(Network::Hoodi, backend, &chain, trust);
+            let state = over(Chain::Hoodi, backend, &chain, trust);
             left_out(state.head().unwrap_err());
         }
     }
     // The proof of an account, and its code.
-    let state = state(Network::Hoodi, Arc::new(Short(chain.clone(), 0)), &chain);
+    let state = state(Chain::Hoodi, Arc::new(Short(chain.clone(), 0)), &chain);
     left_out(state.code_identity(PROXY, at, &rules()).unwrap_err());
 }
 
@@ -690,7 +674,7 @@ fn a_proxy_is_followed_at_the_exact_block_and_index() {
 #[test]
 fn a_safe_is_followed_and_a_beacon_is_not_guessed_at() {
     let chain = recording("sepolia-proxies");
-    let state = state(Network::Sepolia, chain.clone(), &chain);
+    let state = state(Chain::Sepolia, chain.clone(), &chain);
     let at = StatePoint::end(chain.head().unwrap());
     let beacon = state
         .code_identity(
@@ -719,7 +703,7 @@ fn a_safe_is_followed_and_a_beacon_is_not_guessed_at() {
     let singleton = address!("29fcB43b46531BcA003ddC8FCB67FFE91900C762");
     assert_eq!(behind(&safe), (ProxyPattern::Safe, singleton));
 
-    // Another reader of the same network, whose rules do not have it. What
+    // Another reader of the same chain, whose rules do not have it. What
     // one is told says nothing to the other.
     let none = DelegationRules::parse(br#"{"delegation":1,"rules":[]}"#).unwrap();
     let account = safe.account;
@@ -795,14 +779,14 @@ fn a_budget_buys_the_same_values_warm_and_cold() {
 #[test]
 fn an_ens_name_is_resolved_at_the_block_being_read() {
     let chain = recording("mainnet-ens");
-    let state = state(Network::Mainnet, chain.clone(), &chain);
+    let state = state(Chain::Mainnet, chain.clone(), &chain);
     let at = chain.head().unwrap();
     // The ENS DAO's wallet, as the ENS app shows it.
     let wallet = address!("FE89cc7aBB2C4183683ab71653C4cdc9B02D44b7");
     assert_eq!(state.resolve_name("ens.eth", at).unwrap(), Some(wallet));
 }
 
-/// Every bit of a Hoodi recording holds under the name of another network,
+/// Every bit of a Hoodi recording holds under the name of another chain,
 /// so only the recording can say that it is not of that one.
 #[test]
 fn a_recording_opens_only_as_the_network_it_is_of() {
@@ -810,13 +794,13 @@ fn a_recording_opens_only_as_the_network_it_is_of() {
         "{}/../../fixtures/chains/hoodi-upgrade",
         env!("CARGO_MANIFEST_DIR")
     );
-    let error = FixtureBackend::open(dir, Network::Mainnet).err().unwrap();
+    let error = FixtureBackend::open(dir, Chain::Mainnet).err().unwrap();
     assert!(error.to_string().contains("hoodi"), "{error}");
 
     copy("hoodi-upgrade", "unnamed");
     let dir = std::env::temp_dir().join(format!("ethm-state-unnamed-{}", std::process::id()));
     std::fs::remove_file(dir.join("recording.json")).unwrap();
-    assert!(FixtureBackend::open(dir, Network::Hoodi).is_err());
+    assert!(FixtureBackend::open(dir, Chain::Hoodi).is_err());
 }
 
 /// Two accounts have the same code, and only the second is verified.
@@ -834,7 +818,7 @@ fn no_source_for_one_account_says_nothing_about_another() {
     }
     let chain = recording("hoodi-upgrade");
     let state = State::new(
-        Network::Hoodi,
+        Chain::Hoodi,
         chain.clone(),
         Arc::new(RecordedHead(chain.clone())),
         Arc::new(Second(chain.clone())),
@@ -868,7 +852,7 @@ fn source_that_was_fetched_ahead_is_held_against_the_code_that_is_there() {
         }
     }
     let chain = recording("hoodi-upgrade");
-    let recorded = state(Network::Hoodi, chain.clone(), &chain);
+    let recorded = state(Chain::Hoodi, chain.clone(), &chain);
     let at = end(&recorded, 4_317_230);
     let hash = |account| recorded.code_hash(account, at).unwrap();
     for (of, found) in [(hash(PROXY), true), (hash(SECOND), false)] {
@@ -882,7 +866,7 @@ fn source_that_was_fetched_ahead_is_held_against_the_code_that_is_there() {
         let dir = std::env::temp_dir().join(dir);
         let _ = std::fs::remove_dir_all(&dir);
         let state = State::new(
-            Network::Hoodi,
+            Chain::Hoodi,
             Asked::of(&chain, true),
             Arc::new(RecordedHead(chain.clone())),
             sources.clone(),
@@ -902,7 +886,7 @@ fn source_that_was_fetched_ahead_is_held_against_the_code_that_is_there() {
 fn a_refused_proof_takes_no_known_value_out_of_the_prestate() {
     let chain = recording("hoodi-upgrade");
     let node = Flaky::of(&chain);
-    let state = state(Network::Hoodi, node.clone(), &chain);
+    let state = state(Chain::Hoodi, node.clone(), &chain);
     let upgrade = end(&state, 4_317_229).block;
     let next = state.listed(end(&state, 4_317_230).block).unwrap();
     let (known, unknown) = (IMPLEMENTATION.into(), U256::from(0x1234));
@@ -1010,7 +994,7 @@ fn old_state_that_a_node_does_not_have_is_asked_for_once() {
         // for the head yet.
         let slots = |knows_head: bool| {
             let state = over(
-                Network::Hoodi,
+                Chain::Hoodi,
                 node.clone(),
                 &chain,
                 Arc::new(RecordedHead(chain.clone())),
@@ -1065,7 +1049,7 @@ fn old_state_that_a_node_does_not_have_is_asked_for_once() {
 fn known_code_that_decides_needs_no_node() {
     let chain = recording("hoodi-views");
     let node = Flaky::of(&chain);
-    let state = state(Network::Hoodi, node.clone(), &chain);
+    let state = state(Chain::Hoodi, node.clone(), &chain);
     let at = StatePoint::end(DELEGATED_AT);
     let target = Address::from_slice(&state.code(DELEGATED, at).unwrap()[3..]);
     state.code_hash(target, at).unwrap();
@@ -1115,7 +1099,7 @@ fn a_refused_head_is_a_failed_check_and_an_unreachable_one_is_not() {
         what: "a head update",
         why: "invalid signature".into(),
     }))));
-    let state = over(Network::Hoodi, chain.clone(), &chain, says.clone());
+    let state = over(Chain::Hoodi, chain.clone(), &chain, says.clone());
     let error = state.head().unwrap_err();
     assert!(!error.is_missing(), "{error}");
     assert!(error.to_string().contains("invalid signature"), "{error}");
@@ -1135,7 +1119,7 @@ fn an_old_head_stands_in_for_a_missing_one_only_for_a_while() {
     let (latest, finalized) = chain.heads().unwrap();
     let anchor = |latest, finalized| Ok(Some(Anchor { latest, finalized }));
     let says = Arc::new(Says(Mutex::new(anchor(latest, finalized))));
-    let state = over(Network::Hoodi, chain.clone(), &chain, says.clone());
+    let state = over(Chain::Hoodi, chain.clone(), &chain, says.clone());
     let sign = |latest, finalized| {
         *says.0.lock().unwrap() = anchor(latest, finalized);
         state.head().unwrap()
@@ -1231,7 +1215,7 @@ fn a_node_that_does_not_answer_is_no_reorg() {
     let (latest, finalized) = chain.heads().unwrap();
     let node = Flaky::of(&chain);
     // Its own head is all there is, so each question goes to it.
-    let state = over(Network::Hoodi, node.clone(), &chain, Arc::new(RpcUntrusted));
+    let state = over(Chain::Hoodi, node.clone(), &chain, Arc::new(RpcUntrusted));
     let old = end(&state, 4_317_228).block;
     node.away.store(true, Ordering::Relaxed);
     let error = state.is_canonical(4_317_228, old).unwrap_err();
@@ -1260,7 +1244,7 @@ fn a_block_that_lost_to_its_sibling_is_no_longer_trusted() {
     let one = chain.add_child(latest, b"[]", "one").unwrap();
     let other = chain.add_child(latest, b"[]", "other").unwrap();
     let next = chain.add_child(other, b"[]", "next").unwrap();
-    let state = state(Network::Hoodi, chain.clone(), &chain);
+    let state = state(Chain::Hoodi, chain.clone(), &chain);
     let number = 4_317_231;
 
     chain.set_heads(one, finalized);
@@ -1301,7 +1285,7 @@ fn a_reorg_takes_blocks_off_the_chain() {
     };
     let one = chain.add_child(latest, &list(1), "one").unwrap();
     let other = chain.add_child(latest, &list(2), "other").unwrap();
-    let state = state(Network::Hoodi, chain.clone(), &chain);
+    let state = state(Chain::Hoodi, chain.clone(), &chain);
     let owner = |block| state.slots(PROXY, &[slot], StatePoint::end(block)).unwrap()[0];
 
     chain.set_heads(one, finalized);
@@ -1336,7 +1320,7 @@ fn a_reorg_takes_blocks_off_the_chain() {
 #[test]
 fn who_sent_a_transaction_is_read_from_its_signature() {
     let chain = recording("hoodi-views");
-    let state = state(Network::Hoodi, chain.clone(), &chain);
+    let state = state(Chain::Hoodi, chain.clone(), &chain);
     let header = state.find(BlockId::Number(4_320_590)).unwrap();
     let block = state.block(header.hash()).unwrap();
     let expected = [

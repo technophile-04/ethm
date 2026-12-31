@@ -11,8 +11,8 @@ use ethm_core::Header;
 use ethm_eip8317::{ContradictionKind, Layout, LayoutEnvelope, NameGrade};
 use ethm_registry::{Converted, LocalTree, Said, check_names, note_names, plan};
 use ethm_state::{
-    BlockId, CodeIdentity, DelegationRules, FixtureBackend, Network, RecordedHead, State,
-    StatePoint, Store,
+    BlockId, Chain, CodeIdentity, DelegationRules, FixtureBackend, RecordedHead, State, StatePoint,
+    Store,
 };
 use serde_json::json;
 
@@ -21,9 +21,9 @@ const WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
 /// WETH as it was recorded, with the getters that were asked of it.
 fn weth() -> (State, Header, CodeIdentity, Vec<String>) {
     let recording = fixtures().join("chains/mainnet-legacy");
-    let chain = Arc::new(FixtureBackend::open(&recording, Network::Mainnet).unwrap());
+    let chain = Arc::new(FixtureBackend::open(&recording, Chain::Mainnet).unwrap());
     let state = State::new(
-        Network::Mainnet,
+        Chain::Mainnet,
         chain.clone(),
         Arc::new(RecordedHead(chain.clone())),
         chain,

@@ -1,4 +1,4 @@
-//! Where one network's data comes from.
+//! Where one chain's data comes from.
 
 use std::{path::Path, sync::Arc};
 
@@ -6,12 +6,12 @@ use alloy_primitives::B256;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BackendError, BeaconLightClient, FixtureBackend, Network, RecordedHead, RpcUntrusted,
-    SourceRepo, Sourcify, State, StateBackend, Store, TrustedHead, VerifiedRpc,
+    BackendError, BeaconLightClient, Chain, FixtureBackend, RecordedHead, RpcUntrusted, SourceRepo,
+    Sourcify, State, StateBackend, Store, TrustedHead, VerifiedRpc,
 };
 
-/// Where a network's data comes from. An address the user did not give is
-/// the network's default.
+/// Where a chain's data comes from. An address the user did not give is
+/// the chain's default.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Endpoints {
     /// A JSON-RPC URL, or `fixture:<absolute path>` for a recording.
@@ -24,7 +24,7 @@ pub struct Endpoints {
     pub checkpoint: Option<B256>,
 }
 
-/// Why a network could not be opened.
+/// Why a chain could not be opened.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OpenError {
     /// An address is not one. It is not printed: the rest of it may be a key.
@@ -35,7 +35,7 @@ pub enum OpenError {
     Recording(#[from] BackendError),
 }
 
-/// The parts of a network that was opened.
+/// The parts of a chain that was opened.
 pub struct Opened {
     /// Where its data comes from.
     pub backend: Arc<dyn StateBackend>,
@@ -46,24 +46,24 @@ pub struct Opened {
 }
 
 impl Endpoints {
-    /// The network, read from here. What is worth keeping is kept in
+    /// The chain, read from here. What is worth keeping is kept in
     /// `cache`. Nothing is sent yet.
-    pub fn open(&self, network: Network, cache: &Path) -> Result<State, OpenError> {
+    pub fn open(&self, chain: Chain, cache: &Path) -> Result<State, OpenError> {
         let Opened {
             backend,
             trust,
             sources,
-        } = self.parts(network, cache)?;
+        } = self.parts(chain, cache)?;
         let store = Store::new(cache);
-        Ok(State::new(network, backend, trust, sources, store))
+        Ok(State::new(chain, backend, trust, sources, store))
     }
 
     /// The same in its parts, for a caller that puts something in front of
     /// one.
-    pub fn parts(&self, network: Network, cache: &Path) -> Result<Opened, OpenError> {
-        let rpc = self.rpc.as_deref().unwrap_or(network.config().rpc_url);
+    pub fn parts(&self, chain: Chain, cache: &Path) -> Result<Opened, OpenError> {
+        let rpc = self.rpc.as_deref().unwrap_or(chain.config().rpc_url);
         if let Some(recording) = rpc.strip_prefix("fixture:") {
-            let recording = Arc::new(FixtureBackend::open(recording, network)?);
+            let recording = Arc::new(FixtureBackend::open(recording, chain)?);
             return Ok(Opened {
                 backend: recording.clone(),
                 trust: match self.beacon.as_deref() {
@@ -75,7 +75,7 @@ impl Endpoints {
         }
         let beacon = match self.beacon.as_deref() {
             Some("none") => None,
-            beacon => Some(beacon.unwrap_or(network.config().beacon_url)),
+            beacon => Some(beacon.unwrap_or(chain.config().beacon_url)),
         };
         let all = [Some(rpc), self.bal_rpc.as_deref(), beacon];
         let is_url = |url: &str| url.starts_with("http://") || url.starts_with("https://");
@@ -83,10 +83,10 @@ impl Endpoints {
             return Err(OpenError::Url);
         }
         Ok(Opened {
-            backend: Arc::new(VerifiedRpc::new(network, rpc, self.bal_rpc.as_deref())),
+            backend: Arc::new(VerifiedRpc::new(chain, rpc, self.bal_rpc.as_deref())),
             trust: match beacon {
                 Some(beacon) => Arc::new(BeaconLightClient::new(
-                    network,
+                    chain,
                     beacon,
                     self.checkpoint,
                     Store::new(cache),

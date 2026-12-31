@@ -13,15 +13,24 @@ use crate::{Result, root};
 
 /// The layered crates, top to bottom. A crate may depend only on crates
 /// listed after it.
-const LAYERS: [&str; 7] = [
+const LAYERS: [&str; 8] = [
     "ethm-cli",
     "ethm-daemon",
     "ethm-registry",
     "ethm-views",
     "ethm-state",
+    TOLD,
     "ethm-core",
     "ethm-eip8317",
 ];
+
+/// The crate of what somebody else said. It stands above the kernel and may
+/// still link none of it: what is told then has no way to become a checked
+/// input, whatever its code does.
+const TOLD: &str = "ethm-providers";
+
+/// The crates that check, decode and choose layouts.
+const KERNEL: [&str; 3] = ["ethm-registry", "ethm-core", "ethm-eip8317"];
 
 /// Crates that stay pure: no async runtime, no EVM and no network client in
 /// anything they link.
@@ -196,7 +205,11 @@ fn layer_violations(metadata: &Value) -> Vec<String> {
 
     for (layer, krate) in LAYERS.iter().enumerate() {
         for dep in deps.get(krate).into_iter().flatten() {
-            if dep.starts_with("ethm-") && !LAYERS[layer + 1..].contains(dep) {
+            if *krate == TOLD && KERNEL.contains(dep) {
+                violations.push(format!(
+                    "{krate} depends on {dep}, and what is told must link no kernel crate"
+                ));
+            } else if dep.starts_with("ethm-") && !LAYERS[layer + 1..].contains(dep) {
                 violations.push(format!("{krate} depends on {dep}, which is not below it"));
             }
         }
@@ -300,12 +313,14 @@ mod tests {
     }
 
     /// Edges the layer rule allows, used as the base that every mutant changes.
-    const SOUND: [(&str, &str); 8] = [
+    const SOUND: [(&str, &str); 10] = [
         ("ethm-cli", "ethm-daemon"),
         ("ethm-daemon", "serde_json"),
         ("ethm-views", "revm"),
         ("ethm-views", "ethm-state"),
         ("ethm-state", "ethm-core"),
+        ("ethm-state", "ethm-providers"),
+        ("ethm-providers", "ureq"),
         ("ethm-core", "ethm-eip8317"),
         ("ethm-core", "alloy-primitives"),
         ("ethm-wasm", "ethm-core"),
@@ -333,6 +348,27 @@ mod tests {
         assert_eq!(
             layer_violations_with(&[("ethm-eip8317", "ethm-core")]),
             ["ethm-eip8317 depends on ethm-core, which is not below it"]
+        );
+    }
+
+    /// The layer rule alone lets the first two pass: they are below.
+    #[test]
+    fn what_is_told_linking_a_kernel_crate_is_caught() {
+        for kernel in ["ethm-core", "ethm-eip8317", "ethm-registry"] {
+            assert_eq!(
+                layer_violations_with(&[("ethm-providers", kernel)]),
+                [format!(
+                    "ethm-providers depends on {kernel}, and what is told must link no kernel crate"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn the_core_asking_a_provider_is_caught() {
+        assert_eq!(
+            layer_violations_with(&[("ethm-core", "ethm-providers")]),
+            ["ethm-core depends on ethm-providers, which is not below it"]
         );
     }
 

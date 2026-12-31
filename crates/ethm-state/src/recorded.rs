@@ -4,7 +4,7 @@ use alloy_primitives::{B256, Bytes, hex};
 use ethm_core::{BlockInput, verify, verify::Transactions};
 use serde_json::{Value, json};
 
-use crate::{backend::ServedBlock, network::Network, state::StateError};
+use crate::{backend::ServedBlock, chain::Chain, state::StateError};
 
 /// Why bytes are not a recorded block.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -18,16 +18,16 @@ pub enum RecordedError {
     /// A field has another type.
     #[error("the fixture's `{0}` is not {1}")]
     Type(&'static str, &'static str),
-    /// A network this build does not know. The name is from the file.
+    /// A chain this build does not know. The name is from the file.
     #[error("the fixture's `network` is {0:?}, not one of mainnet, sepolia, hoodi")]
-    Network(String),
-    /// The chain id is another network's.
+    UnknownChain(String),
+    /// The chain id is another chain's.
     #[error(
-        "the fixture's `network` is {network} and its `chain_id` is {chain_id}, which is another network"
+        "the fixture's `network` is {chain} and its `chain_id` is {chain_id}, which is another network"
     )]
-    Chain {
-        /// The network it names.
-        network: Network,
+    OtherChain {
+        /// The chain it names.
+        chain: Chain,
         /// The chain id it has.
         chain_id: u64,
     },
@@ -71,11 +71,11 @@ impl HeaderFrom {
     }
 }
 
-/// A block as a node served it, with its hash and its network.
+/// A block as a node served it, with its hash and its chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedBlock {
-    /// The network.
-    pub network: Network,
+    /// The chain.
+    pub chain: Chain,
     /// The block hash.
     pub hash: B256,
     /// Who vouches for it.
@@ -109,14 +109,14 @@ impl RecordedBlock {
             .as_u64()
             .ok_or(RecordedError::Type("chain_id", "a number"))?;
         let name = text("network")?;
-        let network: Network = name
+        let chain: Chain = name
             .parse()
-            .map_err(|_| RecordedError::Network(name.into()))?;
-        if network.chain_id() != chain_id {
-            return Err(RecordedError::Chain { network, chain_id });
+            .map_err(|_| RecordedError::UnknownChain(name.into()))?;
+        if chain.chain_id() != chain_id {
+            return Err(RecordedError::OtherChain { chain, chain_id });
         }
         Ok(Self {
-            network,
+            chain,
             hash,
             header_from: HeaderFrom::read(file.get("header_from"))?,
             served: ServedBlock {
@@ -132,8 +132,8 @@ impl RecordedBlock {
     pub fn to_json(&self) -> Vec<u8> {
         let part = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
         let mut file = json!({
-            "network": self.network.name(),
-            "chain_id": self.network.chain_id(),
+            "network": self.chain.name(),
+            "chain_id": self.chain.chain_id(),
             "block_hash": self.hash,
             "header_rlp": self.served.header_rlp,
             "change_list": part(&self.served.change_list),
@@ -151,16 +151,16 @@ impl RecordedBlock {
     /// refused, and that is said before anything about its parts.
     pub fn check(&self) -> Result<(BlockInput, Transactions), StateError> {
         if let Ok(header) = verify::header(&self.served.header_rlp, self.hash)
-            && self.network.misses_commitment(&header)
+            && self.chain.misses_commitment(&header)
         {
             return Err(StateError::NoCommitment {
                 number: header.number(),
-                network: self.network,
+                chain: self.chain,
             });
         }
         let (input, transactions) = self
             .served
-            .check(self.network.chain_id(), self.hash)
+            .check(self.chain.chain_id(), self.hash)
             .map_err(|source| StateError::Block {
                 block: self.hash,
                 source,

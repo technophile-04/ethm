@@ -11,9 +11,10 @@ use std::{
 use alloy_primitives::{Address, B256, U256};
 use ethm_core::{BlockInput, HintSet, KeyHint, Recipe, Recipes, Unplaced};
 use ethm_eip8317::{Layout, LayoutEnvelope, LayoutId, Status};
+use ethm_providers::in_parallel;
+use ethm_state::DelegationRules;
 #[cfg(feature = "ops")]
 use ethm_state::RecordedBlock;
-use ethm_state::{DelegationRules, in_parallel};
 use serde_json::Value;
 
 #[cfg(feature = "ops")]

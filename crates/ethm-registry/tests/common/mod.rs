@@ -19,7 +19,7 @@ use alloy_primitives::{Address, B256, Bytes, U256, b256};
 use ethm_core::{BlockInput, ChangeList, TxView};
 use ethm_registry::{Archive, LocalTree, Pinned, Registry, RegistryError};
 use ethm_state::{
-    BackendError, BlockId, Capabilities, FixtureBackend, Network, RecordedHead, ServedBlock, State,
+    BackendError, BlockId, Capabilities, Chain, FixtureBackend, RecordedHead, ServedBlock, State,
     StateBackend, Store, Want,
 };
 
@@ -138,7 +138,7 @@ impl Fork {
     pub fn at(head: B256) -> Self {
         let dir = Scratch::new();
         copy(&fixtures().join("chains/hoodi-fork"), &dir.0);
-        let chain = Arc::new(FixtureBackend::open(&dir.0, Network::Hoodi).unwrap());
+        let chain = Arc::new(FixtureBackend::open(&dir.0, Chain::Hoodi).unwrap());
         let fork = Self { dir, chain };
         fork.moves_to(head);
         fork
@@ -148,10 +148,10 @@ impl Fork {
         self.chain.set_heads(head, head);
     }
 
-    /// The network, read from `backend`.
+    /// The chain, read from `backend`.
     pub fn state(&self, backend: Arc<dyn StateBackend>) -> State {
         State::new(
-            Network::Hoodi,
+            Chain::Hoodi,
             backend,
             Arc::new(RecordedHead(self.chain.clone())),
             self.chain.clone(),
@@ -167,7 +167,7 @@ impl Fork {
     ) -> Archive<'a> {
         Archive::new(
             tree,
-            Network::Hoodi,
+            Chain::Hoodi,
             backends,
             Arc::new(RecordedHead(self.chain.clone())),
             Store::new("/nowhere"),

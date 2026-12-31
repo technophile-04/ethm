@@ -27,7 +27,7 @@ use ethm_registry::{
     plan, probe, score, score_alone, seal, verify, worklist,
 };
 use ethm_state::{
-    BlockId, Endpoints, Network, OpenError, RecordedBlock, State, StateBackend, StateError,
+    BlockId, Chain, Endpoints, OpenError, RecordedBlock, State, StateBackend, StateError,
     StatePoint, Store,
 };
 use ethm_views::{ProbeError, ViewError};
@@ -201,9 +201,9 @@ enum Command {
     Compare {
         /// The other registry.
         other: PathBuf,
-        /// The network.
-        #[arg(long, default_value = "mainnet")]
-        network: Network,
+        /// The chain.
+        #[arg(long, visible_alias = "network", default_value = "mainnet")]
+        chain: Chain,
         /// The first block.
         #[arg(long, value_name = "BLOCK")]
         from: Option<u64>,
@@ -244,12 +244,12 @@ enum Command {
     },
 }
 
-/// Where a job reads its network.
+/// Where a job reads its chain.
 #[derive(Args)]
 struct Node {
-    /// The network.
-    #[arg(long, default_value = "mainnet")]
-    network: Network,
+    /// The chain.
+    #[arg(long, visible_alias = "network", default_value = "mainnet")]
+    chain: Chain,
     /// The JSON-RPC node, or `fixture:<directory>` for a recorded chain.
     #[arg(long, value_name = "URL")]
     rpc: Option<String>,
@@ -285,13 +285,13 @@ impl Node {
                 return Err(Failure::usage("no home directory: set ETHM_HOME"));
             }
         };
-        Ok(dir.join(self.network.name()))
+        Ok(dir.join(self.chain.name()))
     }
 
     /// Who runs a transaction again: the node at `other`, or this one.
     fn traces(&self, other: Option<&str>) -> Result<Box<dyn TraceSource>, Failure> {
         let given = other.or(self.rpc.as_deref());
-        let url = given.unwrap_or(self.network.config().rpc_url);
+        let url = given.unwrap_or(self.chain.config().rpc_url);
         if let Some(dir) = url.strip_prefix("fixture:") {
             return Ok(Box::new(RecordedTraces::new(dir)));
         }
@@ -301,20 +301,18 @@ impl Node {
         Ok(Box::new(TraceNode::new(url)))
     }
 
-    /// The network with the blocks of a snapshot in front of the node. A
+    /// The chain with the blocks of a snapshot in front of the node. A
     /// block that is not in it comes from the node each time, so an earlier
     /// run decides nothing.
     fn state(&self, snapshot: Option<&Arc<Pinned>>) -> Result<State, Failure> {
         let cache = self.cache()?;
-        let parts = self.endpoints().parts(self.network, &cache)?;
+        let parts = self.endpoints().parts(self.chain, &cache)?;
         let backend: Arc<dyn StateBackend> = match snapshot {
-            Some(snapshot) => {
-                Arc::new(Archived::new(snapshot.clone(), self.network, parts.backend))
-            }
+            Some(snapshot) => Arc::new(Archived::new(snapshot.clone(), self.chain, parts.backend)),
             None => parts.backend,
         };
         Ok(State::new(
-            self.network,
+            self.chain,
             backend,
             parts.trust,
             parts.sources,
@@ -495,11 +493,11 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
             let contracts = match (file, worst) {
                 (Some(file), _) => plan(&read(&file)?)?,
                 (None, Some(count)) => {
-                    let rows = Row::kept(&tree, node.network)?;
+                    let rows = Row::kept(&tree, node.chain)?;
                     if rows.is_empty() {
                         return Err(Failure::missing(format!(
                             "no scores of {}: `score --keep` makes them",
-                            node.network
+                            node.chain
                         )));
                     }
                     let worst = worklist(&rows).into_iter().take(count);
@@ -516,7 +514,7 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
             let state = node.state(pinned(dir)?.as_ref())?;
             let rules = tree.rules()?;
             let header = state.find(block.map_or(BlockId::Latest, BlockId::Number))?;
-            println!("{} at block {}", node.network, header.number());
+            println!("{} at block {}", node.chain, header.number());
             // What one contract lacks says nothing about the next one.
             let mut failed = 0;
             for (contract, calls) in contracts {
@@ -678,7 +676,7 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
             let state = node.state(pinned(dir)?.as_ref())?;
             let rules = tree.rules()?;
             let header = state.find(block.map_or(BlockId::Latest, BlockId::Number))?;
-            println!("{} at block {}", node.network, header.number());
+            println!("{} at block {}", node.chain, header.number());
             let (mut wrong, mut found) = (0, false);
             for (contract, calls) in contracts {
                 let identity =
@@ -687,7 +685,7 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
                 let layouts: Vec<Layout> = match (&given, running) {
                     // A plan can have contracts the file is not for.
                     (Some(given), _)
-                        if given.applies(node.network.chain_id(), contract, running, None) =>
+                        if given.applies(node.chain.chain_id(), contract, running, None) =>
                     {
                         vec![given.clone()]
                     }
@@ -707,7 +705,7 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
                     let checks = check_names(&state, &header, &identity, layout, &calls, &more)?;
                     let noted = match running.filter(|_| given.is_none()) {
                         Some(code) => {
-                            let at = (node.network.chain_id(), &header, contract);
+                            let at = (node.chain.chain_id(), &header, contract);
                             note_names(&tree, at, code, layout, &checks)?
                         }
                         None => Vec::new(),
@@ -727,12 +725,12 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
         }
         Command::Compare {
             other,
-            network,
+            chain,
             from,
             to,
         } => {
-            let done = compare(&tree, &LocalTree::new(other), network, from, to)?;
-            compared(network, &done)
+            let done = compare(&tree, &LocalTree::new(other), chain, from, to)?;
+            compared(chain, &done)
         }
         Command::Score {
             node,
@@ -800,7 +798,7 @@ fn signatures_in(file: Option<&Path>) -> Result<String, Failure> {
     String::from_utf8(read(file)?).map_err(|_| Failure::usage("the signatures are not text"))
 }
 
-/// Holds a layout against blocks of the network, and then against the getters
+/// Holds a layout against blocks of the chain, and then against the getters
 /// of one contract that runs its code.
 fn named_in(
     state: &State,
@@ -999,33 +997,27 @@ fn archive(
 ) -> Result<(), Failure> {
     let cache = node.cache()?;
     let first = node.endpoints();
-    let parts = first.parts(node.network, &cache)?;
+    let parts = first.parts(node.chain, &cache)?;
     let mut backends = vec![parts.backend];
     for bal_rpc in fallbacks {
         let endpoints = Endpoints {
             bal_rpc: Some(bal_rpc),
             ..first.clone()
         };
-        backends.push(endpoints.parts(node.network, &cache)?.backend);
+        backends.push(endpoints.parts(node.chain, &cache)?.backend);
     }
-    let archive = Archive::new(
-        tree,
-        node.network,
-        backends,
-        parts.trust,
-        Store::new(&cache),
-    )
-    .telling(progress(node.network));
+    let archive = Archive::new(tree, node.chain, backends, parts.trust, Store::new(&cache))
+        .telling(progress(node.chain));
     loop {
         match archive.round(from, to) {
             Ok(round) => {
-                print_round(node.network, &round);
+                print_round(node.chain, &round);
                 if once {
                     if round.range.is_none() {
                         return Err(Failure::missing(format!(
                             "no block of that range is settled yet: the last one of {} is {}, and \
                              the head is {}",
-                            node.network, round.settled, round.head
+                            node.chain, round.settled, round.head
                         )));
                     }
                     return match round.missing.len() {
@@ -1035,7 +1027,7 @@ fn archive(
                                 "nodes drop a Change List about a day and a half after its block: \
                                  --bal-rpc <bal-node> or --fallback-bal-rpc <bal-node> names one \
                                  of {} that still has them",
-                                node.network
+                                node.chain
                             )),
                         ),
                     };
@@ -1052,7 +1044,7 @@ fn archive(
 
 /// Says on stderr how far a round is, every few seconds and every 32 blocks.
 /// What was kept is printed when the round is over.
-fn progress(network: Network) -> impl Fn(Going) + Sync {
+fn progress(chain: Chain) -> impl Fn(Going) + Sync {
     let last = Mutex::new((Instant::now(), 0));
     move |going| {
         let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1064,7 +1056,7 @@ fn progress(network: Network) -> impl Fn(Going) + Sync {
         };
         let (at, before) = *last;
         if is_news(before, done, at.elapsed()) {
-            eprintln!("{network}: {text}");
+            eprintln!("{chain}: {text}");
             *last = (Instant::now(), done);
         }
     }
@@ -1078,7 +1070,7 @@ fn is_news(before: usize, done: usize, quiet: Duration) -> bool {
     quiet >= QUIET || (done > 0 && new.is_none_or(|new| new >= QUIET_BLOCKS))
 }
 
-fn print_round(network: Network, round: &Round) {
+fn print_round(chain: Chain, round: &Round) {
     for note in &round.notes {
         println!("  note: {}", escaped(note));
     }
@@ -1100,14 +1092,11 @@ fn print_round(network: Network, round: &Round) {
         println!("  missing: {}", escaped(why));
     }
     let Some((first, last)) = round.range else {
-        println!(
-            "{network}: waiting for the range, the head is {}",
-            round.head
-        );
+        println!("{chain}: waiting for the range, the head is {}", round.head);
         return;
     };
     println!(
-        "{network} {first}-{last}: {} of {} blocks, {} behind the head, headers {}",
+        "{chain} {first}-{last}: {} of {} blocks, {} behind the head, headers {}",
         last - first + 1 - round.missing.len() as u64,
         last - first + 1,
         // `--to` can be a block the head has not reached again after a reorg.
@@ -1120,14 +1109,14 @@ fn print_round(network: Network, round: &Round) {
     );
 }
 
-fn compared(network: Network, compared: &Compared) -> Result<(), Failure> {
+fn compared(chain: Chain, compared: &Compared) -> Result<(), Failure> {
     let Some((first, last)) = compared.range else {
         let [one, other] = compared.reach.map(|reach| match reach {
             Some((first, last)) => format!("has {first}-{last}"),
             None => "has no block of it".into(),
         });
         return Err(Failure::missing(format!(
-            "the two archives have no range of {network} in common: the first {one}, the \
+            "the two archives have no range of {chain} in common: the first {one}, the \
              second {other}"
         ))
         .hint("--network chooses the network, and `archive --from <block> --to <block>` fills a range"));

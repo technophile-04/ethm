@@ -72,12 +72,12 @@ pub(crate) fn copy(from: &Path, to: &Path) {
 pub(crate) struct User {
     pub(crate) home: PathBuf,
     program: PathBuf,
-    pub(crate) network: String,
+    pub(crate) chain: String,
     pub(crate) rpc: String,
 }
 
 impl User {
-    pub(crate) fn on((network, recording): (&str, &str)) -> Self {
+    pub(crate) fn on((chain, recording): (&str, &str)) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         // Short, because a socket path has at most 103 bytes.
         let home = std::env::temp_dir().join(format!(
@@ -89,7 +89,7 @@ impl User {
         Self {
             home,
             program: env!("CARGO_BIN_EXE_ethm").into(),
-            network: network.into(),
+            chain: chain.into(),
             rpc: format!("fixture:{recording}"),
         }
     }
@@ -117,11 +117,8 @@ impl User {
             .current_dir(root())
             .env_clear()
             .env("ETHM_HOME", &self.home)
-            .env("ETHM_NETWORK", &self.network)
-            .env(
-                format!("ETHM_RPC_{}", self.network.to_uppercase()),
-                &self.rpc,
-            )
+            .env("ETHM_NETWORK", &self.chain)
+            .env(format!("ETHM_RPC_{}", self.chain.to_uppercase()), &self.rpc)
             .stdin(Stdio::null());
         command
     }

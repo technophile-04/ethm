@@ -15,7 +15,8 @@ use ethm_core::{
     PreparedBlock, Prestate, ValueGrade, decode, prepare,
 };
 use ethm_eip8317::NameGrade;
-use ethm_state::{Block, Network, State, StatePoint, in_parallel};
+use ethm_providers::in_parallel;
+use ethm_state::{Block, Chain, State, StatePoint};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -147,10 +148,10 @@ impl Row {
         tree.write(&path::score(self.chain_id, self.block), &bytes)
     }
 
-    /// Every row a tree has for a network, by block.
-    pub fn kept(tree: &LocalTree, network: Network) -> Result<Vec<Self>, RegistryError> {
+    /// Every row a tree has for a chain, by block.
+    pub fn kept(tree: &LocalTree, chain: Chain) -> Result<Vec<Self>, RegistryError> {
         let mut rows: Vec<Self> = Vec::new();
-        for file in tree.list(&path::scores(network.chain_id()))? {
+        for file in tree.list(&path::scores(chain.chain_id()))? {
             let bytes = tree.read(&file)?.unwrap_or_default();
             let row = serde_json::from_slice(&bytes);
             rows.push(row.map_err(|error| RegistryError::invalid(&file, error))?);

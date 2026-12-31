@@ -15,7 +15,7 @@ use std::{
 
 use alloy_primitives::{B256, Bytes, U256};
 use ethm_core::ValueGrade;
-use ethm_state::{Network, StatePoint, write_private};
+use ethm_state::{Chain, StatePoint, write_private};
 use ethm_views::{Outcome, ReadSet, ViewEval};
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +30,8 @@ const MAX_PLACES: usize = 1_000;
 /// What a handle names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Held {
-    network: Network,
+    #[serde(rename = "network")]
+    chain: Chain,
     thing: Thing,
     /// The session's clock when it was last printed or used.
     used: u64,
@@ -44,17 +45,17 @@ struct Table {
     held: BTreeMap<u32, Held>,
     /// The number of each thing, made again when the session is read.
     #[serde(skip)]
-    numbers: HashMap<(Network, B256), u32>,
+    numbers: HashMap<(Chain, B256), u32>,
 }
 
 /// What a thing is, whatever is known about it. A write keeps its handle and
 /// its baseline when a layout gives it a name, and a View when the types it
 /// returns become known.
-pub(crate) fn key(network: Network, thing: &Thing) -> B256 {
+pub(crate) fn key(chain: Chain, thing: &Thing) -> B256 {
     match thing {
         Thing::Account(account) => account.into_word(),
         Thing::Transaction(hash) => *hash,
-        Thing::View(view) => view.spec.id(network.chain_id()),
+        Thing::View(view) => view.spec.id(chain.chain_id()),
         Thing::Write(fact) => alloy_primitives::keccak256(
             [
                 fact.at.block_hash.as_slice(),
@@ -76,14 +77,14 @@ impl Table {
         self.numbers = self
             .held
             .iter()
-            .map(|(number, held)| ((held.network, key(held.network, &held.thing)), *number))
+            .map(|(number, held)| ((held.chain, key(held.chain, &held.thing)), *number))
             .collect();
     }
 
-    fn give(&mut self, network: Network, thing: Thing, now: u64) -> u32 {
-        let key = (network, key(network, &thing));
+    fn give(&mut self, chain: Chain, thing: Thing, now: u64) -> u32 {
+        let key = (chain, key(chain, &thing));
         let mut held = Held {
-            network,
+            chain,
             thing,
             used: now,
         };
@@ -110,8 +111,8 @@ impl Table {
                 .map(|(number, _)| *number)
             && let Some(gone) = self.held.remove(&oldest)
         {
-            let key = self::key(gone.network, &gone.thing);
-            self.numbers.remove(&(gone.network, key));
+            let key = self::key(gone.chain, &gone.thing);
+            self.numbers.remove(&(gone.chain, key));
         }
         self.last
     }
@@ -170,7 +171,7 @@ struct Places {
     marks: BTreeMap<String, Mark>,
     /// The code each account ran when it was last shown, with the block.
     ran: BTreeMap<String, (u64, B256)>,
-    /// Each View by network and id. A file from before there were Views has
+    /// Each View by chain and id. A file from before there were Views has
     /// none.
     #[serde(default)]
     views: BTreeMap<String, Watched>,
@@ -331,26 +332,26 @@ impl Session {
     }
 
     /// Gives each thing its handle: the one it has, or the next number.
-    pub(crate) fn mint(&mut self, network: Network, things: Vec<Thing>) -> Vec<String> {
+    pub(crate) fn mint(&mut self, chain: Chain, things: Vec<Thing>) -> Vec<String> {
         self.changed |= !things.is_empty();
         self.clock += 1;
         let now = self.clock;
         things
             .into_iter()
             .map(|thing| match thing {
-                Thing::Account(_) => format!("@c{}", self.accounts.give(network, thing, now)),
+                Thing::Account(_) => format!("@c{}", self.accounts.give(chain, thing, now)),
                 Thing::Transaction(_) => {
-                    format!("@tx{}", self.transactions.give(network, thing, now))
+                    format!("@tx{}", self.transactions.give(chain, thing, now))
                 }
-                Thing::Write(_) => format!("@w{}", self.writes.give(network, thing, now)),
-                Thing::View(_) => format!("@v{}", self.views.give(network, thing, now)),
+                Thing::Write(_) => format!("@w{}", self.writes.give(chain, thing, now)),
+                Thing::View(_) => format!("@v{}", self.views.give(chain, thing, now)),
             })
             .collect()
     }
 
     /// What a handle names. Whether its block still stands is the caller's
     /// question.
-    pub(crate) fn resolve(&mut self, handle: &str, network: Network) -> Result<Thing, Failed> {
+    pub(crate) fn resolve(&mut self, handle: &str, chain: Chain) -> Result<Thing, Failed> {
         let unknown = || {
             usage(format!(
                 "no handle {handle} in this session: show, tail, diff and why print the ones there are"
@@ -378,10 +379,10 @@ impl Session {
                 ),
             });
         };
-        if held.network != network {
+        if held.chain != chain {
             return Err(usage(format!(
-                "{handle} is on {}, and this command reads {network}",
-                held.network
+                "{handle} is on {}, and this command reads {chain}",
+                held.chain
             )));
         }
         self.clock += 1;
@@ -423,19 +424,19 @@ mod tests {
     #[test]
     fn a_thing_keeps_its_handle_and_a_number_is_never_used_again() {
         let mut session = Session::default();
-        let first = session.mint(Network::Hoodi, (0..3).map(account).collect());
+        let first = session.mint(Chain::Hoodi, (0..3).map(account).collect());
         assert_eq!(first, ["@c1", "@c2", "@c3"]);
         assert_eq!(
-            session.mint(Network::Hoodi, vec![account(1), account(9)]),
+            session.mint(Chain::Hoodi, vec![account(1), account(9)]),
             ["@c2", "@c4"]
         );
-        // The same address on another network is another account.
-        assert_eq!(session.mint(Network::Sepolia, vec![account(1)]), ["@c5"]);
-        assert_eq!(session.resolve("@c2", Network::Hoodi).unwrap(), account(1));
-        let other = session.resolve("@c5", Network::Hoodi).unwrap_err();
+        // The same address on another chain is another account.
+        assert_eq!(session.mint(Chain::Sepolia, vec![account(1)]), ["@c5"]);
+        assert_eq!(session.resolve("@c2", Chain::Hoodi).unwrap(), account(1));
+        let other = session.resolve("@c5", Chain::Hoodi).unwrap_err();
         assert_eq!(other.kind, FailedKind::Usage);
         for unknown in ["@c0", "@c6", "@tx1", "@v1", "@x1", "@c", "c1", "@c1x", "@"] {
-            let error = session.resolve(unknown, Network::Hoodi).unwrap_err();
+            let error = session.resolve(unknown, Chain::Hoodi).unwrap_err();
             assert_eq!(error.kind, FailedKind::Usage, "{unknown}");
         }
     }
@@ -444,17 +445,17 @@ mod tests {
     fn the_handle_unused_for_longest_expires_and_says_so() {
         let mut session = Session::default();
         let all = MAX_HANDLES as u64;
-        session.mint(Network::Hoodi, (0..all).map(account).collect());
+        session.mint(Chain::Hoodi, (0..all).map(account).collect());
         // The first one was just used, so the second one goes.
-        session.resolve("@c1", Network::Hoodi).unwrap();
-        let next = session.mint(Network::Hoodi, vec![account(all)]);
+        session.resolve("@c1", Chain::Hoodi).unwrap();
+        let next = session.mint(Chain::Hoodi, vec![account(all)]);
         assert_eq!(next, [format!("@c{}", all + 1)]);
-        assert!(session.resolve("@c1", Network::Hoodi).is_ok());
-        let gone = session.resolve("@c2", Network::Hoodi).unwrap_err();
+        assert!(session.resolve("@c1", Chain::Hoodi).is_ok());
+        let gone = session.resolve("@c2", Chain::Hoodi).unwrap_err();
         assert_eq!(gone.kind, FailedKind::RefExpired);
         // Printed again, it is a new handle.
         assert_eq!(
-            session.mint(Network::Hoodi, vec![account(1)]),
+            session.mint(Chain::Hoodi, vec![account(1)]),
             [format!("@c{}", all + 2)]
         );
         assert_eq!(session.handles(), MAX_HANDLES);
@@ -472,9 +473,9 @@ mod tests {
         let (typed, bare) = (view("supply()(uint256)"), view("supply()"));
         let mut session = Session::default();
         let mut mint = |thing: &Thing| {
-            let handle = session.mint(Network::Hoodi, vec![thing.clone()]);
+            let handle = session.mint(Chain::Hoodi, vec![thing.clone()]);
             assert_eq!(handle, ["@v1"]);
-            session.resolve("@v1", Network::Hoodi).unwrap()
+            session.resolve("@v1", Chain::Hoodi).unwrap()
         };
         assert_eq!(mint(&bare), bare);
         assert_eq!(mint(&typed), typed);
@@ -507,7 +508,7 @@ mod tests {
         let dir = scratch("unreadable");
         let file = dir.join("default.json");
         let mut session = Session::open(&file).unwrap();
-        session.mint(Network::Hoodi, vec![account(1)]);
+        session.mint(Chain::Hoodi, vec![account(1)]);
         session.save(&file).unwrap();
         let whole = fs::read(&file).unwrap();
 
@@ -519,8 +520,19 @@ mod tests {
         }
         fs::write(&file, &whole).unwrap();
         let mut again = Session::open(&file).unwrap();
-        assert_eq!(again.mint(Network::Hoodi, vec![account(2)]), ["@c2"]);
+        assert_eq!(again.mint(Chain::Hoodi, vec![account(2)]), ["@c2"]);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A session outlives the build that wrote it, so its file keeps the name
+    /// that a [`Chain`] had before.
+    #[test]
+    fn a_chain_is_a_network_in_a_session_file() {
+        let mut session = Session::default();
+        session.mint(Chain::Hoodi, vec![account(1)]);
+        let file = serde_json::to_value(&session).unwrap();
+        assert_eq!(file["accounts"]["held"]["1"]["network"], "hoodi");
+        assert!(file["accounts"]["held"]["1"].get("chain").is_none());
     }
 
     #[test]
@@ -529,7 +541,7 @@ mod tests {
         let dir = scratch("private");
         let file = dir.join("sessions/default.json");
         let mut session = Session::default();
-        session.mint(Network::Hoodi, vec![account(1)]);
+        session.mint(Chain::Hoodi, vec![account(1)]);
         session.save(&file).unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&file), 0o600);
@@ -538,7 +550,7 @@ mod tests {
         // A directory of sessions that leads somewhere else is not used.
         let linked = dir.join("linked");
         symlink(file.parent().unwrap(), &linked).unwrap();
-        session.mint(Network::Hoodi, vec![account(2)]);
+        session.mint(Chain::Hoodi, vec![account(2)]);
         let error = session.save(&linked.join("other.json")).unwrap_err();
         assert_eq!(error.kind, FailedKind::Session);
         fs::remove_dir_all(dir).unwrap();

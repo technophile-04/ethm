@@ -9,7 +9,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, U256, hex, keccak256, uint};
-use ethm_state::{FixtureBackend, Network, RecordedHead, State, StateBackend, Store, TrustedHead};
+use ethm_state::{Chain, FixtureBackend, RecordedHead, State, StateBackend, Store, TrustedHead};
 use ethm_views::{ViewCall, function};
 use serde_json::json;
 
@@ -19,36 +19,30 @@ fn dir(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn network(name: &str) -> Network {
+fn chain(name: &str) -> Chain {
     name.split('-').next().unwrap().parse().unwrap()
 }
 
 /// A recording, which a test only reads.
 pub(crate) fn recording(name: &str) -> Arc<FixtureBackend> {
-    Arc::new(FixtureBackend::open(dir(name), network(name)).unwrap())
+    Arc::new(FixtureBackend::open(dir(name), chain(name)).unwrap())
 }
 
 /// The state of a recording, from any backend, trusting any source.
 pub(crate) fn state(
     chain: &Arc<FixtureBackend>,
-    network: Network,
+    of: Chain,
     backend: Arc<dyn StateBackend>,
     trust: Arc<dyn TrustedHead>,
 ) -> State {
     // A recording is not live, so nothing is written here.
-    State::new(
-        network,
-        backend,
-        trust,
-        chain.clone(),
-        Store::new("/nowhere"),
-    )
+    State::new(of, backend, trust, chain.clone(), Store::new("/nowhere"))
 }
 
 /// The state of a recording that is trusted.
-pub(crate) fn trusted(chain: &Arc<FixtureBackend>, network: Network) -> State {
+pub(crate) fn trusted(chain: &Arc<FixtureBackend>, of: Chain) -> State {
     let head = Arc::new(RecordedHead(chain.clone()));
-    state(chain, network, chain.clone(), head)
+    state(chain, of, chain.clone(), head)
 }
 
 /// A call, written as `cast` takes it.
@@ -86,7 +80,7 @@ pub(crate) fn scratch(name: &str, test: &str) -> (Dir, Arc<FixtureBackend>) {
     let _ = std::fs::remove_dir_all(&to);
     copy(&dir(name), &to);
     let made = Dir(to);
-    let backend = FixtureBackend::open(&made.0, network(name)).unwrap();
+    let backend = FixtureBackend::open(&made.0, chain(name)).unwrap();
     (made, Arc::new(backend))
 }
 
@@ -144,7 +138,7 @@ pub(crate) fn deploy(test: &str, accounts: &[Account<'_>]) -> Deployed {
     let list = serde_json::to_vec(&list).unwrap();
     let block = backend.add_child(latest, &list, "deployed").unwrap();
     backend.set_heads(block, finalized);
-    let state = trusted(&backend, Network::Hoodi);
+    let state = trusted(&backend, Chain::Hoodi);
     state.block(block).unwrap();
     Deployed { state, _dir: dir }
 }

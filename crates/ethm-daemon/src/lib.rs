@@ -29,8 +29,8 @@ mod wire;
 pub use client::{Build, Client, ConnectError};
 pub use home::Home;
 pub use protocol::{
-    Answer, Asked, Baseline, BlockLine, Card, Changes, Cursor, Failed, FailedKind, GivenLayout,
-    Inspected, LayoutLine, LiveValue, LogCheck, Moved, Names, NetworkLine, PROTOCOL, RangeDiff,
+    Answer, Asked, Baseline, BlockLine, Card, ChainLine, Changes, Cursor, Failed, FailedKind,
+    GivenLayout, Inspected, LayoutLine, LiveValue, LogCheck, Moved, Names, PROTOCOL, RangeDiff,
     Read, RegistryAt, RegistryLine, Reorg, Reply, Request, Seen, Sent, SessionLine, Shown, Since,
     SlotCheck, SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, Status,
     TAIL, Tail, TailBlock, Target, Thing, Token, Upgrade, ValuePlace, Verb, Version, Viewed, Why,

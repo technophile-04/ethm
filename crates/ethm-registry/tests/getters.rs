@@ -8,7 +8,7 @@ use std::{fs, sync::Arc, time::Duration};
 use alloy_primitives::{Address, B256, U256, address, hex, keccak256, uint};
 use common::{Scratch, copy, fixtures};
 use ethm_registry::{Getters, Layouts};
-use ethm_state::{FixtureBackend, Network, RecordedHead, State, StatePoint, Store};
+use ethm_state::{Chain, FixtureBackend, RecordedHead, State, StatePoint, Store};
 use serde_json::{Value, json};
 
 /// Runs `fixtures/contracts/getters.sol`. Of its functions only `guarded` is a
@@ -40,7 +40,7 @@ impl Cases {
         let code = hex::decode(code).unwrap();
         let file = format!("code/{}.hex", keccak256(&code));
         fs::write(dir.0.join(file), hex::encode_prefixed(&code)).unwrap();
-        let chain = Arc::new(FixtureBackend::open(&dir.0, Network::Hoodi).unwrap());
+        let chain = Arc::new(FixtureBackend::open(&dir.0, Chain::Hoodi).unwrap());
 
         let mut slots: Vec<(U256, U256)> = (0..12)
             .map(U256::from)
@@ -108,7 +108,7 @@ impl Cases {
     /// The name that `getters` have for slot 0 at a block.
     fn name(&self, getters: &Getters, at: B256) -> Option<String> {
         let state = State::new(
-            Network::Hoodi,
+            Chain::Hoodi,
             self.chain.clone(),
             Arc::new(RecordedHead(self.chain.clone())),
             self.chain.clone(),

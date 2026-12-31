@@ -14,14 +14,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ethm_providers::in_parallel;
 use ethm_registry::{Getters, Pinned, Registry};
-use ethm_state::{Endpoints, Network, OpenError, in_parallel};
+use ethm_state::{Chain, Endpoints, OpenError};
 
 use crate::{
-    answer::{Answered, Chain, Reader, line},
+    answer::{Answered, OpenChain, Reader, line},
     home::Home,
     protocol::{
-        Failed, FailedKind, NetworkLine, PROTOCOL, Read, RegistryAt, RegistryLine, Reply, Request,
+        ChainLine, Failed, FailedKind, PROTOCOL, Read, RegistryAt, RegistryLine, Reply, Request,
         SessionLine, Status,
     },
     session::{Note, Session, check_name, usage},
@@ -46,7 +47,7 @@ const DELIVERY: Duration = Duration::from_secs(30);
 const MAX_LINES: usize = 128;
 /// Sessions in memory. One that is not in use is read from its file again.
 const MAX_SESSIONS: usize = 64;
-/// Networks in memory, each with its own endpoints, and registries.
+/// Chains in memory, each with its own endpoints, and registries.
 const MAX_STATES: usize = 8;
 
 /// Why a daemon did not run.
@@ -94,7 +95,7 @@ pub fn serve(home: Home, build: &str) -> Result<(), ServeError> {
         }),
         changed: Condvar::new(),
         sessions: Mutex::default(),
-        networks: Mutex::default(),
+        chains: Mutex::default(),
         registries: Mutex::default(),
     });
     let watch = server.clone();
@@ -163,13 +164,13 @@ struct Server {
     life: Mutex<Life>,
     changed: Condvar,
     sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
-    networks: Mutex<BTreeMap<Source, Arc<Chain>>>,
+    chains: Mutex<BTreeMap<Source, Arc<OpenChain>>>,
     registries: Mutex<BTreeMap<RegistryAt, Arc<Registry>>>,
 }
 
-/// Where a user reads a network. Everyone who reads it there shares what was
+/// Where a user reads a chain. Everyone who reads it there shares what was
 /// fetched, whatever registry each of them uses.
-type Source = (Network, Endpoints);
+type Source = (Chain, Endpoints);
 
 /// A registry as it is now. One that gives no answer takes names away and
 /// nothing else, and then the second value says why.
@@ -320,11 +321,11 @@ impl Server {
             }
             Request::Mint {
                 session: name,
-                network,
+                chain,
                 things,
             } => {
                 let session = self.session(&name)?;
-                let handles = held(&session).mint(network, things);
+                let handles = held(&session).mint(chain, things);
                 held(&session).save(&self.home.session(&name))?;
                 encode(&Reply::Minted(handles))
             }
@@ -348,18 +349,18 @@ impl Server {
         Ok(session)
     }
 
-    // --- Networks ---
+    // --- Chains ---
 
-    fn chain(&self, read: &Read) -> Result<Arc<Chain>, Failed> {
-        let key = (read.network, read.endpoints.clone());
-        if let Some(known) = held(&self.networks).get(&key) {
+    fn chain(&self, read: &Read) -> Result<Arc<OpenChain>, Failed> {
+        let key = (read.chain, read.endpoints.clone());
+        if let Some(known) = held(&self.chains).get(&key) {
             return Ok(known.clone());
         }
         // Opening sends nothing, so two clients at once cost nothing.
-        let cache = self.home.network(read.network);
+        let cache = self.home.chain(read.chain);
         let state = read
             .endpoints
-            .open(read.network, &cache)
+            .open(read.chain, &cache)
             .map_err(|error| match error {
                 OpenError::Url => usage(error.to_string()),
                 OpenError::Recording(_) => Failed {
@@ -367,15 +368,15 @@ impl Server {
                     message: error.to_string(),
                 },
             })?;
-        let chain = Chain {
+        let chain = OpenChain {
             state,
             getters: Getters::default(),
         };
-        let mut networks = held(&self.networks);
-        if networks.len() >= MAX_STATES {
-            networks.retain(|_, one| Arc::strong_count(one) > 1);
+        let mut chains = held(&self.chains);
+        if chains.len() >= MAX_STATES {
+            chains.retain(|_, one| Arc::strong_count(one) > 1);
         }
-        Ok(networks.entry(key).or_insert(Arc::new(chain)).clone())
+        Ok(chains.entry(key).or_insert(Arc::new(chain)).clone())
     }
 
     fn registry(&self, read: &Read) -> Result<Option<Arc<Registry>>, Failed> {
@@ -406,15 +407,15 @@ impl Server {
             })
             .collect();
         sessions.sort_by(|one, other| one.name.cmp(&other.name));
-        let open: Vec<_> = held(&self.networks)
+        let open: Vec<_> = held(&self.chains)
             .iter()
-            .map(|((network, _), chain)| (*network, chain.clone()))
+            .map(|((chain, _), open)| (*chain, open.clone()))
             .collect();
-        let networks = in_parallel(&open, |(network, chain)| {
-            let state = &chain.state;
+        let chains = in_parallel(&open, |(chain, open)| {
+            let state = &open.state;
             let head = state.head();
-            NetworkLine {
-                network: *network,
+            ChainLine {
+                chain: *chain,
                 backend: state.capabilities().name,
                 problem: head.as_ref().ok().and_then(|head| head.problem.clone()),
                 head: head
@@ -440,7 +441,7 @@ impl Server {
             uptime: self.started.elapsed().as_secs(),
             idle_ms: self.life().limit.as_millis() as u64,
             sessions,
-            networks,
+            chains,
             registries,
         }
     }
@@ -473,7 +474,7 @@ fn encode(reply: &Reply) -> Result<Vec<u8>, Failed> {
 /// To look again could take a request, and could fail an answer that is here
 /// already.
 fn answered(
-    chain: &Chain,
+    chain: &OpenChain,
     session: &Mutex<Session>,
     read: &Read,
     (registry, no_registry): (Option<Arc<Pinned>>, Option<String>),
@@ -557,13 +558,13 @@ mod tests {
     fn recording() -> Arc<FixtureBackend> {
         let dir = "../../fixtures/chains/hoodi-upgrade";
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
-        Arc::new(FixtureBackend::open(dir, Network::Hoodi).unwrap())
+        Arc::new(FixtureBackend::open(dir, Chain::Hoodi).unwrap())
     }
 
-    fn over(chain: Arc<FixtureBackend>, trust: Arc<dyn TrustedHead>) -> Chain {
+    fn over(chain: Arc<FixtureBackend>, trust: Arc<dyn TrustedHead>) -> OpenChain {
         let nowhere = Store::new("/nowhere");
-        Chain {
-            state: State::new(Network::Hoodi, chain.clone(), trust, chain, nowhere),
+        OpenChain {
+            state: State::new(Chain::Hoodi, chain.clone(), trust, chain, nowhere),
             getters: Getters::default(),
         }
     }
@@ -572,7 +573,7 @@ mod tests {
     fn tail() -> Read {
         Read {
             session: "test".into(),
-            network: Network::Hoodi,
+            chain: Chain::Hoodi,
             endpoints: Endpoints::default(),
             registry: None,
             layouts: Vec::new(),
@@ -587,7 +588,7 @@ mod tests {
         }
     }
 
-    /// Two sessions read one network. The trouble that one of them had with
+    /// Two sessions read one chain. The trouble that one of them had with
     /// the head is told in its own answer, whatever the other one sees.
     #[test]
     fn the_trouble_with_a_head_is_told_to_who_had_it() {

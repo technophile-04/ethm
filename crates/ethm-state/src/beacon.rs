@@ -14,6 +14,7 @@ use std::{
 };
 
 use alloy_primitives::B256;
+use ethm_providers::Endpoint;
 use helios_consensus_core::{
     apply_bootstrap, apply_finality_update, apply_optimistic_update, apply_update,
     calc_sync_period,
@@ -30,8 +31,7 @@ use serde_json::{Value, json};
 use tree_hash::TreeHash;
 
 use crate::{
-    network::Network,
-    rpc::Endpoint,
+    chain::Chain,
     store::Store,
     trust::{Anchor, HeadTrust, TrustError, TrustedHead},
 };
@@ -104,12 +104,12 @@ fn execution_block(header: &LightClientHeader) -> Option<B256> {
 /// What the committees have signed for so far. It holds no connection and
 /// reads no clock, so the same messages always give the same answer.
 struct Signed {
-    network: Network,
+    chain: Chain,
     store: LightClientStore<Spec>,
 }
 
 impl Signed {
-    fn forks(network: Network) -> Forks {
+    fn forks(chain: Chain) -> Forks {
         let [
             genesis,
             altair,
@@ -119,7 +119,7 @@ impl Signed {
             electra,
             fulu,
             gloas,
-        ] = network.config().forks.map(|(epoch, fork_version)| Fork {
+        ] = chain.config().forks.map(|(epoch, fork_version)| Fork {
             epoch,
             fork_version,
         });
@@ -137,15 +137,15 @@ impl Signed {
 
     /// Starts at a checkpoint: the beacon block root whose committee is
     /// trusted.
-    fn start(network: Network, checkpoint: B256, bootstrap: &Value) -> Result<Self, TrustError> {
+    fn start(chain: Chain, checkpoint: B256, bootstrap: &Value) -> Result<Self, TrustError> {
         const WHAT: &str = "the checkpoint's committee";
         let bootstrap: Bootstrap<Spec> = read(WHAT, bootstrap)?;
         no_identity_key(WHAT, bootstrap.current_sync_committee())?;
-        verify_bootstrap(&bootstrap, checkpoint, &Self::forks(network))
+        verify_bootstrap(&bootstrap, checkpoint, &Self::forks(chain))
             .map_err(|error| refused(WHAT, error))?;
         let mut store = LightClientStore::default();
         apply_bootstrap(&mut store, &bootstrap);
-        Ok(Self { network, store })
+        Ok(Self { chain, store })
     }
 
     fn finalized_slot(&self) -> u64 {
@@ -190,8 +190,8 @@ impl Signed {
         if let Some(committee) = &read.next_sync_committee {
             no_identity_key(what, committee)?;
         }
-        let root = self.network.config().genesis_root;
-        match verify(&update, slot, &self.store, root, &Self::forks(self.network)) {
+        let root = self.chain.config().genesis_root;
+        match verify(&update, slot, &self.store, root, &Self::forks(self.chain)) {
             Ok(()) => {}
             Err(why) if why == ConsensusError::NotRelevant.to_string() => return Ok(()),
             Err(why) => return Err(refused(what, why)),
@@ -310,7 +310,7 @@ struct Saved {
 /// and nothing on disk is trusted for more than that root. Beacon nodes
 /// forget old committees, and a root alone would then lead nowhere.
 pub struct BeaconLightClient {
-    network: Network,
+    chain: Chain,
     beacon: Endpoint,
     checkpoints: Endpoint,
     given: Option<B256>,
@@ -322,11 +322,11 @@ pub struct BeaconLightClient {
 impl BeaconLightClient {
     /// A light client that asks the beacon node at `beacon_url`. It keeps
     /// its checkpoint in `store`.
-    pub fn new(network: Network, beacon_url: &str, checkpoint: Option<B256>, store: Store) -> Self {
+    pub fn new(chain: Chain, beacon_url: &str, checkpoint: Option<B256>, store: Store) -> Self {
         Self {
-            network,
+            chain,
             beacon: Endpoint::new(beacon_url),
-            checkpoints: Endpoint::new(network.config().checkpoint_url),
+            checkpoints: Endpoint::new(chain.config().checkpoint_url),
             given: checkpoint,
             store,
             clock: SystemTime::now,
@@ -349,7 +349,7 @@ impl BeaconLightClient {
     }
 
     fn slot_now(&self) -> u64 {
-        expected_current_slot((self.clock)(), self.network.config().genesis_time)
+        expected_current_slot((self.clock)(), self.chain.config().genesis_time)
     }
 
     fn saved(&self) -> Option<Saved> {
@@ -383,7 +383,7 @@ impl BeaconLightClient {
         };
         let fetched = |root: B256, from: String| -> Result<Synced, TrustError> {
             let bootstrap = self.light(&format!("bootstrap/{root}"))?;
-            let signed = Signed::start(self.network, root, &bootstrap["data"])?;
+            let signed = Signed::start(self.chain, root, &bootstrap["data"])?;
             let kept = self.keep(root, &from, &signed, &bootstrap["data"]);
             Ok(synced(signed, from, kept))
         };
@@ -391,7 +391,7 @@ impl BeaconLightClient {
         // A changed file is a failed check, and then it is as if it had held
         // the root alone.
         let from_disk = |saved: &Saved| {
-            let signed = Signed::start(self.network, saved.root, &saved.bootstrap).ok()?;
+            let signed = Signed::start(self.chain, saved.root, &saved.bootstrap).ok()?;
             let slot = signed.finalized_slot();
             Some(synced(signed, saved.from.clone(), slot))
         };
@@ -482,7 +482,7 @@ impl BeaconLightClient {
         let Ok(bootstrap) = self.light(&format!("bootstrap/{root}")) else {
             return;
         };
-        if let Ok(signed) = Signed::start(self.network, root, &bootstrap["data"]) {
+        if let Ok(signed) = Signed::start(self.chain, root, &bootstrap["data"]) {
             synced.kept = self.keep(root, &synced.from, &signed, &bootstrap["data"]);
         }
     }
@@ -576,7 +576,7 @@ mod tests {
     /// Follows the recorded messages, each as it was changed.
     fn follow(messages: &Value) -> Result<Signed, TrustError> {
         let checkpoint = messages["checkpoint"].as_str().unwrap().parse().unwrap();
-        let mut signed = Signed::start(Network::Hoodi, checkpoint, &messages["bootstrap"])?;
+        let mut signed = Signed::start(Chain::Hoodi, checkpoint, &messages["bootstrap"])?;
         signed.finality(&messages["finality_update"], NOW)?;
         signed.head(&messages["optimistic_update"], NOW)?;
         Ok(signed)
@@ -688,7 +688,7 @@ mod tests {
     /// A client that has read these messages, with nothing to ask.
     fn client(messages: &Value, missed: Option<TrustError>) -> BeaconLightClient {
         let client = BeaconLightClient::new(
-            Network::Hoodi,
+            Chain::Hoodi,
             "http://127.0.0.1:1",
             None,
             Store::new(std::env::temp_dir().join("ethm-no-store")),
@@ -753,7 +753,7 @@ mod tests {
 
     /// The time at which the messages were recorded.
     fn then() -> SystemTime {
-        let genesis = Network::Hoodi.config().genesis_time;
+        let genesis = Chain::Hoodi.config().genesis_time;
         SystemTime::UNIX_EPOCH + Duration::from_secs(genesis + NOW * 12)
     }
 
@@ -801,7 +801,7 @@ mod tests {
         BeaconLightClient {
             checkpoints: Endpoint::new(url),
             clock: then,
-            ..BeaconLightClient::new(Network::Hoodi, url, None, dir.store())
+            ..BeaconLightClient::new(Chain::Hoodi, url, None, dir.store())
         }
     }
 

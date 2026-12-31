@@ -139,8 +139,8 @@ impl Store {
         }
     }
 
-    /// The network a recording says it is of.
-    pub(crate) fn recorded_network(&self) -> Option<String> {
+    /// The chain a recording says it is of.
+    pub(crate) fn recorded_chain(&self) -> Option<String> {
         Some(
             self.read_json("recording.json")?["network"]
                 .as_str()?

@@ -21,7 +21,7 @@ use std::{
 use alloy_primitives::{Address, B256, U256, keccak256};
 use common::{GETTERS, HOODI, LEGACY, MAINNET, PROXY, SEPOLIA, User, VIEWS, budget, root};
 use ethm_eip8317::Layout;
-use ethm_state::{FixtureBackend, Network};
+use ethm_state::{Chain, FixtureBackend};
 use serde_json::{Value, json};
 
 const CREATED: &str = "0xe131869c9431b238bf53ebb99a76d6b888d30eb1d38181bb3845b3d2896674da";
@@ -42,12 +42,12 @@ const WHALE: &str = "0xf977814e90da44bfa03b6295a0616a897441acec";
 /// The block's time and the holder's tokens, in one call.
 const BOTH: &str = "[(0xca11bde05977b3631167028862be2a173976ca11,true,0x0f28c97d),(0x79a6e25e15181f8593b6f0c77e63665429d39312,true,0x70a082310000000000000000000000001b4b1811f172ef5c313228a1046f0264bc361c8c)]";
 
-type Chain = (&'static str, &'static str);
+type Recording = (&'static str, &'static str);
 
 /// Every stored snapshot: its name, the chain, the arguments and the exit
 /// code. Words in capitals stand for the constants here. Those of one chain run in this order in
 /// one session, so the later ones use handles of the earlier ones.
-const SNAPSHOTS: [(&str, Chain, &str, i32); 49] = [
+const SNAPSHOTS: [(&str, Recording, &str, i32); 49] = [
     ("show-proxy", HOODI, "show P", 0),
     (
         "show-before-it-was-created",
@@ -188,7 +188,7 @@ fn snapshot(name: &str) -> PathBuf {
 /// Runs every snapshot's command with `more` after it.
 fn run_all(more: &[&str]) -> Vec<(&'static str, String, common::Ran, i32)> {
     let mut all = Vec::new();
-    let mut user: Option<(Chain, User)> = None;
+    let mut user: Option<(Recording, User)> = None;
     for (name, chain, line, code) in SNAPSHOTS {
         if user.as_ref().is_none_or(|(known, _)| *known != chain) {
             user = Some((chain, User::on(chain)));
@@ -485,7 +485,7 @@ struct Moving {
 impl Moving {
     fn new() -> Self {
         let (user, dir) = User::on_copy(HOODI);
-        let chain = FixtureBackend::open(dir, Network::Hoodi).unwrap();
+        let chain = FixtureBackend::open(dir, Chain::Hoodi).unwrap();
         let (latest, finalized) = chain.heads().unwrap();
         Self {
             user,
@@ -1279,7 +1279,7 @@ fn a_layout_for_other_code_is_refused_by_why() {
 #[test]
 fn a_layout_for_another_contract_of_the_block_is_refused_by_why() {
     let (user, dir) = User::on_copy(VIEWS);
-    let chain = FixtureBackend::open(dir, Network::Hoodi).unwrap();
+    let chain = FixtureBackend::open(dir, Chain::Hoodi).unwrap();
     let ask = ["why", TOKEN, "balanceOf", HOLDER];
     let seen = user.run(&[&ask[..], &["--json"]].concat()).json();
     let held = &seen["data"]["reads"]["slots"][TOKEN][0];
@@ -1364,12 +1364,50 @@ fn a_daemon_that_cannot_start_is_exit_5() {
 }
 
 #[test]
-fn a_recording_answers_only_for_its_own_network() {
+fn a_recording_answers_only_for_its_own_chain() {
     let mut user = User::on(HOODI);
-    user.network = "mainnet".into();
+    user.chain = "mainnet".into();
     let ran = user.run(&["show", "latest", "--json"]);
     assert_eq!(ran.code, 5, "{}", ran.shown());
     assert_eq!(ran.json()["error"]["code"], "not_available");
+}
+
+/// `--network` and `ETHM_NETWORK` are the older names of `--chain` and
+/// `ETHM_CHAIN`. A flag goes before a variable, and the new variable before the
+/// old one.
+#[test]
+fn the_chain_is_named_by_its_new_and_its_old_name() {
+    let user = User::on(HOODI);
+    let asked = |flags: &[&str], variables: &[(&str, &str)]| {
+        let args = [&["show", "latest", "--json"], flags].concat();
+        let mut command = user.command(&args);
+        command.env_remove("ETHM_NETWORK").envs(variables.to_vec());
+        let output = command.output().unwrap();
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let said = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        match output.status.code() {
+            Some(0) => said(&answer["network"]),
+            _ => said(&answer["error"]["message"]),
+        }
+    };
+    let old = ("ETHM_NETWORK", "nowhere");
+    for (flags, variables) in [
+        (&["--chain", "hoodi"][..], &[][..]),
+        (&["--network", "hoodi"], &[]),
+        (&["--network", "hoodi"], &[("ETHM_CHAIN", "nowhere")]),
+        (&[], &[("ETHM_CHAIN", "hoodi")]),
+        (&[], &[("ETHM_NETWORK", "hoodi")]),
+        (&[], &[("ETHM_CHAIN", "hoodi"), old]),
+        (&[], &[("ETHM_CHAIN", ""), ("ETHM_NETWORK", "hoodi")]),
+    ] {
+        assert_eq!(asked(flags, variables), "hoodi", "{flags:?} {variables:?}");
+    }
+    let refused = "not one of mainnet, sepolia, hoodi";
+    assert_eq!(asked(&[], &[old]), format!("ETHM_NETWORK: {refused}"));
+    assert_eq!(
+        asked(&[], &[("ETHM_CHAIN", "nowhere")]),
+        format!("ETHM_CHAIN: {refused}")
+    );
 }
 
 fn pid(user: &User) -> u64 {

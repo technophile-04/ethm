@@ -9,7 +9,8 @@ use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 
 use alloy_primitives::{B256, Bytes, U256};
 use ethm_core::{BlockInput, HintSet, KeyHint, LayoutSet, prepare};
-use ethm_state::{BackendError, Endpoint, in_parallel};
+use ethm_providers::{Endpoint, in_parallel};
+use ethm_state::BackendError;
 use serde_json::{Value, json};
 
 use crate::{

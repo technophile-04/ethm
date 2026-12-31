@@ -21,7 +21,7 @@ use std::{
 use alloy_primitives::{B256, Bytes};
 use ethm_core::{verify, wire};
 use ethm_registry::{LocalTree, TraceNode, TraceSource, collect_hints};
-use ethm_state::{BlockId, Endpoints, Network};
+use ethm_state::{BlockId, Chain, Endpoints};
 use serde_json::{Value, json};
 
 use crate::{Result, probe, rebuild, record::call, root};
@@ -49,7 +49,7 @@ pub(crate) fn run(args: &Args) -> Result {
     let plan: Value = serde_json::from_slice(&fs::read(dir.join("recording.json"))?)?;
     let text = |name: &str| plan[name].as_str().ok_or(format!("no `{name}`"));
     let number = |name: &str| plan[name].as_u64().ok_or(format!("no `{name}`"));
-    let network: Network = text("network")?.parse()?;
+    let chain: Chain = text("network")?.parse()?;
     let rpc = text("rpc")?;
     let commands: Vec<&str> = plan["commands"]
         .as_array()
@@ -66,7 +66,7 @@ pub(crate) fn run(args: &Args) -> Result {
         return Err("ethm-cli does not build".into());
     }
     let home = Scratch(std::env::temp_dir().join(format!("ethm-record-{}", std::process::id())));
-    let kept = home.0.join("live/cache").join(network.name());
+    let kept = home.0.join("live/cache").join(chain.name());
     let numbers = |name: &str| -> Vec<u64> {
         let list = plan[name].as_array().into_iter().flatten();
         list.filter_map(Value::as_u64).collect()
@@ -81,7 +81,7 @@ pub(crate) fn run(args: &Args) -> Result {
         fs::create_dir_all(kept.join("blocks"))?;
         fs::write(kept.join(format!("blocks/{hash}.json")), block.to_string())?;
     }
-    ask(&commands, network, rpc, &home.0.join("live"))?;
+    ask(&commands, chain, rpc, &home.0.join("live"))?;
 
     // A recording's head is a block of the past, and the node says which.
     let head = |number: u64| -> Result<(B256, B256)> {
@@ -97,10 +97,10 @@ pub(crate) fn run(args: &Args) -> Result {
     let (latest, before) = head(number("latest")?)?;
     let (finalized, _) = head(number("finalized")?)?;
     probe::live(&plan, &kept, latest)?;
-    score(network, rpc, &kept, &numbers("scores"))?;
+    score(chain, rpc, &kept, &numbers("scores"))?;
     let traced = numbers("traces");
     if !traced.is_empty() {
-        trace(network, rpc, text("trace_rpc")?, &kept, &traced)?;
+        trace(chain, rpc, text("trace_rpc")?, &kept, &traced)?;
     }
     let whole: BTreeSet<u64> = numbers("blocks").into_iter().collect();
 
@@ -122,11 +122,11 @@ pub(crate) fn run(args: &Args) -> Result {
     };
     let size = copy(&kept, &stage.0, &whole, proofs_at)?;
     let staged = format!("fixture:{}", stage.0.display());
-    ask(&commands, network, &staged, &home.0.join("staged"))
+    ask(&commands, chain, &staged, &home.0.join("staged"))
         .map_err(|error| format!("the new recording was not used: {error}"))?;
     probe::recorded(&plan, &stage.0)?;
     let nowhere = home.0.join("unused");
-    score(network, &staged, &nowhere, &numbers("scores"))?;
+    score(chain, &staged, &nowhere, &numbers("scores"))?;
     swap(&stage.0, &dir)?;
     println!("{}: {:.0} KB", dir.display(), size as f64 / 1024.0);
     Ok(())
@@ -135,7 +135,7 @@ pub(crate) fn run(args: &Args) -> Result {
 /// Scores blocks, which reads the code of every account they wrote to. Each
 /// is read with nothing in memory: what one block proves about the next would
 /// not be asked for, and so not be in the recording.
-fn score(network: Network, rpc: &str, kept: &Path, blocks: &[u64]) -> Result {
+fn score(chain: Chain, rpc: &str, kept: &Path, blocks: &[u64]) -> Result {
     let endpoints = Endpoints {
         rpc: Some(rpc.into()),
         beacon: Some("none".into()),
@@ -143,7 +143,7 @@ fn score(network: Network, rpc: &str, kept: &Path, blocks: &[u64]) -> Result {
     };
     for number in blocks {
         println!("score {number}");
-        let state = endpoints.open(network, kept)?;
+        let state = endpoints.open(chain, kept)?;
         let block = state.block(state.find(BlockId::Number(*number))?.hash())?;
         let row = ethm_registry::score(&state, None, &block)?;
         if row.unread > 0 {
@@ -175,7 +175,7 @@ impl TraceSource for Keeping {
 
 /// Keeps a run of every transaction that wrote a slot its block does not
 /// place, so with and without recipes there is one for each that is asked.
-fn trace(network: Network, rpc: &str, trace_rpc: &str, kept: &Path, blocks: &[u64]) -> Result {
+fn trace(chain: Chain, rpc: &str, trace_rpc: &str, kept: &Path, blocks: &[u64]) -> Result {
     let endpoints = Endpoints {
         rpc: Some(rpc.into()),
         beacon: Some("none".into()),
@@ -184,7 +184,7 @@ fn trace(network: Network, rpc: &str, trace_rpc: &str, kept: &Path, blocks: &[u6
     let traces = kept.join("traces");
     fs::create_dir_all(&traces)?;
     let node = Keeping(TraceNode::new(trace_rpc), traces);
-    let state = endpoints.open(network, kept)?;
+    let state = endpoints.open(chain, kept)?;
     let unused = Scratch(std::env::temp_dir().join(format!("ethm-traces-{}", std::process::id())));
     for number in blocks {
         println!("trace {number}");
@@ -199,7 +199,7 @@ fn trace(network: Network, rpc: &str, trace_rpc: &str, kept: &Path, blocks: &[u6
 }
 
 /// Asks a node or a recording everything in a plan.
-fn ask(commands: &[&str], network: Network, rpc: &str, home: &Path) -> Result {
+fn ask(commands: &[&str], chain: Chain, rpc: &str, home: &Path) -> Result {
     let ethm = |args: &[&str]| -> Result {
         let ran = Command::new(root().join("target/debug/ethm"))
             .args(args)
@@ -213,14 +213,7 @@ fn ask(commands: &[&str], network: Network, rpc: &str, home: &Path) -> Result {
     };
     let read = |command: &str| -> Result {
         let mut args: Vec<&str> = command.split_whitespace().collect();
-        args.extend([
-            "--network",
-            network.name(),
-            "--rpc",
-            rpc,
-            "--beacon",
-            "none",
-        ]);
+        args.extend(["--network", chain.name(), "--rpc", rpc, "--beacon", "none"]);
         ethm(&args)
     };
     for command in commands {

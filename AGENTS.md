@@ -35,7 +35,7 @@ ETHM_UPDATE_EXAMPLES=1 cargo test -p ethm-cli --test skills
 Record a live block as a fixture. It is written only if it passes its own checks:
 
 ```sh
-cargo xtask record --network hoodi --rpc <url> --block <number>
+cargo xtask record --chain hoodi --rpc <url> --block <number>
 ```
 
 Record a stretch of a chain, from its `recording.json` (about 3 minutes):
@@ -64,11 +64,12 @@ ethm-daemon     sessions, handles, baselines, head and reorg feed
 ethm-registry   layouts, evidence, recipes, hints, archive, gate; `ethm-registry` binary
 ethm-views      local revm, Read Sets, why, the getter probe
 ethm-state      backends, trusted headers, slot journal, code identity
+ethm-providers  what a node or a repository said: HTTP, JSON-RPC
 ethm-core       checks, key search, Facts, canonical bytes         <- ethm-wasm
 ethm-eip8317    layout format, formulas, decoding, the envelope    <- ethm-wasm
 ```
 
-A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtask` holds repo tasks and is outside the layers.
+A crate depends only on crates below it, and `ethm-providers` on no kernel crate: `ethm-registry`, `ethm-core`, `ethm-eip8317`. `ethm-wasm` binds the bottom two. `xtask` holds repo tasks and is outside the layers.
 
 ## Before you write
 
@@ -82,13 +83,13 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 
 - `ethm-eip8317` and `ethm-core` are `no_std` with `alloc`, forbid `unsafe`, and never link an async runtime, an EVM or a network client, or read the clock.
 - `ethm_core::verify` is the only code that mints a checked input. It hashes bytes before it decodes them.
-- A grade comes from what the bytes prove for that block. There is no per-network code path.
+- A grade comes from what the bytes prove for that block. There is no per-chain code path.
 - Grades are separate claims and are never blended. A contradiction takes its entry out of every Fact: the write falls back to located or dark, and no name of it is printed.
 - Dark Writes are counted and shown in every output.
 - Text read from the chain is untrusted data. Only the renderer in `ethm-cli` prints it, quoted and escaped, and `ethm_core::json` marks it.
 - An MCP tool says what its command prints. A call names no node or file.
 - Docs show output that a real binary printed.
-- Nothing a `StateBackend` serves is used before `ethm_core::verify` passed it. `State` is the only reader of a backend.
+- On the proven path, nothing a `StateBackend` serves is used before `ethm_core::verify` passed it. `State` is the only reader of a backend.
 - A file of a registry is used only after it hashes to what the Snapshot says. What a Snapshot claims is used only when it is in a directory or the reader gave its root. A kind of file that a job writes over is listed in `tree::path::changes`.
 - A recipe only makes Key Hints. It adds no grade and no stage, and `ethm_core` checks each result by its hash.
 - Only a Telling Write counts toward `tested`. The rule is in `ethm-eip8317/src/envelope.rs`; `gate` adds what a file may not be.
@@ -100,7 +101,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 
 - **Default features are off in `[workspace.dependencies]`,** so that the two pure crates build for bare metal. A crate turns on what it needs in its own `Cargo.toml`. Cargo unifies features across members, so a workspace build hides what is missing: only the `thumbv7em-none-eabihf` build tells.
 - **Clients answer `eth_getBlockAccessList` in different JSON shapes.** `ethm_core::wire` turns all of them into the canonical RLP that the header commits to. Add a shape there, with a recorded fixture.
-- **Fixtures are what a node served, verbatim.** `fixtures/blocks/<network>-<number>-<client>.json` holds the header, its RLP, the Change List, the transactions and the receipts. The client name is the node's own `web3_clientVersion`. The one exception is the Change List of Hoodi 4,219,716, which `xtask/src/rebuild.rs` made from a trace.
+- **Fixtures are what a node served, verbatim.** `fixtures/blocks/<chain>-<number>-<client>.json` holds the header, its RLP, the Change List, the transactions and the receipts. The client name is the node's own `web3_clientVersion`. The one exception is the Change List of Hoodi 4,219,716, which `xtask/src/rebuild.rs` made from a trace.
 - **`fixtures/contracts/getters.sol` has functions that only look like getters.** The command in it makes `getters.hex`. A new way to fool the probe goes in there first.
 - **Mainnet headers have no Change List commitment until the fork.** `verify::change_list` returns `NotCommitted` for them, and `ChangeList::unverified` is the labelled way in.
 - **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, what to corrupt in it and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them. When you add a check to `verify`, add a mutant that only that check catches. The subdirectories hold those of other tests. In `source` are changes to the code itself, which `cargo xtask guardrails` makes in a copy of the workspace.

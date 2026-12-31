@@ -14,9 +14,10 @@ use std::{
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{BlockInput, Header, HintSet, KeyHint, LayoutSet, Prestate, prepare, verify};
+use ethm_providers::in_parallel;
 use ethm_state::{
-    BackendError, BlockId, Capabilities, HeaderFrom, Network, RecordedBlock, ServedBlock, Sourcify,
-    State, StateBackend, StateError, Store, TrustedHead, Want, in_parallel,
+    BackendError, BlockId, Capabilities, Chain, HeaderFrom, RecordedBlock, ServedBlock, Sourcify,
+    State, StateBackend, StateError, Store, TrustedHead, Want,
 };
 use serde::{Deserialize, Serialize};
 
@@ -81,7 +82,7 @@ pub struct Kept {
 type Have = BTreeMap<u64, Vec<B256>>;
 
 /// The hash the chain has for each number of a stretch.
-type Chain = BTreeMap<u64, B256>;
+type Hashes = BTreeMap<u64, B256>;
 
 /// The first and the last number of a stretch.
 type Stretch = (u64, u64);
@@ -129,14 +130,14 @@ pub struct Round {
     pub notes: Vec<String>,
 }
 
-/// The archive of one network, and where it is filled from.
+/// The archive of one chain, and where it is filled from.
 pub struct Archive<'a> {
     tree: &'a LocalTree,
-    network: Network,
+    chain: Chain,
     /// The nodes to ask for blocks, in that order. The next one is asked when
     /// one does not have a block or serves a wrong one.
     backends: Vec<Arc<dyn StateBackend>>,
-    /// The headers of the network: which of them are on the chain, and which
+    /// The headers of the chain: which of them are on it now, and which
     /// are refused, is decided here as for every other reader.
     state: State,
     /// Who is told how far a round is.
@@ -157,7 +158,7 @@ struct Progress {
     followed: Option<Stretch>,
     /// The hash on the chain for each number where the names of the files do
     /// not tell it: there is none, or more than one, or the one is off it.
-    told: Chain,
+    told: Hashes,
 }
 
 impl Progress {
@@ -278,7 +279,7 @@ impl<'a> Archive<'a> {
     /// headers, and what is worth keeping of them is kept in `store`.
     pub fn new(
         tree: &'a LocalTree,
-        network: Network,
+        chain: Chain,
         backends: Vec<Arc<dyn StateBackend>>,
         trust: Arc<dyn TrustedHead>,
         store: Store,
@@ -288,9 +289,9 @@ impl<'a> Archive<'a> {
         let sources = Arc::new(Sourcify::default());
         Self {
             tree,
-            network,
+            chain,
             backends,
-            state: State::new(network, nodes, trust, sources, store.without_blocks()),
+            state: State::new(chain, nodes, trust, sources, store.without_blocks()),
             told: Box::new(|_| ()),
         }
     }
@@ -323,7 +324,7 @@ impl<'a> Archive<'a> {
             )));
         }
         let (latest, finalized) = (head.latest, head.finalized);
-        let mut have = blocks_in(self.tree, self.network)?;
+        let mut have = blocks_in(self.tree, self.chain)?;
         let mut progress = self.progress()?;
         let settled = finalized.number().max(latest.number().saturating_sub(DEEP));
         let last = to.map_or(settled, |to| to.min(settled));
@@ -379,7 +380,7 @@ impl<'a> Archive<'a> {
                 };
                 round.notes.extend(notes);
                 let set = found.hints.encode();
-                let file = path::hints(self.network.chain_id(), *hash);
+                let file = path::hints(self.chain.chain_id(), *hash);
                 self.tree.write(&file, &set)?;
                 round.kept.push(Kept {
                     number: *number,
@@ -390,7 +391,7 @@ impl<'a> Archive<'a> {
                 });
                 have.entry(*number).or_default().push(*hash);
                 hints.extend_from_slice(found.hints.hints());
-                let file = path::block(self.network.chain_id(), *number, *hash);
+                let file = path::block(self.chain.chain_id(), *number, *hash);
                 files.push((file, found.file));
             }
             keep_by_slot(self.tree, hints)?;
@@ -433,10 +434,10 @@ impl<'a> Archive<'a> {
         (first, last): Stretch,
         progress: &Progress,
         have: &Have,
-    ) -> Result<(Chain, Stretch), ArchiveError> {
+    ) -> Result<(Hashes, Stretch), ArchiveError> {
         let before = progress.whole(have);
         let mut followed = (first, last);
-        let mut chain = Chain::new();
+        let mut chain = Hashes::new();
         let (mut at, mut hash) = (last, start);
         loop {
             let met = before.filter(|(low, high)| {
@@ -510,7 +511,7 @@ impl<'a> Archive<'a> {
     }
 
     fn progress(&self) -> Result<Option<Progress>, RegistryError> {
-        let file = path::progress(self.network.chain_id());
+        let file = path::progress(self.chain.chain_id());
         self.tree
             .read(&file)?
             .map(|bytes| {
@@ -526,7 +527,7 @@ impl<'a> Archive<'a> {
         let mut bytes = serde_json::to_vec(progress).expect("numbers and hashes are JSON");
         bytes.push(b'\n');
         self.tree
-            .write(&path::progress(self.network.chain_id()), &bytes)
+            .write(&path::progress(self.chain.chain_id()), &bytes)
     }
 
     /// One block from the first backend that serves it whole and right, and
@@ -548,7 +549,7 @@ impl<'a> Archive<'a> {
                 }
             };
             let block = RecordedBlock {
-                network: self.network,
+                chain: self.chain,
                 hash,
                 header_from,
                 served,
@@ -622,9 +623,9 @@ fn hints_of(input: &BlockInput) -> HintSet {
 }
 
 /// The blocks a tree has, by number, with nothing read from them.
-fn blocks_in(tree: &LocalTree, network: Network) -> Result<Have, RegistryError> {
+fn blocks_in(tree: &LocalTree, chain: Chain) -> Result<Have, RegistryError> {
     let mut found = Have::new();
-    for file in tree.list(&path::blocks(network.chain_id()))? {
+    for file in tree.list(&path::blocks(chain.chain_id()))? {
         let name = file.rsplit('/').next().unwrap_or_default();
         let (number, hash) = name
             .strip_suffix(".json")
@@ -636,11 +637,11 @@ fn blocks_in(tree: &LocalTree, network: Network) -> Result<Have, RegistryError> 
     Ok(found)
 }
 
-/// How two archives of one network differ.
+/// How two archives of one chain differ.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Compared {
     /// The first and the last block of each archive. `None` for one that has
-    /// no block of the network.
+    /// no block of the chain.
     pub reach: [Option<(u64, u64)>; 2],
     /// The first and the last block that was looked at. `None` when the two
     /// have no range in common.
@@ -658,12 +659,12 @@ pub struct Compared {
 pub fn compare(
     one: &LocalTree,
     other: &LocalTree,
-    network: Network,
+    chain: Chain,
     from: Option<u64>,
     to: Option<u64>,
 ) -> Result<Compared, RegistryError> {
     let trees = [one, other];
-    let have = [blocks_in(one, network)?, blocks_in(other, network)?];
+    let have = [blocks_in(one, chain)?, blocks_in(other, chain)?];
     let reach = have
         .each_ref()
         .map(|all| Some((*all.keys().next()?, *all.keys().next_back()?)));
@@ -699,7 +700,7 @@ pub fn compare(
         for hash in hashes[0].intersection(&hashes[1]) {
             let mut lists = Vec::new();
             for (tree, word) in trees.iter().zip(["first", "second"]) {
-                let file = path::block(network.chain_id(), *number, *hash);
+                let file = path::block(chain.chain_id(), *number, *hash);
                 match read_block(&file, &tree.read(&file)?.unwrap_or_default()) {
                     Ok((_, input)) => lists.push(input.change_list().hash()),
                     Err(error) => found.push(format!("the {word} archive: {error}")),
@@ -710,7 +711,7 @@ pub fn compare(
             {
                 found.push(format!("the change lists differ: {one} and {other}"));
             }
-            let file = path::hints(network.chain_id(), *hash);
+            let file = path::hints(chain.chain_id(), *hash);
             match [trees[0].read(&file)?, trees[1].read(&file)?] {
                 [Some(one), Some(other)] if one == other => {}
                 [Some(_), Some(_)] => found.push("the hints differ".into()),
@@ -739,17 +740,17 @@ pub fn compare(
 /// of a block whose Change List it dropped long ago.
 pub struct Archived {
     snapshot: Arc<Pinned>,
-    network: Network,
+    chain: Chain,
     node: Arc<dyn StateBackend>,
 }
 
 impl Archived {
     /// `node`, for everything but the blocks `snapshot` has. The archive goes
     /// on after a snapshot, and what it kept since is not used.
-    pub fn new(snapshot: Arc<Pinned>, network: Network, node: Arc<dyn StateBackend>) -> Self {
+    pub fn new(snapshot: Arc<Pinned>, chain: Chain, node: Arc<dyn StateBackend>) -> Self {
         Self {
             snapshot,
-            network,
+            chain,
             node,
         }
     }
@@ -757,7 +758,7 @@ impl Archived {
     fn kept(&self, hash: B256) -> Option<ServedBlock> {
         let rlp = self.node.header(BlockId::Hash(hash)).ok()?;
         let number = verify::header(&rlp, hash).ok()?.number();
-        let block = self.snapshot.block(self.network.chain_id(), number, hash);
+        let block = self.snapshot.block(self.chain.chain_id(), number, hash);
         // A damaged one is told by whoever asks the snapshot for it.
         Some(block.ok()??.0.served)
     }

@@ -14,6 +14,7 @@ publish = false
 ethm-core = { path = "crates/ethm-core" }
 ethm-daemon = { path = "crates/ethm-daemon" }
 ethm-eip8317 = { path = "crates/ethm-eip8317" }
+ethm-providers = { path = "crates/ethm-providers" }
 ethm-registry = { path = "crates/ethm-registry", default-features = false }
 ethm-state = { path = "crates/ethm-state" }
 ethm-views = { path = "crates/ethm-views" }

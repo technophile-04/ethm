@@ -9,16 +9,16 @@ use std::fs;
 
 use alloy_primitives::{B256, hex};
 use ethm_core::{ChangeList, verify, wire};
-use ethm_state::Network;
+use ethm_state::Chain;
 use serde_json::{Value, json};
 
 use crate::{Result, root};
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// The network the endpoint must be on.
-    #[arg(long)]
-    network: Network,
+    /// The chain the endpoint must be on.
+    #[arg(long, visible_alias = "network")]
+    chain: Chain,
     /// A JSON-RPC endpoint that answers `eth_getBlockAccessList`.
     #[arg(long, value_name = "URL")]
     rpc: String,
@@ -38,11 +38,11 @@ pub(crate) fn run(args: &Args) -> Result {
     let rpc = |method: &str, params: Value| call(&args.rpc, method, params);
 
     let chain_id = quantity(&rpc("eth_chainId", json!([]))?)?;
-    if chain_id != args.network.chain_id() {
+    if chain_id != args.chain.chain_id() {
         return Err(format!(
             "{} is chain {chain_id}, not {}",
             args.rpc,
-            args.network.name()
+            args.chain.name()
         )
         .into());
     }
@@ -90,12 +90,9 @@ pub(crate) fn run(args: &Args) -> Result {
         .ok_or("the client version is not a string")?;
     let slug = client.split('/').next().unwrap_or(client).to_lowercase();
     let number = checked_header.number();
-    let file = format!(
-        "fixtures/blocks/{}-{number}-{slug}.json",
-        args.network.name()
-    );
+    let file = format!("fixtures/blocks/{}-{number}-{slug}.json", args.chain.name());
     let fixture = json!({
-        "network": args.network.name(),
+        "network": args.chain.name(),
         "chain_id": chain_id,
         "rpc": args.rpc,
         "client": client,
@@ -143,12 +140,12 @@ fn prove(
     let number = checked_header.number();
     let file = format!(
         "fixtures/proofs/{}-{number}-{}.json",
-        args.network.name(),
+        args.chain.name(),
         account.to_lowercase()
     );
     let fixture = json!({
-        "network": args.network.name(),
-        "chain_id": args.network.chain_id(),
+        "network": args.chain.name(),
+        "chain_id": args.chain.chain_id(),
         "rpc": args.rpc,
         "block_number": number,
         "block_hash": block_hash,

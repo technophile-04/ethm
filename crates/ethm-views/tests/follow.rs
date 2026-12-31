@@ -15,8 +15,8 @@ use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::Decodable;
 use ethm_core::{Fact, Header, HintSet, LayoutSet, ValueGrade, prepare};
 use ethm_state::{
-    BackendError, BlockId, Capabilities, FixtureBackend, Listed, Network, ProofBudget,
-    RpcUntrusted, ServedBlock, State, StateBackend, StatePoint,
+    BackendError, BlockId, Capabilities, Chain, FixtureBackend, Listed, ProofBudget, RpcUntrusted,
+    ServedBlock, State, StateBackend, StatePoint,
 };
 use ethm_views::{
     BlockEnv, Cause, CauseStep, EnvReads, Outcome, Staleness, Value, ViewCall, ViewDelta,
@@ -183,7 +183,7 @@ impl Chains {
 /// The recording, with its blocks read: what they wrote is known from then
 /// on, and only what they did not write needs a proof.
 fn recorded() -> State {
-    let state = trusted(&recording("hoodi-views"), Network::Hoodi);
+    let state = trusted(&recording("hoodi-views"), Chain::Hoodi);
     let last = state.find(BlockId::Latest).unwrap();
     let headers = state.range(FIRST + 1, &last).unwrap();
     state.blocks(&headers).unwrap();
@@ -225,7 +225,7 @@ fn chains(test: &str) -> Chains {
     );
     let four = grow(three, json!([account(FEES, &[], Some(9))]), "four");
 
-    let state = trusted(&backend, Network::Hoodi);
+    let state = trusted(&backend, Chain::Hoodi);
     let recorded: Vec<Header> = (FIRST..=4_320_596).map(at).collect();
     let mut branch: Vec<Header> = (FIRST..=FORK).map(at).collect();
     branch.extend([one, two, three, four].map(|hash| state.header(hash).unwrap()));
@@ -334,13 +334,8 @@ fn a_run_records_what_it_read() {
 #[test]
 fn only_trusted_headers_make_a_view_checked() {
     let chain = recording("hoodi-views");
-    let trusted = trusted(&chain, Network::Hoodi);
-    let untrusted = state(
-        &chain,
-        Network::Hoodi,
-        chain.clone(),
-        Arc::new(RpcUntrusted),
-    );
+    let trusted = trusted(&chain, Chain::Hoodi);
+    let untrusted = state(&chain, Chain::Hoodi, chain.clone(), Arc::new(RpcUntrusted));
     for (name, view) in views() {
         let run = |state: &State| {
             let header = state.find(BlockId::Number(FIRST + 1)).unwrap();
@@ -653,7 +648,7 @@ fn over(list: serde_json::Value, old: u64) -> (Vec<ViewDelta>, ViewEval) {
     let backend = Unproven::new(list);
     let (chain, hash) = (backend.chain.clone(), backend.hash);
     let trust = Arc::new(RpcUntrusted);
-    let state = state(&chain, Network::Mainnet, Arc::new(backend), trust);
+    let state = state(&chain, Chain::Mainnet, Arc::new(backend), trust);
     let block = state.listed(hash).unwrap();
     assert!(!block.committed);
     let parent = state.header(block.header.parent_hash()).unwrap();

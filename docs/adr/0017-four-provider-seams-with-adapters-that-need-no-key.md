@@ -1,0 +1,40 @@
+# Four provider seams, with adapters that need no key
+
+A default answer needs more than state: an ABI for the code that runs, a name for an address, an account's past. A node does not have the first and is slow at the last. So `ethm-providers` has four seams, one for each kind of question, and `ethm` asks a **Provider** through one of them or not at all.
+
+| Seam | The question | Built in | What else can plug in |
+| --- | --- | --- | --- |
+| `ChainRpc` | What does the chain say? | A node over HTTP, and a recorded exchange | IPC, WebSocket, a node in the same process |
+| `AbiProvider` | What is this code called, inside? | Sourcify with its signature database, local build artifacts, a file the user gives | An explorer that needs a key |
+| `NameProvider` | Which address is this name, and which name is this address? | ENS through its Universal Resolver, and **Labels** | Another naming system |
+| `HistoryProvider` | What did this account do? | The logs of recent blocks, and a recording | An indexer the user names |
+
+The transport under them is here now. The traits come with their adapters, two for each, since a seam with one adapter is only indirection.
+
+**Only the node is required, and nothing built in needs a key.** A provider that does not answer takes names or history away from an answer. The answer says what is missing, and is still given. An adapter that needs a key is for whoever has one to plug in, and no key is looked for in the environment.
+
+**The first ABI that is found wins, in a fixed order:** the file that was given, local artifacts, an exact match at Sourcify, a partial one, the signature database. Where it was found is its **Name Origin** ([ADR 0015](0015-the-trust-badge-is-two-claims-and-the-weakest-value-word-wins.md)). A partial match is used and labelled. Refusing it left well-known contracts with no names.
+
+**What a provider may never do:**
+
+- Decide what is trusted. All it says is told ([ADR 0014](0014-a-default-answer-is-told-and-types-keep-it-apart-from-proven-state.md)).
+- Turn text from the chain into an address to ask about. A token can call itself `USDC`. Only an ENS name, a Label, a Handle or an address is a target, and an answer prints the address that was used.
+- Put more of a URL than its scheme and host into a name or an error. The rest may be a key.
+- Send a request to a host that nobody chose. The hosts are those of the node, the built-in repositories, what the user named, and a gateway that an ENS resolver names.
+- Follow such a gateway anywhere. That address comes from a contract, so it is `https` only, never this machine or a private range, for at most four hops, three seconds and 64 KB.
+- Keep a private node's state from one command to the next. A local chain can be reset, and then the same block number is another block.
+
+**`ChainRpc` is a sibling of `StateBackend`.** One gives told answers and the other bytes to check, and both send their requests over one transport. That part, with its limits, its second try and its batches, has one owner.
+
+## Considered Options
+
+- **One provider trait with everything in it.** Every adapter would leave most of it out, and "not supported" would be the usual answer.
+- **An explorer's API as the main source.** It has names, history and prices in one place. It also needs a key, sees every question, and is one company.
+- **A plugin that is loaded at run time.** It could do whatever `ethm` can. An adapter is code in a build.
+- **Building adapters with keys now.** Nobody could test them here without an account, and the seams do not depend on them.
+
+## Consequences
+
+- History without an index is short: some recent blocks, and an answer says how many.
+- A new source of data is an adapter behind one of the four seams. A question that fits none of them needs a new decision.
+- Tests run on recorded exchanges, as for every other response this repo does not control.

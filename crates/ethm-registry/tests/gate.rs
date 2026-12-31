@@ -10,7 +10,7 @@ use common::{Scratch, fixtures};
 use ethm_core::Prestate;
 use ethm_eip8317::{HashOrder, NameGrade, SlotPath};
 use ethm_registry::{Gate, Judged, LocalTree, Proposal, Reason, seal};
-use ethm_state::{HeaderFrom, Network, RecordedBlock, ServedBlock};
+use ethm_state::{Chain, HeaderFrom, RecordedBlock, ServedBlock};
 use serde_json::{Value, json};
 
 const TOKEN: Address = address!("1519199eeb1bcc4b09b3ed5ed65a03280d6ceb53");
@@ -75,7 +75,7 @@ fn block(n: u64, parent: B256, writes: &[(U256, Vec<U256>)]) -> RecordedBlock {
     };
     let header_rlp = alloy_rlp::encode(&header);
     RecordedBlock {
-        network: Network::Sepolia,
+        chain: Chain::Sepolia,
         hash: keccak256(&header_rlp),
         header_from: HeaderFrom::LightClient,
         served: ServedBlock {

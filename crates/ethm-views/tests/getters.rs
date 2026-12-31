@@ -8,7 +8,7 @@ mod common;
 
 use alloy_primitives::{Address, U256, address, hex, keccak256};
 use ethm_eip8317::{NameGrade, NameGrades};
-use ethm_state::{BlockId, DelegationRules, Network, State, StatePoint};
+use ethm_state::{BlockId, Chain, DelegationRules, State, StatePoint};
 use ethm_views::{
     BlockEnv, GetterProbe, LeftOut, NotGetter, Outcome, ProbeError, ProbedLayout, ViewCall,
     ViewError, eval_at, probe_getter, probe_layout,
@@ -24,7 +24,7 @@ const HOLDER: Address = address!("f977814e90da44bfa03b6295a0616a897441acec");
 const ROUTER: Address = address!("7a250d5630b4cf539739df2c5dacb4c659f2488d");
 
 fn legacy() -> State {
-    trusted(&recording("mainnet-legacy"), Network::Mainnet)
+    trusted(&recording("mainnet-legacy"), Chain::Mainnet)
 }
 
 fn probe(state: &State, call: &ViewCall) -> GetterProbe {
@@ -157,7 +157,7 @@ fn what_is_no_getter_says_why() {
 
 #[test]
 fn an_answer_of_several_words_is_no_slot() {
-    let state = trusted(&recording("hoodi-views"), Network::Hoodi);
+    let state = trusted(&recording("hoodi-views"), Chain::Hoodi);
     let none = call(
         "0xca11bde05977b3631167028862be2a173976ca11",
         "aggregate3((address,bool,bytes)[])((bool,bytes)[])",

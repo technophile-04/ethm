@@ -17,7 +17,7 @@ use ethm_daemon::{
     SourcePart, Standing, Status, Tail, TailBlock, Thing, Upgrade, Viewed, Written,
 };
 use ethm_eip8317::{Contradiction, SlotPath, ValueKind};
-use ethm_state::{CodeIdentity, Delegate, Network};
+use ethm_state::{Chain, CodeIdentity, Delegate};
 use ethm_views::{Cause, EnvReads, Outcome, Output, ViewCall};
 use serde_json::{Value, json};
 
@@ -45,12 +45,12 @@ fn contradictions(all: &[(B256, Contradiction)]) -> Vec<Value> {
 /// With a `refusal` the answer is whole and the reader's own policy turned
 /// it down: `ok` is false, and the object carries the error beside the data
 /// it is about.
-fn answer(network: &str, trust: Value, data: Value, refusal: Option<&Failure>) -> Value {
+fn answer(chain: &str, trust: Value, data: Value, refusal: Option<&Failure>) -> Value {
     let mut answer = json!({
         "ok": refusal.is_none(),
         "ethm": env!("CARGO_PKG_VERSION"),
         "format": FORMAT,
-        "network": network,
+        "network": chain,
         "trust": trust,
         "data": data,
         "refs": {},
@@ -93,7 +93,7 @@ pub(crate) fn named<'a>(
 
 /// Puts the handles of an answer in it: each with what it names.
 pub(crate) fn with_refs(
-    network: Network,
+    chain: Chain,
     mut answer: Value,
     things: &[Thing],
     handles: &[String],
@@ -103,7 +103,7 @@ pub(crate) fn with_refs(
             Thing::Account(account) => json!(account),
             Thing::Transaction(hash) => json!(hash),
             Thing::Write(fact) => json!(fact.id()),
-            Thing::View(view) => json!(view.spec.id(network.chain_id())),
+            Thing::View(view) => json!(view.spec.id(chain.chain_id())),
         };
     }
     answer
@@ -151,9 +151,9 @@ pub(crate) fn recorded(scope: &Scope, stream_hash: B256, refusal: Option<&Failur
             "unverified"
         },
     });
-    let mut data = writes(scope, scope.network.chain_id());
+    let mut data = writes(scope, scope.chain.chain_id());
     data["stream_hash"] = json!(stream_hash);
-    answer(scope.network.name(), trust, data, refusal)
+    answer(scope.chain.name(), trust, data, refusal)
 }
 
 fn trust(block: BlockLine) -> Value {
@@ -222,7 +222,7 @@ fn source_line(source: &SourceLine) -> Value {
 }
 
 /// The answer to `show` for an account.
-pub(crate) fn card(network: Network, card: &Card, refusal: Option<&Failure>) -> Value {
+pub(crate) fn card(chain: Chain, card: &Card, refusal: Option<&Failure>) -> Value {
     // Each value is proven against the state root in the header.
     let proven = card.block.standing != Standing::UntrustedHeader;
     let values: Vec<Value> = card
@@ -300,12 +300,12 @@ pub(crate) fn card(network: Network, card: &Card, refusal: Option<&Failure>) -> 
         "slot_checks": checks,
         "since": card.since,
     });
-    answer(network.name(), trust(card.block), data, refusal)
+    answer(chain.name(), trust(card.block), data, refusal)
 }
 
 /// The answer to `show` for a block, a transaction or a write.
 pub(crate) fn changes(scope: &Scope, changes: &Changes, refusal: Option<&Failure>) -> Value {
-    let mut data = writes(scope, scope.network.chain_id());
+    let mut data = writes(scope, scope.chain.chain_id());
     data["transactions"] = json!(changes.transactions);
     data["names"] = names(&changes.names);
     data["unread"] = json!(changes.unread);
@@ -317,7 +317,7 @@ pub(crate) fn changes(scope: &Scope, changes: &Changes, refusal: Option<&Failure
         data["facts"] = json!([]);
         data["checks"] = json!([]);
     }
-    answer(scope.network.name(), trust(scope.block), data, refusal)
+    answer(scope.chain.name(), trust(scope.block), data, refusal)
 }
 
 fn tail_block(found: &TailBlock) -> Value {
@@ -335,7 +335,7 @@ fn tail_block(found: &TailBlock) -> Value {
 }
 
 /// The answer to `tail`.
-pub(crate) fn tail(network: Network, tail: &Tail, refusal: Option<&Failure>) -> Value {
+pub(crate) fn tail(chain: Chain, tail: &Tail, refusal: Option<&Failure>) -> Value {
     let newest = tail.blocks.last().map(|block| trust(block.block));
     let data = json!({
         "head": tail.head,
@@ -346,7 +346,7 @@ pub(crate) fn tail(network: Network, tail: &Tail, refusal: Option<&Failure>) -> 
         "reorg": tail.reorg,
         "source_problem": tail.source_problem.as_deref().map(untrusted),
     });
-    answer(network.name(), newest.unwrap_or(Value::Null), data, refusal)
+    answer(chain.name(), newest.unwrap_or(Value::Null), data, refusal)
 }
 
 /// An object as printed: one line of ASCII. JSON lets the characters that a
@@ -453,7 +453,7 @@ pub(crate) fn events(tail: &Tail, handles: Vec<String>) -> Vec<Value> {
 }
 
 /// The answer to `diff` for a contract.
-pub(crate) fn range(network: Network, range: &RangeDiff, refusal: Option<&Failure>) -> Value {
+pub(crate) fn range(chain: Chain, range: &RangeDiff, refusal: Option<&Failure>) -> Value {
     let facts: Vec<Value> = range
         .facts
         .iter()
@@ -477,11 +477,11 @@ pub(crate) fn range(network: Network, range: &RangeDiff, refusal: Option<&Failur
         "source_problem": range.source_problem.as_deref().map(untrusted),
         "since": range.since,
     });
-    answer(network.name(), trust(range.to), data, refusal)
+    answer(chain.name(), trust(range.to), data, refusal)
 }
 
 /// The answer to `inspect`.
-pub(crate) fn inspected(network: Network, found: &Inspected, refusal: Option<&Failure>) -> Value {
+pub(crate) fn inspected(chain: Chain, found: &Inspected, refusal: Option<&Failure>) -> Value {
     let (at, data) = match found {
         Inspected::Write {
             block: at,
@@ -543,7 +543,7 @@ pub(crate) fn inspected(network: Network, found: &Inspected, refusal: Option<&Fa
             }),
         ),
     };
-    answer(network.name(), trust(at), data, refusal)
+    answer(chain.name(), trust(at), data, refusal)
 }
 
 /// What a value that was run and not read is worth: its own grade, and that
@@ -598,7 +598,7 @@ fn env(reads: EnvReads) -> Vec<&'static str> {
 }
 
 /// The answer to `why` for a View.
-pub(crate) fn viewed(network: Network, found: &Viewed, refusal: Option<&Failure>) -> Value {
+pub(crate) fn viewed(chain: Chain, found: &Viewed, refusal: Option<&Failure>) -> Value {
     let call = &found.call;
     let mut slots = serde_json::Map::new();
     for (account, slot) in &found.reads.slots {
@@ -643,7 +643,7 @@ pub(crate) fn viewed(network: Network, found: &Viewed, refusal: Option<&Failure>
     let data = json!({
         "block": block(found.block),
         "view": {
-            "id": call.spec.id(network.chain_id()),
+            "id": call.spec.id(chain.chain_id()),
             "contract": call.spec.target,
             "function": untrusted_up_to(200, &call.function.signature()),
             "args": call.args().as_deref().map(outputs),
@@ -668,11 +668,11 @@ pub(crate) fn viewed(network: Network, found: &Viewed, refusal: Option<&Failure>
         "contradictions": contradictions(&found.contradictions),
         "source_problem": found.source_problem.as_deref().map(untrusted),
     });
-    answer(network.name(), trust(found.block), data, refusal)
+    answer(chain.name(), trust(found.block), data, refusal)
 }
 
 /// The answer to `why` for a write.
-pub(crate) fn written(network: Network, found: &Written, refusal: Option<&Failure>) -> Value {
+pub(crate) fn written(chain: Chain, found: &Written, refusal: Option<&Failure>) -> Value {
     let data = json!({
         "block": block(found.block),
         "fact": placed(&found.fact),
@@ -697,7 +697,7 @@ pub(crate) fn written(network: Network, found: &Written, refusal: Option<&Failur
         "contradictions": contradictions(&found.contradictions),
         "source_problem": found.source_problem.as_deref().map(untrusted),
     });
-    answer(network.name(), trust(found.block), data, refusal)
+    answer(chain.name(), trust(found.block), data, refusal)
 }
 
 /// The slot after the root of a path and after each of its steps.
@@ -715,7 +715,7 @@ fn steps(path: &SlotPath) -> Vec<Value> {
 /// marked as from outside. With `lines` a file is only that part of itself,
 /// and says so.
 pub(crate) fn source(
-    network: Network,
+    chain: Chain,
     found: &SourceAnswer,
     lines: Option<(usize, usize)>,
     refusal: Option<&Failure>,
@@ -746,7 +746,7 @@ pub(crate) fn source(
         "unchanged_since": found.unchanged_since,
         "since": found.since,
     });
-    answer(network.name(), trust(found.block), data, refusal)
+    answer(chain.name(), trust(found.block), data, refusal)
 }
 
 /// The answer to `daemon status`, and `None` when none runs.
@@ -825,7 +825,7 @@ mod tests {
             serde_json::from_value(json!({
                 "protocol": 1, "build": "b", "pid": 1, "uptime": 1, "idle_ms": 0, "sessions": [],
                 "networks": [{
-                    "network": Network::Hoodi, "backend": "node", "head": { "Err": error },
+                    "network": Chain::Hoodi, "backend": "node", "head": { "Err": error },
                     "trust": ethm_state::HeadTrust::Unchecked, "problem": problem, "store": 0,
                 }],
                 "registries": [{ "name": "r", "snapshot": { "Err": error }, "vouched": false }],

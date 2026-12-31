@@ -9,7 +9,7 @@ use ethm_daemon::{
     Written,
 };
 use ethm_eip8317::{Contradiction, Layout, LayoutId};
-use ethm_state::Network;
+use ethm_state::Chain;
 
 use crate::{Failure, block, text, words};
 
@@ -40,7 +40,7 @@ pub(crate) enum Span<'a> {
 /// What a command looked at: a block, a transaction of it, one contract's
 /// part of it, or what a contract changed over several blocks.
 pub(crate) struct Scope<'a> {
-    pub(crate) network: Network,
+    pub(crate) chain: Chain,
     pub(crate) block: BlockLine,
     pub(crate) span: Span<'a>,
     /// The transaction asked for, as its index in the block.
@@ -85,7 +85,7 @@ impl<'a> Scope<'a> {
             .copied()
             .collect();
         Self {
-            network: block.network,
+            chain: block.chain,
             block: BlockLine {
                 number: block.input.number(),
                 hash: block.input.hash(),
@@ -120,7 +120,7 @@ impl<'a> Scope<'a> {
     }
 
     /// The daemon's answer to `show` for a block, a transaction or a write.
-    pub(crate) fn changes(network: Network, changes: &'a Changes) -> Self {
+    pub(crate) fn changes(chain: Chain, changes: &'a Changes) -> Self {
         let holds = |idx: u32| changes.tx.is_none_or(|tx| tx + 1 == idx);
         let (facts, checks) = match &changes.write {
             Some(write) => (vec![write], Vec::new()),
@@ -141,7 +141,7 @@ impl<'a> Scope<'a> {
             ),
         };
         Self {
-            network,
+            chain,
             block: changes.block,
             span: Span::Block(&changes.transactions),
             tx: changes.tx,
@@ -156,9 +156,9 @@ impl<'a> Scope<'a> {
     }
 
     /// One block of the daemon's answer to `tail`.
-    pub(crate) fn tail(network: Network, block: &'a TailBlock, tail: &'a Tail) -> Self {
+    pub(crate) fn tail(chain: Chain, block: &'a TailBlock, tail: &'a Tail) -> Self {
         Self {
-            network,
+            chain,
             block: block.block,
             span: Span::Block(block.transactions.as_deref().unwrap_or_default()),
             tx: None,
@@ -180,9 +180,9 @@ impl<'a> Scope<'a> {
     }
 
     /// The daemon's answer to `diff` for a contract.
-    pub(crate) fn range(network: Network, range: &'a RangeDiff) -> Self {
+    pub(crate) fn range(chain: Chain, range: &'a RangeDiff) -> Self {
         Self {
-            network,
+            chain,
             block: range.to,
             span: Span::Range(&range.by),
             tx: None,

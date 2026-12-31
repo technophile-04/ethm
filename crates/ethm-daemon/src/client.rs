@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ethm_state::Network;
+use ethm_state::Chain;
 
 use crate::{
     home::Home,
@@ -133,7 +133,7 @@ impl Client {
     pub fn mint(
         &mut self,
         session: &str,
-        network: Network,
+        chain: Chain,
         things: Vec<Thing>,
     ) -> Result<Vec<String>, ConnectError> {
         if things.is_empty() {
@@ -142,7 +142,7 @@ impl Client {
         let count = things.len();
         let request = Request::Mint {
             session: session.into(),
-            network,
+            chain,
             things,
         };
         match self.ask(&request)? {

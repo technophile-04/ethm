@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use alloy_primitives::B256;
+use ethm_providers::EndpointError;
 
 use crate::{backend::BackendError, fixture::FixtureBackend};
 
@@ -49,6 +50,12 @@ pub enum TrustError {
         /// What is wrong with it.
         why: String,
     },
+}
+
+impl From<EndpointError> for TrustError {
+    fn from(error: EndpointError) -> Self {
+        Self::Backend(error.into())
+    }
 }
 
 /// A source of trusted block hashes.

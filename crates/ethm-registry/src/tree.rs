@@ -39,7 +39,8 @@ use std::{
 
 use alloy_primitives::{B256, U256, keccak256};
 use ethm_eip8317::LayoutId;
-use ethm_state::{Endpoint, write_private};
+use ethm_providers::Endpoint;
+use ethm_state::write_private;
 
 /// Why a registry gave no answer.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

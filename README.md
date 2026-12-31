@@ -31,14 +31,14 @@ Every line of output says what backs it. A write that nothing explains is counte
 ## Read a contract
 
 ```sh
-export ETHM_NETWORK=hoodi   # or sepolia, or mainnet, which is the default
+export ETHM_CHAIN=hoodi   # or sepolia, or mainnet, which is the default
 ethm show <address>
 ethm tail <address> --follow
 ```
 
 Nothing has to be set up. The first command starts a process in the background that keeps connections, checked data and your place, and stops after an hour with nothing to do. It reads a public node, and takes no block from it on trust: a light client follows the sync committee's signatures, and every value is checked against a header they signed. What a header does not commit to is printed as `UNVERIFIED`.
 
-The examples from here on run on a recorded stretch of Hoodi, so you get the same text: `export ETHM_NETWORK=hoodi ETHM_RPC_HOODI=fixture:fixtures/chains/hoodi-upgrade`.
+The examples from here on run on a recorded stretch of Hoodi, so you get the same text: `export ETHM_CHAIN=hoodi ETHM_RPC_HOODI=fixture:fixtures/chains/hoodi-upgrade`.
 
 **What is this?** The contract was upgraded one block ago, so that comes first. The values are read with the layout of the code it runs now:
 
@@ -183,6 +183,7 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 
 | Setting | Effect |
 | --- | --- |
+| `--chain`, `ETHM_CHAIN` | `mainnet`, `sepolia` or `hoodi`. `--network` and `ETHM_NETWORK` are older names for the same, and keep working |
 | `--rpc`, `ETHM_RPC_<NETWORK>` | Your own node, or `fixture:<directory>` for a recorded chain |
 | `--block finalized` | Read a block that cannot be undone. On mainnet that is 64 blocks or more behind the head, and public nodes take up to half a minute for one proof of state that old, or refuse it. For state more than 40 blocks behind the head, `ethm` gives the default node 0.8 seconds for a request, and one you name 10, and then exits 5: `--rpc` names a node that keeps all state. Newer state, such as for a `tail`, is waited for |
 | `--bal-rpc`, `ETHM_BAL_RPC_<NETWORK>` | Another node for Change Lists, when the first does not serve them |
@@ -485,6 +486,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two.
 | `ethm-registry` | The registry of layouts, envelopes, recipes, hints, blocks and rows, and the `ethm-registry` binary that makes it | All of it |
 | `ethm-views` | Local runs of read functions, Read Sets, attribution | All of it, and layouts made from getters |
 | `ethm-state` | Backends, trusted headers, the slot journal, code identity | A live and a recorded backend, a light client, six proxy patterns |
+| `ethm-providers` | The HTTP and JSON-RPC transport. What it returns is told and not checked, so it links no crate that checks | One transport for nodes, beacon nodes, Sourcify and registries |
 | `ethm-core` | Input checks, key search, Facts, canonical bytes | Checks, key search (profile 1), Facts, canonical bytes, log cross-check |
 | `ethm-eip8317` | The layout format, slot formulas, decoding, the envelope | Parse, locate, decode, compose, envelope |
 | `ethm-wasm` | Browser bindings for the two crates above it | Every check and the whole decoder, for blocks and simulations |
@@ -507,7 +509,7 @@ python3 tools/reference-decoder/verify.py   # its README has the two builds and 
 
 `cargo xtask wasm-size` fails when the module grows over its limit, raw or gzipped. `cargo xtask wasm-test` needs Node, and fails when the module gives one byte that the native build does not.
 
-`cargo xtask guardrails` checks what a compiler cannot: the layer rule, that the pure crates link no async runtime, EVM or network client, that every stored mutant in `fixtures/mutants` is still caught, that every example in this file and in the embedded skills is what the binary prints today, and that default answers stay under 400 tokens by a real tokenizer. A stored mutant is an input, or a line of the source, with one thing wrong that a check must refuse: a flipped byte in a header, a Change List, a transaction, a receipt or a proof node, a stream that lost a Dark Write, a Layout File with a member moved inside its slot, an example with one digit changed, a text cap raised until the answers leave the token budget, a snapshot with one digit of a root changed, a header from after the fork with no commitment, or a Read Set that forgets the block time.
+`cargo xtask guardrails` checks what a compiler cannot: the layer rule, that `ethm-providers` links no kernel crate, that the pure crates link no async runtime, EVM or network client, that every stored mutant in `fixtures/mutants` is still caught, that every example in this file and in the embedded skills is what the binary prints today, and that default answers stay under 400 tokens by a real tokenizer. A stored mutant is an input, or a line of the source, with one thing wrong that a check must refuse: a flipped byte in a header, a Change List, a transaction, a receipt or a proof node, a stream that lost a Dark Write, a Layout File with a member moved inside its slot, an example with one digit changed, a text cap raised until the answers leave the token budget, a snapshot with one digit of a root changed, a header from after the fork with no commitment, or a Read Set that forgets the block time.
 
 ## Fixtures
 

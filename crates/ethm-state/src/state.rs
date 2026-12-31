@@ -19,14 +19,15 @@ use ethm_core::{
     verify::{self, AccountState},
     wire,
 };
+use ethm_providers::in_parallel;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want},
+    chain::Chain,
     identity::{self, CodeIdentity, Delegate, DelegationRules, ProxyPattern, Target},
     journal::Field,
     known::{Joining, Known},
-    network::Network,
     reader::StateReader,
     source::{Fetched, Source, SourceRepo},
     store::Store,
@@ -52,8 +53,6 @@ const IN_REACH: u64 = 40;
 const REFUSED: Duration = Duration::from_secs(10);
 /// Slots per proof request. Nodes refuse very long ones.
 const SLOTS_PER_PROOF: usize = 100;
-/// Requests at one time to one node.
-const PARALLEL: usize = 6;
 /// Decoded blocks in memory, and Change Lists.
 const BLOCKS: usize = 64;
 /// Change Lists to ask for at one time. They fit in memory together.
@@ -64,7 +63,7 @@ const HEADERS: usize = 20_000;
 const CODES: usize = 1_000;
 /// Verified sources in memory. One can be some megabytes.
 const SOURCES: usize = 64;
-/// The disk a network's served bytes may take.
+/// The disk a chain's served bytes may take.
 const DISK: u64 = 1 << 30;
 /// How many signed heads in a row a node may be without. A node is often one
 /// behind, for some seconds.
@@ -76,7 +75,7 @@ const NO_SOURCE: Duration = Duration::from_secs(300);
 /// the head is taken.
 const POLL: Duration = Duration::from_secs(2);
 
-/// The ENS registry, on every network that has one.
+/// The ENS registry, on every chain that has one.
 const ENS: Address = address!("00000000000C2E074eC69A0dFb2997BA6C7d2e1e");
 
 /// A point in a chain: after everything up to block access index `after` of
@@ -152,12 +151,12 @@ pub enum StateError {
         served: String,
     },
     /// A block after the fork without the commitment every header has then.
-    #[error("block {number} is after the {network} fork, and its header commits to no change list")]
+    #[error("block {number} is after the {chain} fork, and its header commits to no change list")]
     NoCommitment {
         /// The block number.
         number: u64,
-        /// The network.
-        network: Network,
+        /// The chain.
+        chain: Chain,
     },
     /// The source of trust served something that does not hold. This is not
     /// the same as no trust: somebody may be forging a head.
@@ -316,12 +315,12 @@ struct OldState {
     behind: u64,
 }
 
-/// One network's chain data, checked.
+/// One chain's data, checked.
 ///
-/// It is shared by every reader of the network. What one reader fetched
+/// It is shared by every reader of the chain. What one reader fetched
 /// saves another a request and never changes an answer.
 pub struct State {
-    network: Network,
+    chain: Chain,
     backend: Arc<dyn StateBackend>,
     trust: Arc<dyn TrustedHead>,
     sources: Arc<dyn SourceRepo>,
@@ -331,10 +330,10 @@ pub struct State {
 }
 
 impl State {
-    /// Reads `network` from `backend`, trusting only the hashes `trust`
+    /// Reads `chain` from `backend`, trusting only the hashes `trust`
     /// vouches for.
     pub fn new(
-        network: Network,
+        chain: Chain,
         backend: Arc<dyn StateBackend>,
         trust: Arc<dyn TrustedHead>,
         sources: Arc<dyn SourceRepo>,
@@ -343,7 +342,7 @@ impl State {
         let live = backend.capabilities().live;
         let store = live.then(|| store.bounded(DISK));
         Self {
-            network,
+            chain,
             backend,
             trust,
             sources,
@@ -352,9 +351,9 @@ impl State {
         }
     }
 
-    /// The network.
-    pub fn network(&self) -> Network {
-        self.network
+    /// The chain.
+    pub fn chain(&self) -> Chain {
+        self.chain
     }
 
     /// What the backend is.
@@ -367,7 +366,7 @@ impl State {
         self.trust.trust()
     }
 
-    /// The bytes kept on disk for this network.
+    /// The bytes kept on disk for this chain.
     pub fn store_size(&self) -> u64 {
         self.store.as_ref().map_or(0, Store::size)
     }
@@ -809,14 +808,14 @@ impl State {
     /// Checks a header against its hash and takes it, unless it is after the
     /// fork and commits to no Change List.
     ///
-    /// A local fork of a network can have headers like that. It is another
-    /// chain, and needs a [`Network`] with a fork time of its own.
+    /// A local fork of a chain can have headers like that. It is another
+    /// chain, and needs a [`Chain`] with a fork time of its own.
     fn admit(&self, rlp: &Bytes, hash: B256) -> Result<Header> {
         let header = verify::header(rlp, hash)?;
-        if self.network.misses_commitment(&header) {
+        if self.chain.misses_commitment(&header) {
             return Err(StateError::NoCommitment {
                 number: header.number(),
-                network: self.network,
+                chain: self.chain,
             });
         }
         remember(&mut self.memory().headers, HEADERS, hash, header.clone());
@@ -1194,7 +1193,7 @@ impl State {
         if let Some((_, known)) = self.memory().blocks.iter().find(|(known, _)| *known == key) {
             return Ok(known.clone());
         }
-        let check = |served: &ServedBlock| served.check(self.network.chain_id(), hash);
+        let check = |served: &ServedBlock| served.check(self.chain.chain_id(), hash);
         let kept = self
             .store
             .as_ref()
@@ -1731,7 +1730,7 @@ impl State {
     // --- Code identity and source ---
 
     /// Which code an account runs at a point. `rules` tell the proxies no
-    /// standard does. They are the reader's: two readers of one network can
+    /// standard does. They are the reader's: two readers of one chain can
     /// have two registries.
     pub fn code_identity(
         &self,
@@ -1898,7 +1897,7 @@ impl State {
         let Some(answer) = self.memory().ahead.get(&address).cloned() else {
             return;
         };
-        let (sources, chain_id) = (self.sources.clone(), self.network.chain_id());
+        let (sources, chain_id) = (self.sources.clone(), self.chain.chain_id());
         thread::spawn(move || {
             answer.get_or_init(|| sources.fetch_ahead(chain_id, address));
         });
@@ -1948,7 +1947,7 @@ impl State {
         let source = match kept {
             Some(source) => Some(source),
             None => {
-                let chain_id = self.network.chain_id();
+                let chain_id = self.chain.chain_id();
                 let ahead = self.memory().ahead.get(&address).cloned();
                 let ahead = ahead.and_then(|answer| {
                     answer
@@ -2080,25 +2079,4 @@ fn unless<T>(read: Result<T>, can_miss: impl Fn(&StateError) -> bool) -> Result<
         Err(error) if can_miss(&error) => Ok(None),
         Err(error) => Err(error),
     }
-}
-
-/// Runs `work` for each item on a few threads, and gives the results in the
-/// order of the items.
-pub fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    if items.len() < 2 {
-        return items.iter().map(work).collect();
-    }
-    let mut results = Vec::with_capacity(items.len());
-    for some in items.chunks(PARALLEL) {
-        thread::scope(|scope| {
-            let running: Vec<_> = some.iter().map(|item| scope.spawn(|| work(item))).collect();
-            for thread in running {
-                match thread.join() {
-                    Ok(result) => results.push(result),
-                    Err(panic) => std::panic::resume_unwind(panic),
-                }
-            }
-        });
-    }
-    results
 }

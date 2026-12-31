@@ -10,7 +10,7 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{Coverage, Fact, FactStream};
 use ethm_eip8317::{Contradiction, NameGrade, NameGrades, ValueKind};
 use ethm_registry::{LayoutGrade, SnapshotId};
-use ethm_state::{BlockId, CodeIdentity, Endpoints, HeadTrust, Network, SourceMatch};
+use ethm_state::{BlockId, Chain, CodeIdentity, Endpoints, HeadTrust, SourceMatch};
 use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
 use serde::{Deserialize, Serialize};
 
@@ -36,8 +36,9 @@ pub enum Request {
     Mint {
         /// The session they belong to.
         session: String,
-        /// The network the things are on.
-        network: Network,
+        /// The chain the things are on.
+        #[serde(rename = "network")]
+        chain: Chain,
         /// The things, in the order they were printed.
         things: Vec<Thing>,
     },
@@ -62,8 +63,9 @@ pub struct GivenLayout {
 pub struct Read {
     /// The session.
     pub session: String,
-    /// The network.
-    pub network: Network,
+    /// The chain.
+    #[serde(rename = "network")]
+    pub chain: Chain,
     /// Where its data comes from.
     pub endpoints: Endpoints,
     /// The registry to look layouts up in.
@@ -881,8 +883,9 @@ pub struct Status {
     pub idle_ms: u64,
     /// The sessions it holds.
     pub sessions: Vec<SessionLine>,
-    /// The networks it reads.
-    pub networks: Vec<NetworkLine>,
+    /// The chains it reads.
+    #[serde(rename = "networks")]
+    pub chains: Vec<ChainLine>,
     /// The registries its answers took layouts from.
     pub registries: Vec<RegistryLine>,
 }
@@ -896,11 +899,12 @@ pub struct SessionLine {
     pub handles: usize,
 }
 
-/// One network as the daemon reads it.
+/// One chain as the daemon reads it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NetworkLine {
-    /// The network.
-    pub network: Network,
+pub struct ChainLine {
+    /// The chain.
+    #[serde(rename = "network")]
+    pub chain: Chain,
     /// What serves it, with no secret in it.
     pub backend: String,
     /// The head, or why there is none.
@@ -1062,3 +1066,38 @@ const KINDS: [ValueKind; 7] = [
     ValueKind::String,
     ValueKind::Length,
 ];
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// `daemon status --json` prints a [`Status`] as it is, so a [`Chain`] is
+    /// still a `network` to whoever reads that.
+    #[test]
+    fn a_chain_is_a_network_on_the_wire() {
+        let mint = Request::Mint {
+            session: "default".into(),
+            chain: Chain::Hoodi,
+            things: Vec::new(),
+        };
+        let sent = json!({ "session": "default", "network": "hoodi", "things": [] });
+        assert_eq!(
+            serde_json::to_value(&mint).unwrap(),
+            json!({ "mint": sent })
+        );
+
+        let status = json!({
+            "protocol": PROTOCOL, "build": "", "pid": 1, "uptime": 0, "idle_ms": 0,
+            "sessions": [], "registries": [],
+            "networks": [{
+                "network": "hoodi", "backend": "node", "head": { "Err": "none" },
+                "trust": HeadTrust::Unchecked, "problem": null, "store": 0,
+            }],
+        });
+        let read: Status = serde_json::from_value(status.clone()).unwrap();
+        assert_eq!(read.chains[0].chain, Chain::Hoodi);
+        assert_eq!(serde_json::to_value(&read).unwrap(), status);
+    }
+}

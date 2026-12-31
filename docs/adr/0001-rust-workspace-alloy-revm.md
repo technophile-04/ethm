@@ -9,5 +9,5 @@ ethm is one Cargo workspace built on `alloy` and `revm`. One language has to ser
 
 ## Consequences
 
-- Layers are fixed: `ethm-cli`, `ethm-daemon`, `ethm-registry`, `ethm-views`, `ethm-state`, `ethm-core`, `ethm-eip8317`. A crate depends only on crates after it in that list, and `ethm-wasm` binds the last two.
+- Layers are fixed: `ethm-cli`, `ethm-daemon`, `ethm-registry`, `ethm-views`, `ethm-state`, `ethm-providers`, `ethm-core`, `ethm-eip8317`. A crate depends only on crates after it in that list, and `ethm-wasm` binds the last two. `ethm-providers` depends on none of them ([ADR 0014](0014-a-default-answer-is-told-and-types-keep-it-apart-from-proven-state.md)).
 - `cargo xtask guardrails` fails the build when a crate breaks the layer rule or when `balq`, `skim` or `evm-storage` enters the dependency graph.

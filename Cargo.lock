@@ -2125,6 +2125,7 @@ dependencies = [
  "alloy-primitives",
  "ethm-core",
  "ethm-eip8317",
+ "ethm-providers",
  "ethm-registry",
  "ethm-state",
  "ethm-views",
@@ -2144,6 +2145,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethm-providers"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "ureq",
+]
+
+[[package]]
 name = "ethm-registry"
 version = "0.0.0"
 dependencies = [
@@ -2154,6 +2165,7 @@ dependencies = [
  "clap",
  "ethm-core",
  "ethm-eip8317",
+ "ethm-providers",
  "ethm-state",
  "ethm-views",
  "parquet",
@@ -2172,12 +2184,12 @@ dependencies = [
  "alloy-rlp",
  "ethm-core",
  "ethm-eip8317",
+ "ethm-providers",
  "helios-consensus-core",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
  "tree_hash 0.10.0",
- "ureq",
 ]
 
 [[package]]

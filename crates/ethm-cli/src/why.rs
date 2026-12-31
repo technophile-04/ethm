@@ -4,7 +4,7 @@
 use ethm_core::{Fact, FactKind};
 use ethm_daemon::{Moved, Thing, Viewed, Written};
 use ethm_eip8317::ValueKind;
-use ethm_state::Network;
+use ethm_state::Chain;
 use ethm_views::{Cause, CauseStep, Outcome, Output, Value, ViewCall};
 
 use crate::{
@@ -102,12 +102,12 @@ fn change(call: &ViewCall, old: &Outcome, new: &Outcome) -> String {
 }
 
 /// A Fact as the cause of a step.
-fn cause(network: Network, viewed: &Viewed, fact: &Fact) -> Vec<Line> {
+fn cause(chain: Chain, viewed: &Viewed, fact: &Fact) -> Vec<Line> {
     let mut start = Line::from("   ")
         .handle(Thing::Write(Box::new(fact.clone())))
         .text(" ");
     if fact.account != viewed.call.spec.target {
-        start = start.account(network, fact.account, true).text(" ");
+        start = start.account(chain, fact.account, true).text(" ");
         if let Some(name) = viewed.names.get(&fact.account) {
             start = start.text(format!("{} ", label(name)));
         }
@@ -137,7 +137,7 @@ fn changed(fact: &Fact) -> Vec<String> {
     }
 }
 
-fn step(network: Network, viewed: &Viewed, found: &Moved, step: &CauseStep) -> Vec<Line> {
+fn step(chain: Chain, viewed: &Viewed, found: &Moved, step: &CauseStep) -> Vec<Line> {
     let change = change(&viewed.call, &step.before, &step.after);
     let (idx, ids) = match &step.cause {
         Cause::Env(reads) if reads.is_empty() => {
@@ -158,13 +158,13 @@ fn step(network: Network, viewed: &Viewed, found: &Moved, step: &CauseStep) -> V
         },
     );
     let when = match found.transactions.get(&idx) {
-        Some(hash) => Line::from("  ").transaction(network, when, *hash),
+        Some(hash) => Line::from("  ").transaction(chain, when, *hash),
         None => format!("  {when}").into(),
     };
     let mut lines = vec![when.text(format!("  {change}"))];
     for id in ids {
         for fact in found.facts.iter().filter(|fact| fact.id() == *id) {
-            lines.extend(cause(network, viewed, fact));
+            lines.extend(cause(chain, viewed, fact));
         }
     }
     lines
@@ -180,7 +180,7 @@ fn only_clock(found: &Moved) -> bool {
 
 /// The lines of each change, oldest first. Blocks in a row in which only
 /// time passed are one line.
-fn changes(network: Network, viewed: &Viewed) -> Vec<Vec<Line>> {
+fn changes(chain: Chain, viewed: &Viewed) -> Vec<Vec<Line>> {
     let call = &viewed.call;
     let mut groups: Vec<Vec<Line>> = Vec::new();
     let mut left = viewed.moves.as_slice();
@@ -216,7 +216,7 @@ fn changes(network: Network, viewed: &Viewed) -> Vec<Vec<Line>> {
                 };
                 let mut lines = vec![title.into()];
                 for one in steps {
-                    lines.extend(step(network, viewed, first, one));
+                    lines.extend(step(chain, viewed, first, one));
                 }
                 lines
             }
@@ -242,13 +242,13 @@ fn reads(viewed: &Viewed) -> String {
 }
 
 /// Renders the daemon's answer to `why` for a View.
-pub(crate) fn viewed(network: Network, found: &Viewed, cap: Option<usize>) -> Vec<Line> {
+pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Line> {
     let call = &found.call;
     let target = call.spec.target;
     let mut header = Line::new()
-        .styled(Style::Strong, network.name())
+        .styled(Style::Strong, chain.name())
         .text(" ")
-        .account(network, target, true);
+        .account(chain, target, true);
     if let Some(name) = found.names.get(&target) {
         header = header.styled(Style::Strong, format!(" {}", label(name)));
     }
@@ -354,7 +354,7 @@ pub(crate) fn viewed(network: Network, found: &Viewed, cap: Option<usize>) -> Ve
     }
 
     // The newest change matters most, so the room goes to it first.
-    let mut groups = changes(network, found);
+    let mut groups = changes(chain, found);
     page.room = page.room.map(|room| room.saturating_sub(90));
     let mut kept = Vec::new();
     let mut cut = 0u64;
@@ -426,10 +426,10 @@ fn no_event(logs: usize) -> String {
 }
 
 /// Renders the daemon's answer to `why` for a write.
-pub(crate) fn written(network: Network, found: &Written) -> Vec<Line> {
+pub(crate) fn written(chain: Chain, found: &Written) -> Vec<Line> {
     let fact = &*found.fact;
     let named = |line: Line, account| {
-        let line = line.account(network, account, true);
+        let line = line.account(chain, account, true);
         match found.names.get(&account) {
             Some(name) => line.text(format!(" {}", label(name))),
             None => line,
@@ -439,14 +439,14 @@ pub(crate) fn written(network: Network, found: &Written) -> Vec<Line> {
         Style::Strong,
         format!(
             "{} block {}",
-            network.name(),
+            chain.name(),
             block_number(found.block.number)
         ),
     );
     let header = match &found.by {
         Some(by) => header
             .text(" ")
-            .transaction(network, format!("tx {}", by.index), by.hash),
+            .transaction(chain, format!("tx {}", by.index), by.hash),
         None => header.text(if fact.at.idx == 0 { " pre" } else { " post" }),
     };
     let mut lines = vec![header.text(" · ").then(standing(found.block))];
@@ -471,7 +471,7 @@ pub(crate) fn written(network: Network, found: &Written) -> Vec<Line> {
     };
     lines.push(match by.from {
         Some(from) => Line::from("from   ")
-            .account(network, from, true)
+            .account(chain, from, true)
             .text(", who signed it"),
         None => "from   unknown: the node does not serve the transaction's bytes".into(),
     });
@@ -588,7 +588,7 @@ mod tests {
             contradictions: Vec::new(),
             source_problem: None,
         };
-        crate::line::write(&viewed(Network::Hoodi, &found, cap), &[], false)
+        crate::line::write(&viewed(Chain::Hoodi, &found, cap), &[], false)
     }
 
     #[test]

@@ -355,8 +355,23 @@ impl State {
 
     // --- Asking for several things at once ---
 
+    /// What the backend says to each of `wants`: one answer for each, in
+    /// their order, also when it left some out. Nothing follows from one it
+    /// left out, so that is a failed request and not a missing thing.
+    fn ask(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
+        let mut answers = self.backend.fetch_batch(wants);
+        answers.resize_with(wants.len(), || {
+            Err(BackendError::Unreachable {
+                endpoint: self.backend.capabilities().name,
+                problem: "left out an answer of a batch".into(),
+            })
+        });
+        answers
+    }
+
     /// Makes sure that each of `wants` is known here, asking for all that are
-    /// not in one go. A result says why one of them is not.
+    /// not in one go. There is one result for each, in their order, and it
+    /// says why one of them is not.
     ///
     /// This is only sooner. Everything is checked as it is when it is asked
     /// for by itself, and the readers below find it where they look first.
@@ -374,7 +389,7 @@ impl State {
         if missing.is_empty() {
             return wants.iter().map(|_| Ok(())).collect();
         }
-        let served = self.backend.fetch_batch(&missing);
+        let served = self.ask(&missing);
         let served: Vec<(Want, Result<Bytes, BackendError>)> =
             missing.into_iter().zip(served).collect();
         // Code is held against a hash that a proof in the same batch gives.
@@ -563,7 +578,7 @@ impl State {
         }
         let ids = [BlockId::Latest, BlockId::Finalized];
         let mut heads = Vec::new();
-        for rlp in self.backend.fetch_batch(&ids.map(Want::Header)) {
+        for rlp in self.ask(&ids.map(Want::Header)) {
             let rlp = rlp?;
             heads.push(self.take_header(keccak256(&rlp), &rlp)?);
         }
@@ -1745,12 +1760,12 @@ impl State {
     /// The verified source of the code with this hash, which `address` has.
     pub fn source(&self, address: Address, code_hash: B256) -> Result<Option<Arc<Source>>> {
         if let Some(known) = self.known_source(address, code_hash) {
-            return Ok(known);
+            return Ok(known.source());
         }
         let asking = self.memory().asking.entry(address).or_default().clone();
         let _asking = asking.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(known) = self.known_source(address, code_hash) {
-            return Ok(known);
+            return Ok(known.source());
         }
         let found = self.find_source(address, code_hash);
         let mut memory = self.memory();
@@ -1766,15 +1781,15 @@ impl State {
         Ok(found)
     }
 
-    /// A source in memory, or that there was none a moment ago.
-    #[allow(clippy::option_option)]
-    fn known_source(&self, address: Address, code_hash: B256) -> Option<Option<Arc<Source>>> {
+    /// What memory has to say of a source, or `None` when it has to be asked
+    /// for.
+    fn known_source(&self, address: Address, code_hash: B256) -> Option<KnownSource> {
         let memory = self.memory();
         if let Some(known) = memory.sources.get(&code_hash) {
-            return Some(Some(known.clone()));
+            return Some(KnownSource::Verified(known.clone()));
         }
         let asked = memory.unverified.get(&(address, code_hash))?;
-        (asked.elapsed() < NO_SOURCE).then_some(None)
+        (asked.elapsed() < NO_SOURCE).then_some(KnownSource::Unverified)
     }
 
     fn find_source(&self, address: Address, code_hash: B256) -> Result<Option<Arc<Source>>> {
@@ -1843,6 +1858,23 @@ impl State {
         match ask(ENS, hex!("0178b8bf"))? {
             Some(resolver) => ask(resolver, hex!("3b3b57de")),
             None => Ok(None),
+        }
+    }
+}
+
+/// What is remembered of the source of an account's code.
+enum KnownSource {
+    /// This is it.
+    Verified(Arc<Source>),
+    /// The repository had none a moment ago.
+    Unverified,
+}
+
+impl KnownSource {
+    fn source(self) -> Option<Arc<Source>> {
+        match self {
+            Self::Verified(source) => Some(source),
+            Self::Unverified => None,
         }
     }
 }

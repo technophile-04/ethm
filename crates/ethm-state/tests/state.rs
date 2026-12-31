@@ -20,7 +20,7 @@ use ethm_state::{
     Anchor, BackendError, BlockId, Capabilities, CodeIdentity, Delegate, DelegationRules,
     FixtureBackend, HeadTrust, HeaderFrom, Network, ProofBudget, ProxyPattern, RecordedBlock,
     RecordedHead, RpcUntrusted, ServedBlock, SourceRepo, State, StateBackend, StateError,
-    StatePoint, Store, TrustError, TrustedHead,
+    StatePoint, Store, TrustError, TrustedHead, Want,
 };
 use serde_json::Value;
 
@@ -587,6 +587,70 @@ fn a_header_after_the_fork_without_the_commitment_is_refused() {
             assert!(matches!(error, StateError::NoCommitment { .. }), "{error}");
         }
     }
+}
+
+/// A backend owes one answer for each thing it is asked in a batch. When it
+/// gives fewer, what it left out is a failed request: no other answer takes
+/// its place, and nothing follows about the chain.
+#[test]
+fn an_answer_left_out_of_a_batch_is_a_failed_request() {
+    struct Short(Arc<FixtureBackend>, usize);
+    impl StateBackend for Short {
+        fn fetch_batch(&self, wants: &[Want]) -> Vec<Answer<Bytes>> {
+            let mut answers = self.0.fetch_batch(wants);
+            answers.truncate(self.1);
+            answers
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.0.capabilities()
+        }
+        fn head(&self) -> Answer<B256> {
+            self.0.head()
+        }
+        fn header(&self, id: BlockId) -> Answer<Bytes> {
+            self.0.header(id)
+        }
+        fn block(&self, hash: B256) -> Answer<ServedBlock> {
+            self.0.block(hash)
+        }
+        fn proof(&self, account: Address, slots: &[U256], at: B256) -> Answer<Vec<u8>> {
+            self.0.proof(account, slots, at)
+        }
+        fn code(&self, hash: B256, holder: Address, at: B256) -> Answer<Bytes> {
+            self.0.code(hash, holder, at)
+        }
+        fn call(&self, to: Address, data: &[u8], at: B256) -> Answer<Bytes> {
+            self.0.call(to, data, at)
+        }
+        fn block_of(&self, transaction: B256) -> Answer<Option<B256>> {
+            self.0.block_of(transaction)
+        }
+        fn subscribe(&self, after: B256, wait: Duration) -> Answer<B256> {
+            self.0.subscribe(after, wait)
+        }
+    }
+    let left_out = |error: StateError| {
+        let is_it = matches!(&error, StateError::Backend(BackendError::Unreachable { problem, .. })
+            if problem == "left out an answer of a batch");
+        assert!(is_it, "{error}");
+    };
+    let chain = recording("hoodi-upgrade");
+    let at = end(&hoodi(), 4_317_230);
+    for gives in 0..2 {
+        // Two headers are asked for, whoever says which.
+        let trusts: [Arc<dyn TrustedHead>; 2] = [
+            Arc::new(RpcUntrusted),
+            Arc::new(RecordedHead(chain.clone())),
+        ];
+        for trust in trusts {
+            let backend = Arc::new(Short(chain.clone(), gives));
+            let state = over(Network::Hoodi, backend, &chain, trust);
+            left_out(state.head().unwrap_err());
+        }
+    }
+    // The proof of an account, and its code.
+    let state = state(Network::Hoodi, Arc::new(Short(chain.clone(), 0)), &chain);
+    left_out(state.code_identity(PROXY, at, &rules()).unwrap_err());
 }
 
 // --- Code identity ---

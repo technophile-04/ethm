@@ -8,6 +8,15 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# `Layout::parse_declared`, for whoever judges the labels of a file. A wallet
+# does not, and unused code still moves the size of its module.
+declared = []
+
+[[test]]
+name = "declared"
+required-features = ["declared"]
+
 [dependencies]
 alloy-primitives = { workspace = true, features = ["serde"] }
 serde.workspace = true

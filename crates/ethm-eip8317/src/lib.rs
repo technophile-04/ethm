@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+#[cfg(feature = "declared")]
 mod declared;
 mod envelope;
 mod file;
@@ -29,6 +30,7 @@ mod locate;
 mod path;
 mod place;
 
+#[cfg(feature = "declared")]
 pub use declared::Declared;
 pub use envelope::{
     Contradiction, ContradictionKind, EnvelopeError, Finding, LayoutEnvelope, NameGrade,

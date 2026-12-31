@@ -1,7 +1,7 @@
 {
   "about": "What a dev node said is still used as proven when a real node has taken its place.",
   "file": "crates/ethm-state/src/state.rs",
-  "find": "if is_dev(node.as_ref()) || is_dev(before.as_ref().map(|(_, node)| node)) {",
+  "find": "if is_dev(node.as_ref()) || is_dev(before) {",
   "replace": "if is_dev(node.as_ref()) {",
   "package": "ethm-state",
   "test": "dev_node",

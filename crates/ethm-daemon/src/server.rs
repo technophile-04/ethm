@@ -491,8 +491,8 @@ fn answered(
 #[cfg(test)]
 mod tests {
     use std::{
-        path::{Path, PathBuf},
-        sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+        path::Path,
+        sync::atomic::{AtomicUsize, Ordering},
         thread::{self, ThreadId},
     };
 
@@ -507,7 +507,7 @@ mod tests {
     use crate::protocol::{
         Answer, Baseline, Card, Shown, SourceWant, Standing, Target, Verb, Viewed, Why,
     };
-    use crate::replay::{self, DEPOSITED, DevNode, SET, WETH};
+    use crate::replay::{self, DEPOSITED, DevNode, SET, Scratch, WETH};
 
     /// The proxy that the recording is about.
     const PROXY: Address = address!("d5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d");
@@ -655,16 +655,6 @@ mod tests {
 
     // --- A dev node ---
 
-    /// A directory nothing else uses. The one a session is kept in is made
-    /// private, which the directory for all temporary files must not be.
-    fn scratch() -> PathBuf {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let next = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("ethm-fork-{}-{next}", process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
     /// A fork of mainnet on a dev node, read by one who trusts no head. The
     /// source of WETH is a recorded one.
     fn fork(node: &DevNode) -> Chain {
@@ -672,7 +662,7 @@ mod tests {
         let sources = dir.join("../../fixtures/chains/mainnet-getters");
         let sources = Arc::new(FixtureBackend::open(sources, Network::Mainnet).unwrap());
         let backend = Arc::new(VerifiedRpc::new(Network::Mainnet, node.url(), None));
-        let cache = scratch();
+        let cache = &node.cache.0;
         Chain {
             state: State::untrusted(Network::Mainnet, backend, sources, Store::new(cache)),
             getters: Getters::default(),
@@ -696,7 +686,7 @@ mod tests {
             ..tail()
         };
         let (reply, notes) = answered(chain, session, &read, (None, None))?;
-        held(session).keep(notes, &scratch().join("session.json"))?;
+        held(session).keep(notes, &Scratch::new().0.join("session.json"))?;
         let Reply::Answer { answer, problem } = reply else {
             panic!("{reply:?}");
         };
@@ -808,5 +798,28 @@ mod tests {
         };
         assert_eq!(step.delta.steps, None);
         assert!(moved.gap.unwrap().contains("without a block"));
+    }
+
+    /// The same answer can come from another place, and that is what a View
+    /// read.
+    #[test]
+    fn a_view_that_reads_another_slot_for_the_same_answer_says_so() {
+        let node = DevNode::start();
+        // Returns the slot that slot 0 names.
+        node.runs("0x5f54545f5260205ff3");
+        node.stores(1, 7);
+        node.stores(2, 7);
+        let (chain, session) = (fork(&node), Mutex::default());
+        for (looks, named) in [1, 2, 2].into_iter().enumerate() {
+            node.stores(0, named);
+            let seen = view(&chain, &session, Baseline::Since, "get()(uint256)");
+            assert_eq!(number(&seen), U256::from(7));
+            // The first look is compared with the block before, and nobody
+            // has the Change List in between.
+            assert_eq!(seen.gap.is_some(), looks == 0);
+            assert!(seen.moves.is_empty());
+            let read = |slot| (WETH.parse().unwrap(), U256::from(slot));
+            assert_eq!(seen.reads.slots, [read(0), read(named)].into());
+        }
     }
 }

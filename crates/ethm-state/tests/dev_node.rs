@@ -3,13 +3,7 @@
 #[path = "common/replay.rs"]
 mod replay;
 
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
-};
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, U256, b256};
 use ethm_core::ValueGrade;
@@ -33,15 +27,6 @@ fn weth() -> Address {
     WETH.parse().unwrap()
 }
 
-/// A directory of one test.
-fn dir() -> PathBuf {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let next = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("ethm-dev-node-{}-{next}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
-}
-
 fn endpoints(node: &DevNode, beacon: &str) -> Endpoints {
     Endpoints {
         rpc: Some(node.url().into()),
@@ -54,7 +39,7 @@ fn endpoints(node: &DevNode, beacon: &str) -> Endpoints {
 
 fn open(node: &DevNode, beacon: &str) -> State {
     endpoints(node, beacon)
-        .open(Network::Mainnet, &dir())
+        .open(Network::Mainnet, &node.cache.0)
         .unwrap()
 }
 
@@ -175,16 +160,16 @@ fn a_dev_node_is_held_to_its_proofs_unless_the_reader_trusts_no_head() {
     // The jobs of a registry make evidence of what they read, so they put
     // their state together from the parts.
     let node = DevNode::start();
-    let cache = dir();
+    let cache = &node.cache.0;
     let parts = endpoints(&node, "none")
-        .parts(Network::Mainnet, &cache)
+        .parts(Network::Mainnet, cache)
         .unwrap();
     let state = State::new(
         Network::Mainnet,
         parts.backend,
         Arc::new(RpcUntrusted),
         parts.sources,
-        Store::new(&cache),
+        Store::new(cache),
     );
     wants_proofs(&state, &node, "a registry job");
     assert_eq!(node.asked("web3_clientVersion"), 0);
@@ -205,6 +190,37 @@ fn a_node_that_takes_the_place_of_a_dev_node_needs_proofs() {
     // What the dev node said is not taken for something that was proven.
     wants_proofs(&state, &node, "the same reader");
     assert!(!state.is_dev_node());
+}
+
+/// The same while a question to the dev node still runs. Its answer comes after
+/// the next question has found the other node.
+#[test]
+fn an_answer_that_comes_after_the_next_question_started_is_not_kept() {
+    let node = Arc::new(DevNode::start());
+    let state = Arc::new(open(&node, "none"));
+    state.begin();
+    let at = head(&state);
+    let (other, next) = (node.clone(), state.clone());
+    node.then("eth_getBalance", move || {
+        other.call_itself(Some("Geth/v1.17.0"));
+        next.begin();
+    });
+    assert!(state.balance(weth(), at).is_ok());
+    assert!(!state.is_dev_node());
+    // The node gives no proof of it, so nobody has it now.
+    assert!(state.balance(weth(), at).is_err());
+    wants_proofs(&state, &node, "the next question");
+
+    let node = Arc::new(DevNode::start());
+    let state = Arc::new(open(&node, "none"));
+    state.begin();
+    let (other, next) = (node.clone(), state.clone());
+    node.then("eth_getBlockByNumber", move || {
+        other.go(DEPOSITED);
+        next.begin();
+    });
+    let _ = head(&state);
+    assert_eq!(head(&state), head(&open(&node, "none")));
 }
 
 #[test]

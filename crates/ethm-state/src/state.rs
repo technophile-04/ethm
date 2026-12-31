@@ -321,6 +321,11 @@ struct Memory {
     too_old: HashMap<B256, (Instant, String)>,
     /// What the node was when it was last asked.
     node: Option<(Instant, Node)>,
+    /// The number of the look at the node that `node` is from. What was asked
+    /// for before it is not put in here after it.
+    look: u64,
+    /// How many looks were started.
+    looks: u64,
 }
 
 /// What a node says it is.
@@ -439,22 +444,31 @@ impl State {
         if !self.takes_word {
             return;
         }
-        let before = self.memory().node.clone();
-        if let Some((at, Node::Real)) = &before
+        let mut memory = self.memory();
+        if let Some((at, Node::Real)) = &memory.node
             && at.elapsed() < NO_DEV_NODE
         {
             return;
         }
+        memory.looks += 1;
+        let look = memory.looks;
+        drop(memory);
         let node = self.ask_what_it_is();
         let is_dev = |node: Option<&Node>| matches!(node, Some(Node::Dev(_)));
         let mut memory = self.memory();
+        // Another question looked later, and its answer came sooner.
+        if memory.look > look {
+            return;
+        }
         // Also when it is a dev node no more: its word is no proof for the
         // node that is there now.
-        if is_dev(node.as_ref()) || is_dev(before.as_ref().map(|(_, node)| node)) {
+        let before = memory.node.as_ref().map(|(_, node)| node);
+        if is_dev(node.as_ref()) || is_dev(before) {
             memory.known = Known::default();
             memory.said = None;
             memory.too_old.clear();
         }
+        memory.look = look;
         memory.node = node.map(|node| (Instant::now(), node));
     }
 
@@ -478,9 +492,10 @@ impl State {
         }
         let known = self.memory().node.clone();
         let node = known.map(|(_, node)| node).or_else(|| {
-            let node = self.ask_what_it_is();
-            self.memory().node = node.clone().map(|node| (Instant::now(), node));
-            node
+            let node = self.ask_what_it_is()?;
+            let mut memory = self.memory();
+            let (_, node) = memory.node.get_or_insert((Instant::now(), node));
+            Some(node.clone())
         });
         match node? {
             Node::Dev(client) => Some(client),
@@ -494,13 +509,20 @@ impl State {
         self.dev_node().is_some()
     }
 
+    /// The look that found a dev node, for what is asked of it now.
+    fn dev_look(&self) -> Option<u64> {
+        self.dev_node()?;
+        let memory = self.memory();
+        matches!(memory.node, Some((_, Node::Dev(_)))).then_some(memory.look)
+    }
+
     /// An account and some of its slots, by a dev node's word.
-    fn told(&self, account: Address, slots: &[U256], at: B256) -> Result<Told> {
+    fn told(&self, account: Address, slots: &[U256], at: B256, look: u64) -> Result<Told> {
         let wants = unproven(account, slots, at);
         let mut told = Vec::with_capacity(wants.len());
         for (want, served) in wants.iter().zip(self.ask(&wants)) {
             if let Want::Unproven { part, .. } = want {
-                told.push(self.take_unproven(account, *part, at, &served?)?);
+                told.push(self.take_unproven(account, *part, at, &served?, look)?);
             }
         }
         let values = told.split_off(3).into_iter().map(|(_, value)| value);
@@ -509,13 +531,16 @@ impl State {
         Ok((fields, slots))
     }
 
-    /// Keeps what a dev node said, until the next question.
+    /// Keeps what a dev node said, until the next question. When that has
+    /// started since `look`, it is only given back: another node can be there
+    /// now, and nothing would ask it for a proof.
     fn take_unproven(
         &self,
         account: Address,
         part: AccountPart,
         at: B256,
         served: &Bytes,
+        look: u64,
     ) -> Result<(Field, U256)> {
         let field = match part {
             AccountPart::Balance => Field::Balance,
@@ -533,7 +558,10 @@ impl State {
                 served: format!("{} bytes", served.len()),
             })?
         };
-        self.memory().known.prove(account, field, at, value);
+        let mut memory = self.memory();
+        if memory.look == look {
+            memory.known.prove(account, field, at, value);
+        }
         Ok((field, value))
     }
 
@@ -666,11 +694,11 @@ impl State {
     /// This is only sooner. Everything is checked as it is when it is asked
     /// for by itself, and the readers below find it where they look first.
     fn gather(&self, wants: &[Want]) -> Vec<Result<()>> {
-        if !self.is_dev_node() {
-            return self.gather_each(wants);
-        }
+        let Some(look) = self.dev_look() else {
+            return self.gather_each(wants, 0);
+        };
         let parts: Vec<Vec<Want>> = wants.iter().map(without_proof).collect();
-        let mut found = self.gather_each(&parts.concat()).into_iter();
+        let mut found = self.gather_each(&parts.concat(), look).into_iter();
         let mut all = |parts: &Vec<Want>| {
             // Each takes its own results, also after one that is an error.
             let results: Vec<Result<()>> = found.by_ref().take(parts.len()).collect();
@@ -679,7 +707,8 @@ impl State {
         parts.iter().map(&mut all).collect()
     }
 
-    fn gather_each(&self, wants: &[Want]) -> Vec<Result<()>> {
+    /// `look` is the one that found a dev node, for what is not proven.
+    fn gather_each(&self, wants: &[Want], look: u64) -> Vec<Result<()>> {
         let mut found: Vec<Option<Result<()>>> = wants
             .iter()
             .map(|want| self.recalls(want).then_some(Ok(())))
@@ -699,7 +728,7 @@ impl State {
         // Code is held against a hash that a proof in the same batch gives.
         let is_code = |want: &Want| matches!(want, Want::Code { .. });
         let mut taken = in_parallel(&served, |(want, served)| {
-            (!is_code(want)).then(|| self.take(want, served.clone()?))
+            (!is_code(want)).then(|| self.take(want, served.clone()?, look))
         });
         for (taken, (want, served)) in taken.iter_mut().zip(&served) {
             if taken.is_none() {
@@ -707,7 +736,7 @@ impl State {
                     served
                         .clone()
                         .map_err(StateError::from)
-                        .and_then(|code| self.take(want, code)),
+                        .and_then(|code| self.take(want, code, look)),
                 );
             }
         }
@@ -766,7 +795,7 @@ impl State {
     }
 
     /// Checks one answer and keeps it.
-    fn take(&self, want: &Want, served: Bytes) -> Result<()> {
+    fn take(&self, want: &Want, served: Bytes, look: u64) -> Result<()> {
         match want {
             Want::Header(BlockId::Hash(hash)) => self.take_header(*hash, &served).map(drop),
             Want::Header(_) => self.take_header(keccak256(&served), &served).map(drop),
@@ -781,9 +810,9 @@ impl State {
                     Err(BackendError::NotFound(format!("a proof of the code of {holder}")).into())
                 }
             },
-            Want::Unproven { account, part, at } => {
-                self.take_unproven(*account, *part, *at, &served).map(drop)
-            }
+            Want::Unproven { account, part, at } => self
+                .take_unproven(*account, *part, *at, &served, look)
+                .map(drop),
         }
     }
 
@@ -895,7 +924,10 @@ impl State {
 
     /// The head by the backend's own word.
     fn said(&self, problem: Option<String>) -> Result<HeadView> {
-        let said = self.memory().said.clone();
+        let (said, look) = {
+            let memory = self.memory();
+            (memory.said.clone(), memory.look)
+        };
         // One command asks for the head many times.
         if let Some((_, head)) = said.filter(|(at, _)| at.elapsed() < POLL) {
             return Ok(HeadView { problem, ..head });
@@ -914,7 +946,11 @@ impl State {
             problem,
         };
         if self.is_live() {
-            self.memory().said = Some((Instant::now(), head.clone()));
+            let mut memory = self.memory();
+            // As for state: an old head is not for the question after this.
+            if memory.look == look {
+                memory.said = Some((Instant::now(), head.clone()));
+            }
         }
         Ok(head)
     }
@@ -1647,8 +1683,8 @@ impl State {
         at: B256,
         found: &mut BTreeMap<U256, U256>,
     ) -> Result<Fields> {
-        if self.is_dev_node() {
-            let (fields, values) = self.told(account, slots, at)?;
+        if let Some(look) = self.dev_look() {
+            let (fields, values) = self.told(account, slots, at, look)?;
             found.extend(values);
             return Ok(fields);
         }

@@ -1,0 +1,9 @@
+{
+  "about": "What a dev node said is kept though another question has found another node since.",
+  "file": "crates/ethm-state/src/state.rs",
+  "find": "if memory.look == look {\n            memory.known",
+  "replace": "if memory.look >= look {\n            memory.known",
+  "package": "ethm-state",
+  "test": "dev_node",
+  "caught_by": "an_answer_that_comes_after_the_next_question_started_is_not_kept"
+}

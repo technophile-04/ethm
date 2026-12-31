@@ -201,7 +201,7 @@ ENS names are resolved by the node, and the answer says so: nobody checks them.
 
 ```sh
 anvil --fork-url <url>
-export ETHM_RPC_MAINNET=http://127.0.0.1:8545 ETHM_BEACON_MAINNET=none
+export ETHM_NETWORK=mainnet ETHM_RPC_MAINNET=http://127.0.0.1:8545 ETHM_BEACON_MAINNET=none
 ethm show 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48
 ```
 

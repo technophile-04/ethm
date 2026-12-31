@@ -130,11 +130,14 @@ fn inside(signature: &str) -> Option<(&str, Vec<String>, &str)> {
         return None;
     }
     let mut values = vec![String::new()];
-    let (mut depth, mut quoted) = (0_usize, false);
+    // A quote is one only where a value starts: `it's` is a word.
+    let (mut depth, mut quote, mut starts) = (0_usize, None, true);
     for (at, one) in rest.char_indices() {
+        let started = starts;
+        starts = "([,".contains(one) || starts && one.is_whitespace();
         match one {
-            '"' => quoted = !quoted,
-            _ if quoted => {}
+            _ if quote.is_some() => quote = quote.filter(|open| *open != one),
+            '"' | '\'' if started => quote = Some(one),
             ')' if depth == 0 => {
                 let returns = rest[at + 1..].trim();
                 let values: Vec<String> = values.iter().map(|one| one.trim().into()).collect();
@@ -392,6 +395,8 @@ mod tests {
             ("f(@c1)", "f", &["@c1"]),
             ("f([1,2],(3,4))", "f", &["[1,2]", "(3,4)"]),
             (r#"f("a, b)", 1)"#, "f", &[r#""a, b)""#, "1"]),
+            ("f('a,b', [ \"c,(\" ])", "f", &["'a,b'", "[ \"c,(\" ]"]),
+            ("f(it's, 5)", "f", &["it's", "5"]),
             ("f(1,)", "f", &["1", ""]),
         ] {
             let values: Vec<String> = values.iter().map(|one| (*one).into()).collect();

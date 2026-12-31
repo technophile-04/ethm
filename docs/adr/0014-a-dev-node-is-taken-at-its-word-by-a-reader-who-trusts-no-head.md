@@ -33,4 +33,4 @@ A local fork is where a protocol is tried before it is live. Anvil 1.11.0 cannot
 - Anvil runs the rules it was started with, so after the fork its headers can still commit to no Change List. ADR 0007 wanted a `Network` of its own for that. `State::admit` has an exception instead, for the same two conditions: a fork keeps the chain id, the contracts and the sources of its network, and only the fork time would differ.
 - `why` runs the View on the state there is now. When it moved and no block explains it, the answer says that a dev node changed its state without a block.
 - The jobs of `ethm-registry` do not read a dev node this way. What they publish needs proofs.
-- Three stored mutants hold this: `any-node-is-a-dev-node`, `dev-node-under-a-beacon` and `dev-node-word-outlives-it`.
+- Four stored mutants hold this: `any-node-is-a-dev-node`, `dev-node-under-a-beacon`, `dev-node-word-outlives-it` and `dev-node-answer-after-the-next-look`.

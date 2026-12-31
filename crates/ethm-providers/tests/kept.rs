@@ -87,6 +87,12 @@ fn what_is_known_of_code_is_kept_by_its_hash() {
     let mut silent = web.recording().clone();
     silent.fetched.clear();
     let second = lookup(Sourcify::over(Arc::new(ReplayRpc::new(silent))));
+    // Which code a proxy forwards to is not in its code: another with the same
+    // code, here or on another chain, forwards to somewhere else.
+    let mut first = first;
+    let described = first.found.as_mut().unwrap();
+    assert!(!described.implementations.is_empty());
+    described.implementations.clear();
     assert_eq!(second, first);
 }
 
@@ -114,4 +120,37 @@ fn what_is_known_while_a_repository_is_silent_is_not_kept() {
     assert!(looked.found.is_some());
     assert_eq!(looked.silent.len(), 1);
     assert_eq!(home.files(), Vec::<String>::new());
+}
+
+/// Somebody can give a repository the exact source later.
+#[test]
+fn a_partial_match_that_was_kept_gives_way_to_an_exact_one() {
+    let home = Scratch::new("partial");
+    let (web, at) = replay("mainnet-abis");
+    let code = Rpc::new(web.clone(), None)
+        .code(UNIVERSAL_RESOLVER, at)
+        .unwrap();
+    let code = Code::new(code);
+    let exact = web.recording().clone();
+    let (mut partial, mut down) = (exact.clone(), exact.clone());
+    for fetched in &mut partial.fetched {
+        let said = r#""runtimeMatch":"exact_match""#;
+        fetched.answer = fetched.answer.replace(said, r#""runtimeMatch":"match""#);
+    }
+    down.fetched.clear();
+    let lookup = |recording| {
+        let sourcify = Sourcify::over(Arc::new(ReplayRpc::new(recording)));
+        let cache = Some(ToldCache::new(&home.0));
+        let looked = AbiLookup::new(None, None, vec![Box::new(sourcify)], cache).contract(
+            1,
+            UNIVERSAL_RESOLVER,
+            &code,
+        );
+        (looked.found.unwrap().origin, looked.silent.len())
+    };
+    assert_eq!(lookup(partial), (NameOrigin::PartialAbi, 0));
+    // It is still there when nobody answers.
+    assert_eq!(lookup(down.clone()), (NameOrigin::PartialAbi, 1));
+    assert_eq!(lookup(exact), (NameOrigin::Exact, 0));
+    assert_eq!(lookup(down), (NameOrigin::Exact, 0));
 }

@@ -43,13 +43,20 @@ pub struct BlockRange {
 impl BlockRange {
     /// How many blocks there are in it.
     pub fn blocks(self) -> u64 {
-        (self.to + 1).saturating_sub(self.from)
+        self.parts_of(1)
+    }
+
+    /// How many parts of at most `width` blocks there are in it. One less than
+    /// all blocks there can be is the most that is counted.
+    pub(crate) fn parts_of(self, width: u64) -> u64 {
+        let after_first = self.to.checked_sub(self.from);
+        after_first.map_or(0, |more| (more / width.max(1)).saturating_add(1))
     }
 
     /// Itself in parts of at most `width` blocks, in order.
     pub(crate) fn parts(self, width: u64) -> impl Iterator<Item = Self> {
         let width = width.max(1);
-        (0..self.blocks().div_ceil(width)).map(move |part| {
+        (0..self.parts_of(width)).map(move |part| {
             let from = self.from + part * width;
             let to = from.saturating_add(width - 1).min(self.to);
             Self { from, to }
@@ -164,4 +171,30 @@ pub struct Log {
 
 fn quantity<'de, D: Deserializer<'de>>(from: D) -> Result<u64, D::Error> {
     U64::deserialize(from).map(|quantity| quantity.to())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_blocks_there_can_be_are_counted_too() {
+        const LAST: u64 = u64::MAX;
+        for (from, to, blocks) in [
+            (LAST, LAST, 1),
+            (LAST - 1, LAST, 2),
+            (5, 4, 0),
+            (0, LAST, LAST),
+        ] {
+            assert_eq!(BlockRange { from, to }.blocks(), blocks);
+        }
+        let whole = BlockRange { from: 0, to: LAST };
+        for width in [LAST, 1 << 63] {
+            let parts: Vec<_> = whole.parts(width).collect();
+            assert_eq!(parts.len(), 2);
+            assert_eq!((parts[0].from, parts[1].to), (0, LAST));
+            assert_eq!(parts[0].to + 1, parts[1].from);
+        }
+        assert_eq!(BlockRange { from: 5, to: 4 }.parts(1).count(), 0);
+    }
 }

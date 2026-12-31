@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::SystemTime,
 };
 
@@ -22,6 +22,8 @@ const DIRECTORIES: [&str; 2] = ["out", "artifacts"];
 /// tree of a contract is a few megabytes.
 const FILES: usize = 20_000;
 const LARGEST: u64 = 32 << 20;
+/// The largest file of `build-info`, which has a whole project in it.
+const BUILD: u64 = 512 << 20;
 
 /// The contracts that Foundry or Hardhat built in a project. One is found by
 /// its deployed bytecode and never by its name or address, so a build that is
@@ -38,13 +40,36 @@ type Read = (Stamp, Option<Arc<Artifact>>);
 /// What changes when a file is written again.
 type Stamp = (Option<SystemTime>, u64);
 
+/// How the code of a library starts. It pushes its own address, which the
+/// compiler leaves at zero, and compares it with the account that runs.
+const LIBRARY: [u8; 23] = {
+    let mut start = [0; 23];
+    (start[0], start[21], start[22]) = (0x73, 0x30, 0x14);
+    start
+};
+const OWN_ADDRESS: std::ops::Range<usize> = 1..21;
+
 struct Artifact {
     name: String,
     abi: Box<RawValue>,
     code: Vec<u8>,
     /// The bytes that only a deployment knows: immutable values and the
-    /// addresses of libraries, as a start and a length.
-    open: Vec<(usize, usize)>,
+    /// addresses of libraries.
+    open: Vec<Value>,
+    /// Where to look for the immutable values, when the artifact does not say.
+    elsewhere: Option<Elsewhere>,
+}
+
+/// One value that only a deployment knows, by every place that has it.
+type Value = Vec<Place>;
+
+/// An artifact with no word of its immutable values.
+struct Elsewhere {
+    artifact: PathBuf,
+    source: String,
+    /// What was found. Such a file is large, so it is read once, and only when
+    /// the code has the right length.
+    found: OnceLock<Vec<Value>>,
 }
 
 impl LocalArtifacts {
@@ -85,12 +110,12 @@ impl AbiProvider for LocalArtifacts {
     fn contract(
         &self,
         _: u64,
-        _: Address,
+        address: Address,
         code: &Code,
     ) -> Result<Option<Described>, ProviderError> {
         let found = self.all().into_iter().find_map(|artifact| {
             let abi: JsonAbi = artifact
-                .is_of(code.bytes())
+                .is_of(address, code.bytes())
                 .then(|| serde_json::from_str(artifact.abi.get()).ok())??;
             Some(Described {
                 origin: NameOrigin::LocalAbi,
@@ -117,13 +142,14 @@ enum Deployed {
         #[serde(default)]
         link_references: Links,
         #[serde(default)]
-        immutable_references: BTreeMap<String, Vec<Place>>,
+        immutable_references: Immutables,
     },
 }
 
-type Links = BTreeMap<String, BTreeMap<String, Vec<Place>>>;
+type Immutables = BTreeMap<String, Value>;
+type Links = BTreeMap<String, BTreeMap<String, Value>>;
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 struct Place {
     start: usize,
     length: usize,
@@ -137,10 +163,12 @@ struct File {
     #[serde(default)]
     contract_name: Option<String>,
     #[serde(default)]
+    source_name: Option<String>,
+    #[serde(default)]
     deployed_link_references: Links,
     /// Hardhat has it from version 3 on.
     #[serde(default)]
-    immutable_references: Option<BTreeMap<String, Vec<Place>>>,
+    immutable_references: Option<Immutables>,
 }
 
 impl Artifact {
@@ -149,29 +177,26 @@ impl Artifact {
     fn read(path: &Path) -> Option<Arc<Self>> {
         let file: File = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
         let (object, links, immutables) = match file.deployed_bytecode {
-            Deployed::Hardhat(object) => {
-                let immutables = file
-                    .immutable_references
-                    .unwrap_or_else(|| BTreeMap::from([(String::new(), unset(&object))]));
-                (object, file.deployed_link_references, immutables)
-            }
+            Deployed::Hardhat(object) => (
+                object,
+                file.deployed_link_references,
+                file.immutable_references,
+            ),
             Deployed::Foundry {
                 object,
                 link_references,
                 immutable_references,
-            } => (object, link_references, immutable_references),
+            } => (object, link_references, Some(immutable_references)),
         };
+        let elsewhere = file.source_name.filter(|_| immutables.is_none());
         let links = links.into_values().flat_map(BTreeMap::into_values);
-        let open: Vec<(usize, usize)> = links
-            .chain(immutables.into_values())
-            .flatten()
-            .map(|place| (place.start, place.length))
-            .collect();
+        let immutables = immutables.into_iter().flat_map(BTreeMap::into_values);
+        let open: Vec<Value> = links.chain(immutables).collect();
         let mut digits = object.trim_start_matches("0x").as_bytes().to_vec();
         // A library that is not linked is a word that is not hex.
-        for (start, length) in &open {
-            let to = start.checked_add(*length)?.checked_mul(2)?;
-            digits.get_mut(start * 2..to)?.fill(b'0');
+        for place in open.iter().flatten() {
+            let to = place.end()?.checked_mul(2)?;
+            digits.get_mut(place.start * 2..to)?.fill(b'0');
         }
         let code = hex::decode(digits).ok().filter(|code| !code.is_empty())?;
         let stem = || {
@@ -183,35 +208,119 @@ impl Artifact {
             abi: file.abi,
             code,
             open,
+            elsewhere: elsewhere.map(|source| Elsewhere {
+                artifact: path.into(),
+                source,
+                found: OnceLock::new(),
+            }),
         }))
     }
 
-    /// Whether it is what runs, apart from the bytes only a deployment knows.
-    fn is_of(&self, running: &[u8]) -> bool {
-        if running.len() != self.code.len() {
-            return false;
-        }
+    /// Whether it is what runs at `address`, apart from the bytes only a
+    /// deployment knows.
+    fn is_of(&self, address: Address, running: &[u8]) -> bool {
         let mut running = running.to_vec();
-        for (start, length) in &self.open {
-            running[*start..start + length].fill(0);
+        // The one value that can be held to something.
+        if self.code.starts_with(&LIBRARY)
+            && let Some(own) = running.get_mut(OWN_ADDRESS)
+            && *own == address[..]
+        {
+            own.fill(0);
         }
-        running == self.code
+        let running = running.as_slice();
+        running.len() == self.code.len()
+            && (self.fits(running, &[])
+                || self
+                    .elsewhere()
+                    .is_some_and(|values| self.fits(running, values)))
+    }
+
+    /// The same with these values left open as well. A deployment writes one
+    /// value to all of its places.
+    fn fits(&self, running: &[u8], more: &[Value]) -> bool {
+        let (mut running, mut built) = (running.to_vec(), self.code.clone());
+        for value in self.open.iter().chain(more) {
+            let mut written: Option<Vec<u8>> = None;
+            for place in value {
+                let at = |code: &mut Vec<u8>| -> Option<Vec<u8>> {
+                    let bytes = code.get_mut(place.start..place.end()?)?;
+                    let was = bytes.to_vec();
+                    bytes.fill(0);
+                    Some(was)
+                };
+                let (Some(here), Some(_)) = (at(&mut running), at(&mut built)) else {
+                    return false;
+                };
+                if written.get_or_insert_with(|| here.clone()) != &here {
+                    return false;
+                }
+            }
+        }
+        running == built
+    }
+
+    /// The immutable values that the artifact does not have. A file that is
+    /// not there yet is looked for again.
+    fn elsewhere(&self) -> Option<&[Value]> {
+        let elsewhere = self.elsewhere.as_ref()?;
+        if elsewhere.found.get().is_none() {
+            let found = places_in_build_info(&elsewhere.artifact, &elsewhere.source, &self.name)?;
+            let _ = elsewhere.found.set(found.into_values().collect());
+        }
+        elsewhere.found.get().map(Vec::as_slice)
     }
 }
 
-/// The places of immutable values in code that does not say where they are.
-/// The compiler leaves a `PUSH32` of zero for each, and writes no other zero
-/// that long.
-fn unset(object: &str) -> Vec<Place> {
-    const UNSET: &str = "7f0000000000000000000000000000000000000000000000000000000000000000";
-    let digits = object.trim_start_matches("0x");
-    let places = digits.match_indices(UNSET).filter(|(at, _)| at % 2 == 0);
-    places
-        .map(|(at, _)| Place {
-            start: at / 2 + 1,
-            length: 32,
-        })
-        .collect()
+impl Place {
+    fn end(self) -> Option<usize> {
+        self.start.checked_add(self.length)
+    }
+}
+
+/// The immutable values that Hardhat 2 leaves out of an artifact. The file
+/// `<name>.dbg.json` beside it says in which file of `build-info` everything
+/// is that the compiler gave.
+fn places_in_build_info(artifact: &Path, source: &str, name: &str) -> Option<Immutables> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Beside {
+        build_info: String,
+    }
+    #[derive(Deserialize)]
+    struct BuildInfo {
+        output: Output,
+    }
+    #[derive(Deserialize)]
+    struct Output {
+        contracts: BTreeMap<String, BTreeMap<String, Contract>>,
+    }
+    #[derive(Deserialize)]
+    struct Contract {
+        evm: Evm,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Evm {
+        deployed_bytecode: Bytecode,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Bytecode {
+        #[serde(default)]
+        immutable_references: Immutables,
+    }
+    let beside = fs::read(artifact.with_extension("dbg.json")).ok()?;
+    let beside: Beside = serde_json::from_slice(&beside).ok()?;
+    // The name alone: a project can be somebody else's, and is not followed
+    // out of its directory.
+    let file = Path::new(&beside.build_info).file_name()?;
+    let artifacts = artifact.ancestors().find(|it| it.ends_with("artifacts"))?;
+    let file = artifacts.join("build-info").join(file);
+    let is_small = fs::symlink_metadata(&file).is_ok_and(|it| it.is_file() && it.len() <= BUILD);
+    let build = is_small.then(|| fs::read(&file).ok())??;
+    let mut build: BuildInfo = serde_json::from_slice(&build).ok()?;
+    let contract = build.output.contracts.get_mut(source)?.remove(name)?;
+    Some(contract.evm.deployed_bytecode.immutable_references)
 }
 
 /// The files that can be artifacts under a directory. A link is not followed.

@@ -9,6 +9,7 @@ use serde_json::{Value, json, value::RawValue};
 use crate::{
     chain_rpc::RpcError,
     endpoint::{Endpoint, EndpointError},
+    failure::reverted,
     parallel::in_parallel,
 };
 
@@ -72,6 +73,13 @@ impl Endpoint {
     /// The `result` in a JSON-RPC answer. No result means that there is no
     /// such thing.
     fn read(&self, status: u16, call: &Call, answer: &Answer<'_>) -> Found {
+        // What stands in front of a node has JSON of its own, and an error of
+        // JSON-RPC has a code.
+        let has_code = |error: &Value| error["code"].is_number();
+        let is_answer = answer.result.is_some() || answer.error.as_ref().is_some_and(has_code);
+        if !is_answer && !(200..300).contains(&status) {
+            return Err(self.only_status(status));
+        }
         let Some(error) = &answer.error else {
             return answer
                 .result
@@ -100,15 +108,16 @@ impl Endpoint {
             RpcError::Refused {
                 code: error["code"].as_i64().unwrap_or_default(),
                 message: without_key.chars().take(WORDS).collect(),
-                // The bytes of a revert are the contract's and not the node's.
-                data: error["data"].as_str().map(|data| match is_hex(data) {
-                    true => data.into(),
-                    false => self.without_key(data),
-                }),
+                data: error["data"].as_str().map(|data| self.without_key(data)),
+                status: (!(200..300).contains(&status)).then_some(status),
             }
         });
         let refused = format!("{} refused {method}: {shown}", self.name());
-        let error = if says_later(status, &error["code"], &message) {
+        // A contract chooses the words it reverts with.
+        let is_revert = heard.as_ref().and_then(|it| reverted(method, it)).is_some();
+        let error = if is_revert {
+            EndpointError::NotFound(refused)
+        } else if says_later(status, &error["code"], &message) {
             self.failed(format!("{method}: {shown}"))
         } else if call.is_state && says_too_old(&error["code"], &message) {
             EndpointError::TooOld(refused)
@@ -116,6 +125,14 @@ impl Endpoint {
             EndpointError::NotFound(refused)
         };
         Err(NoResult { error, heard })
+    }
+
+    /// An answer of which the HTTP status is all that is of use.
+    fn only_status(&self, status: u16) -> NoResult {
+        NoResult {
+            error: self.failed(format!("answered {status}")),
+            heard: Some(RpcError::Status(status)),
+        }
     }
 }
 
@@ -316,19 +333,23 @@ impl Node {
             // One answer for all of them, or none.
             let one = serde_json::from_slice::<Answer<'_>>(&body);
             let refused = one.map(|one| self.endpoint.read(status, &calls[0], &one));
+            let is_busy = status == 429 || status >= 500;
             return match refused {
-                Ok(Err(NoResult {
-                    error: EndpointError::NotFound(_) | EndpointError::TooOld(_),
-                    ..
-                })) => {
+                Ok(Err(
+                    NoResult {
+                        error: EndpointError::NotFound(_) | EndpointError::TooOld(_),
+                        ..
+                    }
+                    | NoResult {
+                        heard: Some(RpcError::Status(_)),
+                        ..
+                    },
+                )) if !is_busy => {
                     let _ = self.one_by_one.set(());
                     self.each(calls, old)
                 }
                 Ok(Err(later)) => failed(later),
-                _ if status == 429 || status >= 500 => failed(NoResult {
-                    error: self.endpoint.failed(format!("answered {status}")),
-                    heard: Some(RpcError::Status(status)),
-                }),
+                _ if is_busy => failed(self.endpoint.only_status(status)),
                 _ => self.each(calls, old),
             };
         };
@@ -454,11 +475,6 @@ fn is_too_much(message: &str) -> bool {
     ["batch", "too large", "response size"]
         .iter()
         .any(|word| message.contains(word))
-}
-
-fn is_hex(text: &str) -> bool {
-    text.strip_prefix("0x")
-        .is_some_and(|digits| digits.bytes().all(|it| it.is_ascii_hexdigit()))
 }
 
 fn text(json: &RawValue) -> Option<&str> {

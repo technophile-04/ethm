@@ -15,6 +15,7 @@ use serde_json::{
 use crate::{
     chain_rpc::{ChainRpc, RpcCall, RpcError},
     endpoint::EndpointError,
+    hosts,
     web::{Fetch, Web},
 };
 
@@ -122,6 +123,11 @@ impl ReplayRpc {
 impl ChainRpc for ReplayRpc {
     fn name(&self) -> String {
         self.recording.node.clone()
+    }
+
+    /// By its name: nothing is looked up for a recording.
+    fn is_public(&self) -> bool {
+        hosts::url_may_be_public(&self.recording.node)
     }
 
     fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {

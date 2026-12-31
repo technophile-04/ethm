@@ -3,11 +3,13 @@
 mod common;
 mod questions;
 
-use alloy_primitives::{Bytes, U256, b256, hex};
+use alloy_primitives::{Address, Bytes, U256, b256, hex};
 use common::{replay, rpc};
 use ethm_providers::{
-    BlockRange, BlockRef, Called, ContractCall, ETH, Failure, LogFilter, MULTICALL3, Pinned, Rpc,
+    BlockRange, BlockRef, Called, ChainRpc, ContractCall, ETH, Failure, LogFilter, MULTICALL3,
+    Pinned, Rpc, RpcCall, RpcError,
 };
+use serde_json::value::RawValue;
 
 fn returned(called: &Called) -> &Bytes {
     match called {
@@ -268,4 +270,64 @@ fn an_answer_about_another_block_is_none() {
     assert!(said.contains(&at.hash.to_string()), "{said}");
     let other = Pinned { hash: other, ..at };
     assert!(rpc.block_receipts(other).is_err());
+}
+
+/// A node with a limit to how many logs it gives, in the words of Geth's. One
+/// contract has some in every block, and the others have none.
+struct Dense(Address, std::sync::atomic::AtomicUsize);
+
+impl ChainRpc for Dense {
+    fn name(&self) -> String {
+        "https://node.example".into()
+    }
+
+    fn is_public(&self) -> bool {
+        true
+    }
+
+    fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let answer = |call: &RpcCall| {
+            let filter = &call.params[0];
+            let is_dense = filter["address"][0] == serde_json::json!(self.0);
+            if is_dense && filter["fromBlock"] != filter["toBlock"] {
+                return Err(RpcError::Refused {
+                    code: -32005,
+                    message: "query returned more than 10000 results".into(),
+                    data: None,
+                    status: None,
+                });
+            }
+            Ok(RawValue::from_string("[]".into()).unwrap())
+        };
+        calls.iter().map(answer).collect()
+    }
+}
+
+/// How many blocks a node takes depends on how many logs are in them, so what
+/// one contract taught says little about another.
+#[test]
+fn a_busy_contract_does_not_narrow_the_question_about_a_quiet_one() {
+    let node = std::sync::Arc::new(Dense(questions::WETH, Default::default()));
+    let rpc = Rpc::new(node.clone(), None);
+    let logs = |address, blocks| {
+        let filter = LogFilter {
+            addresses: vec![address],
+            topics: Vec::new(),
+        };
+        let range = BlockRange {
+            from: 1,
+            to: blocks,
+        };
+        let before = node.1.load(std::sync::atomic::Ordering::Relaxed);
+        let said = rpc.logs(&filter, range).map_err(|failed| failed.failure);
+        let asked = node.1.load(std::sync::atomic::Ordering::Relaxed) - before;
+        (said.map(|logs| logs.len()), asked)
+    };
+    assert_eq!(logs(questions::WETH, 4), (Ok(0), 3));
+    assert_eq!(logs(questions::USDC, 100_000), (Ok(0), 1));
+    // The node was asked, and it is still too much.
+    let (said, asked) = logs(questions::WETH, 100_000);
+    assert_eq!(said, Err(Failure::RangeTooWide));
+    assert!(asked < 20, "{asked}");
 }

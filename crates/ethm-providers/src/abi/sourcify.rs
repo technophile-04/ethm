@@ -10,6 +10,7 @@ use serde::Deserialize;
 use super::{AbiProvider, Code, Described, NameOrigin, Selector};
 use crate::{
     ProviderError,
+    failure::unreadable,
     web::{Fetch, FetchFrom, LiveWeb, Web},
 };
 
@@ -137,8 +138,8 @@ impl Sourcify {
         let Some(answer) = self.get(format!("{SIGNATURES}?{}", query.join("&")))? else {
             return Ok(BTreeMap::new());
         };
-        let answer: Signatures = serde_json::from_slice(&answer)
-            .map_err(|error| self.odd(format!("signatures that are none: {error}")))?;
+        let answer: Signatures =
+            serde_json::from_slice(&answer).map_err(|error| self.odd(unreadable(&error)))?;
         let mut found = BTreeMap::new();
         for selector in selectors {
             let said = match selector {
@@ -171,8 +172,8 @@ impl AbiProvider for Sourcify {
         let Some(answer) = self.get(url)? else {
             return Ok(None);
         };
-        let answer: Contract = serde_json::from_slice(&answer)
-            .map_err(|error| self.odd(format!("a contract that is none: {error}")))?;
+        let answer: Contract =
+            serde_json::from_slice(&answer).map_err(|error| self.odd(unreadable(&error)))?;
         let origin = match answer.runtime_match.as_deref() {
             Some("exact_match") => NameOrigin::Exact,
             Some("match") => NameOrigin::PartialAbi,

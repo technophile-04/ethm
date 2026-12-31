@@ -530,7 +530,7 @@ python3 tools/reference-decoder/verify.py   # its README has the two builds and 
 
 `fixtures/chains` holds stretches of live chains that `--rpc fixture:<directory>` reads: a Hoodi proxy from its creation to an upgrade in the middle of a block, seven whole Hoodi blocks in which a token balance moves, a beacon proxy and a Safe on Sepolia, an ENS name on mainnet, four mainnet tokens from before compilers gave storage layouts, and the three blocks around the fork on Hoodi. The Change List of the last block before that fork is the one part no node served: none has it any more, so `cargo xtask record-chain hoodi-fork` rebuilds it from a trace of the block, after the same steps gave every change that a later block's served list has. `fixtures/light-client` holds what a Hoodi beacon node served to a light client.
 
-`fixtures/rpc` holds what nodes, Sourcify, a signature database and an ENS gateway answered to the questions in `crates/ethm-providers/tests/questions`. `fixtures/artifacts` holds a small Foundry project and one Hardhat artifact, with the code each has once deployed.
+`fixtures/rpc` holds what nodes, Sourcify, a signature database and an ENS gateway answered to the questions in `crates/ethm-providers/tests/questions`. `fixtures/artifacts` holds one small contract and its library built by Foundry and by Hardhat 2, and a proxy as OpenZeppelin publishes it, with the code each has once deployed.
 
 `fixtures/proofs` holds two `eth_getProof` answers with their headers: an account with two of its slots, and an account that does not exist.
 

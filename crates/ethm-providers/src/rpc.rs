@@ -19,8 +19,7 @@ use crate::{
     answers::{Block, BlockRef, Pinned, Receipt},
     cache::ToldCache,
     chain_rpc::{ChainRpc, RpcCall, RpcError},
-    failure::{Failure, RpcFailure},
-    hosts,
+    failure::{Failure, RpcFailure, unreadable},
 };
 
 type Answer<T> = Result<T, RpcFailure>;
@@ -82,6 +81,13 @@ pub struct SimulatedLog {
     pub data: Bytes,
 }
 
+/// The methods that a node can be without. It is asked for one of them once.
+const OPTIONAL: [&str; 3] = [
+    "eth_createAccessList",
+    "eth_getBlockReceipts",
+    "eth_simulateV1",
+];
+
 /// The address `eth_simulateV1` gives ETH that moves.
 pub const ETH: Address = Address::repeat_byte(0xee);
 
@@ -105,8 +111,8 @@ pub struct AccessList {
 /// All of it is told. See ADR 0014.
 pub struct Rpc {
     node: Arc<dyn ChainRpc>,
-    /// What is kept from one command to the next. None for a node whose
-    /// chain may be reset.
+    /// What is kept from one command to the next. It is reached through
+    /// [`Rpc::cache`] alone.
     kept: Option<ToldCache>,
     unsupported: Mutex<BTreeSet<&'static str>>,
     widths: logs::Widths,
@@ -118,10 +124,9 @@ impl Rpc {
     /// the node is on this machine or in its network: such a chain can be
     /// reset, and it is somebody's own.
     pub fn new(node: Arc<dyn ChainRpc>, cache: Option<ToldCache>) -> Self {
-        let is_public = hosts::url_may_be_public(&node.name());
         Self {
             node,
-            kept: cache.filter(|_| is_public),
+            kept: cache,
             unsupported: Mutex::default(),
             widths: logs::Widths::default(),
             folds: fold::Folds::default(),
@@ -331,12 +336,14 @@ impl Rpc {
                     code: -32601,
                     message: "method not found".into(),
                     data: None,
+                    status: None,
                 });
             }
             let answer = answers
                 .next()
                 .unwrap_or_else(|| Err(RpcError::Silent("fewer answers than questions".into())));
             if let Err(error) = &answer
+                && OPTIONAL.contains(&call.method)
                 && Failure::of(call.method, error) == Failure::Unsupported
             {
                 let lacks = self.unsupported.lock();
@@ -358,8 +365,7 @@ impl Rpc {
         if said.get() == "null" {
             return Err(self.odd(method, &format!("it does not have {what}")));
         }
-        serde_json::from_str(said.get())
-            .map_err(|error| self.odd(method, &format!("not an answer to it: {error}")))
+        serde_json::from_str(said.get()).map_err(|error| self.odd(method, &unreadable(&error)))
     }
 
     fn failed(&self, method: &'static str, error: &RpcError) -> RpcFailure {
@@ -390,16 +396,19 @@ impl Rpc {
         }
     }
 
+    /// Where the node's answers are kept. Whether it is a public one is asked
+    /// each time: its name can lead to another address by now.
+    fn cache(&self) -> Option<&ToldCache> {
+        self.kept.as_ref().filter(|_| self.node.is_public())
+    }
+
     fn kept<T: DeserializeOwned>(&self, hash: B256, part: &str) -> Option<T> {
-        let said = self
-            .kept
-            .as_ref()?
-            .of_block(&self.node.name(), hash, part)?;
+        let said = self.cache()?.of_block(&self.node.name(), hash, part)?;
         serde_json::from_str(said.get()).ok()
     }
 
     fn keep(&self, hash: B256, part: &str, said: &RawValue) {
-        if let Some(cache) = &self.kept {
+        if let Some(cache) = self.cache() {
             cache.keep_of_block(&self.node.name(), hash, part, said);
         }
     }

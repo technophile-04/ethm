@@ -1,10 +1,11 @@
 //! A chain as data: whom to ask about it, and what holds there.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use crate::{
     cache::ToldCache,
     chain_rpc::{ChainRpc, LiveRpc},
+    endpoint::public_name,
     failure::RpcFailure,
     rpc::Rpc,
 };
@@ -147,10 +148,20 @@ impl ChainProfile {
 ///
 /// `--rpc` goes before `ETHM_RPC_<CHAIN>`, that one before `ETH_RPC_URL`, and
 /// a profile's own node comes last.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NodeChoice {
     url: String,
     chain: Expected,
+}
+
+/// Without what may be a key in the URL.
+impl fmt::Debug for NodeChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeChoice")
+            .field("url", &public_name(&self.url))
+            .field("chain", &self.chain)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

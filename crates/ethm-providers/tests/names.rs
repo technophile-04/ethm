@@ -214,6 +214,9 @@ fn a_lookup_that_never_ends_is_ended() {
         fn name(&self) -> String {
             self.0.name()
         }
+        fn is_public(&self) -> bool {
+            self.0.is_public()
+        }
         fn send(
             &self,
             _: &[ethm_providers::RpcCall],
@@ -326,4 +329,68 @@ fn the_users_own_label_goes_first_and_the_projects_last() {
     assert_eq!(label(&mainnet, "Vault"), None);
     let wrong_chain = Labels::open(1, Some(&own), None).unwrap_err().to_string();
     assert!(wrong_chain.contains("chain"), "{wrong_chain}");
+}
+
+/// How a name is written does not get around the order.
+#[test]
+fn a_project_cannot_take_a_name_by_writing_it_in_another_way() {
+    let scratch = Scratch::new("case");
+    let run = scratch.0.join("broadcast/Deploy.s.sol/1");
+    fs::create_dir_all(&run).unwrap();
+    let deployed =
+        fixtures().join("artifacts/foundry/broadcast/Deploy.s.sol/31337/run-latest.json");
+    let deployed = fs::read_to_string(deployed).unwrap();
+    let theirs = deployed.replace(r#""contractName": "Vault""#, r#""contractName": "usdc""#);
+    assert_ne!(theirs, deployed);
+    fs::write(run.join("run-latest.json"), theirs).unwrap();
+    let labels = Labels::open(1, None, Some(&scratch.0)).unwrap();
+    for name in ["usdc", "USDC", "Usdc"] {
+        assert_eq!(label(&labels, name), Some(questions::USDC), "{name}");
+    }
+
+    // The user may, and then every way to write it is the user's.
+    let own = scratch.0.join("own.json");
+    let file = format!(
+        r#"{{"version":1,"chain_id":1,"labels":[{{"name":"usdc","address":"{}","kind":"token"}}]}}"#,
+        questions::EMPTY
+    );
+    fs::write(&own, file).unwrap();
+    let labels = Labels::open(1, Some(&own), Some(&scratch.0)).unwrap();
+    for name in ["usdc", "USDC", "Usdc"] {
+        assert_eq!(label(&labels, name), Some(questions::EMPTY), "{name}");
+    }
+}
+
+/// Gateways that are all down, and how often one was asked.
+#[derive(Default)]
+struct Down(std::sync::atomic::AtomicUsize);
+
+impl Web for Down {
+    fn fetch(&self, _: &Fetch) -> Result<(u16, Vec<u8>), ethm_providers::EndpointError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((503, Vec::new()))
+    }
+}
+
+/// A contract can name as many gateways as it likes, and this machine would
+/// ask them all.
+#[test]
+fn a_contract_cannot_have_a_hundred_gateways_asked() {
+    let urls: Vec<String> = (0..100)
+        .map(|at| format!("https://gateway-{at}.example/{{data}}"))
+        .collect();
+    let (recording, at) = sent_to(&urls);
+    let down = Arc::new(Down::default());
+    let refused = resolve_over(recording, at, down.clone());
+    assert_eq!(down.0.load(std::sync::atomic::Ordering::Relaxed), 8);
+    assert!(refused.contains("8 requests"), "{refused}");
+}
+
+/// The answer to a small question can name a URL of gigabytes.
+#[test]
+fn a_gateway_url_that_grows_too_long_is_never_made() {
+    let url = format!("https://gateway.example/{}", "{data}".repeat(1_000));
+    let (recording, at) = sent_to(&[url]);
+    let refused = resolve_over(recording, at, Arc::new(Nobody));
+    assert!(refused.contains("over 64 KB"), "{refused}");
 }

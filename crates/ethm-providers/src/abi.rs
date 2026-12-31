@@ -92,9 +92,12 @@ pub struct Described {
     /// The source by path.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
-    /// What the repository says the code forwards to. Which code a proxy runs
-    /// at a block is for the chain to say, and this can be out of date.
-    #[serde(default)]
+    /// What the repository says the contract at this address forwards to.
+    /// Which code a proxy runs at a block is for the chain to say, and this
+    /// can be out of date. The rest is about the code, and this is about one
+    /// deployment of it. So it is never kept, and it is empty when the rest
+    /// comes from what was.
+    #[serde(skip)]
     pub implementations: Vec<Address>,
 }
 
@@ -195,10 +198,18 @@ impl AbiLookup {
             })
         };
         let given = self.given.as_ref().and_then(|given| ask(given));
-        let near = given.or_else(|| self.local.as_ref().and_then(|local| ask(local)));
-        let kept = || self.cache.as_ref()?.of_code(code.hash());
-        let mut found = near.or_else(kept);
+        let mut found = given.or_else(|| self.local.as_ref().and_then(|local| ask(local)));
         if found.is_none() {
+            let kept = self.cache.as_ref().and_then(|it| it.of_code(code.hash()));
+            if kept
+                .as_ref()
+                .is_some_and(|it| it.origin == NameOrigin::Exact)
+            {
+                return Looked {
+                    found: kept,
+                    silent,
+                };
+            }
             for repository in &self.repositories {
                 let said = ask(&**repository);
                 let is_exact = said
@@ -217,6 +228,9 @@ impl AbiLookup {
             {
                 cache.keep_of_code(code.hash(), found);
             }
+            // Somebody can have given the exact source since, so a partial
+            // match that was kept is only for when nobody says more.
+            found = found.or(kept);
         }
         Looked { found, silent }
     }

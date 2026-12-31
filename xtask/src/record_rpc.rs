@@ -386,6 +386,10 @@ impl ChainRpc for Recorder {
         self.node.name()
     }
 
+    fn is_public(&self) -> bool {
+        self.node.is_public()
+    }
+
     fn send(&self, calls: &[RpcCall]) -> Vec<std::result::Result<Box<RawValue>, RpcError>> {
         let answers = self.node.send(calls);
         let mut kept = self.kept.lock().expect("nothing panics with it");

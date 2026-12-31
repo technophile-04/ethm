@@ -23,8 +23,12 @@ use crate::{
 
 /// How often one call may be sent on to a gateway.
 const HOPS: usize = 4;
+/// The most requests to gateways for one call, those that gave nothing too.
+const REQUESTS: usize = 8;
 /// How long all gateways of one call may take together.
 const TIME: Duration = Duration::from_secs(3);
+/// The longest URL to ask. A contract says how often its data is in one.
+const URL: usize = 64 << 10;
 /// The most to read of an answer.
 const ANSWER: u64 = 64 << 10;
 
@@ -55,6 +59,7 @@ pub(super) fn follow(
 ) -> Result<Followed, ProviderError> {
     let until = Instant::now() + TIME;
     let mut gateways = Vec::new();
+    let mut left = REQUESTS;
     loop {
         let lookup = match &called {
             Called::Reverted(why) => OffchainLookup::abi_decode(why).ok(),
@@ -71,7 +76,7 @@ pub(super) fn follow(
         if gateways.len() == HOPS {
             return Err(refused(format!("over {HOPS} gateways, one after another")));
         }
-        let (host, answer) = ask(web, &lookup, until)?;
+        let (host, answer) = ask(web, &lookup, until, &mut left)?;
         gateways.push(host);
         let arguments = (answer, lookup.extraData).abi_encode_params();
         let data = [&lookup.callbackFunction[..], &arguments].concat();
@@ -84,6 +89,7 @@ fn ask(
     web: &dyn Web,
     lookup: &OffchainLookup,
     until: Instant,
+    left: &mut usize,
 ) -> Result<(String, Bytes), ProviderError> {
     let mut last = refused("it names no gateway".into());
     let sender = lookup.sender.to_string().to_lowercase();
@@ -102,6 +108,14 @@ fn ask(
         if within.is_zero() {
             return Err(refused(format!("no answer in {} s", TIME.as_secs())));
         }
+        if expanded(template, &[("{sender}", &sender), ("{data}", &data)]).is_none() {
+            last = refused(format!("{host} has a URL over {} KB", URL >> 10));
+            continue;
+        }
+        if *left == 0 {
+            return Err(refused(format!("no answer in {REQUESTS} requests")));
+        }
+        *left -= 1;
         let is_get = template.contains("{data}");
         let url = template
             .replace("{sender}", &sender)
@@ -135,6 +149,18 @@ fn ask(
         }
     }
     Err(last)
+}
+
+/// How long a template gets with these in it, when that is not too long. It is
+/// counted before anything is written.
+fn expanded(template: &str, values: &[(&str, &str)]) -> Option<usize> {
+    let grown = values
+        .iter()
+        .try_fold(template.len(), |length, (at, value)| {
+            let more = template.matches(at).count().checked_mul(value.len())?;
+            length.checked_add(more)
+        });
+    grown.filter(|length| *length <= URL)
 }
 
 fn refused(problem: String) -> ProviderError {

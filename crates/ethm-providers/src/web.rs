@@ -1,18 +1,18 @@
 //! What is fetched by its URL beside the node: a repository's answer, or the
 //! answer of a gateway that a contract names.
 
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 use serde_json::Value;
 
-use crate::endpoint::{Endpoint, EndpointError};
+use crate::endpoint::{Endpoint, EndpointError, public_name};
 
 /// How long a built-in repository may take. A contract with all its source is
 /// a megabyte.
 const REPOSITORY: Duration = Duration::from_secs(10);
 
 /// One thing to fetch: a `POST` when there is a body.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Fetch {
     /// The whole URL.
     pub url: String,
@@ -20,6 +20,16 @@ pub struct Fetch {
     pub body: Option<Value>,
     /// Whom the URL is from.
     pub from: FetchFrom,
+}
+
+/// Without the path and the query, which can hold a key, and without the body.
+impl fmt::Debug for Fetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fetch")
+            .field("url", &public_name(&self.url))
+            .field("from", &self.from)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Whom a URL is from, which decides how far it is followed.
@@ -104,5 +114,30 @@ mod tests {
         assert!(error.contains("over 2 KB"), "{error}");
         let error = ask("/slow", 2048).unwrap_err().to_string();
         assert!(error.contains("no answer in time"), "{error}");
+    }
+
+    /// ERC-3668 ends the lookup at a status of 4xx, and that has 429 in it.
+    #[test]
+    fn a_gateway_is_asked_once_whatever_it_answers() {
+        for status in [404, 429, 503] {
+            let server = Served::by(move |_, _| (status, String::new()));
+            let mut gateway = Endpoint::gateway(&server.url, 1024);
+            // The guarded connections never lead to this machine.
+            gateway.agent = Endpoint::exactly(&server.url).agent;
+            let (said, _) = limited(&gateway, None, Duration::from_secs(5)).unwrap();
+            assert_eq!((said, server.paths().len()), (status, 1));
+        }
+    }
+
+    #[test]
+    fn what_is_fetched_is_printed_without_what_may_be_a_key() {
+        let fetch = Fetch {
+            url: "https://me:SECRET@gateway.example/SECRET?key=SECRET".into(),
+            body: Some("SECRET".into()),
+            from: FetchFrom::Us,
+        };
+        let printed = format!("{fetch:?}");
+        assert!(printed.contains("https://gateway.example"), "{printed}");
+        assert!(!printed.contains("SECRET"), "{printed}");
     }
 }

@@ -31,9 +31,12 @@ pub struct LogFilter {
     pub topics: Vec<Vec<B256>>,
 }
 
-/// The most blocks a node was seen to refuse, less one half: one number for
-/// questions that name a contract and one for those that do not, since nodes
-/// have another limit for each. Zero is no limit.
+/// How many blocks the last question took at once: one number for questions
+/// that name a contract and one for those that do not, since nodes have
+/// another limit for each. Zero is no limit.
+///
+/// It is where to start and no more. A node also counts the logs it finds, and
+/// another contract can have fewer.
 #[derive(Default)]
 pub(super) struct Widths([AtomicU64; 2]);
 
@@ -43,20 +46,22 @@ impl Rpc {
     /// question starts.
     pub fn logs(&self, filter: &LogFilter, range: BlockRange) -> Answer<Vec<Log>> {
         let known = &self.widths.0[usize::from(filter.addresses.is_empty())];
-        let width = || match known.load(Ordering::Relaxed) {
+        let mut width = match known.load(Ordering::Relaxed) {
             0 => u64::MAX,
+            width if range.parts_of(width) > PARTS => u64::MAX,
             width => width,
         };
         let mut found: BTreeMap<u64, Vec<Log>> = BTreeMap::new();
         // The last one is asked first.
         let mut open = vec![range];
         while !open.is_empty() {
-            let width_now = width();
-            let parts: u64 = open.iter().map(|it| it.blocks().div_ceil(width_now)).sum();
+            let parts = open
+                .iter()
+                .fold(0_u64, |parts, it| parts.saturating_add(it.parts_of(width)));
             if parts > PARTS {
                 return Err(self.too_wide());
             }
-            open = open.iter().flat_map(|it| it.parts(width_now)).collect();
+            open = open.iter().flat_map(|it| it.parts(width)).collect();
             let asked = open.split_off(open.len().saturating_sub(TOGETHER));
             let calls = asked.iter().map(|part| RpcCall {
                 method: METHOD,
@@ -75,10 +80,13 @@ impl Rpc {
                     return Err(failed);
                 }
                 let half = part.blocks().div_ceil(2);
-                known.store(half.min(width()), Ordering::Relaxed);
+                width = width.min(half);
                 open.push(part);
             }
         }
+        // No limit was seen when the whole range was taken at once.
+        let took = if width == u64::MAX { 0 } else { width };
+        known.store(took, Ordering::Relaxed);
         Ok(found.into_values().flatten().collect())
     }
 

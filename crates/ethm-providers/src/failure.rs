@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use alloy_primitives::{Bytes, hex};
+
 use crate::{
     chain_rpc::RpcError,
     json_rpc::{says_later, says_too_old},
@@ -76,13 +78,22 @@ impl Failure {
     /// What an error means. The standards give few of them a code, so most of
     /// it is in the words, and each client has its own.
     pub(crate) fn of(method: &str, error: &RpcError) -> Self {
-        let (code, said) = match error {
+        let (code, said, status) = match error {
             RpcError::Status(429) => return Self::RateLimited,
             RpcError::Status(_) | RpcError::Silent(_) => {
                 return Self::Unreachable(shown(&error.to_string()));
             }
-            RpcError::Refused { code, message, .. } => (*code, message),
+            RpcError::Refused {
+                code,
+                message,
+                status,
+                ..
+            } => (*code, message, status.unwrap_or(200)),
         };
+        // From here on the words count, and a contract chooses its own.
+        if reverted(method, error).is_some() {
+            return Self::Refused(shown(said));
+        }
         let words = said.to_ascii_lowercase();
         let has = |any: &[&str]| any.iter().any(|one| words.contains(one));
         let json = code.into();
@@ -97,12 +108,52 @@ impl Failure {
         } else if code == -32005 {
             // The code of EIP-1474 for a limit.
             Self::RateLimited
-        } else if says_later(200, &json, said) {
+        } else if says_later(status, &json, said) {
             Self::Unreachable(shown(said))
         } else {
             Self::Refused(shown(said))
         }
     }
+}
+
+/// The methods that run a contract, so that it has a say in their errors.
+const RUNS: [&str; 3] = ["eth_call", "eth_createAccessList", "eth_simulateV1"];
+
+/// What a call reverted with, when the error is that it did. Geth and those
+/// like it have a code for it, others give the bytes, and the rest say it.
+pub(crate) fn reverted(method: &str, error: &RpcError) -> Option<Bytes> {
+    const WORDS: [&str; 3] = ["revert", "vm execution error", "invalid opcode"];
+    const NO_METHOD: i64 = -32601;
+    let RpcError::Refused {
+        code,
+        message,
+        data,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    if !RUNS.contains(&method) {
+        return None;
+    }
+    // Nethermind puts `Reverted ` in front of the bytes.
+    let data = data.as_deref().unwrap_or_default();
+    let bytes = data.rsplit(' ').next().unwrap_or_default();
+    let bytes = hex::decode(bytes).unwrap_or_default();
+    let message = message.to_ascii_lowercase();
+    let says_so = *code != NO_METHOD && WORDS.iter().any(|word| message.contains(word));
+    (*code == 3 || !bytes.is_empty() || says_so).then(|| bytes.into())
+}
+
+/// Where JSON stops being what was asked for. The parser's own words repeat
+/// the text it could not read, and that can be anything: a node's own URL with
+/// its key too.
+pub(crate) fn unreadable(error: &serde_json::Error) -> String {
+    format!(
+        "not an answer to it, at line {}, column {}",
+        error.line(),
+        error.column()
+    )
 }
 
 const UNSUPPORTED: [&str; 4] = [
@@ -155,6 +206,7 @@ mod tests {
                 code,
                 message,
                 data,
+                status: None,
             },
         )
     }

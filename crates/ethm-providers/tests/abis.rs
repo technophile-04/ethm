@@ -5,7 +5,7 @@ mod questions;
 
 use std::{fs, path::Path, sync::Arc};
 
-use alloy_primitives::{Address, Bytes, hex};
+use alloy_primitives::{Address, Bytes, address, hex};
 use common::{Scratch, fixtures, replay};
 use ethm_providers::{
     AbiLookup, AbiProvider, Code, GivenAbi, LocalArtifacts, NameOrigin, ReplayRpc, Rpc, Selector,
@@ -79,32 +79,67 @@ fn local(project: &str) -> LocalArtifacts {
     LocalArtifacts::new(fixtures().join("artifacts").join(project))
 }
 
-/// Both contracts have immutable values, and one calls a library. What runs is
-/// not byte for byte what the compiler wrote.
+/// The contract has immutable values and calls a library. What runs is not byte
+/// for byte what the compiler wrote.
 #[test]
 fn a_build_is_found_by_the_code_it_deployed() {
-    for (project, code, name, function) in [
-        ("foundry", "vault.hex", "Vault", "keeper"),
-        (
-            "hardhat",
-            "transparent-proxy.hex",
-            "TransparentUpgradeableProxy",
-            "",
-        ),
-    ] {
-        let found = local(project).contract(31337, Address::ZERO, &running(code));
-        let found = found.unwrap().unwrap();
-        assert_eq!((found.origin, &*found.name), (NameOrigin::LocalAbi, name));
-        assert_eq!(found.abi.function(function).is_some(), !function.is_empty());
-        // One byte that the compiler wrote is another.
-        let mut other = running(code).bytes().to_vec();
-        other[0] ^= 1;
-        let other = Code::new(other.into());
+    for (project, code) in [("foundry", "vault.hex"), ("hardhat", "hardhat-vault.hex")] {
+        let find = |code: Vec<u8>| {
+            let code = Code::new(code.into());
+            local(project).contract(31337, Address::ZERO, &code)
+        };
+        let code = running(code).bytes().to_vec();
+        let found = find(code.clone()).unwrap().unwrap();
         assert_eq!(
-            local(project).contract(31337, Address::ZERO, &other),
-            Ok(None)
+            (found.origin, &*found.name),
+            (NameOrigin::LocalAbi, "Vault")
         );
+        assert!(found.abi.function("keeper").is_some());
+        // One byte that the compiler wrote is another.
+        let mut other = code;
+        other[0] ^= 1;
+        assert_eq!(find(other), Ok(None), "{project}");
     }
+}
+
+/// An immutable value is in the code once for each place that reads it. A
+/// deployment writes the same value to all of them, so code that has two is
+/// another contract's.
+#[test]
+fn an_immutable_value_is_the_same_wherever_it_is_read() {
+    // The places of `keeper`, as the compiler gave them.
+    for (project, code, places) in [
+        ("foundry", "vault.hex", [198, 604]),
+        ("hardhat", "hardhat-vault.hex", [174, 243]),
+    ] {
+        let with = |changed: &[usize]| {
+            let mut code = running(code).bytes().to_vec();
+            for at in changed {
+                code[at + 31] ^= 1;
+            }
+            let code = Code::new(code.into());
+            let found = local(project).contract(31337, Address::ZERO, &code);
+            found.unwrap().is_some()
+        };
+        assert!(with(&places), "{project}: another keeper");
+        assert!(!with(&places[..1]), "{project}: two keepers");
+        assert!(!with(&places[1..]), "{project}: two keepers");
+    }
+}
+
+/// A zero word in the code can be a constant. Without the compiler's list of
+/// places, only the very same code is this build.
+#[test]
+fn a_word_of_zero_is_not_taken_for_an_immutable_value() {
+    // OpenZeppelin publishes its artifacts without the list.
+    let proxy = LocalArtifacts::new(fixtures().join("artifacts/openzeppelin"));
+    let find = |code: &Code| proxy.contract(1, Address::ZERO, code).unwrap();
+    let file = "artifacts/openzeppelin/artifacts/TransparentUpgradeableProxy.json";
+    let built: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixtures().join(file)).unwrap()).unwrap();
+    let built = hex::decode(built["deployedBytecode"].as_str().unwrap()).unwrap();
+    assert!(find(&Code::new(built.into())).is_some());
+    assert_eq!(find(&running("transparent-proxy.hex")), None);
 }
 
 /// The daemon goes on while somebody builds.
@@ -218,4 +253,18 @@ fn a_file_that_is_given_can_be_a_list_or_an_artifact() {
     let refused = GivenAbi::open(&fixtures().join("artifacts/vault.hex")).unwrap_err();
     assert!(refused.to_string().contains("neither an ABI"), "{refused}");
     assert!(GivenAbi::open(Path::new("nowhere.json")).is_err());
+}
+
+/// A library has its own address in its code, so that nobody calls it but by
+/// `DELEGATECALL`. Only the account it was deployed to can say which.
+#[test]
+fn a_library_is_found_by_its_own_address() {
+    let code = running("shares.hex");
+    let at = |address| {
+        let found = local("foundry").contract(31337, address, &code);
+        found.unwrap().map(|found| found.name)
+    };
+    let shares = address!("5fbdb2315678afecb367f032d93f642f64180aa3");
+    assert_eq!(at(shares), Some("Shares".into()));
+    assert_eq!(at(questions::EMPTY), None);
 }

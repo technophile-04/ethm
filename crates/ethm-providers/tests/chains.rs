@@ -112,3 +112,17 @@ fn a_variable_names_a_node_when_no_flag_does() {
     asked.dedup();
     assert_eq!(asked, ["ETHM_RPC_BASE", "ETH_RPC_URL"]);
 }
+
+/// The path of a node's URL is often its key, and a log prints what it is given.
+#[test]
+fn a_choice_is_printed_without_its_key() {
+    let choice = NodeChoice::new(None, Some("https://me:pa55@node.example/v2/SECRET"), |_| {
+        None
+    });
+    let printed = format!("{:?}", choice.unwrap());
+    assert!(printed.contains("https://node.example"), "{printed}");
+    assert!(
+        !printed.contains("SECRET") && !printed.contains("pa55"),
+        "{printed}"
+    );
+}

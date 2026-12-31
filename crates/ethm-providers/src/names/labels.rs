@@ -63,7 +63,7 @@ struct File {
 ///
 /// A name that two files have is the user's, then the one that comes with
 /// `ethm`, then the project's. A project can be somebody else's, and must not
-/// say what `USDC` is.
+/// say what `USDC` is, or `usdc`.
 #[derive(Clone, Debug)]
 pub struct Labels(Vec<Label>);
 
@@ -76,7 +76,7 @@ impl Labels {
         own: Option<&Path>,
         project: Option<&Path>,
     ) -> Result<Self, LabelsError> {
-        let mut all = match own {
+        let own = match own {
             Some(file) if file.exists() => {
                 let name = file.display().to_string();
                 let text = fs::read_to_string(file).map_err(|error| LabelsError {
@@ -87,18 +87,18 @@ impl Labels {
             }
             _ => Vec::new(),
         };
-        let built_in = BUILT_IN.iter().find(|(id, _)| *id == chain_id);
-        if let Some((_, text)) = built_in {
-            all.extend(read("the built-in file", chain_id, text)?);
-        }
-        if let Some(project) = project {
-            all.extend(deployed(&project.join("broadcast"), chain_id));
-        }
-        let mut labels: Vec<Label> = Vec::with_capacity(all.len());
-        for label in all {
-            if !labels.iter().any(|known| known.name == label.name) {
-                labels.push(label);
-            }
+        let built_in = match BUILT_IN.iter().find(|(id, _)| *id == chain_id) {
+            Some((_, text)) => read("the built-in file", chain_id, text)?,
+            None => Vec::new(),
+        };
+        let project = project.map(|project| deployed(&project.join("broadcast"), chain_id));
+        let mut labels: Vec<Label> = Vec::new();
+        for mut later in [own, built_in, project.unwrap_or_default()] {
+            later.retain(|label| {
+                let is_same = |known: &Label| known.name.eq_ignore_ascii_case(&label.name);
+                !labels.iter().any(is_same)
+            });
+            labels.extend(later);
         }
         Ok(Self(labels))
     }

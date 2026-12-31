@@ -23,8 +23,8 @@ All four are in the crate, and no command asks them yet. Each has two adapters o
 - Turn text from the chain into an address to ask about. A token can call itself `USDC`. Only an ENS name, a Label, a Handle or an address is a target, and an answer prints the address that was used.
 - Put more of a URL than its scheme and host into a name or an error. The rest may be a key.
 - Send a request to a host that nobody chose. The hosts are those of the node, the built-in repositories, what the user named, and a gateway that an ENS resolver names.
-- Follow such a gateway anywhere. That address comes from a contract, so it is `https` only, never this machine or a private range, for at most four hops, three seconds and 64 KB.
-- Keep a private node's state from one command to the next. What it says of code is kept by the hash of the code, which is true anywhere. A local chain can be reset, and then the same block number is another block.
+- Follow such a gateway anywhere. That address comes from a contract, so it is `https` only, never this machine or a private range, for at most four hops, eight requests, three seconds and 64 KB.
+- Keep a private node's state from one command to the next. A node is private when any address that its name led to is. What it says of code is kept by the hash of the code, which is true anywhere. Where a proxy forwards to is not, so that is never kept. A local chain can be reset, and then the same block number is another block.
 
 **`ChainRpc` is a sibling of `StateBackend`.** One gives told answers and the other bytes to check, and both send their requests over one transport. That part, with its limits, its second try and its batches, has one owner.
 

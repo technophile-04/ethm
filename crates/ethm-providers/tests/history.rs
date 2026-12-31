@@ -33,3 +33,23 @@ fn an_account_has_the_transactions_it_had_to_do_with() {
     assert!(activity.transactions.is_empty());
     assert_eq!(history.holdings(1, sender), Ok(Vec::new()));
 }
+
+/// Whoever has the receipts can have them in any order.
+#[test]
+fn the_newest_transactions_are_given_whatever_order_they_came_in() {
+    let (rpc, _, at) = rpc("hoodi-block");
+    let mut receipts = rpc.block_receipts(at).unwrap();
+    let newest = receipts.last().unwrap().clone();
+    receipts.reverse();
+    let mut older = receipts[0].clone();
+    older.block_number = alloy_primitives::U64::from(at.number - 1);
+    older.transaction_hash = alloy_primitives::B256::ZERO;
+    receipts.insert(0, older);
+    let range = BlockRange {
+        from: at.number - 1,
+        to: at.number,
+    };
+    let history = RecordedHistory::new(560_048, range, receipts);
+    let activity = history.activity(560_048, newest.from, range, 1).unwrap();
+    assert_eq!(activity.transactions, [newest]);
+}

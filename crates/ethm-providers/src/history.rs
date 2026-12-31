@@ -42,13 +42,15 @@ pub trait HistoryProvider: Send + Sync {
 pub struct RecordedHistory {
     chain_id: u64,
     range: BlockRange,
+    /// In the order of the chain.
     receipts: Vec<Receipt>,
 }
 
 impl RecordedHistory {
     /// The history in `receipts`, which are all those of the blocks in
-    /// `range`.
-    pub fn new(chain_id: u64, range: BlockRange, receipts: Vec<Receipt>) -> Self {
+    /// `range`, in any order.
+    pub fn new(chain_id: u64, range: BlockRange, mut receipts: Vec<Receipt>) -> Self {
+        receipts.sort_by_key(|it| (it.block_number, it.transaction_index));
         Self {
             chain_id,
             range,

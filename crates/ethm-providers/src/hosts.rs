@@ -4,9 +4,15 @@
 //! machine or into the network it is in. And a node in such a network can be
 //! reset at any time, so nothing of its state is kept.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 
 use ureq::{
+    Timeout,
     config::Config,
     http::Uri,
     unversioned::{
@@ -61,6 +67,8 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
         [0, 0, 0, 0, 0, 0xffff, ..] | [0x64, 0xff9b, 0, 0, 0, 0, ..] => is_public_v4(inner),
         // Teredo and 6to4 have an IPv4 address inside, and nobody serves there.
         [0x2001, 0 | 0xdb8, ..] | [0x2002, ..] => false,
+        // For measuring devices, and the second block for documents.
+        [0x2001, 2, 0, ..] | [0x3fff, 0..=0xfff, ..] => false,
         [first, ..] => first & 0xe000 == 0x2000,
     }
 }
@@ -86,6 +94,64 @@ pub(crate) fn may_be_public(host: &str) -> bool {
 pub(crate) fn url_may_be_public(url: &str) -> bool {
     url.parse::<Uri>()
         .is_ok_and(|url| url.host().is_some_and(may_be_public))
+}
+
+/// Whether each name was looked up to public addresses alone, for as long as
+/// this process runs. One that ever led elsewhere is not public again.
+static LOOKED_UP: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+
+/// How long a lookup may take that no request waits for.
+const LOOKUP: Duration = Duration::from_secs(5);
+
+/// Whether a URL leads to the public internet, by its name and by every
+/// address that the name led to. The addresses are those that requests went
+/// to. Before the first request it is looked up here, and a name that leads
+/// nowhere is not public.
+pub(crate) fn is_public(url: &Uri) -> bool {
+    let Some(host) = url.host().filter(|host| may_be_public(host)) else {
+        return false;
+    };
+    let known = || {
+        let known = LOOKED_UP.lock().unwrap_or_else(PoisonError::into_inner);
+        known.get(&host.to_ascii_lowercase()).copied()
+    };
+    known().unwrap_or_else(|| {
+        let config = ureq::Agent::config_builder().build();
+        let timeout = NextTimeout {
+            after: LOOKUP.into(),
+            reason: Timeout::Resolve,
+            per_read: None,
+            per_write: None,
+        };
+        let found = <Noted>::default().resolve(url, &config, timeout);
+        found.is_ok() && known() == Some(true)
+    })
+}
+
+/// Looks a host up, and notes whether it is on the public internet.
+#[derive(Default)]
+pub(crate) struct Noted<R = DefaultResolver>(pub(crate) R);
+
+impl<R> std::fmt::Debug for Noted<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Noted")
+    }
+}
+
+impl<R: Resolver> Resolver for Noted<R> {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let found = self.0.resolve(uri, config, timeout)?;
+        let is_public = found.iter().all(|it| is_public_ip(it.ip()));
+        let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+        let mut known = LOOKED_UP.lock().unwrap_or_else(PoisonError::into_inner);
+        *known.entry(host).or_insert(true) &= is_public;
+        Ok(found)
+    }
 }
 
 /// Looks a host up and gives only public addresses. The connection goes to
@@ -142,6 +208,9 @@ mod tests {
             "[64:ff9b::a00:1]",
             "[2002:7f00:1::]",
             "[2001:db8::1]",
+            "[2001:2::1]",
+            "[3fff::1]",
+            "[3fff:fff::1]",
         ] {
             assert!(!may_be_public(host), "{host}");
         }
@@ -152,6 +221,8 @@ mod tests {
             "198.20.0.1",
             "[2606:4700:4700::1111]",
             "[64:ff9b::101:101]",
+            "[2001:2:1::1]",
+            "[3fff:1000::1]",
         ] {
             assert!(may_be_public(host), "{host}");
         }

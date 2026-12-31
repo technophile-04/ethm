@@ -5,14 +5,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use alloy_primitives::{Address, Bytes, address, hex};
+use alloy_primitives::{Address, address};
 use alloy_sol_types::{SolCall, sol};
 
 use super::{Answer, Called, ContractCall, Rpc, by_hash};
 use crate::{
     answers::Pinned,
     chain_rpc::{RpcCall, RpcError},
-    failure::Failure,
+    failure::{Failure, reverted},
 };
 use serde_json::json;
 
@@ -41,6 +41,10 @@ pub(super) struct Folds {
 impl Rpc {
     /// Calls contracts, all at one block. They are one question to the node,
     /// and each has its own answer: one that fails takes no other with it.
+    ///
+    /// They share the gas of that question. One that reverts with nothing may
+    /// have had too little of it, and is asked again alone. One that reverts
+    /// with a reason is taken at its word.
     pub fn call_batch(&self, calls: &[ContractCall], at: Pinned) -> Vec<Answer<Called>> {
         let folds = calls.len() > 1
             && calls.iter().all(|call| call.from.is_none())
@@ -114,7 +118,7 @@ impl Rpc {
     fn called(&self, said: Result<Box<serde_json::value::RawValue>, RpcError>) -> Answer<Called> {
         match said {
             Ok(said) => self.read(METHOD, &said, "a result").map(Called::Returned),
-            Err(error) => reverted(&error)
+            Err(error) => reverted(METHOD, &error)
                 .map(Called::Reverted)
                 .ok_or_else(|| self.failed(METHOD, &error)),
         }
@@ -136,26 +140,4 @@ fn fold(calls: &[ContractCall]) -> ContractCall {
     });
     let calls = calls.collect();
     ContractCall::new(MULTICALL3, aggregate3Call { calls }.abi_encode())
-}
-
-/// What a call reverted with, when the error is that it did. Geth and those
-/// like it have a code for it, and the others say it.
-fn reverted(error: &RpcError) -> Option<Bytes> {
-    const WORDS: [&str; 3] = ["revert", "vm execution error", "invalid opcode"];
-    let RpcError::Refused {
-        code,
-        message,
-        data,
-    } = error
-    else {
-        return None;
-    };
-    let message = message.to_ascii_lowercase();
-    if *code != 3 && !WORDS.iter().any(|word| message.contains(word)) {
-        return None;
-    }
-    // Nethermind puts `Reverted ` in front of the bytes.
-    let data = data.as_deref().unwrap_or_default();
-    let bytes = data.rsplit(' ').next().unwrap_or_default();
-    Some(hex::decode(bytes).unwrap_or_default().into())
 }

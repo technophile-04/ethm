@@ -322,7 +322,7 @@ impl<'a> PreparedBlock<'a> {
                             ..
                         } = &readings[at];
                         let decoded = assignment.layout.decode(located, change.new_value, old);
-                        if decoded.contradiction().is_some() {
+                        if let Some((kind, mask)) = decoded.contradiction() {
                             let seen = Seen {
                                 chain_id: self.input.chain_id(),
                                 block: self.input.number(),
@@ -334,7 +334,7 @@ impl<'a> PreparedBlock<'a> {
                             for (file, of_file) in by_file(located) {
                                 wrong.push((
                                     (file, index(idx), address, slot.slot),
-                                    Observation::of_write(seen, &of_file, &decoded, old.is_some()),
+                                    Observation::wrong(seen, kind, mask, &of_file),
                                 ));
                             }
                         }

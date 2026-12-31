@@ -270,6 +270,11 @@ impl Decoded {
     }
 }
 
+/// The names of the values at a slot.
+fn names(located: &Located) -> Vec<String> {
+    located.hits.iter().map(Hit::name).collect()
+}
+
 /// Whether a big-endian number needs more than 64 bits.
 fn is_wide(bytes: &[u8]) -> bool {
     let end = bytes.len().saturating_sub(8);
@@ -283,21 +288,29 @@ impl Observation {
     /// new value, so a set bit that the layout leaves unnamed in a slot it
     /// claims to describe is a contradiction either way.
     pub fn of_write(at: Seen, located: &Located, decoded: &Decoded, old_known: bool) -> Self {
-        let entries: Vec<String> = located.hits.iter().map(|hit| hit.name()).collect();
         let finding = match decoded.contradiction() {
-            _ if entries.is_empty() => Finding::Uncovered,
-            Some((kind, mask)) => Finding::Contradicted {
-                kind,
-                entries,
-                mask,
-            },
+            _ if located.hits.is_empty() => Finding::Uncovered,
+            Some((kind, mask)) => return Self::wrong(at, kind, mask, located),
             None => Finding::Explained {
+                entries: names(located),
                 telling: decoded.telling(located),
-                entries,
                 old_known,
             },
         };
         Self { at, finding }
+    }
+
+    /// A write showed every value at a slot wrong, in the way
+    /// [`Decoded::contradiction`] says.
+    pub fn wrong(at: Seen, kind: ContradictionKind, mask: U256, located: &Located) -> Self {
+        Self {
+            at,
+            finding: Finding::Contradicted {
+                kind,
+                entries: names(located),
+                mask,
+            },
+        }
     }
 
     /// A getter the entry is named after did not return the entry's slot.

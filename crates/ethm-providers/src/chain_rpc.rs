@@ -401,7 +401,7 @@ mod tests {
                 }
                 _ => {
                     let hash = B256::repeat_byte(1);
-                    json!({ "number": "0x1", "hash": hash, "parentHash": hash, "timestamp": "0x1" })
+                    json!({ "number": "0x1", "hash": hash, "parentHash": hash, "timestamp": "0x1", "miner": Address::ZERO, "gasLimit": "0x1" })
                 }
             };
             (200, json!({ "id": 1, "result": result }).to_string())

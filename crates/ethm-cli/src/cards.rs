@@ -17,7 +17,8 @@ use crate::{
     scope::Span,
     text::{self, ether, plural, short, standing},
     words::{
-        QUOTE_CHARS, Room, address, escaped, grades, grouped, label, path, quoted, raw, typed, word,
+        Room, address, escaped, grades, grouped, label, label_of_name, path, quoted, raw, typed,
+        word,
     },
 };
 
@@ -92,9 +93,9 @@ fn layout(layout: Option<&LayoutLine>, source: bool) -> String {
     format!("layout  {id} · {grade}")
 }
 
-fn value(value: &LiveValue, bytes: &[u8]) -> String {
+fn value(value: &LiveValue, bytes: &[u8], room: Room) -> String {
     let shown = if value.valid {
-        typed(bytes, value.kind, value.bits, Room::Ends)
+        typed(bytes, value.kind, value.bits, room)
     } else {
         format!("{} (not a value of its type)", raw(bytes))
     };
@@ -118,11 +119,11 @@ fn supply(value: &LiveValue, token: Option<&Token>) -> Option<u8> {
         .map(|token| token.decimals)
 }
 
-fn value_line(value: &LiveValue, checked: bool, token: Option<&Token>) -> Line {
+fn value_line(value: &LiveValue, checked: bool, token: Option<&Token>, room: Room) -> Line {
     let decimals = supply(value, token);
     let shown = |bytes: &[u8]| match decimals {
         Some(decimals) => text::scaled(U256::from_be_slice(bytes), decimals),
-        None => self::value(value, bytes),
+        None => self::value(value, bytes, room),
     };
     let unit = decimals
         .map(|decimals| format!(" at {}", plural(decimals.into(), "decimal")))
@@ -182,6 +183,7 @@ pub(crate) fn slot_check(check: &SlotCheck) -> String {
 
 /// What is proven of a contract: the card of `inspect`.
 pub(crate) fn card(chain: Chain, card: &Card, cap: Option<usize>) -> Vec<Line> {
+    let room = Room::of(cap);
     // Every value here is proven against the header's state root, which a
     // header from before the fork has too.
     let checked = card.block.standing != Standing::UntrustedHeader;
@@ -211,10 +213,7 @@ pub(crate) fn card(chain: Chain, card: &Card, cap: Option<usize>) -> Vec<Line> {
     page.push(header);
     // What the command was asked for, and what is wrong, are always printed.
     if let Some(name) = &card.name {
-        page.push(format!(
-            "name    {} · resolved by the node, not checked",
-            label_of_name(name)
-        ));
+        page.push(text::resolved(name));
     }
     for check in &card.slot_checks {
         let text = slot_check(check);
@@ -243,7 +242,7 @@ pub(crate) fn card(chain: Chain, card: &Card, cap: Option<usize>) -> Vec<Line> {
         ));
     }
     for (_, found) in &card.contradictions {
-        page.push(Line::new().styled(Style::Bad, format!("!! {}", text::wrong_entry(found))));
+        page.push(Line::new().styled(Style::Bad, format!("!! {}", text::wrong_entry(found, room))));
     }
     if !compared {
         page.push(code(chain, &card.identity, card.proxy_source.as_ref()));
@@ -262,9 +261,7 @@ pub(crate) fn card(chain: Chain, card: &Card, cap: Option<usize>) -> Vec<Line> {
             None => "source  no verified source for the code it runs".into(),
         });
         page.push(layout(card.layout.as_ref(), card.source.is_some()));
-        // Whole, for one who checks them elsewhere, where there is more room
-        // than a card has.
-        if cap.is_none_or(|cap| cap > text::MAX_CHARS) {
+        if room == Room::Whole {
             page.push(format!("account     {:#x}", card.account));
             for line in ran(chain, &card.identity) {
                 page.push(line);
@@ -332,7 +329,7 @@ pub(crate) fn card(chain: Chain, card: &Card, cap: Option<usize>) -> Vec<Line> {
         page.room = page.room.map(|room| room.saturating_sub(70));
         let mut cut = 0u64;
         for value in &card.values {
-            if !page.offer(vec![value_line(value, checked, card.token.as_ref())]) {
+            if !page.offer(vec![value_line(value, checked, card.token.as_ref(), room)]) {
                 cut += 1;
             }
         }
@@ -355,17 +352,6 @@ fn said(text: &str) -> String {
     label_of_name(&cut) + more
 }
 
-/// A name with dots in it, such as an ENS name or a compiler version. Like a
-/// [`label`] it is bare only when it is short and nothing in it can pass for
-/// something else.
-pub(crate) fn label_of_name(name: &str) -> String {
-    let plain = name.len() <= QUOTE_CHARS
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".-_+".contains(&byte));
-    if plain { name.into() } else { quoted(name) }
-}
-
 /// A hash or a slot of a file, whole when it is one.
 fn word_of(text: &str) -> String {
     let word = text.parse::<B256>();
@@ -382,7 +368,7 @@ fn proof(place: &SlotPath, slot: U256) -> Vec<Line> {
     let mut at = place.root().eval();
     let mut lines = vec![Line::from(format!(
         "  start       {} = {}",
-        path(&SlotPath::at(place.root().clone()), Room::Ends),
+        path(&SlotPath::at(place.root().clone()), Room::Whole),
         whole(at)
     ))];
     for step in place.steps() {
@@ -483,7 +469,7 @@ fn wrong(all: &[(B256, Contradiction)]) -> Vec<Part> {
     let span = Span::Range(&[]);
     all.iter()
         .map(|(_, found)| {
-            let text = format!("!! {}", text::contradiction(span, found));
+            let text = format!("!! {}", text::contradiction(span, found, Room::Whole));
             part("contradictions", 0, Line::new().styled(Style::Bad, text))
         })
         .collect()
@@ -693,8 +679,8 @@ fn write(fact: &Fact) -> Vec<Part> {
             let end = u32::from(value.lo) + u32::from(value.bits) - 1;
             let line = format!(
                 "value       {} = {} · bits {}-{end}",
-                crate::words::name(storage, position, Room::Ends),
-                crate::words::shown(value, &value.new, Room::Ends),
+                crate::words::name(storage, position, Room::Whole),
+                crate::words::shown(value, &value.new, Room::Whole),
                 value.lo,
             );
             parts.push(part("value", 1, line));
@@ -707,14 +693,14 @@ fn write(fact: &Fact) -> Vec<Part> {
     }
     let place = match &storage.path {
         Some(place) if place.has_hash_step() => {
-            let mut lines = vec![format!("place       {}", path(place, Room::Ends)).into()];
+            let mut lines = vec![format!("place       {}", path(place, Room::Whole)).into()];
             lines.extend(proof(place, storage.slot));
             lines
         }
         Some(place) => vec![
             format!(
                 "place       {}: a fixed slot, with no hash to check",
-                path(place, Room::Ends)
+                path(place, Room::Whole)
             )
             .into(),
         ],
@@ -1057,7 +1043,7 @@ mod tests {
             checked: true,
         };
         let line = |value: &LiveValue| {
-            let line = value_line(value, true, Some(&token));
+            let line = value_line(value, true, Some(&token), Room::Ends);
             crate::line::write(&[line], &[], false)
         };
         // The unit is said once, for both amounts.

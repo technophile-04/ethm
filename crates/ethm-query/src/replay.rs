@@ -1,13 +1,14 @@
 //! A transaction that reverted, run again to learn why.
 //!
 //! A receipt says that it reverted and nothing more. So it runs once more on
-//! the state before its block, as the only one of that block. When it does not
-//! revert there, what came before it in its block decided it, and that is said.
+//! the state before its block, as the only one of that block. It can succeed
+//! there, and then that is said and nothing about why: what came before it in
+//! its block was not replayed.
 
 use alloy_primitives::{Address, B256, Bytes};
 use ethm_providers::{
-    BlockFacts, Called, ChainProfile, Failure, NextBlock, Pinned, Rpc, RpcFailure, StateOverrides,
-    Transaction, Unsent,
+    BlockRef, Called, ChainProfile, Failure, GasPrice, NextBlock, Pinned, Rpc, RpcFailure,
+    StateOverrides, Transaction, Unsent,
 };
 use ethm_views::{Basis, BlockEnv, Frame, NotSent, Outcome, RunError, ToldState, simulate};
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,10 @@ use crate::{
     sim::{Ended, FrameCard},
 };
 
-/// The type of a transaction that sets the code of accounts (EIP-7702). Its
-/// authorizations are not in what is replayed.
+/// The types of transactions with something that is not in what is replayed:
+/// the hashes of blobs (EIP-4844), and who lets it set the code of accounts
+/// (EIP-7702).
+const HAS_BLOBS: u64 = 3;
 const SETS_CODE: u64 = 4;
 
 /// What a transaction did when it ran again on the state before its block.
@@ -57,8 +60,12 @@ pub(crate) fn again(
     sent: &Transaction,
     block: Pinned,
 ) -> Result<Again, String> {
-    if sent.kind.is_some_and(|it| it.to::<u64>() == SETS_CODE) {
-        return Err("it sets the code of accounts, and that is not replayed".into());
+    match sent.kind.map(|it| it.to::<u64>()) {
+        Some(HAS_BLOBS) => return Err("it has blobs, and those are not replayed".into()),
+        Some(SETS_CODE) => {
+            return Err("it sets the code of accounts, and that is not replayed".into());
+        }
+        _ => {}
     }
     let missing = |failure: RpcFailure| match failure.failure {
         Failure::TooOld => format!(
@@ -67,7 +74,7 @@ pub(crate) fn again(
         ),
         _ => failure.to_string(),
     };
-    let facts: BlockFacts = rpc.facts(block).map_err(missing)?;
+    let facts = rpc.head(BlockRef::At(block)).map_err(missing)?;
     let parent = Pinned {
         number: block.number.saturating_sub(1),
         hash: facts.parent_hash,
@@ -78,6 +85,9 @@ pub(crate) fn again(
         value: sent.value,
         data: sent.input.clone(),
         gas: Some(sent.gas),
+        // The block says what it came to, whichever way it was named.
+        gas_price: sent.gas_price.map(|it| GasPrice::Flat(it.saturating_to())),
+        access_list: sent.access_list.clone().unwrap_or_default(),
     };
     let unsent = std::slice::from_ref(&unsent);
     let taken = StateOverrides::default();

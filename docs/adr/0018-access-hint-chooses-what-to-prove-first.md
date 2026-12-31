@@ -13,6 +13,8 @@ A run in the local EVM finds out what it reads one place at a time, and the next
 
 A node cannot use it to change an answer, to hide a read or to make a told value a proven one. A test gives a run a right hint, a wrong one and none, and wants the same result from all three.
 
+**A proof that a hint led to is a proof like any other.** One that does not pass its check ends the command with exit 4, also when the run would ask for the same place again. Only a place that nobody served waits until the run gets to it. Otherwise a node could serve a wrong proof first and nothing the second time, and its bare word would be the answer.
+
 **A backend that has no hint gives none.** That is the default of the trait. A recorded chain has none, and a node that refuses the method is taken as one without it. Nobody is told, since the answer is the same.
 
 **The told path uses it too.** A run of `sim` on what a node says fetches its state in the same way, through `ToldState`. The bytes go to a store of their own, and the two are different types ([ADR 0014](0014-a-default-answer-is-told-and-types-keep-it-apart-from-proven-state.md)).

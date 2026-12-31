@@ -540,7 +540,10 @@ fn a_handle_of_a_dropped_block_says_so() {
     let first = user.text(&["tail", PROXY]);
     assert!(first.contains("@w1") && first.contains("_owner"), "{first}");
     let held = user.text(&["inspect", "@w1"]);
-    assert!(held.contains("_owner = 0x0000…0007"), "{held}");
+    assert!(
+        held.contains("_owner = 0x0000000000000000000000000000000000000007"),
+        "{held}"
+    );
 
     moving.head(moving.child(moving.latest, 9, "other"));
     let gone = user.run(&["inspect", "@w1", "--json"]);

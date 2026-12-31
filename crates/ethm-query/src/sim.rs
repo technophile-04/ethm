@@ -8,19 +8,20 @@ mod asked;
 mod card;
 mod compared;
 
-use std::{collections::BTreeMap, thread};
+use std::{collections::BTreeMap, sync::Arc, thread};
 
 use alloy_json_abi::Param;
 use alloy_primitives::{Address, B256, Bytes, U64, U256};
 use ethm_core::ValueGrade;
+use ethm_eip8317::EntryPath;
 use ethm_providers::{
-    BlockFacts, BlockRef, Called, EvmRules, Failure, FunctionName, Log, NextBlock, Pinned,
-    RpcFailure, Selector, SimulatedLog, StateOverrides, Unsent,
+    BlockRef, Called, EvmRules, Failure, FunctionName, Head, Log, NextBlock, Pinned, RpcFailure,
+    Selector, SimulatedLog, StateOverrides, Unsent,
 };
 use ethm_state::{Header, StatePoint};
 use ethm_views::{
-    Basis, BlockEnv, Frame, NotSent, Outcome, RunError, Simulation, ToldState, Value, ViewCall,
-    ViewSpec, probe_getter, probe_told, simulate, written,
+    Basis, BlockEnv, Frame, NotGetter, NotSent, Outcome, RunError, Simulation, ToldState, Value,
+    ViewCall, ViewSpec, probe_getter, probe_told, simulate, written,
 };
 
 pub use asked::{Does, MOST_TRIED, SimAsked, TxText, hex};
@@ -36,7 +37,7 @@ use crate::{
     decode,
     engine::{Command, HandleError, Meant, QueryError, error_of},
     events::{Ledger, Thing, count, who},
-    known::Questions,
+    known::{Contract, Questions},
     logs, replay,
     target::Target,
     writes::{Ground, MOST_NAMED, Proofs},
@@ -47,8 +48,22 @@ use asked::Override;
 /// since EIP-7825.
 const MOST_GAS: u64 = 1 << 24;
 
-/// A token, its owner, who may take it, and the item when only one is meant.
-type Allowance = (Address, Address, Address, U256);
+/// Which approval one is: a later one for the same takes its place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Allowance {
+    owner: Address,
+    spender: Address,
+    token: Address,
+    covers: Covers,
+}
+
+/// What of a token an approval is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Covers {
+    Amount,
+    Item(U256),
+    EveryItem,
+}
 
 /// A transaction that was read, with what it was written as.
 struct Read {
@@ -57,13 +72,49 @@ struct Read {
     view: Option<ViewCall>,
 }
 
+/// A transaction as it was asked, with what is known of it before anybody
+/// looked at whom it calls.
+struct Written<'a> {
+    text: &'a TxText,
+    /// It, when it is signed.
+    signed: Option<Unsent>,
+    /// Whom it calls.
+    to: Option<Address>,
+}
+
+/// What is tried.
+struct Question {
+    spec: SimSpec,
+    read: Vec<Read>,
+    taken: StateOverrides,
+}
+
+/// Where the value of a getter is, and what the slot holds now.
+struct Behind {
+    slot: U256,
+    lo: u16,
+    bits: u16,
+    holds: U256,
+}
+
+impl Behind {
+    /// What the slot is with this value in its place, when it fits there.
+    fn with(&self, held: U256, word: U256) -> Option<U256> {
+        let mask = (U256::MAX >> (256 - usize::from(self.bits))) << self.lo;
+        let value = (word << self.lo) & mask;
+        (value >> self.lo == word).then_some((held & !mask) | value)
+    }
+}
+
 /// What both runs start from.
 struct Stage<'a> {
     ground: Ground<'a>,
     /// None on a chain that has other rules than Ethereum.
     env: Option<BlockEnv>,
     next: NextBlock,
-    base_fee: Option<U256>,
+    /// The block whose state it is. It is that of the checked header when the
+    /// state is proven.
+    head: Head,
 }
 
 /// What came of the two runs.
@@ -86,12 +137,24 @@ impl Command<'_> {
             )));
         }
         let header = proofs.map(|it| self.checked(it)).transpose()?;
-        let at = self.pin()?.pinned();
+        let head = self.pin()?;
         let from = asked.from.as_deref();
         let from = from.map(|it| self.address(it)).transpose()?;
-        let mut targets = Vec::new();
-        for transaction in &asked.transactions {
-            targets.push(self.receiver(transaction)?);
+        let from = from.map(|it| it.address);
+        let chain_id = self.engine.chain.chain_id;
+        let mut written = Vec::new();
+        // Whose functions are only named: their ABI says what to send.
+        let mut called = Vec::new();
+        for text in &asked.transactions {
+            let signed = match &text.does {
+                Does::Raw(raw) => Some(asked::signed(raw, chain_id).map_err(QueryError::Usage)?),
+                _ => None,
+            };
+            let to = self.receiver(text, signed.as_ref())?;
+            if matches!(&text.does, Does::Call(it) if it.function.is_some()) {
+                called.extend(to);
+            }
+            written.push(Written { text, signed, to });
         }
         let mut overrides = Vec::new();
         for text in &asked.overrides {
@@ -102,29 +165,69 @@ impl Command<'_> {
             {
                 let target = self.address(contract)?.address;
                 self.wants(target, Some(FunctionName::Name((*function).to_owned())));
-                targets.push(Some(target));
+                called.push(target);
             }
             overrides.push(it);
         }
-        let mut contracts: Vec<Address> = targets.iter().flatten().copied().collect();
+        let mut contracts: Vec<Address> = written.iter().filter_map(|it| it.to).collect();
+        contracts.extend(&called);
         contracts.sort_unstable();
         contracts.dedup();
-        let facts = self.settle_beside(&contracts, |rpc| Ok(rpc.facts(at)?))??;
-        let stage = self.stage(proofs, header, &facts)?;
+        let stage = self.stage(proofs, header, head)?;
 
-        let mut read = Vec::new();
-        let count = asked.transactions.len() as u64;
-        let gas = MOST_GAS.min(facts.gas_limit / count);
-        for (transaction, to) in asked.transactions.iter().zip(&targets) {
-            let sender = from.as_ref().map(|it| it.address);
-            read.push(self.read_one(transaction, *to, sender, gas)?);
+        // What was known of the contracts mostly still holds, so the runs do
+        // not wait for the look that says so.
+        if called.iter().all(|it| self.recall(*it).is_some()) {
+            let learned = |command: &Self| -> Vec<Option<Arc<Contract>>> {
+                called.iter().map(|it| command.learned_of(*it)).collect()
+            };
+            let known = learned(&self);
+            match self.question(&written, from, &overrides, &stage) {
+                Ok(question) => {
+                    let tried = self.run_both(&stage, &question, &contracts)?;
+                    let is_same = |it: &(Option<_>, Option<_>)| match it {
+                        (Some(it), Some(now)) => Arc::ptr_eq(it, now),
+                        _ => false,
+                    };
+                    if known.into_iter().zip(learned(&self)).all(|it| is_same(&it)) {
+                        return self.tried(question, tried, &stage);
+                    }
+                }
+                Err(error) if error.is_failed_check() => return Err(error),
+                // It is asked again by what the contracts are now.
+                Err(_) => {}
+            }
+            self.replaced.clear();
         }
+        self.settle(&contracts)?;
+        let question = self.question(&written, from, &overrides, &stage)?;
+        let tried = self.run_both(&stage, &question, &[])?;
+        self.tried(question, tried, &stage)
+    }
+
+    /// The transactions and the overrides, with every name in them looked up.
+    fn question(
+        &mut self,
+        written: &[Written<'_>],
+        from: Option<Address>,
+        overrides: &[Override<'_>],
+        stage: &Stage<'_>,
+    ) -> Result<Question, QueryError> {
+        let gas = MOST_GAS.min(stage.head.gas_limit / written.len() as u64);
+        let read = written.iter().map(|it| self.read_one(it, from, gas));
+        let read = read.collect::<Result<Vec<Read>, _>>()?;
         let mut taken = StateOverrides::default();
-        for it in &overrides {
-            self.take(it, &stage, &mut taken)?;
+        // Which slot a getter returns is up to the code, so that is first.
+        let is_code = |it: &&Override<'_>| matches!(it, Override::Code { .. });
+        for it in overrides.iter().filter(is_code) {
+            self.take(it, stage, &mut taken)?;
         }
+        for it in overrides.iter().filter(|it| !is_code(it)) {
+            self.take(it, stage, &mut taken)?;
+        }
+        let at = stage.head.pinned();
         let spec = SimSpec::new(at, read.iter().map(|it| &it.unsent), &taken);
-        self.tried(spec, read, &taken, &stage)
+        Ok(Question { spec, read, taken })
     }
 
     /// The simulation that a handle names, run again on the same block.
@@ -140,12 +243,12 @@ impl Command<'_> {
         let header = match proofs {
             Some(proofs) => {
                 let header = proofs.state.header(spec.at.hash)?;
-                self.hold(crate::engine::head_of(&header));
+                self.hold_checked(&header);
                 Some(header)
             }
             None => None,
         };
-        let at = self.pin()?.pinned();
+        let head = self.pin()?;
         let (transactions, taken) = spec.parts();
         let contracts: Vec<Address> = transactions.iter().filter_map(|it| it.to).collect();
         for it in &transactions {
@@ -154,75 +257,79 @@ impl Command<'_> {
                 self.wants(to, selector);
             }
         }
-        let facts = self.settle_beside(&contracts, |rpc| Ok(rpc.facts(at)?))??;
-        let stage = self.stage(proofs, header, &facts)?;
+        let stage = self.stage(proofs, header, head)?;
         let read = transactions
             .into_iter()
             .map(|unsent| Read { unsent, view: None });
-        self.tried(*spec, read.collect(), &taken, &stage)
+        let question = Question {
+            spec: *spec,
+            read: read.collect(),
+            taken,
+        };
+        let tried = self.run_both(&stage, &question, &contracts)?;
+        self.tried(question, tried, &stage)
     }
 
-    /// Holds the command to a block with a checked header. Tokens still say
-    /// what they are: what is proven is the state that a run starts from.
+    /// Holds the command to a block with a checked header. No amount of the
+    /// answer is scaled then: what a token says of its decimals is only told.
     pub(crate) fn checked(&mut self, proofs: Proofs<'_>) -> Result<Header, QueryError> {
         let newest = proofs.state.head()?.latest;
         let header = logs::checked_block(proofs.state, self.asked_at, &newest)?;
-        self.hold(crate::engine::head_of(&header));
+        self.hold_checked(&header);
         Ok(header)
     }
 
+    /// `head` is that of `header` when there is one.
     fn stage<'p>(
         &self,
         proofs: Option<Proofs<'p>>,
         header: Option<Header>,
-        facts: &BlockFacts,
+        head: Head,
     ) -> Result<Stage<'p>, QueryError> {
-        let at = Pinned {
-            number: facts.number,
-            hash: facts.hash,
-        };
-        let base_fee = facts.base_fee_per_gas.map(|it| U256::from(it.to::<u64>()));
-        let base_fee = base_fee.filter(|_| self.engine.chain.rules == EvmRules::Ethereum);
-        if let (Some(proofs), Some(header)) = (proofs, header) {
-            // What the header says of the next block goes to the node as well.
-            let next = BlockEnv::next_of(&header);
-            let env = BlockEnv::after(proofs.state, &header).map_err(RunError::from)?;
-            return Ok(Stage {
-                ground: Ground::Proven(proofs, Box::new(header)),
-                env: Some(env),
-                next,
-                base_fee,
-            });
-        }
+        let at = head.pinned();
+        // It goes to the node as well.
         let next = NextBlock::after(
-            facts.number,
-            facts.timestamp,
-            facts.gas_limit,
-            facts.beneficiary,
+            head.number,
+            head.timestamp,
+            head.gas_limit,
+            head.beneficiary,
         );
+        let (ground, env) = match (proofs, header) {
+            (Some(proofs), Some(header)) => {
+                let env = BlockEnv::after(proofs.state, &header).map_err(RunError::from)?;
+                (Ground::Proven(proofs, Box::new(header)), Some(env))
+            }
+            _ => {
+                let state = ToldState::new(self.rpc.until(self.until), at);
+                let env = BlockEnv::told_after(&self.engine.chain, at, next);
+                (Ground::Told(Box::new(state)), env)
+            }
+        };
         Ok(Stage {
-            ground: Ground::Told(Box::new(ToldState::new(self.rpc.until(self.until), at))),
-            env: BlockEnv::told_after(&self.engine.chain, at, next),
+            ground,
+            env,
             next,
-            base_fee,
+            head,
         })
     }
 
     // --- What was written ---
 
     /// Whom a transaction calls, and what for.
-    fn receiver(&mut self, it: &TxText) -> Result<Option<Address>, QueryError> {
-        let (target, function) = match &it.does {
-            Does::Raw(raw) => {
-                let chain_id = self.engine.chain.chain_id;
-                let read = asked::signed(raw, chain_id).map_err(QueryError::Usage)?;
-                if let Some(to) = read.to {
-                    let selector = decode::selector(&read.data).map(FunctionName::Selector);
-                    self.wants(to, selector);
-                }
-                return Ok(read.to);
+    fn receiver(
+        &mut self,
+        it: &TxText,
+        signed: Option<&Unsent>,
+    ) -> Result<Option<Address>, QueryError> {
+        if let Some(signed) = signed {
+            if let Some(to) = signed.to {
+                let selector = decode::selector(&signed.data).map(FunctionName::Selector);
+                self.wants(to, selector);
             }
-            Does::Data { to: None, .. } => return Ok(None),
+            return Ok(signed.to);
+        }
+        let (target, function) = match &it.does {
+            Does::Raw(_) | Does::Data { to: None, .. } => return Ok(None),
             Does::Data { to: Some(to), data } => {
                 (to, decode::selector(data).map(FunctionName::Selector))
             }
@@ -251,22 +358,19 @@ impl Command<'_> {
 
     fn read_one(
         &mut self,
-        it: &TxText,
-        to: Option<Address>,
+        written: &Written<'_>,
         from: Option<Address>,
         gas: u64,
     ) -> Result<Read, QueryError> {
-        if let Does::Raw(raw) = &it.does {
+        let (it, to) = (written.text, written.to);
+        if let Some(signed) = &written.signed {
             if it.from.is_some() || it.value.is_some() {
                 return Err(QueryError::Usage(
                     "a signed transaction says itself who sends it and how much".into(),
                 ));
             }
-            let chain_id = self.engine.chain.chain_id;
-            let read = asked::signed(raw, chain_id).map_err(QueryError::Usage)?;
-            let gas = Some(read.gas.unwrap_or(gas).min(MOST_GAS));
             return Ok(Read {
-                unsent: Unsent { gas, ..read },
+                unsent: signed.clone(),
                 view: None,
             });
         }
@@ -312,6 +416,7 @@ impl Command<'_> {
                 value: value.unwrap_or_default(),
                 data,
                 gas: Some(gas),
+                ..Unsent::default()
             },
             view,
         })
@@ -353,64 +458,149 @@ impl Command<'_> {
                     args: args.clone(),
                 };
                 let (view, _) = self.view(target, &Meaning::Text(text))?;
-                let ((slot, lo, bits), before) = self.slot_of(&view, function, target, stage)?;
-                let before = taken.slots.get(&(target, slot)).copied().unwrap_or(before);
+                let wrong = |why: String| {
+                    QueryError::Usage(format!(
+                        "{why}: name the slot behind it, as slot:{target}:<slot>=<value>"
+                    ))
+                };
+                if self.runs_one_of(target, &taken.codes) {
+                    return Err(wrong(format!(
+                        "which slot {function} returns is not known of code that is taken to be another"
+                    )));
+                }
                 let output = view.function.outputs.first();
                 let output = output.ok_or_else(|| {
                     QueryError::Usage(format!("{function} returns nothing that could be set"))
                 })?;
                 let word = self.word(output, value)?;
-                let mask = match bits {
-                    256 => U256::MAX,
-                    bits => ((U256::ONE << bits) - U256::ONE) << lo,
+                let set = |behind: &Behind| -> Result<_, QueryError> {
+                    let at = (target, behind.slot);
+                    let held = taken.slots.get(&at).copied().unwrap_or(behind.holds);
+                    let set = behind.with(held, word).ok_or_else(|| {
+                        QueryError::Usage(format!(
+                            "{value} does not fit in what {function} returns"
+                        ))
+                    })?;
+                    Ok((at, set))
                 };
-                let value = (word << lo) & mask;
-                if (value >> lo) != word {
-                    return Err(QueryError::Usage(format!(
-                        "{value} does not fit in what {function} returns"
-                    )));
+                if let Some(behind) = self.by_layout(&view, stage) {
+                    let (at, set) = set(&behind)?;
+                    if self.returns(&view, at, set, word, stage) {
+                        taken.slots.insert(at, set);
+                        return Ok(());
+                    }
                 }
-                taken.slots.insert((target, slot), (before & !mask) | value);
+                let behind = self.by_run(&view, stage)?.map_err(wrong)?;
+                let (at, set) = set(&behind)?;
+                taken.slots.insert(at, set);
             }
         }
         Ok(())
     }
 
-    /// The slot that a function returns, its bits there, and what it holds.
-    /// One that works its answer out has none.
-    fn slot_of(
+    /// Whether a contract runs the code of one of these accounts.
+    fn runs_one_of(&self, contract: Address, codes: &BTreeMap<Address, Bytes>) -> bool {
+        let known = self.contract(contract);
+        let behind = known.and_then(|it| Some(it.running.as_ref()?.address));
+        codes.contains_key(&contract) || behind.is_some_and(|it| codes.contains_key(&it))
+    }
+
+    /// Where the value of a public variable is, by the layout of the verified
+    /// source: its getter has the name of the variable and takes its keys.
+    fn by_layout(&self, view: &ViewCall, stage: &Stage<'_>) -> Option<Behind> {
+        // What is proven has its names from proven code, which is not this.
+        let Ground::Told(state) = &stage.ground else {
+            return None;
+        };
+        let target = view.spec.target;
+        let layout = self
+            .of_source(target, self.contract(target)?.as_ref())?
+            .layout;
+        let words = view.spec.call.get(4..)?.chunks_exact(32);
+        let name = EntryPath {
+            labels: vec![view.function.name.clone()],
+            keys: words.map(Bytes::copy_from_slice).collect(),
+            ..EntryPath::default()
+        };
+        let path = layout.slot_of(&name).ok()?;
+        let slot = path.eval();
+        let [hit] = &layout.locate(slot, Some(&path)).hits[..] else {
+            return None;
+        };
+        let holds = state.word(target, slot).ok()?;
+        Some(Behind {
+            slot,
+            lo: hit.lo,
+            bits: hit.bits,
+            holds,
+        })
+    }
+
+    /// Whether a function returns `word` once a slot is set. A name alone does
+    /// not say so: a private variable and a function can have the same.
+    fn returns(
         &self,
         view: &ViewCall,
-        function: &str,
-        target: Address,
+        at: (Address, U256),
+        set: U256,
+        word: U256,
         stage: &Stage<'_>,
-    ) -> Result<((U256, u16, u16), U256), QueryError> {
-        let env = stage.env.as_ref().ok_or_else(|| {
-            QueryError::Usage(format!(
-                "the slot behind {function} is found by a run here, and {} has rules of its own: name it, as slot:{target}:<slot>=<value>",
+    ) -> bool {
+        let call = Unsent {
+            to: Some(view.spec.target),
+            data: view.spec.call.clone(),
+            ..Unsent::default()
+        };
+        let taken = StateOverrides {
+            slots: [(at, set)].into(),
+            ..StateOverrides::default()
+        };
+        let rpc = self.rpc.until(self.until);
+        let said = rpc.simulate(&[call], &taken, Some(stage.next), stage.head.pinned());
+        let word: Bytes = word.to_be_bytes::<32>().into();
+        said.is_ok_and(|all| {
+            all.iter()
+                .all(|it| it.outcome == Called::Returned(word.clone()))
+        })
+    }
+
+    /// Where the value of a getter is, by running it here, or why there is no
+    /// such place: a function can work its answer out.
+    fn by_run(
+        &self,
+        view: &ViewCall,
+        stage: &Stage<'_>,
+    ) -> Result<Result<Behind, String>, QueryError> {
+        let function = &view.function.name;
+        let Some(env) = &stage.env else {
+            return Ok(Err(format!(
+                "no layout has the slot behind {function}, and {} has rules of its own, so no run here can find it",
                 self.engine.chain.name
-            ))
-        })?;
-        let probe = match &stage.ground {
-            Ground::Told(state) => probe_told(state, env, &view.spec)?,
+            )));
+        };
+        let target = view.spec.target;
+        let not =
+            |reason: NotGetter| format!("{function} is no getter of one slot, since {reason}");
+        let (getter, holds) = match &stage.ground {
+            Ground::Told(state) => match probe_told(state, env, &view.spec)?.getter {
+                Ok(getter) => (getter.clone(), state.word(target, getter.slot)?),
+                Err(reason) => return Ok(Err(not(reason))),
+            },
             Ground::Proven(proofs, header) => {
                 let state = proofs.state.at(StatePoint::end(header.hash()))?;
-                probe_getter(state, env, &view.spec).map_err(RunError::from)?
+                let probe = probe_getter(state, env, &view.spec).map_err(RunError::from)?;
+                match probe.getter {
+                    Ok(getter) => (getter.clone(), state.slot(target, getter.slot)?),
+                    Err(reason) => return Ok(Err(not(reason))),
+                }
             }
         };
-        let getter = probe.getter.map_err(|reason| {
-            QueryError::Usage(format!(
-                "{function} is no getter of one slot, since {reason}: name the slot behind it, as slot:{target}:<slot>=<value>"
-            ))
-        })?;
-        let before = match &stage.ground {
-            Ground::Told(state) => state.word(target, getter.slot)?,
-            Ground::Proven(proofs, header) => {
-                let state = proofs.state.at(StatePoint::end(header.hash()))?;
-                state.slot(target, getter.slot)?
-            }
-        };
-        Ok(((getter.slot, getter.lo, getter.bits), before))
+        Ok(Ok(Behind {
+            slot: getter.slot,
+            lo: getter.lo,
+            bits: getter.bits,
+            holds,
+        }))
     }
 
     /// A value of one word, as the type of an output has it.
@@ -429,15 +619,23 @@ impl Command<'_> {
 
     /// Runs the transactions at the node and here, at the same time. The node
     /// is done first, and the names of what it says are asked for meanwhile.
+    /// `beside` are contracts to look at in this block by then.
     fn run_both(
         &mut self,
         stage: &Stage<'_>,
-        taken: &StateOverrides,
-        unsent: &[Unsent],
-        at: Pinned,
+        question: &Question,
+        beside: &[Address],
     ) -> Result<Tried, QueryError> {
+        let Question { read, taken, .. } = question;
+        let unsent: &[Unsent] = &read.iter().map(|it| it.unsent.clone()).collect::<Vec<_>>();
+        self.replaced = taken.codes.keys().copied().collect();
+        // Nor is it known what amounts a token has whose code is another.
+        for account in taken.codes.keys() {
+            self.take_unit(*account);
+        }
+        let at = stage.head.pinned();
         let rpc = self.rpc.until(self.until);
-        let (node, here, around) = thread::scope(|scope| {
+        let (settled, node, here, around) = thread::scope(|scope| {
             let node = scope.spawn(|| rpc.simulate(unsent, taken, Some(stage.next), at));
             let here = |env: &BlockEnv| {
                 let basis = match &stage.ground {
@@ -450,39 +648,47 @@ impl Command<'_> {
                 simulate(basis, env, taken, unsent).map_err(QueryError::from)
             };
             let here = stage.env.as_ref().map(|env| scope.spawn(move || here(env)));
+            let settled = self.settle(beside);
             let node = joined(node.join());
-            let around = node.as_ref().ok().and_then(|ran| {
+            let whole = node.as_ref().ok().filter(|_| settled.is_ok());
+            let around = whole.and_then(|ran| {
                 let logs = placed(ran.iter().map(|it| &it.logs[..]), at);
-                self.learn_around(unsent, logs.iter().flatten(), None);
-                let questions = self.asked_around(unsent, &logs).ok()?;
+                let near = around(unsent, logs.iter().flatten(), None);
+                let questions = self.asked_around(&near, &logs).ok()?;
                 Some((logs, questions))
             });
-            (node, here.map(|it| joined(it.join())), around)
+            (settled, node, here.map(|it| joined(it.join())), around)
         });
         let is_proven = matches!(stage.ground, Ground::Proven(..));
+        // A check that failed is said before anything else that went wrong.
         let here = match here.transpose() {
             // The node has said what there is to say. Only what this program
             // adds to it is missing.
             Err(QueryError::Node(_)) if node.is_ok() && !is_proven => None,
             here => here?,
         };
+        settled?;
         Ok(Tried { node, here, around })
     }
 
     fn tried(
         mut self,
-        spec: SimSpec,
-        read: Vec<Read>,
-        taken: &StateOverrides,
+        question: Question,
+        tried: Tried,
         stage: &Stage<'_>,
     ) -> Result<Answer, QueryError> {
+        let Question { spec, read, taken } = question;
         let at = spec.at;
         let unsent: Vec<Unsent> = read.iter().map(|it| it.unsent.clone()).collect();
-        let Tried { node, here, around } = self.run_both(stage, taken, &unsent, at)?;
+        let Tried {
+            node,
+            here,
+            around: asked,
+        } = tried;
         let is_proven = matches!(stage.ground, Ground::Proven(..));
         let (compared, shown) = match (node, &here) {
             (Ok(node), Some(here)) => {
-                let compared = Compared::of(&node, &here.runs);
+                let compared = Compared::of(&node, &here.runs, here.stopped.as_ref());
                 let shown = match is_proven {
                     true => of_here(here),
                     false => node.into_iter().map(Ran::from).collect(),
@@ -504,17 +710,20 @@ impl Command<'_> {
             (Err(failure), _) => return Err(failure.into()),
         };
         let logs = placed(shown.iter().map(|it| &it.logs[..]), at);
-        self.learn_around(&unsent, logs.iter().flatten(), here.as_ref());
-        let questions = match around {
+        self.learn_some(&around(&unsent, logs.iter().flatten(), here.as_ref()));
+        let questions = match asked {
             Some((of, questions)) if of == logs => questions,
-            _ => self.asked_around(&unsent, &logs)?,
+            _ => {
+                let to: Vec<Address> = unsent.iter().filter_map(|it| it.to).collect();
+                self.asked_around(&to, &logs)?
+            }
         };
-        let around = |it: &&Log| !is_coin(it.address);
+        let is_event = |it: &&Log| !is_coin(it.address);
         let open = unsent.iter().filter(|it| it.to.is_some());
         let open = open.filter_map(|it| Some((it.to?, decode::selector(&it.data)?)));
         let open = open.filter(|(to, selector)| !self.knows(*to, *selector));
         let open: Vec<Selector> = open.map(|(_, it)| Selector::Function(it)).collect();
-        let emitted = logs.iter().flatten().filter(around);
+        let emitted = logs.iter().flatten().filter(is_event);
         let signatures = self.signatures_around(emitted, open);
 
         let mut all = Ledger::default();
@@ -529,7 +738,7 @@ impl Command<'_> {
                     self.approved(&mut approvals, log);
                 }
             }
-            let own = logs[index].iter().filter(around);
+            let own = logs[index].iter().filter(is_event);
             let events = own.map(|log| self.decoded(log, &questions, &signatures));
             let events = events.collect();
             let path = here.as_ref().and_then(|it| it.runs.get(index));
@@ -550,7 +759,9 @@ impl Command<'_> {
         let mut net = all.net();
         net.sort_by_key(|(account, _)| !senders.contains(account));
         let writes = match (&here, &stage.env) {
-            (Some(ran), Some(env)) => Some(self.named_writes(&stage.ground, env, ran, &unsent)?),
+            (Some(ran), Some(env)) => {
+                Some(self.named_writes(&stage.ground, env, ran, &unsent, &taken)?)
+            }
             _ => None,
         };
         let grade = here.as_ref().map(|it| it.grade);
@@ -561,7 +772,12 @@ impl Command<'_> {
         if is_proven && basis != ValueWord::Proven {
             self.note(UNSIGNED);
         }
-        let stopped = here.as_ref().and_then(|it| it.stopped.clone());
+        let base_fee = stage.head.base_fee;
+        let base_fee = base_fee.filter(|_| self.engine.chain.rules == EvmRules::Ethereum);
+        // One that the node ran is among those that are shown, and that it
+        // stopped here is one of the differences.
+        let stopped = here.as_ref().filter(|it| it.runs.len() == shown.len());
+        let stopped = stopped.and_then(|it| it.stopped.clone());
         let card = SimulationCard {
             spec,
             transactions,
@@ -569,7 +785,7 @@ impl Command<'_> {
             moved: self.moved(&net),
             approvals: approvals.into_iter().map(|(_, it)| it).collect(),
             writes,
-            base_fee: stage.base_fee,
+            base_fee: base_fee.map(U256::from),
             compared,
         };
         let names = card.names();
@@ -579,47 +795,22 @@ impl Command<'_> {
         Ok(answer)
     }
 
-    /// Asks what the amounts are of that a run emitted.
+    /// Asks in one round trip what the amounts are of that a run emitted, and
+    /// what these contracts are. See [`Command::names_around`].
     fn asked_around(
         &mut self,
-        unsent: &[Unsent],
+        contracts: &[Address],
         logs: &[Vec<Log>],
     ) -> Result<Questions, QueryError> {
         self.amounts_in(logs.iter().flatten());
-        let to: Vec<Address> = unsent.iter().filter_map(|it| it.to).collect();
-        let around = |it: &&Log| !is_coin(it.address);
-        self.settled(|command| command.names_around(&to, logs.iter().flatten().filter(around)))
-    }
-
-    /// Learns the contracts that a run went to, so that what they emit and
-    /// write has names. An answer goes on without them.
-    fn learn_around<'l>(
-        &mut self,
-        unsent: &[Unsent],
-        logs: impl Iterator<Item = &'l Log>,
-        here: Option<&Simulation>,
-    ) {
-        let mut around: Vec<Address> = unsent.iter().filter_map(|it| it.to).collect();
-        let runs = here.iter().flat_map(|it| &it.runs);
-        around.extend(
-            runs.clone()
-                .flat_map(|it| &it.path)
-                .filter_map(|it| it.code),
-        );
-        around.extend(runs.flat_map(|it| &it.writes).map(|it| it.account));
-        around.extend(logs.map(|it| it.address));
-        self.learn_some(&around);
+        let some = some_of(contracts);
+        let is_event = |it: &&Log| !is_coin(it.address);
+        self.settled(|command| command.names_around(&some, logs.iter().flatten().filter(is_event)))
     }
 
     /// Learns the first of these contracts, each once.
     pub(crate) fn learn_some(&mut self, addresses: &[Address]) {
-        let mut some: Vec<Address> = Vec::new();
-        for it in addresses {
-            if !is_coin(*it) && !some.contains(it) && some.len() < MOST_NAMED {
-                some.push(*it);
-            }
-        }
-        if let Err(error) = self.settle(&some) {
+        if let Err(error) = self.settle(&some_of(addresses)) {
             self.drop_unsettled();
             self.note(&format!("some names are missing: {error}"));
         }
@@ -632,7 +823,8 @@ impl Command<'_> {
             self.enter(ledger, log);
         }
         let coin = Thing::Token(Address::ZERO);
-        for log in compared::moves(&ran.logs).filter(|it| compared::is_eth(it)) {
+        let moves = compared::moves(&ran.logs).into_iter();
+        for log in moves.filter(|it| compared::is_eth(it)) {
             let [from, to] = [1, 2].map(|at| Address::from_word(log.topics[at]));
             let count = U256::try_from_be_slice(&log.data).unwrap_or_default();
             ledger.moves(from, to, coin, count, B256::ZERO);
@@ -746,23 +938,22 @@ impl Command<'_> {
     /// Notes what a log says that an account allows another one. A later one
     /// takes the place of one before it for the same.
     fn approved(&self, approvals: &mut Vec<(Allowance, Approval)>, log: &Log) {
-        let Some((owner, spender, token, item, allowed)) = self.allowed(log) else {
+        let Some((of, allowed)) = self.allowed(log) else {
             return;
         };
-        let key = (token, owner, spender, item);
-        approvals.retain(|(known, _)| *known != key);
+        approvals.retain(|(known, _)| *known != of);
         let approval = Approval {
-            owner: self.party(owner),
-            spender: self.party(spender),
-            token: self.party(token),
-            through: (log.address != token).then(|| self.party(log.address)),
+            owner: self.party(of.owner),
+            spender: self.party(of.spender),
+            token: self.party(of.token),
+            through: (log.address != of.token).then(|| self.party(log.address)),
             allowed,
         };
-        approvals.push((key, approval));
+        approvals.push((of, approval));
     }
 
     /// Who allows whom how much of what, when a log says so.
-    fn allowed(&self, log: &Log) -> Option<(Address, Address, Address, U256, Allowed)> {
+    fn allowed(&self, log: &Log) -> Option<(Allowance, Allowed)> {
         let known = [
             "event Approval(address indexed owner, address indexed spender, uint256 value)",
             "event Approval(address indexed owner, address indexed approved, uint256 indexed tokenId)",
@@ -773,18 +964,22 @@ impl Command<'_> {
         let events = known.map(|it| alloy_json_abi::Event::parse(it).expect("it is an event"));
         let which = events.iter().position(|it| decode::is_of(it, log))?;
         let fields = decode::fields(&events[which], log)?;
-        let own = log.address;
         let (owner, second) = (who(&fields[0])?, who(&fields[1])?);
-        let of = |token: Address, most: U256, value: U256| match value {
+        let amount = |token: Address, most: U256, value: U256| match value {
             value if value.is_zero() => Allowed::Nothing,
             value if value >= most => Allowed::Everything,
             value => Allowed::Some(self.money(Thing::Token(token), value.to(), false)),
         };
+        let of = Allowance {
+            owner,
+            spender: second,
+            token: log.address,
+            covers: Covers::Amount,
+        };
         Some(match which {
             0 => {
                 let half = U256::ONE << 255;
-                let allowed = of(own, half, count(&fields[2])?);
-                (owner, second, own, U256::ZERO, allowed)
+                (of, amount(of.token, half, count(&fields[2])?))
             }
             1 => {
                 let id = count(&fields[2])?;
@@ -792,20 +987,25 @@ impl Command<'_> {
                     true => Allowed::Nothing,
                     false => Allowed::Item(id),
                 };
-                (owner, second, own, id, allowed)
+                let covers = Covers::Item(id);
+                (Allowance { covers, ..of }, allowed)
             }
             2 => {
                 let allowed = match fields[2].value {
                     Value::Bool(true) => Allowed::EveryItem,
                     _ => Allowed::Nothing,
                 };
-                (owner, second, own, U256::MAX, allowed)
+                let covers = Covers::EveryItem;
+                (Allowance { covers, ..of }, allowed)
             }
             _ => {
-                let spender = who(&fields[2])?;
                 let most = (U256::ONE << 160) - U256::ONE;
-                let allowed = of(second, most, count(&fields[3])?);
-                (owner, spender, second, U256::ZERO, allowed)
+                let of = Allowance {
+                    spender: who(&fields[2])?,
+                    token: second,
+                    ..of
+                };
+                (of, amount(of.token, most, count(&fields[3])?))
             }
         })
     }
@@ -814,6 +1014,33 @@ impl Command<'_> {
 /// What is said when the proofs hold and no source of trust is there.
 pub(crate) const UNSIGNED: &str =
     "the state matches the header of its block, and nobody signed for that header";
+
+/// The contracts that a run went to, so that what they emit and write has
+/// names. An answer goes on without them.
+fn around<'l>(
+    unsent: &[Unsent],
+    logs: impl Iterator<Item = &'l Log>,
+    here: Option<&Simulation>,
+) -> Vec<Address> {
+    let mut around: Vec<Address> = unsent.iter().filter_map(|it| it.to).collect();
+    let runs = here.iter().flat_map(|it| &it.runs);
+    let path = runs.clone().flat_map(|it| &it.path);
+    around.extend(path.filter_map(|it| it.code));
+    around.extend(runs.flat_map(|it| &it.writes).map(|it| it.account));
+    around.extend(logs.map(|it| it.address));
+    around
+}
+
+/// The first of these that can be contracts, each once.
+fn some_of(addresses: &[Address]) -> Vec<Address> {
+    let mut some: Vec<Address> = Vec::new();
+    for it in addresses {
+        if !is_coin(*it) && !some.contains(it) && some.len() < MOST_NAMED {
+            some.push(*it);
+        }
+    }
+    some
+}
 
 /// What a thread came to. A panic in it goes on here.
 fn joined<T>(it: thread::Result<T>) -> T {
@@ -903,7 +1130,12 @@ impl Stopped {
         let sends = open.first().map(|it| (it.from, it.value));
         let (sender, value) = sends.unwrap_or_default();
         match it {
-            NotSent::NotEnough { has, .. } => Self::NotEnough { sender, has, value },
+            NotSent::NotEnough { has, needs } => Self::NotEnough {
+                sender,
+                has,
+                value,
+                needs,
+            },
             NotSent::Invalid(problem) => Self::Invalid(problem),
         }
     }

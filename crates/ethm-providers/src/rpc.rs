@@ -16,7 +16,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, Bytes, U64, U256, hex};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 
 pub use fold::{CallBlock, MULTICALL3};
@@ -24,7 +24,7 @@ pub use logs::{Enough, LogFilter, NewestLogs};
 pub use state::{AccountState, Head, Hints, SentTransaction, StateAnswer, StateQuery, WholeBlock};
 
 use crate::{
-    answers::{Block, BlockRef, Pinned, Receipt, quantity},
+    answers::{Block, BlockRef, Pinned, Receipt},
     cache::ToldCache,
     chain_rpc::{ChainRpc, RpcCall, RpcError},
     endpoint::{OUT_OF_TIME, is_over_in},
@@ -70,6 +70,36 @@ pub struct Unsent {
     pub data: Bytes,
     /// The gas it may use. The node decides when nobody says.
     pub gas: Option<u64>,
+    /// What it pays for gas. Code can read that. Without it gas is free.
+    pub gas_price: Option<GasPrice>,
+    /// What it says that it will read, which it pays for at the start.
+    pub access_list: Vec<AccessEntry>,
+}
+
+/// What a transaction pays for each unit of gas, in wei.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GasPrice {
+    /// This much.
+    Flat(u128),
+    /// The base fee of its block and a tip, and no more than `most` for both
+    /// (EIP-1559).
+    Capped {
+        /// The most for both.
+        most: u128,
+        /// The most of it that is the tip.
+        tip: u128,
+    },
+}
+
+/// One account of the access list that a transaction has (EIP-2930).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessEntry {
+    /// The account.
+    pub address: Address,
+    /// Its slots.
+    pub storage_keys: Vec<B256>,
 }
 
 /// State that is taken to be another than it is.
@@ -112,37 +142,6 @@ impl NextBlock {
             beneficiary,
         }
     }
-}
-
-/// What a run in a block can ask of it.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BlockFacts {
-    /// Its number.
-    #[serde(deserialize_with = "quantity")]
-    pub number: u64,
-    /// Its hash.
-    pub hash: B256,
-    /// The hash of the one before.
-    pub parent_hash: B256,
-    /// Its time in seconds.
-    #[serde(deserialize_with = "quantity")]
-    pub timestamp: u64,
-    /// The gas there is room for.
-    #[serde(deserialize_with = "quantity")]
-    pub gas_limit: u64,
-    /// The price of gas that is burned.
-    #[serde(default)]
-    pub base_fee_per_gas: Option<U64>,
-    /// Who gets the fees.
-    #[serde(rename = "miner")]
-    pub beneficiary: Address,
-    /// Its random number.
-    #[serde(default)]
-    pub mix_hash: B256,
-    /// What the price of a blob is reckoned from.
-    #[serde(default)]
-    pub excess_blob_gas: Option<U64>,
 }
 
 /// What a transaction would do.
@@ -343,14 +342,6 @@ impl Rpc {
         answers.pop().expect("each call has an answer")
     }
 
-    /// What a run in a block can ask of it.
-    pub fn facts(&self, at: Pinned) -> Answer<BlockFacts> {
-        const METHOD: &str = "eth_getBlockByHash";
-        let facts: BlockFacts = self.found(METHOD, json!([at.hash, false]), "that block")?;
-        self.same(METHOD, BlockRef::At(at), facts.hash)?;
-        Ok(facts)
-    }
-
     /// Runs transactions one after another on the state after a block, without
     /// sending any. The node says which block they are in when nobody does.
     pub fn simulate(
@@ -418,15 +409,9 @@ impl Rpc {
         const METHOD: &str = "eth_createAccessList";
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Listed {
-            access_list: Vec<Entry>,
+        struct Expects {
+            access_list: Vec<AccessEntry>,
             gas_used: U64,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Entry {
-            address: Address,
-            storage_keys: Vec<B256>,
         }
         let call = |run: &Unsent| {
             let mut call = json!({ "to": run.to, "data": run.data });
@@ -443,7 +428,7 @@ impl Rpc {
         };
         let read = |said: Said| {
             let said = said.map_err(|error| self.failed(METHOD, &error))?;
-            let listed: Listed = self.read_as(METHOD, &said, "that list")?;
+            let listed: Expects = self.read_as(METHOD, &said, "that list")?;
             let accounts = listed.access_list.into_iter();
             Ok(AccessList {
                 accounts: accounts.map(|it| (it.address, it.storage_keys)).collect(),
@@ -691,6 +676,17 @@ impl Unsent {
             json!({ "from": self.from, "to": self.to, "value": self.value, "input": self.data });
         if let Some(gas) = self.gas {
             call["gas"] = json!(U64::from(gas));
+        }
+        match self.gas_price {
+            None => {}
+            Some(GasPrice::Flat(price)) => call["gasPrice"] = json!(U256::from(price)),
+            Some(GasPrice::Capped { most, tip }) => {
+                call["maxFeePerGas"] = json!(U256::from(most));
+                call["maxPriorityFeePerGas"] = json!(U256::from(tip));
+            }
+        }
+        if !self.access_list.is_empty() {
+            call["accessList"] = json!(self.access_list);
         }
         call
     }

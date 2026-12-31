@@ -8,14 +8,15 @@
 use std::{collections::BTreeMap, mem};
 
 use alloy_eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange};
+use alloy_eips::eip2930::{AccessList, AccessListItem};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use ethm_core::{BlockInput, ChangeList, HintSet, Prestate, TxView, ValueGrade, verify::Log};
-use ethm_providers::{ETH, SimulatedLog, StateOverrides, Unsent};
+use ethm_providers::{ETH, GasPrice, SimulatedLog, StateOverrides, Unsent};
 use ethm_state::{Expected, StateReader};
 use revm::{
     Context, InspectEvm, Inspector, MainBuilder, MainContext,
     context::{
-        ContextTr, TxEnv,
+        ContextTr, TransactionType, TxEnv,
         result::{EVMError, InvalidTransaction},
     },
     interpreter::{
@@ -134,8 +135,9 @@ pub enum FrameKind {
 
 /// Tries transactions on the state of `basis`, in the block of `env`.
 ///
-/// Nothing is asked of a sender but that it has the ETH it sends: no
-/// signature, no nonce, no fee.
+/// Nothing is asked of a sender but that it has the ETH it sends, with that
+/// for the gas where a transaction names a price: no signature, no nonce, and
+/// no fee that the block would take.
 pub fn simulate(
     basis: Basis<'_>,
     env: &BlockEnv,
@@ -174,7 +176,7 @@ fn on(
     fetch_for(&state, &expected, &surely, || {
         let attempt = Recorded::attempt(&state, &env.past);
         run(attempt, env, transactions).1.missed()
-    });
+    })?;
     let (ran, _) = run(Recorded::new(&state, &env.past), env, transactions);
     let (runs, stopped) = ran?;
     Ok(Simulation {
@@ -207,17 +209,8 @@ fn run<'a, S: Source>(
     // What each slot that changed holds by now.
     let mut held = BTreeMap::new();
     for transaction in transactions {
-        let tx = TxEnv {
-            caller: transaction.from,
-            kind: transaction.to.map_or(TxKind::Create, TxKind::Call),
-            value: transaction.value,
-            data: transaction.data.clone(),
-            gas_limit: transaction.gas.unwrap_or(env.evm.block_env.gas_limit),
-            gas_price: 0,
-            chain_id: Some(chain_id),
-            ..TxEnv::default()
-        };
-        let result = match evm.inspect_one_tx(tx) {
+        let room = env.evm.block_env.gas_limit;
+        let result = match evm.inspect_one_tx(sent(transaction, chain_id, room)) {
             Ok(result) => result,
             Err(EVMError::Transaction(error)) => {
                 stopped = Some(error.into());
@@ -264,6 +257,39 @@ fn run<'a, S: Source>(
         });
     }
     (Ok((runs, stopped)), evm.ctx.journaled_state.database)
+}
+
+/// A transaction as the EVM takes it, with all that its code can read of it.
+/// `room` is the gas of one that names none.
+fn sent(it: &Unsent, chain_id: u64, room: u64) -> TxEnv {
+    let (gas_price, gas_priority_fee) = match it.gas_price {
+        None => (0, None),
+        Some(GasPrice::Flat(price)) => (price, None),
+        Some(GasPrice::Capped { most, tip }) => (most, Some(tip)),
+    };
+    let listed = it.access_list.iter().map(|it| AccessListItem {
+        address: it.address,
+        storage_keys: it.storage_keys.clone(),
+    });
+    let access_list = AccessList(listed.collect());
+    let kind = match (gas_priority_fee, access_list.is_empty()) {
+        (Some(_), _) => TransactionType::Eip1559,
+        (None, false) => TransactionType::Eip2930,
+        (None, true) => TransactionType::Legacy,
+    };
+    TxEnv {
+        tx_type: kind.into(),
+        caller: it.from,
+        kind: it.to.map_or(TxKind::Create, TxKind::Call),
+        value: it.value,
+        data: it.data.clone(),
+        gas_limit: it.gas.unwrap_or(room),
+        gas_price,
+        gas_priority_fee,
+        access_list,
+        chain_id: Some(chain_id),
+        ..TxEnv::default()
+    }
 }
 
 impl From<InvalidTransaction> for NotSent {

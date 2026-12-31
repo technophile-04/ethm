@@ -240,9 +240,10 @@ pub(crate) struct Session {
     /// A file from before events had handles has none.
     #[serde(default, rename = "event_handles")]
     events: Table,
-    /// A file from before there were simulations has none.
+    /// None in a file that an earlier version wrote. That one drops what it
+    /// does not know, so there may have been some: see [`Session::open`].
     #[serde(default, rename = "simulation_handles")]
-    simulations: Table,
+    simulations: Option<Table>,
     #[serde(flatten)]
     places: Places,
     #[serde(skip)]
@@ -292,18 +293,31 @@ impl Session {
         };
         let bytes = match fs::read(file) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    simulations: Some(Table::default()),
+                    ..Self::default()
+                });
+            }
             Err(error) => return Err(unreadable(error.to_string())),
         };
         let mut session: Self =
             serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+        // The clock is at least the last number that a simulation has, and
+        // every version keeps it. So the numbers go on from there, and an old
+        // handle never names a new simulation.
+        let last = session.clock.try_into().unwrap_or(u32::MAX);
+        let simulations = session.simulations.get_or_insert_with(|| Table {
+            last,
+            ..Table::default()
+        });
+        simulations.index();
         for table in [
             &mut session.accounts,
             &mut session.transactions,
             &mut session.writes,
             &mut session.views,
             &mut session.events,
-            &mut session.simulations,
         ] {
             table.index();
         }
@@ -370,9 +384,9 @@ impl Session {
             &self.writes,
             &self.views,
             &self.events,
-            &self.simulations,
         ]
-        .iter()
+        .into_iter()
+        .chain(&self.simulations)
         .map(|table| table.held.len())
         .sum()
     }
@@ -391,7 +405,12 @@ impl Session {
                 }
                 Thing::Write(_) => format!("@w{}", self.writes.give(chain, thing, now)),
                 Thing::View(_) => format!("@v{}", self.views.give(chain, thing, now)),
-                Thing::Simulation(_) => format!("@s{}", self.simulations.give(chain, thing, now)),
+                Thing::Simulation(_) => {
+                    let simulations = self.simulations.get_or_insert_default();
+                    let number = simulations.give(chain, thing, now);
+                    self.clock = self.clock.max(number.into());
+                    format!("@s{number}")
+                }
                 Thing::Event { .. } => format!("@e{}", self.events.give(chain, thing, now)),
             })
             .collect()
@@ -415,7 +434,7 @@ impl Session {
             "w" => &mut self.writes,
             "v" => &mut self.views,
             "e" => &mut self.events,
-            "s" => &mut self.simulations,
+            "s" => self.simulations.get_or_insert_default(),
             _ => return Err(unknown()),
         };
         if number == 0 || number > table.last {
@@ -628,6 +647,52 @@ mod tests {
         let file = serde_json::to_value(&session).unwrap();
         assert_eq!(file["accounts"]["held"]["1"]["network"], "hoodi");
         assert!(file["accounts"]["held"]["1"].get("chain").is_none());
+    }
+
+    fn simulation(amount: u64) -> Thing {
+        let spec = serde_json::json!({
+            "at": { "number": 1, "hash": B256::ZERO },
+            "transactions": [{
+                "from": Address::ZERO,
+                "to": Address::ZERO,
+                "value": U256::from(amount),
+                "data": "0x",
+                "gas": null,
+            }],
+            "balances": [],
+            "codes": [],
+            "slots": [],
+        });
+        let spec: ethm_query::SimSpec = serde_json::from_value(spec).unwrap();
+        Thing::Simulation(Box::new(spec))
+    }
+
+    /// A daemon from before there were simulations writes the file without
+    /// them. `@s1` must not come to mean the next one after that.
+    #[test]
+    fn a_simulation_keeps_its_number_through_an_earlier_version() {
+        let dir = scratch("earlier");
+        let file = dir.join("default.json");
+        let mut session = Session::open(&file).unwrap();
+        session.mint(HOODI, vec![account(1)]);
+        assert_eq!(session.mint(HOODI, vec![simulation(1)]), ["@s1"]);
+        let more = (2..6).map(simulation).collect();
+        assert_eq!(session.mint(HOODI, more).pop().unwrap(), "@s5");
+        session.save(&file).unwrap();
+        let mut same = Session::open(&file).unwrap();
+        assert_eq!(same.mint(HOODI, vec![simulation(1)]), ["@s1"]);
+
+        let text = fs::read(&file).unwrap();
+        let mut whole: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        whole.as_object_mut().unwrap().remove("simulation_handles");
+        fs::write(&file, whole.to_string()).unwrap();
+        let mut after = Session::open(&file).unwrap();
+        let gone = after.resolve("@s1", HOODI).unwrap_err();
+        assert_eq!(gone.kind, FailedKind::RefExpired);
+        let new = after.mint(HOODI, vec![simulation(9)]).pop().unwrap();
+        let number: u32 = new.strip_prefix("@s").unwrap().parse().unwrap();
+        assert!(number > 5, "{new}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

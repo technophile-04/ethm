@@ -44,7 +44,7 @@ from     0xd8da…6045 @c3
 moves    nothing
 approval 0x1e00…3c71 may take every item of BoredApeYachtClub 0xbc4c…f13d from 0xd8da…6045
 events   1 ApprovalForAll
-state    1 write in 1 contract · 0 named · 1 located · 0 dark · --writes lists them
+state    1 write in 1 contract · 0 named · 1 unnamed · --writes lists them
 gas      46,196 · about 0.00000316513 ETH
 checked  the node's run and the run here agree
 next     ethm inspect @s1 · ethm show @c1

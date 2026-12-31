@@ -69,8 +69,8 @@ pub use profile::{
 };
 pub use replay::{Exchange, Fetched, Recording, RecordingError, ReplayRpc};
 pub use rpc::{
-    AccessList, AccountState, BlockFacts, CallBlock, Called, ContractCall, ETH, Enough, Head,
-    Hints, LogFilter, MULTICALL3, NewestLogs, NextBlock, Rpc, SentTransaction, Simulated,
+    AccessEntry, AccessList, AccountState, CallBlock, Called, ContractCall, ETH, Enough, GasPrice,
+    Head, Hints, LogFilter, MULTICALL3, NewestLogs, NextBlock, Rpc, SentTransaction, Simulated,
     SimulatedLog, StateAnswer, StateOverrides, StateQuery, Unsent, WholeBlock,
 };
 pub use web::{Fetch, FetchFrom, LiveWeb, Web};

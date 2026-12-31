@@ -9,8 +9,8 @@ runs        0x29fcb43b46531bca003ddc8fcb67ffe91900c762, found by safe
 its code    0xb1f926978a0f44a2c0ec8fe822418ae969bd8c3f18d61e5103100339894f81ff
 layout      0xe96b0dd3cb9c441d9e7e2991d63448e480073e3a3dbb05f1c3cea86f22d44928
 values
-  singleton  0x29fc…c762  chain build
+  singleton  0x29fcB43b46531BcA003ddC8FCB67FFE91900C762  chain build
   ownerCount  1  chain build
   threshold  1  chain build
   nonce  1  chain build
-  _deprecatedDomainSeparator  0x0000…0000  chain build
+  _deprecatedDomainSeparator  0x0000000000000000000000000000000000000000000000000000000000000000  chain build

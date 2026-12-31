@@ -10,7 +10,8 @@ use std::{
 use alloy_primitives::{Address, B256, Bytes, U256, address, bytes, hex, keccak256};
 use ethm_core::{LayoutSet, ValueGrade, prepare};
 use ethm_providers::{
-    ChainRpc, MAINNET, NextBlock, Pinned, Rpc, RpcCall, RpcError, StateOverrides, Unsent,
+    AccessEntry, ChainRpc, GasPrice, MAINNET, NextBlock, Pinned, Rpc, RpcCall, RpcError,
+    StateOverrides, Unsent,
 };
 use ethm_views::{
     Basis, BlockEnv, FrameKind, NotSent, Outcome, Simulation, SlotWrite, ToldState, simulate,
@@ -78,6 +79,7 @@ impl Node {
             "eth_getBlockByHash" => json!({
                 "number": format!("{:#x}", AT.number), "hash": AT.hash,
                 "parentHash": B256::repeat_byte(6), "timestamp": "0x6a000000",
+                "miner": Address::ZERO, "gasLimit": "0x1c9c380",
             }),
             "eth_getBalance" if account() == SENDER => json!("0x64"),
             "eth_getBalance" | "eth_getTransactionCount" => json!("0x0"),
@@ -137,6 +139,7 @@ fn send(to: Address, value: u64, data: &[u8]) -> Unsent {
         value: U256::from(value),
         data: Bytes::copy_from_slice(data),
         gas: Some(1_000_000),
+        ..Unsent::default()
     }
 }
 
@@ -249,6 +252,38 @@ fn an_override_is_there_before_the_first_transaction() {
     taken.codes.insert(INNER, bytes!("00"));
     let ran = run(&Node::new(Hint::Right), &taken, &[send(OUTER, 0, &[1])]);
     assert_eq!(ran.runs[0].outcome, Outcome::Returned(Bytes::new()));
+}
+
+/// A contract can read what is paid for it, and what a transaction says that
+/// it reads is paid for ahead.
+#[test]
+fn a_transaction_keeps_its_price_and_its_access_list() {
+    let mut taken = StateOverrides::default();
+    // `tx.gasprice` goes to slot 0.
+    taken.codes.insert(INNER, bytes!("3a5f55"));
+    taken.balances.insert(SENDER, U256::MAX >> 1);
+    let ran = |gas_price, access_list| {
+        let sent = Unsent {
+            gas_price,
+            access_list,
+            ..send(INNER, 0, &[])
+        };
+        run(&Node::new(Hint::Right), &taken, &[sent]).runs.remove(0)
+    };
+    let paid = |price| ran(price, Vec::new()).writes.first().map(|it| it.after);
+    assert_eq!(paid(None), None, "it is zero, as the slot was");
+    assert_eq!(paid(Some(GasPrice::Flat(7))), Some(U256::from(7)));
+    // Nothing is burned in this block, so the tip is all of it.
+    let capped = GasPrice::Capped { most: 9, tip: 2 };
+    assert_eq!(paid(Some(capped)), Some(U256::from(2)));
+
+    let listed = AccessEntry {
+        address: OUTER,
+        storage_keys: vec![B256::ZERO, B256::repeat_byte(1)],
+    };
+    let price = Some(GasPrice::Flat(7));
+    let more = ran(price, vec![listed]).gas_used - ran(price, Vec::new()).gas_used;
+    assert_eq!(more, 2_400 + 2 * 1_900, "by EIP-2930");
 }
 
 #[test]

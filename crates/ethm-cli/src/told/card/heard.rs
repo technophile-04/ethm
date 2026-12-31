@@ -9,14 +9,13 @@ use ethm_query::{
 
 use super::{Card, KINDS, LAST, code, duration, event, title};
 use crate::{
-    cards::label_of_name,
     line::{Line, Style},
     text::{self, plural},
     told::{
         Writes, Written, amount, count, money, named, native, of_token, pair, party, plain, price,
         rate, symbol, value, values,
     },
-    words::{Room, grouped, label},
+    words::{Room, grouped, label, label_of_name},
 };
 use ethm_daemon::Thing;
 

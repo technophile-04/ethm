@@ -2,7 +2,7 @@
 
 use alloy_primitives::{Address, Bytes, U256};
 use ethm_core::Fact;
-use ethm_providers::{Pinned, StateOverrides, Unsent};
+use ethm_providers::{AccessEntry, GasPrice, Pinned, StateOverrides, Unsent};
 use ethm_views::{Frame, FrameKind};
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,10 @@ struct Tx {
     value: U256,
     data: Bytes,
     gas: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gas_price: Option<GasPrice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    access_list: Vec<AccessEntry>,
 }
 
 impl SimSpec {
@@ -46,6 +50,8 @@ impl SimSpec {
             value: it.value,
             data: it.data.clone(),
             gas: it.gas,
+            gas_price: it.gas_price,
+            access_list: it.access_list.clone(),
         };
         let slots = taken.slots.iter();
         Self {
@@ -68,6 +74,8 @@ impl SimSpec {
             value: it.value,
             data: it.data.clone(),
             gas: it.gas,
+            gas_price: it.gas_price,
+            access_list: it.access_list.clone(),
         };
         let slots = self.slots.iter();
         let taken = StateOverrides {
@@ -174,6 +182,8 @@ pub enum Stopped {
         has: U256,
         /// What it sends, in wei.
         value: U256,
+        /// That with the gas it may use, at the price it names.
+        needs: U256,
     },
     /// It breaks another rule for transactions.
     Invalid(String),

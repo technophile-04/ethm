@@ -15,8 +15,8 @@
 - `blocks` in `tail` leaves out those in which nothing happened, and `range` has all that were read. `is_reorg` says that blocks you saw were undone.
 - `changed` in `diff` has each function that returns something else, and `is_compared` is false when the node no longer has the old state. `writes` in both is what the Change Lists say, or null when nobody served them: `blocks` with the count of each in `tail`, and `writes`, `places` and the `named` ones in `diff`. `is_proven` says whether a trusted head commits to them.
 - An amount is `{"raw", "decimals", "scaled", "token", "symbol", "untrusted": true}`. It is there only where a rule or `--unit` says of which token a number is, and the number itself is beside it in `value`. `token` is null for the coin of the chain, and `symbol` for one that nobody described.
-- `sim` has `transactions`, each with how it `ended`, its `outputs`, `events` and, when it reverted, the `path` of calls down to that. `moved` has what each account gains and loses, and `approvals` who may take what of whom. `writes` is null when only the node ran it. `compared.result` is `agree`, `differ` with the `differences`, `only_node` or `only_here` with a `reason`. `stopped` says why one cannot be sent.
-- `why` has the `moves` of a View by block. For a transaction it prints the `transaction` with a `replay`.
+- `sim` has `transactions`, each with how it `ended`, its `outputs`, `events` and, when it reverted, the `path` of calls down to that. `moved` has what each account gains and loses, and `approvals` who may take what of whom. `writes` is null when only the node ran it, and else has the class of each. `compared.result` is `agree`, `differ` with the `differences`, `only_node` or `only_here` with a `reason`. `stopped` says why one cannot be sent, with what its sender `has` and `needs`.
+- `why` has the `moves` of a View by block, and in `gaps` the blocks that the node did not answer for. For a transaction it prints the `transaction` with a `replay`.
 - `ended` of a call is `returned`, `reverted` or `no_answer`. A revert is an answer.
 - `next` has commands that go on from here, and `left_out` what was cut, or null.
 
@@ -37,7 +37,7 @@ $ ethm inspect @w900 --json
 
 ## Views
 
-`why` for a View has its value in `answer`, all it read in `reads`, and in `moves` each block that moved it. A step of a move has a `cause`: `writes`, with the `idx`, the `transaction` and the `fact_ids` of its `facts`; `clock`; or `fork`, when the rules of the EVM changed. `idx` is the block access index: 0 is before the first transaction, and transaction `n` is `n + 1`. A move whose `steps` is null did happen, and nothing says why.
+`why` for a View has its value in `answer`, all it read in `reads`, and in `moves` each block that moved it. `ens` has the names whose address only a node gave. A step of a move has a `cause`: `writes`, with the `idx`, the `transaction` and the `fact_ids` of its `facts`; `clock`; or `fork`, when the rules of the EVM changed. `idx` is the block access index: 0 is before the first transaction, and transaction `n` is `n + 1`. A move whose `steps` is null did happen, and nothing says why.
 
 ## Exit codes
 

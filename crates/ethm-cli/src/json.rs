@@ -649,6 +649,11 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, refusal: Option<&Failure>) ->
             "function": untrusted_up_to(200, &call.function.signature()),
             "args": call.args().as_deref().map(outputs),
             "calldata": call.spec.call,
+            "ens": found.resolved.iter().map(|it| json!({
+                "name": untrusted(&it.name),
+                "address": it.address,
+                "checked": false,
+            })).collect::<Vec<_>>(),
         },
         "answer": outcome(call, &found.outcome),
         "tokens": view_tokens(found.checked),

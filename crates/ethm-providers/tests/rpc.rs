@@ -14,9 +14,9 @@ use std::{
 use alloy_primitives::{Address, B256, Bytes, U256, b256, hex};
 use common::{replay, rpc};
 use ethm_providers::{
-    BlockRange, BlockRef, CallBlock, Called, ChainRpc, ContractCall, ETH, Failure, Hints,
-    LogFilter, MULTICALL3, Pinned, ReplayRpc, Rpc, RpcCall, RpcError, RpcFailure, StateAnswer,
-    StateOverrides, StateQuery,
+    AccessEntry, BlockRange, BlockRef, CallBlock, Called, ChainRpc, ContractCall, ETH, Failure,
+    GasPrice, Hints, LogFilter, MULTICALL3, Pinned, ReplayRpc, Rpc, RpcCall, RpcError, RpcFailure,
+    StateAnswer, StateOverrides, StateQuery, Unsent,
 };
 use serde_json::{
     Value, json,
@@ -221,6 +221,35 @@ fn a_simulation_shows_eth_and_tokens_that_move() {
     assert_eq!(U256::from_be_slice(&ran[0].logs[0].data), U256::ONE);
     assert_eq!(ran[1].outcome, Called::Reverted(Bytes::new()));
     assert!(ran[1].logs.is_empty());
+}
+
+/// What a contract can read of a transaction is asked of the node as well.
+#[test]
+fn a_transaction_is_sent_with_its_price_and_its_access_list() {
+    let (rpc, replay, at) = rpc("mainnet-state");
+    let with = |gas_price| Unsent {
+        gas_price: Some(gas_price),
+        access_list: vec![AccessEntry {
+            address: questions::USDC,
+            storage_keys: vec![B256::ZERO],
+        }],
+        ..questions::decimals()
+    };
+    let flat = with(GasPrice::Flat(7));
+    let capped = with(GasPrice::Capped { most: 9, tip: 2 });
+    // The recording has no answer, and what was asked is there to look at.
+    let none = StateOverrides::default();
+    assert!(rpc.simulate(&[flat, capped], &none, None, at).is_err());
+    let asked = replay.asked().pop().unwrap().remove(0);
+    let calls = &asked.params[0]["blockStateCalls"][0]["calls"];
+    assert_eq!(calls[0]["gasPrice"], "0x7");
+    assert_eq!(calls[1]["maxFeePerGas"], "0x9");
+    assert_eq!(calls[1]["maxPriorityFeePerGas"], "0x2");
+    let list = json!([{ "address": questions::USDC, "storageKeys": [B256::ZERO] }]);
+    assert_eq!(
+        (&calls[0]["accessList"], &calls[1]["accessList"]),
+        (&list, &list)
+    );
 }
 
 fn window(at: Pinned) -> BlockRange {
@@ -448,7 +477,7 @@ impl OutOfOrder {
                 let is_other = self.is_replaced && call.params[0] == json!("0x1");
                 let hash = block_hash(if is_other { 9 } else { number });
                 json!({ "number": format!("{number:#x}"), "hash": hash,
-                    "parentHash": B256::ZERO, "timestamp": "0x1" })
+                    "parentHash": B256::ZERO, "timestamp": "0x1", "miner": Address::ZERO, "gasLimit": "0x1c9c380" })
             }
             "eth_getCode" => json!(Bytes::from(vec![
                 u8::try_from(self.block(&call.params[1])?)

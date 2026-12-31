@@ -57,16 +57,53 @@ pub struct WhyCard {
     pub view: NamedView,
     /// The blocks that were looked at.
     pub blocks: Blocks,
-    /// What it returned before the first of them. None when it did not return.
-    pub before: Option<Vec<Shown>>,
+    /// What it returned before the first of them.
+    pub before: Ending,
     /// What it returned after the last one.
-    pub after: Option<Vec<Shown>>,
+    pub after: Ending,
     /// The blocks in which it moved, the oldest first.
     pub moves: Vec<ViewStep>,
+    /// The blocks that no node answered for, the oldest first. Whether it
+    /// moved in one of them is not among the `moves`.
+    pub gaps: Vec<ViewGap>,
     /// The contracts that it reads, when a run here could say.
     pub reads: Vec<Party>,
     /// Whether the blocks have Change Lists, so that the step can be had.
     pub has_change_lists: bool,
+}
+
+/// How a View ended after a block.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ending {
+    /// It returned this.
+    Returned(Vec<Shown>),
+    /// It did not return: it reverted, or what came back is not of its types.
+    Failed,
+    /// The node did not say.
+    Unsaid,
+}
+
+impl Ending {
+    /// What it returned, when it did.
+    pub fn returned(&self) -> Option<&[Shown]> {
+        match self {
+            Self::Returned(values) => Some(values),
+            Self::Failed | Self::Unsaid => None,
+        }
+    }
+}
+
+/// Blocks in a row at whose end the node did not say what a View returned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewGap {
+    /// The first of them.
+    pub from: u64,
+    /// The last one.
+    pub to: u64,
+    /// Whether it ends in another way after them than before. None when that
+    /// is not known of one of the two sides.
+    pub moved: Option<bool>,
 }
 
 /// One block in which a View moved.
@@ -174,16 +211,21 @@ impl Command<'_> {
 
         let points: Vec<Pinned> = heads.iter().map(Head::pinned).collect();
         let mut watched = self.values_in(vec![view.clone()], &points)?;
-        let values = watched.pop().map(|it| it.values).unwrap_or_default();
-        if values.is_empty() {
-            self.note("it returned nothing in any of these blocks");
-        }
-        let at = |number: u64| values.get(&number).cloned();
-        let moved: Vec<&[Head]> = heads.windows(2).collect();
-        let moved = moved
-            .into_iter()
-            .filter(|pair| values.get(&pair[0].number) != values.get(&pair[1].number));
+        let watched = watched.pop().expect("one View was asked");
+        let ending = |number: u64| match watched.values.get(&number) {
+            _ if watched.unsaid.contains(&number) => Ending::Unsaid,
+            Some(values) => Ending::Returned(values.clone()),
+            None => Ending::Failed,
+        };
+        let at = |number: u64| watched.values.get(&number).cloned();
+        // Only two blocks in a row that are both known show a move.
+        let is_known = |it: &Head| !watched.unsaid.contains(&it.number);
+        let moved = heads.windows(2).filter(|pair| {
+            let is_same = at(pair[0].number) == at(pair[1].number);
+            pair.iter().all(is_known) && !is_same
+        });
         let moved: Vec<(Head, Head)> = moved.map(|pair| (pair[0], pair[1])).collect();
+        let gaps = gaps(&numbers, ending);
 
         let mut around: Vec<Address> = vec![contract];
         around.extend(reads.iter().copied().filter(|it| *it != contract));
@@ -232,9 +274,10 @@ impl Command<'_> {
                 seconds: last.timestamp.checked_sub(heads[1].timestamp),
                 asked: None,
             },
-            before: at(first.number),
-            after: at(last.number),
+            before: ending(first.number),
+            after: ending(last.number),
             moves,
+            gaps,
             reads: around[1..].iter().map(|it| self.party(*it)).collect(),
             has_change_lists: last.has_change_list,
         };
@@ -249,8 +292,7 @@ impl Command<'_> {
             return Err(format!("{} has rules of its own", chain.name));
         }
         let rpc = self.rpc.until(self.until);
-        let facts = rpc.facts(head.pinned()).map_err(|it| it.to_string())?;
-        let env = BlockEnv::told(chain, &facts).ok_or("its block cannot be run here")?;
+        let env = BlockEnv::told(chain, &head).ok_or("its block cannot be run here")?;
         let state = ToldState::new(rpc, head.pinned());
         let ran = eval_told(&state, &env, spec).map_err(|it| it.to_string())?;
         Ok(ran.reads.accounts().into_iter().collect())
@@ -301,6 +343,27 @@ impl Command<'_> {
     }
 }
 
+/// The stretches of these blocks that nothing is known of.
+fn gaps(numbers: &[u64], ending: impl Fn(u64) -> Ending) -> Vec<ViewGap> {
+    let endings: Vec<Ending> = numbers.iter().map(|it| ending(*it)).collect();
+    let mut gaps = Vec::new();
+    let mut at = 0;
+    for run in endings.chunk_by(|one, next| (*one == Ending::Unsaid) == (*next == Ending::Unsaid)) {
+        let after = at + run.len();
+        if run[0] == Ending::Unsaid {
+            let before = at.checked_sub(1).map(|it| &endings[it]);
+            let sides = before.zip(endings.get(after));
+            gaps.push(ViewGap {
+                from: numbers[at],
+                to: numbers[after - 1],
+                moved: sides.map(|(before, after)| before != after),
+            });
+        }
+        at = after;
+    }
+    gaps
+}
+
 fn no_transaction(text: &str) -> QueryError {
     QueryError::Usage(format!("{text} is no transaction"))
 }
@@ -327,4 +390,36 @@ fn names_any(log: &Log, words: &[B256]) -> bool {
     words
         .iter()
         .any(|it| log.topics.contains(it) || in_data(it))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a node does not say is not what it says of a View that fails.
+    #[test]
+    fn what_a_node_does_not_say_is_a_gap_and_no_move() {
+        let returned = || Ending::Returned(Vec::new());
+        let gaps = |endings: &[Ending]| {
+            let numbers: Vec<u64> = (10..10 + endings.len() as u64).collect();
+            let all = gaps(&numbers, |it| endings[(it - 10) as usize].clone());
+            all.into_iter()
+                .map(|it| (it.from, it.to, it.moved))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(gaps(&[returned(), Ending::Failed, returned()]), []);
+        let unsaid = || Ending::Unsaid;
+        assert_eq!(
+            gaps(&[returned(), unsaid(), unsaid(), returned()]),
+            [(11, 12, Some(false))]
+        );
+        assert_eq!(
+            gaps(&[returned(), unsaid(), Ending::Failed]),
+            [(11, 11, Some(true))]
+        );
+        assert_eq!(
+            gaps(&[unsaid(), returned(), unsaid()]),
+            [(10, 10, None), (12, 12, None)]
+        );
+    }
 }

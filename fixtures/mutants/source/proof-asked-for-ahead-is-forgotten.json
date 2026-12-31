@@ -1,0 +1,9 @@
+{
+  "about": "A proof that was asked for ahead and did not pass its check is dropped, so that a node which has nothing the second time is taken at its word.",
+  "file": "crates/ethm-state/src/state.rs",
+  "find": "read.try_for_each(|it| unless(it, StateError::is_missing).map(drop))",
+  "replace": "read.try_for_each(|it| unless(it, |_| true).map(drop))",
+  "package": "ethm-query",
+  "test": "sim",
+  "caught_by": "a_wrong_proof_is_not_forgotten_when_the_next_one_is_missing"
+}

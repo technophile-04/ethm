@@ -8,7 +8,7 @@ moves    0xd8da…6045  -0.1 ETH  +158.529842 "USDC"
          WETH 0xc02a…6cc2 @c4  +0.1 ETH
 approval none changed
 events   2 Transfer · 1 Deposit · 1 Swap
-state    6 writes in 3 contracts · 1 named · 2 located · 3 dark · --writes lists them
+state    6 writes in 3 contracts · 1 named · 5 unnamed · --writes lists them
 gas      119,827 · about 0.00000820998 ETH
 checked  the node's run and the run here agree
 next     ethm inspect @s1 · ethm show @c1

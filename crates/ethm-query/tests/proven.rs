@@ -105,6 +105,7 @@ fn said_of(block: &Header) -> serde_json::Value {
     json!({
         "number": format!("{:#x}", block.number()), "hash": block.hash(),
         "parentHash": block.parent_hash(), "timestamp": format!("{:#x}", block.timestamp()),
+        "miner": Address::ZERO, "gasLimit": "0x1c9c380",
     })
 }
 

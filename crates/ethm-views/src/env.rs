@@ -7,7 +7,7 @@ use alloy_eips::{eip7840::BlobParams, eip7892::BlobScheduleBlobParams};
 use alloy_evm::EvmEnv;
 use alloy_hardforks::{EthereumChainHardforks, EthereumHardforks};
 use ethm_core::{Header, ValueGrade};
-use ethm_providers::{BlockFacts, ChainProfile, EvmRules, NextBlock, Pinned};
+use ethm_providers::{ChainProfile, EvmRules, Head, NextBlock, Pinned};
 use ethm_state::{Chain, State};
 use revm::primitives::hardfork::SpecId;
 
@@ -59,15 +59,15 @@ impl BlockEnv {
     /// The environment of a block by what a node says of it. There is none on
     /// a chain whose transactions do not run by Ethereum's rules: a run there
     /// would be of another machine.
-    pub fn told(chain: &ChainProfile, block: &BlockFacts) -> Option<Self> {
+    pub fn told(chain: &ChainProfile, block: &Head) -> Option<Self> {
         let fields = Fields {
             number: block.number,
             timestamp: block.timestamp,
             gas_limit: block.gas_limit,
             beneficiary: block.beneficiary,
             mix_hash: block.mix_hash,
-            base_fee_per_gas: Some(block.base_fee_per_gas.unwrap_or_default().to()),
-            excess_blob_gas: block.excess_blob_gas.map(|it| it.to()),
+            base_fee_per_gas: Some(block.base_fee.unwrap_or_default()),
+            excess_blob_gas: block.excess_blob_gas,
             ..Fields::default()
         };
         let past = Past::Told(Pinned {

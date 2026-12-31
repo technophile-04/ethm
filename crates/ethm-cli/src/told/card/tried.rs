@@ -5,7 +5,7 @@ use alloy_primitives::U256;
 use ethm_core::{Class, Fact};
 use ethm_daemon::Thing;
 use ethm_query::{
-    Allowed, Answer, Approval, CallCard, Compared, Ended, FrameCard, ReplayCard, Returned,
+    Allowed, Answer, Approval, CallCard, Compared, Ended, Ending, FrameCard, ReplayCard, Returned,
     SimulationCard, Stopped, TransactionCard, TriedCard, ViewStep, WhyCard,
 };
 use ethm_state::Chain;
@@ -18,6 +18,8 @@ use crate::{
     words::{Room, escaped, grouped, raw},
 };
 
+/// That the node and the run here do not say the same.
+const DIFFER: &str = "!! two runs of it differ";
 /// The most accounts of what moved, and the most approvals, that a card has.
 const MOVED: usize = 6;
 const APPROVED: usize = 6;
@@ -28,22 +30,25 @@ const VALUES: usize = 2;
 /// The most transactions beside one move.
 const BESIDE: usize = 2;
 
-/// Which contracts wrote, and how much is known about the writes.
+/// Which contracts wrote, and how many of the writes have a name. What else
+/// is known of those that have none is for `inspect`.
 fn known_of(facts: &[Fact]) -> String {
     let mut contracts: Vec<_> = facts.iter().map(|it| it.account).collect();
     contracts.sort_unstable();
     contracts.dedup();
-    let mut words = format!(
-        "{} in {} · ",
+    let unnamed = unnamed(facts);
+    format!(
+        "{} in {} · {} named · {unnamed} unnamed",
         plural(facts.len() as u64, "write"),
         plural(contracts.len() as u64, "contract"),
-    );
-    let classes = [Class::Named, Class::Located, Class::Dark].map(|class| {
-        let of = facts.iter().filter(|it| it.class() == Some(class));
-        format!("{} {}", of.count(), class.word())
-    });
-    words += &classes.join(" · ");
-    words
+        facts.len() - unnamed,
+    )
+}
+
+/// How many of these have no name that is known to be right.
+fn unnamed(facts: &[Fact]) -> usize {
+    let named = facts.iter().filter(|it| it.class() == Some(Class::Named));
+    facts.len() - named.count()
 }
 
 /// The word for how all of them end.
@@ -76,13 +81,14 @@ impl Card {
             .text(" · ")
             .styled(style, word);
         let header = match &it.compared {
-            Compared::Differ(_) => header.styled(Style::Bad, " · !! two runs of it differ"),
+            Compared::Differ(_) => header.text(" · ").styled(Style::Bad, DIFFER),
             _ => header,
         };
         self.page.push(badge(header, answer));
         if let Compared::Differ(all) = &it.compared {
-            self.loud = all.len();
+            self.alarm = Some(DIFFER);
             for differs in all {
+                self.kept.insert(self.page.lines.len(), None);
                 let of = match it.transactions.len() {
                     1 => String::new(),
                     _ => format!(" of #{}", differs.transaction + 1),
@@ -199,13 +205,22 @@ impl Card {
             at => title("stops").text(format!("#{} cannot be sent: ", at + 1)),
         };
         self.page.push(match it {
-            Stopped::NotEnough { sender, has, value } => line
-                .account(self.chain, *sender, true)
-                .text(format!(
-                    " has {} and this sends {} · --override balance:<address>=<amount> tries it with more",
+            Stopped::NotEnough {
+                sender,
+                has,
+                value,
+                needs,
+            } => {
+                let with_gas = match needs > value {
+                    true => format!(", and with its gas needs {}", native(self.chain, *needs)),
+                    false => String::new(),
+                };
+                line.account(self.chain, *sender, true).text(format!(
+                    " has {} and this sends {}{with_gas} · --override balance:<address>=<amount> tries it with more",
                     native(self.chain, *has),
                     native(self.chain, *value)
-                )),
+                ))
+            }
             Stopped::Invalid(problem) => {
                 let problem: String = escaped(problem).chars().take(super::NOTE).collect();
                 line.text(problem)
@@ -256,7 +271,7 @@ impl Card {
         }
     }
 
-    /// Who may take what of whom. What a reader has to see is first: how much.
+    /// Who may take what of whom. What matters most is first: how much.
     fn approval(&self, line: Line, it: &Approval) -> Line {
         let chain = self.chain;
         let line = party(chain, line, &it.spender).text(" may take ");
@@ -302,6 +317,13 @@ impl Card {
         let lists = extra.lists_writes || self.cap.is_none();
         if !lists {
             words += " · --writes lists them";
+        }
+        // A write that nobody can name is said in any room.
+        let unnamed = unnamed(facts);
+        if unnamed > 0 {
+            let short = format!("{unnamed} of {} writes unnamed", facts.len());
+            let short = title("state").text(short);
+            self.kept.insert(self.page.lines.len(), Some(short));
         }
         self.page.push(title("state").text(words));
         if !lists {
@@ -441,7 +463,7 @@ impl Card {
     pub(super) fn replay(&self, it: &ReplayCard) -> Line {
         match &it.ended {
             Ended::Succeeded(_) => title("reverted").text(
-                "but not when it ran again on the state before its block: what came before it in its block decided it",
+                "but it succeeds when it is replayed on the state before its block, so no reason is known",
             ),
             ended => self
                 .ended(title("reverted"), ended)
@@ -482,31 +504,24 @@ impl Card {
             .handle(view)
             .text(format!(" · {}", heard::span(&it.blocks)));
         self.page.push(badge(header, answer));
-        let blocks = plural(it.blocks.count(), "block");
-        self.page.push(match (&it.before, &it.after) {
-            (Some(_), Some(after)) if it.moves.is_empty() => {
-                let line = values(self.chain, title("is"), after, " · ");
-                line.text(format!(" · did not move in {blocks}"))
-            }
-            (Some(before), Some(after)) => {
-                let is_back = before
-                    .iter()
-                    .map(|it| &it.value)
-                    .eq(after.iter().map(|it| &it.value));
-                let line = match is_back {
-                    true => values(self.chain, title("moved"), after, " · ").text(" again"),
-                    false => heard::moved(self.chain, title("moved"), before, after, VALUES),
-                };
-                line.text(format!(" · in {} of {blocks}", it.moves.len()))
-            }
-            (None, None) => title("moved").text(format!("it returned at neither end of {blocks}")),
-            (None, Some(_)) => {
-                title("moved").text("it did not return before these blocks, and does now")
-            }
-            (Some(_), None) => {
-                title("moved").text("it returned before these blocks, and does not now")
-            }
-        });
+        self.page.push(self.moved_in(it));
+        for gap in &it.gaps {
+            let blocks = match gap.from == gap.to {
+                true => format!("block {}", grouped(&gap.to.to_string())),
+                false => format!(
+                    "blocks {}..{}",
+                    grouped(&gap.from.to_string()),
+                    grouped(&gap.to.to_string())
+                ),
+            };
+            let line =
+                title("unknown").text(format!("{blocks}: the node did not say what it returned"));
+            self.page.push(match gap.moved {
+                Some(true) => line.styled(Style::Warn, ", and it moved around there"),
+                Some(false) => line.text(", and it is the same on both sides"),
+                None => line,
+            });
+        }
         // The newest first: that is what is asked about most.
         for step in it.moves.iter().rev() {
             self.rows.push(self.step(step));
@@ -523,6 +538,49 @@ impl Card {
             };
             self.left_out.push(Line::new().styled(Style::Faint, line));
         }
+    }
+
+    /// What a View returned at the two ends of the blocks, and how often it
+    /// moved between them.
+    fn moved_in(&self, it: &WhyCard) -> Line {
+        let blocks = plural(it.blocks.count(), "block");
+        let moves = it.moves.len();
+        let seen = match moves {
+            0 => format!("no move was seen in {blocks}"),
+            moves => format!("in {moves} of {blocks}"),
+        };
+        let ends = match (&it.before, &it.after) {
+            (Ending::Returned(_), Ending::Returned(after)) if moves == 0 && it.gaps.is_empty() => {
+                let line = values(self.chain, title("is"), after, " · ");
+                return line.text(format!(" · did not move in {blocks}"));
+            }
+            (Ending::Returned(before), Ending::Returned(after)) => {
+                let is_back = before
+                    .iter()
+                    .map(|it| &it.value)
+                    .eq(after.iter().map(|it| &it.value));
+                let line = match (is_back, moves) {
+                    (true, 0) => values(self.chain, title("is"), after, " · "),
+                    (true, _) => values(self.chain, title("moved"), after, " · ").text(" again"),
+                    (false, _) => heard::moved(self.chain, title("moved"), before, after, VALUES),
+                };
+                return line.text(format!(" · {seen}"));
+            }
+            (Ending::Failed, Ending::Failed) => "it returned at neither end".into(),
+            (before, after) => {
+                let word = |it: &Ending, returned: &str, failed: &str| match it {
+                    Ending::Returned(_) => returned.to_owned(),
+                    Ending::Failed => failed.to_owned(),
+                    Ending::Unsaid => "the node did not say what it returned".to_owned(),
+                };
+                format!(
+                    "before: {} · after: {}",
+                    word(before, "it returned", "it did not return"),
+                    word(after, "it returns", "it does not return")
+                )
+            }
+        };
+        title("moved").text(format!("{ends} · {seen}"))
     }
 
     fn step(&self, it: &ViewStep) -> Line {

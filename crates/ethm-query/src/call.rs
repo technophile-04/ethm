@@ -401,9 +401,14 @@ impl Command<'_> {
                 Some(_) => Some(self.prove(&questions, &asked)?),
                 None => None,
             };
-            let look = self.look(contracts, &mut questions);
+            // What was proven is not asked of the node as well.
+            let mut told = match of_proof {
+                Some(_) => Questions::default(),
+                None => std::mem::take(&mut questions),
+            };
+            let look = self.look(contracts, &mut told);
             let mut query = StateQuery {
-                calls: questions.calls.clone(),
+                calls: told.calls.clone(),
                 hints: look.hints.clone(),
                 ..StateQuery::default()
             };
@@ -413,9 +418,9 @@ impl Command<'_> {
             match self.rpc.read(self.at, &query) {
                 Ok(mut answer) => {
                     self.hold(answer.head);
-                    questions.hear(std::mem::take(&mut answer.calls));
+                    told.hear(std::mem::take(&mut answer.calls));
                     said = std::mem::take(&mut answer.alone);
-                    if !self.looked(&look, &answer, &questions)? {
+                    if !self.looked(&look, &answer, &told)? {
                         return Ok(None);
                     }
                 }
@@ -425,8 +430,8 @@ impl Command<'_> {
                 }
                 Err(failure) => return Err(failure.into()),
             }
+            questions = told;
             if let Some((of_rules, of_calls)) = of_proof {
-                // What a node says of the same is not looked at.
                 questions = of_rules;
                 said = of_calls;
             }

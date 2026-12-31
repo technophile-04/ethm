@@ -55,8 +55,11 @@ pub struct TailAsked {
 /// A View with what it returned at some blocks.
 pub(crate) struct Watched {
     pub(crate) view: NamedView,
-    /// None where nobody can say.
+    /// Without the blocks at whose end it did not return.
     pub(crate) values: BTreeMap<u64, Vec<Shown>>,
+    /// The blocks for which the node did not say what it returned. That says
+    /// nothing of whether it did.
+    pub(crate) unsaid: BTreeSet<u64>,
 }
 
 impl Command<'_> {
@@ -485,11 +488,14 @@ impl Command<'_> {
         {
             points.push(ends.last);
         }
-        self.values_in(views, &points)
+        let mut watched = self.values_in(views, &points)?;
+        // One that returned nothing anywhere is not followed. It is left out
+        // here, since a move names its View by its place among these.
+        watched.retain(|it| !it.values.is_empty());
+        Ok(watched)
     }
 
-    /// What Views returned at the end of some blocks. One that returned
-    /// nothing in any of them is left out.
+    /// What Views returned at the end of some blocks.
     pub(crate) fn values_in(
         &mut self,
         views: Vec<NamedView>,
@@ -547,6 +553,7 @@ impl Command<'_> {
         let mut watched = Vec::new();
         for (which, view) in views.into_iter().enumerate() {
             let mut values = BTreeMap::new();
+            let mut unsaid = BTreeSet::new();
             for (point, said) in points.iter().zip(&said) {
                 match &said[which] {
                     Ok(Called::Returned(bytes)) => {
@@ -559,17 +566,18 @@ impl Command<'_> {
                     }
                     Ok(Called::Reverted(_)) => {}
                     Err(failure) => {
+                        unsaid.insert(point.number);
                         self.note(&format!(
                             "the Views are not followed all the way: {failure}"
                         ));
                     }
                 }
             }
-            // One that said nothing anywhere is not followed. It is left out
-            // here, since a move names its View by its place among these.
-            if !values.is_empty() {
-                watched.push(Watched { view, values });
-            }
+            watched.push(Watched {
+                view,
+                values,
+                unsaid,
+            });
         }
         Ok(watched)
     }

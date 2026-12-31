@@ -7,7 +7,7 @@ moves    0x0000…beef  -1,000 "USDC"
          0xd8da…6045  +1,000 "USDC"
 approval none changed
 events   1 Transfer
-state    2 writes in 1 contract · 0 named · 2 located · 0 dark · --writes lists them
+state    2 writes in 1 contract · 0 named · 2 unnamed · --writes lists them
 gas      40,348 · about 0.00000276445 ETH
 taken    1 place to be another value than it is there
 checked  the node's run and the run here agree

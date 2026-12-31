@@ -18,7 +18,7 @@ use std::{
 use alloy_primitives::{Address, B256, U256, address, keccak256};
 use common::rpc;
 use ethm_providers::{
-    BlockRange, BlockRef, Enough, Failure, Head, HistoryProvider, LiveRpc, Log, LogFilter, Mined,
+    BlockRange, BlockRef, Enough, Failure, HistoryProvider, LiveRpc, Log, LogFilter, Mined,
     ProviderError, RecentLogs, RecordedHistory, Rpc,
 };
 use serde_json::{Value, json};
@@ -140,7 +140,7 @@ impl Chain {
         json!({
             "number": format!("{number:#x}"), "hash": Self::hash(number),
             "parentHash": Self::hash(number.wrapping_sub(1)), "timestamp": format!("{:#x}", Self::time(number)), "gasUsed": "0x0",
-            "gasLimit": "0x1", "transactions": transactions.collect::<Vec<_>>(),
+            "gasLimit": "0x1", "miner": Address::ZERO, "transactions": transactions.collect::<Vec<_>>(),
         })
     }
 
@@ -850,13 +850,7 @@ fn logs_that_contradict_each_other_are_no_answer_wherever_they_come_from() {
 #[test]
 fn the_first_block_since_a_time_is_found() {
     let (rpc, _) = Chain::of(&[]).serve();
-    let head = Head {
-        number: HEAD,
-        hash: Chain::hash(HEAD),
-        parent_hash: Chain::hash(HEAD - 1),
-        timestamp: Chain::time(HEAD),
-        has_change_list: false,
-    };
+    let head = rpc.head(BlockRef::Number(HEAD)).unwrap();
     let is_first = |time: u64, found: u64| {
         assert!(Chain::time(found) >= time, "{time} {found}");
         assert!(

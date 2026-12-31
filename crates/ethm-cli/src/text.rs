@@ -21,7 +21,8 @@ use crate::{
     line::{Line, Page, Style},
     scope::{Scope, Span},
     words::{
-        Room, address, bit_range, escaped, grades, grouped, label, moved, name, path, shown, word,
+        Room, address_in, bit_range, escaped, grades, grouped, label, label_of_name, moved, name,
+        path, shown, word, word_in,
     },
 };
 
@@ -142,7 +143,7 @@ fn account(scope: &Scope, account: Address) -> Line {
 
 /// The lines of one storage write: one per value a layout names in it, or
 /// one for the whole slot.
-fn write_lines(scope: &Scope, position: usize, storage: &StorageFact) -> Vec<Line> {
+fn write_lines(scope: &Scope, position: usize, storage: &StorageFact, room: Room) -> Vec<Line> {
     let fact = scope.facts[position];
     let start = if scope.handles {
         // A handle comes with a space before it.
@@ -154,7 +155,7 @@ fn write_lines(scope: &Scope, position: usize, storage: &StorageFact) -> Vec<Lin
     };
     let start = start.then(when(scope, position));
     let trust = grades(fact);
-    written(fact, storage, Room::Ends)
+    written(fact, storage, room)
         .into_iter()
         .map(|body| {
             start
@@ -200,38 +201,50 @@ pub(crate) fn written(fact: &Fact, storage: &StorageFact, room: Room) -> Vec<Str
     if bodies.is_empty() {
         let place = match &storage.path {
             Some(found) => path(found, room),
-            None => format!("slot {}", word(storage.slot)),
+            None => format!("slot {}", word_in(storage.slot, room)),
         };
         bodies.push(format!(
             "{place}  {}",
-            moved(fact.old.map(word), word(fact.new))
+            moved(
+                fact.old.map(|old| word_in(old, room)),
+                word_in(fact.new, room)
+            )
         ));
     }
     bodies
 }
 
+/// That the address of an ENS name is what a node said.
+pub(crate) fn resolved(name: &str) -> String {
+    format!(
+        "name    {} · resolved by the node, not checked",
+        label_of_name(name)
+    )
+}
+
 /// Where a write showed a layout wrong: the transaction, the account, the
 /// entry, and the slot and bits a layout author needs to fix the file.
-pub(crate) fn contradiction(span: Span, found: &Contradiction) -> String {
+pub(crate) fn contradiction(span: Span, found: &Contradiction, room: Room) -> String {
     let when = match span {
         Span::Block(transactions) => at_idx(found.idx, transactions.len()),
         Span::Range(_) => format!("block {}", grouped(&found.block.to_string())),
     };
-    format!("{when}  {}  {}", address(found.account), wrong_entry(found))
+    let account = address_in(found.account, room);
+    format!("{when}  {account}  {}", wrong_entry(found, room))
 }
 
 /// The entry that is shown wrong, with the slot and bits that show it.
-pub(crate) fn wrong_entry(found: &Contradiction) -> String {
+pub(crate) fn wrong_entry(found: &Contradiction, room: Room) -> String {
     format!(
         "layout entry {} contradicted: {} in slot {}, bits {}",
         label(&found.entry),
         found.kind.name(),
-        word(found.slot),
+        word_in(found.slot, room),
         bit_range(found.mask),
     )
 }
 
-fn check_line(scope: &Scope, check: &CrossCheck) -> String {
+fn check_line(scope: &Scope, check: &CrossCheck, room: Room) -> String {
     let subject = match check.log {
         Some(_) => format!("log {} by", check.event.name()),
         None => format!("write to the {} slot of", check.event.name()),
@@ -243,7 +256,7 @@ fn check_line(scope: &Scope, check: &CrossCheck) -> String {
     format!(
         "{}  {subject} {}  {}",
         at_idx(check.idx, transactions),
-        address(check.account),
+        address_in(check.account, room),
         check.verdict.word()
     )
 }
@@ -345,6 +358,7 @@ pub(crate) fn upgrade(chain: Chain, found: &Upgrade, block: bool, account: bool)
 fn body(scope: &Scope, page: &mut Page, limits: Limits) -> Cut {
     let mut cut = Cut::default();
     let capped = limits.cap.is_some();
+    let room = Room::of(limits.cap);
     let wanted = |class: Class| limits.only.is_none_or(|only| only == class);
     let mut offer = |page: &mut Page, line: Line| {
         if !page.offer(vec![line]) {
@@ -355,7 +369,7 @@ fn body(scope: &Scope, page: &mut Page, limits: Limits) -> Cut {
     // 1. What went wrong: a layout a write shows wrong, a log with no write.
     let bad = |text: String| Line::new().styled(Style::Bad, format!("!! {text}"));
     for (_, found) in &scope.contradictions {
-        offer(page, bad(contradiction(scope.span, found)));
+        offer(page, bad(contradiction(scope.span, found, room)));
     }
     let mut failed: BTreeMap<(&str, bool), Vec<&CrossCheck>> = BTreeMap::new();
     for check in &scope.checks {
@@ -367,7 +381,7 @@ fn body(scope: &Scope, page: &mut Page, limits: Limits) -> Cut {
     for ((event, logged), checks) in failed {
         if !capped || checks.len() <= CHECK_LINES {
             for check in checks {
-                offer(page, bad(check_line(scope, check)));
+                offer(page, bad(check_line(scope, check, room)));
             }
             continue;
         }
@@ -471,7 +485,7 @@ fn body(scope: &Scope, page: &mut Page, limits: Limits) -> Cut {
                 .iter()
                 .filter(|(_, fact, _)| fact.class() == Some(class))
             {
-                let mut lines = write_lines(scope, *position, storage);
+                let mut lines = write_lines(scope, *position, storage, room);
                 // The first line of the answer names the only contract.
                 if !titled && scope.alone != Some(*written) {
                     let total = writes.len();
@@ -598,7 +612,7 @@ pub(crate) fn block(scope: &Scope, limits: Limits, after: Vec<Line>) -> Vec<Line
     if limits.cap.is_none() {
         for check in &scope.checks {
             if check.verdict == Verdict::Matched {
-                page.push(check_line(scope, check));
+                page.push(check_line(scope, check, Room::Whole));
             }
         }
     }

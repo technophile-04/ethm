@@ -37,6 +37,7 @@ use crate::{
     text::{self, Limits},
     told::{self, Writes},
     why,
+    words::Room,
 };
 
 /// How long one question of a followed `tail` waits for a new block.
@@ -785,6 +786,15 @@ impl<'a> Ask<'a> {
         }
     }
 
+    /// How far `inspect` proves what a handle names. Who does not insist hears
+    /// what a node says where a chain has no proof.
+    fn of_handle(&self) -> Proof {
+        match self.globals.strict {
+            Some(_) => Proof::Only,
+            None => Proof::First,
+        }
+    }
+
     /// Answers with proof what is asked for so, and says what the told answer
     /// has to say in its place where a chain has none.
     ///
@@ -1061,6 +1071,11 @@ impl<'a> Ask<'a> {
             lines.splice(after_first..after_first, note);
             lines
         };
+        let is_whole = self.globals.all;
+        let lines = || match is_whole {
+            true => line::in_full(lines()),
+            false => lines(),
+        };
         if self.kept.is_some() {
             let lines = with_note(lines(), self.head_note());
             let things = line::things(&lines);
@@ -1212,7 +1227,7 @@ impl<'a> Ask<'a> {
                 proofs,
             };
             let at = BlockAt::default();
-            return self.simulate(self.if_asked(), &question, at, &[], true, cap);
+            return self.simulate(self.of_handle(), &question, at, &[], true, cap);
         }
         let is_contract = match &target {
             Target::Account(_) | Target::Name(_) | Target::Label(_) => true,
@@ -1258,11 +1273,7 @@ impl<'a> Ask<'a> {
             handle: handle.into(),
             proofs,
         };
-        let proof = match self.globals.strict {
-            Some(_) => Proof::Only,
-            None => Proof::First,
-        };
-        let proven = self.proven_first(proof, &[], |it| {
+        let proven = self.proven_first(self.of_handle(), &[], |it| {
             let chain = it.provable()?;
             let proofs = it.endpoints(chain)?;
             let proven = it.query(question(Some(proofs)), BlockAt::default(), &[])?;
@@ -1416,18 +1427,21 @@ impl<'a> Ask<'a> {
                     scope::viewed_refusal(&viewed, strict),
                 )
             }
-            Answer::Written(written) => self.finish(
-                || why::written(chain, &written),
-                |refusal| json::written(chain, &written, refusal),
-                || {
-                    let by = written.by.as_ref();
-                    let mut things = vec![Thing::Account(written.fact.account)];
-                    things.extend(by.map(|by| Thing::Transaction(by.hash)));
-                    things.push(Thing::Write(written.fact.clone()));
-                    things
-                },
-                scope::written_refusal(&written, strict),
-            ),
+            Answer::Written(written) => {
+                let room = Room::of(self.limits().cap);
+                self.finish(
+                    || why::written(chain, &written, room),
+                    |refusal| json::written(chain, &written, refusal),
+                    || {
+                        let by = written.by.as_ref();
+                        let mut things = vec![Thing::Account(written.fact.account)];
+                        things.extend(by.map(|by| Thing::Transaction(by.hash)));
+                        things.push(Thing::Write(written.fact.clone()));
+                        things
+                    },
+                    scope::written_refusal(&written, strict),
+                )
+            }
             _ => Err(unexpected().into()),
         }
     }

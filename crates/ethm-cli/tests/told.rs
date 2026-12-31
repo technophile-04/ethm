@@ -632,25 +632,138 @@ fn a_bundle_is_read_from_stdin() {
     assert_eq!(of_stdin["data"], of_file["data"]);
 }
 
-/// A user of a node that says of its own run what `with` makes of it.
-fn on_a_node_that_says(
+/// A user of a node whose answers are what `with` makes of the recorded ones.
+fn on_a_node_that_answers(
     (chain, recording): (&'static str, &'static str),
     with: impl Fn(&mut Value),
 ) -> User {
     let mut user = User::on((chain, recording));
     let kept = Recording::open(&root().join(recording)).unwrap();
     let mut all = serde_json::to_value(kept).unwrap();
-    for it in all["exchanges"].as_array_mut().unwrap() {
+    all["exchanges"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .for_each(with);
+    let changed = user.home.join("node.json");
+    fs::write(&changed, all.to_string()).unwrap();
+    user.rpc = format!("fixture:{}", changed.display());
+    user
+}
+
+/// A user of a node that says of its own run what `with` makes of it.
+fn on_a_node_that_says(recording: (&'static str, &'static str), with: impl Fn(&mut Value)) -> User {
+    on_a_node_that_answers(recording, |it| {
         if it["method"] == "eth_simulateV1"
             && let Some(first) = it.pointer_mut("/result/0/calls/0")
         {
             with(first);
         }
+    })
+}
+
+/// The swap of a tenth of an ETH.
+const SIM_SWAP: [&str; 8] = [
+    "sim",
+    ROUTER,
+    EXACT_INPUT,
+    A_TENTH,
+    "--value",
+    "0.1ether",
+    "--from",
+    DELEGATED,
+];
+
+/// The node serves wrong proofs of many slots, and has nothing when it is
+/// asked for one of them again. What it says without a proof is no way out.
+#[test]
+fn a_wrong_proof_that_was_asked_for_ahead_ends_every_command() {
+    let wrong = || {
+        on_a_node_that_answers(PROOFS, |it| {
+            if it["method"] != "eth_getProof" {
+                return;
+            }
+            match it["params"][1].as_array().unwrap().len() {
+                0 => {}
+                1 => {
+                    it["result"] = Value::Null;
+                    it["error"] = json!({ "refused": { "code": -32000,
+                        "message": "missing trie node", "data": null, "status": null } });
+                }
+                _ => {
+                    let node = &mut it["result"]["accountProof"][1];
+                    let bytes = node.as_str().unwrap();
+                    let end = if bytes.ends_with('0') { "1" } else { "0" };
+                    *node = format!("{}{end}", &bytes[..bytes.len() - 1]).into();
+                }
+            }
+        })
+    };
+    let quote = [
+        "call",
+        "UniswapV3QuoterV2",
+        "quoteExactInputSingle",
+        "(WETH,USDC,1000ether,500,0)",
+    ];
+    for line in [&quote[..], &SIM_SWAP[..]] {
+        for policy in ["--verify", "--strict"] {
+            let ran = wrong().run(&[line, &[policy]].concat());
+            assert_eq!(ran.code, 4, "{}", ran.shown());
+            assert_eq!(ran.stdout, "", "{policy}");
+        }
     }
-    let changed = user.home.join("node.json");
-    fs::write(&changed, all.to_string()).unwrap();
-    user.rpc = format!("fixture:{}", changed.display());
-    user
+}
+
+/// The least that a card can hold says that a run differs, and what nobody
+/// can name is counted before what is only good to know.
+#[test]
+fn a_small_card_leaves_out_what_is_harmless_first() {
+    let seven = |first: &mut Value| first["returnData"] = json!(format!("0x{:064x}", 7));
+    for (recording, policy) in [(SIM, None), (PROOFS, Some("--verify"))] {
+        let user = on_a_node_that_says(recording, seven);
+        let line: Vec<&str> = SIM_SWAP.into_iter().chain(policy).collect();
+        for cap in ["1000", "600", "400"] {
+            let card = user.text(&[&line[..], &["--max-chars", cap]].concat());
+            assert!(card.contains("\n!!"), "{cap}: {card}");
+            assert!(card.contains(" unnamed"), "{cap}: {card}");
+        }
+        for cap in ["200", "100", "65"] {
+            let card = user.text(&[&line[..], &["--max-chars", cap]].concat());
+            assert!(card.contains("!!"), "{cap}: {card}");
+            assert!(
+                card.chars().count() <= cap.parse().unwrap(),
+                "{cap}: {card}"
+            );
+        }
+    }
+}
+
+/// A handle is asked about on the best state there is, as its card was.
+#[test]
+fn a_simulation_is_looked_at_again_on_proven_state() {
+    let user = User::on(PROOFS);
+    user.text(&[&SIM_SWAP[..], &["--verify"]].concat());
+    for more in [&[][..], &["--strict"]] {
+        let whole = user.text(&[&["inspect", "@s1"], more].concat());
+        assert!(whole.contains("simulated on proven state"), "{whole}");
+        assert!(whole.contains(ROUTER) && !whole.contains('…'), "{whole}");
+    }
+}
+
+/// 0.1 ETH by the node's EVM, as the run here has it, and 1 wei by its trace.
+#[test]
+fn a_node_that_says_two_things_of_eth_is_not_believed() {
+    let user = on_a_node_that_says(PROOFS, |first| {
+        let logs = first["logs"].as_array_mut().unwrap();
+        let mut other = logs[0].clone();
+        other["address"] = json!("0xfffffffffffffffffffffffffffffffffffffffe");
+        logs[0]["data"] = json!(format!("0x{:064x}", 1));
+        logs.insert(0, other);
+    });
+    let ran = user.run(&[&SIM_SWAP[..], &["--strict"]].concat());
+    assert_eq!(ran.code, 3, "{}", ran.shown());
+    let loud = ran.stdout.lines().filter(|it| it.starts_with("!!"));
+    assert!(loud.count() > 0, "{}", ran.shown());
 }
 
 /// One of the two is wrong, and nobody knows which. So the answer has both,

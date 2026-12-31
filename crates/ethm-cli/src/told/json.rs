@@ -12,9 +12,9 @@ use ethm_providers::{ChainId, NameOrigin};
 use ethm_query::{
     ActivityLine, Allowed, Amount, Answer, Approval, At, BlockCard, Blocks, CallCard, Called,
     CodeCard, Compared, ContractCard, Data, DecodedError, DecodedEvent, DiffCard, Difference,
-    Ended, EnsCard, Flow, Found, FrameCard, Group, GroupKey, Kind, LogsCard, Money, Moved, Named,
-    NamedView, NetLine, Older, Party, Primary, Reading, Returned, Shown, SimulationCard, Stopped,
-    Subject, TailBlock, TailCard, Tailed, Token, TransactionCard, WalletCard, WhyCard,
+    Ended, Ending, EnsCard, Flow, Found, FrameCard, Group, GroupKey, Kind, LogsCard, Money, Moved,
+    Named, NamedView, NetLine, Older, Party, Primary, Reading, Returned, Shown, SimulationCard,
+    Stopped, Subject, TailBlock, TailCard, Tailed, Token, TransactionCard, WalletCard, WhyCard,
 };
 use ethm_views::Value as Said;
 use serde_json::{Value, json};
@@ -720,11 +720,12 @@ fn simulation(chain: ChainId, it: &SimulationCard) -> Value {
         "kind": "simulation",
         "transactions": transactions.collect::<Vec<_>>(),
         "stopped": it.stopped.as_ref().map(|it| match it {
-            Stopped::NotEnough { sender, has, value } => json!({
+            Stopped::NotEnough { sender, has, value, needs } => json!({
                 "reason": "not_enough",
                 "sender": sender,
                 "has": coin(chain, *has),
                 "sends": coin(chain, *value),
+                "needs": coin(chain, *needs),
             }),
             Stopped::Invalid(problem) => json!({
                 "reason": "invalid",
@@ -755,13 +756,19 @@ fn simulation(chain: ChainId, it: &SimulationCard) -> Value {
 
 fn why(it: &WhyCard) -> Value {
     let side = |it: &Option<Vec<Shown>>| it.as_deref().map(all);
+    let end = |it: &Ending| it.returned().map(all);
     json!({
         "kind": "why",
         "contract": party(&it.contract),
         "view": view(&it.view),
         "range": blocks(&it.blocks),
-        "before": side(&it.before),
-        "after": side(&it.after),
+        "before": end(&it.before),
+        "after": end(&it.after),
+        "gaps": it.gaps.iter().map(|it| json!({
+            "from": it.from.to_string(),
+            "to": it.to.to_string(),
+            "moved": it.moved,
+        })).collect::<Vec<_>>(),
         "reads": it.reads.iter().map(party).collect::<Vec<_>>(),
         "has_change_lists": it.has_change_lists,
         "moves": it.moves.iter().map(|it| json!({

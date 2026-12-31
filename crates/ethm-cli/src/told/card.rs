@@ -17,10 +17,9 @@ use ethm_views::{Output, Value, ViewCall};
 
 use super::{Extra, amount, joined, money, named, native, output, party, value, values};
 use crate::{
-    cards::label_of_name,
     line::{self, Line, Page, Style},
     text::{RERUN, plural},
-    words::{Room, escaped, grouped, label, quoted, raw},
+    words::{Room, escaped, grouped, label, label_of_name, quoted, raw},
 };
 
 /// The most characters of one note.
@@ -50,7 +49,8 @@ pub(crate) fn card(answer: &Answer, extra: Extra<'_>, cap: Option<usize>) -> Vec
         what: "line",
         left_out: Vec::new(),
         not_shown: Vec::new(),
-        loud: 0,
+        kept: BTreeMap::new(),
+        alarm: None,
     };
     let writes = |has_change_lists: bool| match extra.writes {
         Some(writes) => heard::writes(writes),
@@ -77,14 +77,11 @@ pub(crate) fn card(answer: &Answer, extra: Extra<'_>, cap: Option<usize>) -> Vec
         Data::Path(it) => card.reverted(answer, it),
         Data::Why(it) => card.why(answer, it),
     }
-    let lines = card.end(answer).into_iter();
-    // Who asks for all of it wants to copy what it names.
-    lines
-        .map(|line| match cap {
-            None => line.in_full(),
-            Some(_) => line,
-        })
-        .collect()
+    let lines = card.end(answer);
+    match cap {
+        None => line::in_full(lines),
+        Some(_) => lines,
+    }
 }
 
 /// The View of a call. One that somebody else makes is none.
@@ -312,8 +309,11 @@ struct Card {
     left_out: Vec<Line>,
     /// What the card has no line for: how many, and what one is.
     not_shown: Vec<(usize, &'static str)>,
-    /// How many of the lines after the first are warnings.
-    loud: usize,
+    /// Which lines of the page are there in any room that has more than two
+    /// lines, by their place, with what stands for each in the fewest words.
+    kept: BTreeMap<usize, Option<Line>>,
+    /// What the first line has to say in any room.
+    alarm: Option<&'static str>,
 }
 
 fn title(name: &str) -> Line {
@@ -384,36 +384,77 @@ fn duration(seconds: u64) -> String {
     }
 }
 
-/// Cuts the longest of these lines until all of them take no more than `most`
-/// characters, or each is as short as a line can be. Whether any was cut. The
-/// first `loud` of them are warnings, and are cut only when nothing else is
-/// left to cut.
-fn fit(lines: &mut [Line], loud: usize, most: usize) -> bool {
+/// A line of a card while it is made to fit.
+struct Fitted {
+    line: Line,
+    /// What stands for it in the fewest words. Only one that is
+    /// [`Card::kept`] can have that, and it is never cut in its place.
+    short: Option<Line>,
+    is_kept: bool,
+}
+
+impl From<Line> for Fitted {
+    fn from(line: Line) -> Self {
+        Self {
+            line,
+            short: None,
+            is_kept: false,
+        }
+    }
+}
+
+impl Fitted {
+    /// The least it can be made to take.
+    fn least(&self) -> usize {
+        let width = self.line.width();
+        let shortest = self.short.as_ref().map_or(SHORTEST, Line::width);
+        width.min(shortest)
+    }
+
+    /// Makes it take less, by as much as `over` where it has that.
+    fn give(&mut self, over: usize) {
+        let line = std::mem::take(&mut self.line);
+        self.line = match self.short.take() {
+            Some(short) => short,
+            None => {
+                let without = line.width().saturating_sub(over);
+                let half = line.width() / 2;
+                line.cut(without.max(half).max(SHORTEST))
+            }
+        };
+    }
+}
+
+/// Cuts the longest lines until all of them take at most `most` characters.
+/// Those that a card keeps in any room give way last. Whether any was cut.
+fn fit(lines: &mut [Fitted], most: usize) -> bool {
     let mut is_cut = false;
     loop {
-        let all: usize = lines.iter().map(|it| it.width() + 1).sum();
-        let (warnings, others) = lines.split_at_mut(loud.min(lines.len()));
-        let longest = |lines: &'_ mut [Line]| {
-            let at = (0..lines.len()).max_by_key(|at| lines[*at].width())?;
-            (lines[at].width() > SHORTEST).then_some(at)
-        };
-        let longest = match longest(others) {
-            Some(at) => others.get_mut(at),
-            None => longest(warnings).and_then(|at| warnings.get_mut(at)),
-        };
-        let Some(longest) = longest.filter(|it| all > most && it.width() > SHORTEST) else {
+        let all: usize = lines.iter().map(|it| it.line.width() + 1).sum();
+        if all <= most {
+            return is_cut;
+        }
+        let can_give = lines.iter_mut().filter(|it| it.line.width() > it.least());
+        // Those that are kept come after all others, and then the longest.
+        let next = can_give.max_by_key(|it| (!it.is_kept, it.line.width()));
+        let Some(next) = next else {
             return is_cut;
         };
-        let without = longest.width().saturating_sub(all - most);
-        *longest = std::mem::take(longest).cut(without.max(longest.width() / 2).max(SHORTEST));
+        next.give(all - most);
         is_cut = true;
     }
 }
 
 /// A card in a room that does not have its first line and its last: what the
 /// answer is of, how far to trust it and that there is more, each as far as it
-/// goes.
-fn smallest(lines: Vec<Line>, left_out: &str, answer: &Answer, cap: usize) -> Vec<Line> {
+/// goes. An alarm is before all of them.
+fn smallest(
+    lines: Vec<Line>,
+    left_out: &str,
+    alarm: Option<&str>,
+    answer: &Answer,
+    cap: usize,
+) -> Vec<Line> {
     let Some(header) = lines.into_iter().next().filter(|_| cap > 1) else {
         return Vec::new();
     };
@@ -428,11 +469,21 @@ fn smallest(lines: Vec<Line>, left_out: &str, answer: &Answer, cap: usize) -> Ve
     let rest = rest.filter(|rest| cap >= SHORTEST + rest.width());
     let room = cap - 1 - rest.as_ref().map_or(0, |it| it.width() + 1);
     let badge = badge(Line::new(), answer);
-    let header = match room.checked_sub(badge.width()) {
-        _ if header.width() <= room => header,
+    let within = |header: Line, room: usize| match room.checked_sub(badge.width()) {
         // The end of the line is what says how far to trust the rest.
-        Some(room) if room > badge.width() => header.cut(room).then(badge),
+        Some(room) if room > badge.width() => header.cut(room).then(badge.clone()),
         _ => header.cut(room),
+    };
+    let header = match alarm {
+        _ if header.width() <= room => header,
+        None => within(header, room),
+        Some(alarm) => {
+            let alarm = Line::new().styled(Style::Bad, alarm);
+            match room.checked_sub(alarm.width() + 3) {
+                Some(room) if room > 0 => alarm.text(" · ").then(within(header, room)),
+                _ => alarm.cut(room),
+            }
+        }
     };
     [header].into_iter().chain(rest).collect()
 }
@@ -483,29 +534,46 @@ impl Card {
             // in any room: it says how far to trust the rest.
             let mut room = cap.saturating_sub(after + of_rest);
             // In a small room the next commands go first, then the last lines,
-            // then the notes: each line has some characters or is not there.
-            let least = |lines: &[Line], notes: &[Line]| {
-                let rest = lines.iter().skip(1).chain(notes);
-                let rest = rest.map(|it| it.width().min(SHORTEST) + 1);
-                widths(&lines[..lines.len().min(1)]) + rest.sum::<usize>()
+            // then the notes, and then those that are kept: each line has some
+            // characters or is not there.
+            let mut kept = std::mem::take(&mut self.kept);
+            let fitted = |(at, line): (usize, Line)| {
+                let short = kept.remove(&at);
+                Fitted {
+                    line,
+                    is_kept: short.is_some(),
+                    short: short.flatten(),
+                }
             };
-            if least(&lines, &notes) > room {
+            let mut all: Vec<Fitted> = lines.into_iter().enumerate().map(fitted).collect();
+            let mut asides: Vec<Fitted> = notes.into_iter().map(Fitted::from).collect();
+            let least = |all: &[Fitted], asides: &[Fitted]| {
+                let first = all.first().map_or(0, |it| it.line.width() + 1);
+                let rest = all.iter().skip(1).chain(asides);
+                first + rest.map(|it| it.least() + 1).sum::<usize>()
+            };
+            if least(&all, &asides) > room {
                 has_next = false;
                 room = cap.saturating_sub(widths(&last) + of_rest);
             }
-            while least(&lines, &notes) > room {
-                if lines.len() > 1 {
-                    lines.pop();
-                } else if notes.pop().is_none() {
-                    break;
+            while least(&all, &asides) > room {
+                let ordinary = all.iter().skip(1).rposition(|it| !it.is_kept);
+                if let Some(at) = ordinary {
+                    all.remove(at + 1);
+                } else if asides.pop().is_none() {
+                    if all.len() < 2 {
+                        break;
+                    }
+                    all.pop();
                 }
                 gone += 1;
             }
-            let count = lines.len();
-            lines.append(&mut notes);
-            if let Some((first, rest)) = lines.split_first_mut() {
-                is_cut = fit(rest, self.loud, room.saturating_sub(first.width() + 1));
+            let count = all.len();
+            all.append(&mut asides);
+            if let Some((first, rest)) = all.split_first_mut() {
+                is_cut = fit(rest, room.saturating_sub(first.line.width() + 1));
             }
+            lines = all.into_iter().map(|it| it.line).collect();
             notes = lines.split_off(count);
             let mut page = Page::new(Some(room.saturating_sub(widths(&lines) + widths(&notes))));
             for row in std::mem::take(&mut self.rows) {
@@ -550,7 +618,9 @@ impl Card {
             page.push(line);
         }
         match self.cap {
-            Some(cap) if widths(&page.lines) > cap => smallest(page.lines, &left_out, answer, cap),
+            Some(cap) if widths(&page.lines) > cap => {
+                smallest(page.lines, &left_out, self.alarm, answer, cap)
+            }
             _ => page.lines,
         }
     }

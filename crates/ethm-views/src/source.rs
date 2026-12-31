@@ -85,8 +85,8 @@ pub(crate) trait Source {
     fn hint(&self, runs: &[Expected]) -> Vec<Option<Places>>;
 
     /// Asks for these in one round trip. What does not come is found out when
-    /// it is read.
-    fn fetch(&self, places: &Places);
+    /// it is read, and only what was refused by a check is an error.
+    fn fetch(&self, places: &Places) -> Result<(), Unread>;
 }
 
 fn unusable(code_hash: B256, problem: impl ToString) -> Unread {
@@ -164,8 +164,8 @@ impl Source for StateReader<'_> {
         self.access_hint(runs)
     }
 
-    fn fetch(&self, places: &Places) {
-        self.fetch_with_code(places);
+    fn fetch(&self, places: &Places) -> Result<(), Unread> {
+        Ok(self.fetch_with_code(places)?)
     }
 }
 
@@ -335,7 +335,7 @@ impl Source for ToldState {
             to: it.to,
             value: it.value,
             data: it.data.clone(),
-            gas: None,
+            ..Unsent::default()
         };
         let runs: Vec<Unsent> = runs.iter().map(run).collect();
         let lists = self.rpc.access_lists(&runs, self.at).into_iter();
@@ -350,8 +350,10 @@ impl Source for ToldState {
         places.collect()
     }
 
-    fn fetch(&self, places: &Places) {
+    fn fetch(&self, places: &Places) -> Result<(), Unread> {
+        // Nothing that is only told has a check to fail.
         let _ = self.ask(places);
+        Ok(())
     }
 }
 
@@ -418,8 +420,8 @@ impl<S: Source> Source for Overridden<'_, S> {
         self.source.hint(runs)
     }
 
-    fn fetch(&self, places: &Places) {
-        self.source.fetch(places);
+    fn fetch(&self, places: &Places) -> Result<(), Unread> {
+        self.source.fetch(places)
     }
 }
 
@@ -460,8 +462,8 @@ impl<S: Source> Source for &S {
         (**self).hint(runs)
     }
 
-    fn fetch(&self, places: &Places) {
-        (**self).fetch(places);
+    fn fetch(&self, places: &Places) -> Result<(), Unread> {
+        (**self).fetch(places)
     }
 }
 
@@ -490,15 +492,17 @@ const ROUNDS: usize = 6;
 /// says what that was. The first time, what the node expects is asked for
 /// beside it, and `surely`: what every one of these runs reads and a node does
 /// not list. A run on wrong values can go wrong, so nothing is taken from one
-/// but what to ask for: the run that counts comes after this.
+/// but what to ask for: the run that counts comes after this. A proof that
+/// does not hold ends it, for a node that is asked again can say it has none,
+/// and that is no failed check.
 pub(crate) fn fetch_for(
     source: &impl Source,
     runs: &[Expected],
     surely: &[Address],
     mut attempt: impl FnMut() -> Places,
-) {
+) -> Result<(), Unread> {
     if !source.is_far() {
-        return;
+        return Ok(());
     }
     let mut before = None;
     for round in 0..ROUNDS {
@@ -506,7 +510,7 @@ pub(crate) fn fetch_for(
         // What was asked for and did not come has a reason, and the read of it
         // says which.
         if missed.is_empty() || before.as_ref() == Some(&missed) {
-            return;
+            return Ok(());
         }
         let mut places = missed.clone();
         if round == 0 {
@@ -517,7 +521,8 @@ pub(crate) fn fetch_for(
                 places.entry(account).or_default().extend(slots);
             }
         }
-        source.fetch(&places);
+        source.fetch(&places)?;
         before = Some(missed);
     }
+    Ok(())
 }

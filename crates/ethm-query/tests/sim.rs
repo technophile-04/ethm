@@ -5,12 +5,12 @@
 mod common;
 mod questions;
 
-use std::sync::Arc;
+use std::{slice, sync::Arc};
 
 use alloy_primitives::{Address, B256, U256, address};
 use common::{changed, engine, node, round_trips};
 use ethm_core::Class;
-use ethm_providers::{Labels, ReplayRpc, Rpc};
+use ethm_providers::{ChainRpc, Labels, ReplayRpc, Rpc, RpcCall, RpcError};
 use ethm_query::{
     Allowed, Answer, Compared, Data, Differs, Ended, Engine, Money, Proofs, QueryError, Reading,
     Returned, SimAsked, SimulationCard, Stopped, TransactionCard, TxText, ValueWord, WhyAsked,
@@ -20,6 +20,7 @@ use ethm_registry::Getters;
 use ethm_state::State;
 use ethm_views::Value;
 use questions::{BUNDLE, EVERY_APE, FAILED, NOBODY, SWAP, TOO_LITTLE, VITALIK};
+use serde_json::value::RawValue;
 
 const SIM: &str = "mainnet-sim";
 const VERIFY: &str = "mainnet-verify";
@@ -39,19 +40,38 @@ fn tried(engine: &Engine, sim: &SimAsked) -> SimulationCard {
     card(questions::simulate(engine, sim, None).unwrap())
 }
 
-/// A recording whose node says another thing of its own run. What the run
-/// here reads stays as it was.
-fn said_otherwise(name: &str, with: impl Fn(&mut serde_json::Value)) -> (Engine, Arc<ReplayRpc>) {
+/// A recording in which `with` changed each exchange of a method.
+fn altered(
+    name: &str,
+    method: &str,
+    with: impl Fn(&mut serde_json::Value),
+) -> (Engine, Arc<ReplayRpc>) {
     changed(name, |text| {
         let mut all: serde_json::Value = serde_json::from_str(text).unwrap();
         let exchanges = all["exchanges"].as_array_mut().unwrap();
-        for it in exchanges {
-            if it["method"] == "eth_simulateV1" && it["error"].is_null() {
-                with(it);
-            }
-        }
+        exchanges
+            .iter_mut()
+            .filter(|it| it["method"] == method)
+            .for_each(with);
         all.to_string()
     })
+}
+
+/// A recording whose node says another thing of its own run. What the run
+/// here reads stays as it was.
+fn said_otherwise(name: &str, with: impl Fn(&mut serde_json::Value)) -> (Engine, Arc<ReplayRpc>) {
+    altered(name, "eth_simulateV1", |it| {
+        if it["error"].is_null() {
+            with(it);
+        }
+    })
+}
+
+/// Makes the node have no answer to this.
+fn refuse(exchange: &mut serde_json::Value) {
+    exchange["result"] = serde_json::Value::Null;
+    exchange["error"] = serde_json::json!({ "refused": {
+        "code": -32000, "message": "missing trie node", "data": null, "status": null } });
 }
 
 /// The first transaction of the node's run.
@@ -120,9 +140,23 @@ fn a_swap_says_what_moves_what_it_writes_and_that_two_runs_agree() {
     });
     assert!(of_sender, "{writes:?}");
 
-    // What was learned is there for the next one.
+    // What was learned is there for the next one. Three of these are under
+    // way at the same time.
     let (_, trips) = round_trips(&replay, || tried(&engine, &sim));
-    assert!(trips <= 8, "{trips} round trips");
+    println!(
+        "TRIPS {trips} {:?}",
+        replay
+            .asked()
+            .iter()
+            .rev()
+            .take(trips)
+            .map(|t| t
+                .iter()
+                .map(|c| c.method)
+                .collect::<std::collections::BTreeSet<_>>())
+            .collect::<Vec<_>>()
+    );
+    assert!(trips <= 6, "{trips} round trips");
 }
 
 /// An allowance is a thing that somebody signs away without seeing it move.
@@ -192,8 +226,8 @@ fn a_sender_without_the_money_is_told_how_much_is_missing() {
 
 // --- Two runs ---
 
-/// Nothing is chosen for the reader: a program that shows only one of the two
-/// hides that one of them is wrong.
+/// Both are shown: a program that shows only one of the two hides that one of
+/// them is wrong.
 #[test]
 fn a_difference_between_the_two_runs_is_in_the_answer() {
     let sim = questions::sim(SWAP, VITALIK, &[]);
@@ -209,7 +243,16 @@ fn a_difference_between_the_two_runs_is_in_the_answer() {
         first(it)["returnData"] = "0x".into();
         first(it)["logs"] = serde_json::json!([]);
     });
-    assert_eq!(status[0], Differs::Status);
+    // That it ends in another way hides nothing else.
+    assert_eq!(
+        status,
+        [
+            Differs::Status,
+            Differs::Returned,
+            Differs::Events,
+            Differs::Movements
+        ]
+    );
     let returned = differs(|it| {
         first(it)["returnData"] = format!("0x{:064x}", 7).into();
     });
@@ -230,6 +273,83 @@ fn a_difference_between_the_two_runs_is_in_the_answer() {
         }
     });
     assert!(moved.contains(&Differs::Movements), "{moved:?}");
+    // The same move said twice is one, and another move beside it is not.
+    // The EVM's own log is right here, so what contradicts it is the trace.
+    let traced_beside_the_evm = |value: Option<u64>| {
+        let (engine, _) = said_otherwise(SIM, |it| {
+            let logs = first(it)["logs"].as_array_mut().unwrap();
+            if let Some(mut sent) = logs.first().cloned() {
+                sent["address"] = "0xfffffffffffffffffffffffffffffffffffffffe".into();
+                if let Some(value) = value {
+                    logs[0]["data"] = format!("0x{value:064x}").into();
+                }
+                logs.insert(0, sent);
+            }
+        });
+        tried(&engine, &sim).compared
+    };
+    assert_eq!(traced_beside_the_evm(None), Compared::Agree);
+    let Compared::Differ(all) = traced_beside_the_evm(Some(1)) else {
+        panic!("1 wei beside 0.1 ETH")
+    };
+    assert!(all.iter().any(|it| it.about == Differs::Movements));
+}
+
+/// Only what the node ran and what this program ran is a transaction. That
+/// one of the two could not send it is a difference, and no second one.
+#[test]
+fn a_sender_that_only_the_node_lets_pass_is_a_difference() {
+    let (engine, _) = altered(SIM, "eth_simulateV1", |it| {
+        if !it["error"].is_null() {
+            it["error"] = serde_json::Value::Null;
+            it["result"] = serde_json::json!([{ "calls": [{
+                "status": "0x1", "returnData": "0x", "gasUsed": "0x5208", "logs": [] }] }]);
+        }
+    });
+    let asked = questions::sim("--to USDC --value 5ether", NOBODY, &[]);
+    let card = tried(&engine, &asked);
+    assert_eq!(card.transactions.len(), 1);
+    assert_eq!(card.stopped, None);
+    let Compared::Differ(all) = &card.compared else {
+        panic!("{:?}", card.compared)
+    };
+    assert_eq!((all[0].transaction, all[0].about), (0, Differs::Status));
+    assert!(all[0].here.contains("cannot be sent"), "{all:?}");
+}
+
+/// What is known of a contract is known of its code. Under another code its
+/// slots mean something else, and so do its decimals.
+#[test]
+fn a_contract_with_other_code_has_none_of_its_names() {
+    let (_, replay) = engine(SIM);
+    let exchanges = &replay.recording().exchanges;
+    let code = exchanges.iter().find(|it| {
+        it.method == "eth_getCode" && it.params[0].as_str() == Some(&format!("{WETH:#x}"))
+    });
+    let code: String = serde_json::from_str(code.unwrap().result.as_ref().unwrap().get()).unwrap();
+    // A byte that no run comes to, so that both runs do what they did.
+    let code = format!("{code}00");
+    let (engine, _) = altered(SIM, "eth_simulateV1", |it| {
+        let block = &mut it["params"][0]["blockStateCalls"][0];
+        if block["stateOverrides"].is_null() {
+            block["stateOverrides"] = serde_json::json!({ format!("{WETH:#x}"): { "code": code } });
+        }
+    });
+    let of_weth = |card: SimulationCard| {
+        let writes = card.writes.unwrap().into_iter();
+        let mut of = writes.filter(|it| it.account == WETH);
+        let class = of.next().unwrap().class();
+        assert!(of.next().is_none());
+        class
+    };
+    let taken = format!("code:WETH={code}");
+    let other = tried(&engine, &questions::sim(SWAP, VITALIK, &[&taken]));
+    assert_eq!(other.compared, Compared::Agree);
+    assert_ne!(of_weth(other), Some(Class::Named));
+    // It is a matter of this question, and not of the next one.
+    let (engine, _) = common::engine(SIM);
+    let swap = questions::sim(SWAP, VITALIK, &[]);
+    assert_eq!(of_weth(tried(&engine, &swap)), Some(Class::Named));
 }
 
 #[test]
@@ -351,6 +471,28 @@ fn why_says_in_which_blocks_a_price_moved() {
     }
 }
 
+/// The price moves in the block that the node has lost and in the one after.
+#[test]
+fn a_block_that_a_node_has_lost_is_no_move() {
+    const LOST: &str = "0xf53b5869380a096e008aff7f0fa943a4574f3fea3e3015093210b858fef8eb4d";
+    let (engine, _) = altered(SIM, "eth_call", |it| {
+        if it["params"][1]["blockHash"] == LOST {
+            refuse(it);
+        }
+    });
+    let answer = questions::why(&engine, &questions::why_the_price()).unwrap();
+    let Data::Why(card) = answer.data else {
+        panic!("a View")
+    };
+    let [gap] = &card.gaps[..] else {
+        panic!("{:?}", card.gaps)
+    };
+    assert_eq!((gap.from, gap.to), (26_752_636, 26_752_636));
+    assert_eq!(gap.moved, Some(true));
+    assert!(card.moves.is_empty(), "{:?}", card.moves);
+    assert!(card.before.returned().is_some() && card.after.returned().is_some());
+}
+
 // --- On proven state ---
 
 struct Proven {
@@ -449,25 +591,121 @@ fn a_simulation_on_proven_state_says_so_and_still_compares() {
     assert_eq!(card.transactions, honest.transactions);
 }
 
+/// A node that answers what a recording has, and beside it what a small chain
+/// says of its contracts.
+struct Beside {
+    recorded: Arc<ReplayRpc>,
+    chain: Arc<node::Chain>,
+}
+
+impl ChainRpc for Beside {
+    fn name(&self) -> String {
+        self.recorded.name()
+    }
+
+    fn is_public(&self) -> bool {
+        self.recorded.is_public()
+    }
+
+    fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
+        let answers = self.recorded.send(calls).into_iter().zip(calls);
+        let answer = answers.map(|(answer, call)| match answer {
+            Err(RpcError::Silent(_)) if call.method == "eth_call" => {
+                self.chain.send(slice::from_ref(call)).remove(0)
+            }
+            answer => answer,
+        });
+        answer.collect()
+    }
+}
+
+/// The decimals of a token and the price of gas are what a node says, and it
+/// can say anything. So a proven answer has none of the first, and the price
+/// of the header that was checked.
+#[test]
+fn nothing_that_a_node_says_is_in_a_proven_simulation() {
+    let sim = questions::sim(SWAP, VITALIK, &[]);
+    let honest = Proven::over(engine(VERIFY), true);
+    let asked = questions::simulate(&honest.engine, &sim, Some(honest.proofs()));
+    let shown = card(asked.unwrap());
+    assert!(shown.base_fee.is_some());
+    assert_eq!(
+        net(&shown, SENDER, USDC),
+        None,
+        "its decimals are not known"
+    );
+    let of_sender = shown.moved.iter().find(|it| it.account.address == SENDER);
+    let is_whole = |it: &Money| matches!(it, Money::Raw { token, .. } if token.address == USDC);
+    assert!(
+        of_sender.unwrap().net.iter().any(is_whole),
+        "{:?}",
+        shown.moved
+    );
+
+    let cheap = changed(VERIFY, |text| {
+        let mut all: serde_json::Value = serde_json::from_str(text).unwrap();
+        for it in all["exchanges"].as_array_mut().unwrap() {
+            if it["result"]["baseFeePerGas"].is_string() {
+                it["result"]["baseFeePerGas"] = "0x1".into();
+            }
+        }
+        all.to_string()
+    });
+    let recorded = cheap.1;
+    let at = recorded.recording().block;
+    let hash: B256 = recorded.recording().block_hash.parse().unwrap();
+    let two = node::Contract::token(&[1], 2).gives("balanceOf(address)", U256::from(500));
+    let chain = node::Chain::new([(USDC, two)]);
+    *chain.claims.lock().unwrap() = Some((at, hash));
+    let node = Rpc::new(
+        Arc::new(Beside {
+            recorded: recorded.clone(),
+            chain,
+        }),
+        None,
+    );
+    let engine = questions::engine(node, recorded, 1);
+    // Whoever asked what is told before leaves nothing of it here.
+    questions::ask(&engine, &questions::a_balance()).unwrap();
+    let answer = questions::simulate(&engine, &sim, Some(honest.proofs())).unwrap();
+    assert!(answer.trust.is_strict());
+    assert_eq!(card(answer), shown);
+}
+
 fn is_failed_check(error: &QueryError) -> bool {
     matches!(error, QueryError::Proof(error) if !error.is_missing())
+}
+
+/// Makes a proof wrong.
+fn corrupt(exchange: &mut serde_json::Value) {
+    let node = &mut exchange["result"]["accountProof"][1];
+    let mut bytes = node.as_str().unwrap().to_owned();
+    let end = if bytes.ends_with('0') { '1' } else { '0' };
+    bytes.pop();
+    bytes.push(end);
+    *node = bytes.into();
 }
 
 /// A node that serves a wrong proof is not asked for its word in its place.
 #[test]
 fn a_proof_that_does_not_hold_is_no_answer() {
-    let broken = changed(VERIFY, |text| {
-        let mut all: serde_json::Value = serde_json::from_str(text).unwrap();
-        for it in all["exchanges"].as_array_mut().unwrap() {
-            if it["method"] == "eth_getProof" {
-                let node = it["result"]["accountProof"][1].as_str().unwrap().to_owned();
-                let end = if node.ends_with('0') { "1" } else { "0" };
-                let node = format!("{}{end}", &node[..node.len() - 1]);
-                it["result"]["accountProof"][1] = node.into();
-            }
+    is_refused(altered(VERIFY, "eth_getProof", corrupt));
+}
+
+/// The proofs that are asked for ahead have many slots. The node cannot serve
+/// a wrong one there and then have nothing when it is asked again.
+#[test]
+fn a_wrong_proof_is_not_forgotten_when_the_next_one_is_missing() {
+    is_refused(altered(VERIFY, "eth_getProof", |it| {
+        match it["params"][1].as_array().unwrap().len() {
+            0 => {}
+            1 => refuse(it),
+            _ => corrupt(it),
         }
-        all.to_string()
-    });
+    }));
+}
+
+fn is_refused(broken: (Engine, Arc<ReplayRpc>)) {
     let proven = Proven::over(broken, true);
     match proven.call(&questions::a_long_quote()) {
         Err(error) => assert!(is_failed_check(&error), "{error:?}"),

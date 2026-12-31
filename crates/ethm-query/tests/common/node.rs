@@ -293,7 +293,11 @@ impl Chain {
             "eth_call" | "eth_getCode" | "eth_getBalance" => params.get(1),
             _ => None,
         };
-        if of_state.is_some_and(|it| at(it) < self.pruned.load(Ordering::Relaxed)) {
+        let is_kept = |it: &Value| {
+            let at = self.block(it);
+            at.is_some_and(|at| at >= self.pruned.load(Ordering::Relaxed))
+        };
+        if of_state.is_some_and(|it| !is_kept(it)) {
             return Err(RpcError::Refused {
                 code: -32000,
                 message: "missing trie node".into(),
@@ -303,6 +307,7 @@ impl Chain {
         }
         Ok(match call.method {
             "eth_chainId" => json!("0x1"),
+            "eth_getBlockByHash" if self.block(&params[0]).is_none() => Value::Null,
             "eth_getBlockByNumber" | "eth_getBlockByHash" => {
                 let at = at(&params[0]);
                 let newest = self.blocks.lock().unwrap().len() - 1;
@@ -310,7 +315,7 @@ impl Chain {
                 let (number, hash) = claims.unwrap_or((at as u64, hash_of(at)));
                 json!({ "number": format!("{number:#x}"), "hash": hash, "parentHash": parent(at),
                     "timestamp": format!("{:#x}", at * 12), "gasUsed": "0x5208",
-                    "gasLimit": "0x1c9c380", "transactions": self.sent_in(at) })
+                    "gasLimit": "0x1c9c380", "miner": Address::ZERO, "transactions": self.sent_in(at) })
             }
             "eth_getTransactionByHash" | "eth_getTransactionReceipt" => {
                 let hash: B256 = serde_json::from_value(params[0].clone()).unwrap();
@@ -352,6 +357,15 @@ impl Chain {
                         });
                     }
                 }
+            }
+            // What it says only spares round trips.
+            "eth_createAccessList" => {
+                return Err(RpcError::Refused {
+                    code: -32601,
+                    message: "the method does not exist".into(),
+                    data: None,
+                    status: None,
+                });
             }
             other => panic!("{other} is not asked here"),
         })

@@ -113,19 +113,25 @@ impl<'a> StateReader<'a> {
     }
 
     /// Fetches these places and the code of their accounts in one round trip.
-    /// A problem comes back when one is read.
-    pub fn fetch_with_code(&self, places: &Places) {
-        self.state.fetch_with_code(places, self.at);
+    /// What is missing is found out when it is read. What was served and does
+    /// not pass its check is an error.
+    pub fn fetch_with_code(&self, places: &Places) -> Result<(), StateError> {
+        self.state.fetch_with_code(places, self.at)
     }
 
     /// Fetches these places at the same time, so that reading them after
-    /// this waits for nothing. A problem comes back when one is read.
-    pub fn fetch_ahead(&self, slots: &BTreeSet<(Address, U256)>, accounts: &BTreeSet<Address>) {
+    /// this waits for nothing. Its errors are those of
+    /// [`StateReader::fetch_with_code`].
+    pub fn fetch_ahead(
+        &self,
+        slots: &BTreeSet<(Address, U256)>,
+        accounts: &BTreeSet<Address>,
+    ) -> Result<(), StateError> {
         let mut wanted: BTreeMap<Address, Vec<U256>> =
             accounts.iter().map(|account| (*account, vec![])).collect();
         for (account, slot) in slots {
             wanted.entry(*account).or_default().push(*slot);
         }
-        self.state.fetch_ahead(wanted, self.at);
+        self.state.fetch_ahead(wanted, self.at)
     }
 }

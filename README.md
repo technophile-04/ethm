@@ -125,7 +125,7 @@ moves    0xd8da…6045  -0.1 ETH  +158.529842 "USDC"
          WETH 0xc02a…6cc2 @c4  +0.1 ETH
 approval none changed
 events   2 Transfer · 1 Deposit · 1 Swap
-state    6 writes in 3 contracts · 1 named · 2 located · 3 dark · --writes lists them
+state    6 writes in 3 contracts · 1 named · 5 unnamed · --writes lists them
 gas      119,827 · about 0.00000820998 ETH
 checked  the node's run and the run here agree
 next     ethm inspect @s1 · ethm show @c1
@@ -136,7 +136,7 @@ from     0xd8da…6045 @c2
 moves    nothing
 approval 0x1e00…3c71 may take every item of BoredApeYachtClub 0xbc4c…f13d from 0xd8da…6045
 events   1 ApprovalForAll
-state    1 write in 1 contract · 0 named · 1 located · 0 dark
+state    1 write in 1 contract · 0 named · 1 unnamed
 gas      46,196 · about 0.00000316513 ETH
 checked  the node's run and the run here agree
   BoredApeYachtClub 0xbc4c…f13d
@@ -171,7 +171,7 @@ next     ethm show @tx2 · ethm call @v1
 the events are beside the move: which step of a block did it only Change Lists say, and this chain has none yet
 ```
 
-**Can that be proven?** With `--verify` a call runs here on state that was checked against a signed header. The node only says which places to prove first ([ADR 0018](docs/adr/0018-access-hint-chooses-what-to-prove-first.md)), so a quote that reads 269 slots takes three round trips. A recording has no signed header, so this one is trusted because the reader chose it: `export ETHM_RPC_MAINNET=fixture:fixtures/rpc/mainnet-verify.json.gz`.
+**Can that be proven?** With `--verify` a call runs here on state that was checked against a signed header. The node only says which places to prove first ([ADR 0018](docs/adr/0018-access-hint-chooses-what-to-prove-first.md)), so a quote that reads 269 slots takes three round trips. A recording has no signed header, so this one is trusted because you chose it: `export ETHM_RPC_MAINNET=fixture:fixtures/rpc/mainnet-verify.json.gz`.
 
 ```console
 $ ethm call UniswapV3QuoterV2 quoteExactInputSingle '(WETH,USDC,1000ether,500,0)' --verify
@@ -246,8 +246,8 @@ recent  last 4 blocks: 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
 values
   _initialized  1  chain build
   _initializing  false  chain build
-  _owner  0x3734…bf83  chain build
-  _pendingOwner  0x0000…0000  chain build
+  _owner  0x3734cDa0435FDE5FA43bFEf1BAc773bD7046BF83  chain build
+  _pendingOwner  0x0000000000000000000000000000000000000000  chain build
   __reentry  0  chain build
   __paused  1  chain build
 ```

@@ -347,7 +347,9 @@ fn plain(value: &Value, room: Room) -> Line {
             let shown = all.iter().take(why::IN_LINE);
             // How long each of several is would hide what they are.
             let one = |it: &Value| match it {
-                Value::Bytes(bytes) if bytes.len() > WHOLE_BYTES => why::value(it).into(),
+                Value::Bytes(bytes) if bytes.len() > WHOLE_BYTES => {
+                    why::value(it, Room::Ends).into()
+                }
                 it => plain(it, room),
             };
             let mut shown: Vec<Line> = shown.map(one).collect();
@@ -360,7 +362,7 @@ fn plain(value: &Value, room: Room) -> Line {
             let fields = fields.iter().map(|it| output(it, room)).collect();
             Line::from("(").then(joined(fields, ", ")).text(")")
         }
-        value => why::value(value).into(),
+        value => why::value(value, room).into(),
     }
 }
 

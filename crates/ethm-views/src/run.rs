@@ -213,13 +213,25 @@ pub(crate) fn run_ahead(
     Ok(ran.into_iter().next().expect("one run has one result"))
 }
 
-/// The same for several runs, each on the same state. What all of them are
-/// expected to read is asked for together.
+/// The same for several runs, each on the same state.
 fn run_all(
     state: &impl Source,
     env: &BlockEnv,
     calls: &[(Address, &ViewSpec)],
 ) -> Result<Vec<ViewEval>, RunError> {
+    read_ahead(state, env, calls)?;
+    let runs = calls
+        .iter()
+        .map(|(from, spec)| run(state, env, spec, *from));
+    runs.collect()
+}
+
+/// Asks at once for all that these runs are expected to read.
+pub(crate) fn read_ahead(
+    state: &impl Source,
+    env: &BlockEnv,
+    calls: &[(Address, &ViewSpec)],
+) -> Result<(), RunError> {
     let expected = calls.iter().map(|(from, spec)| Expected {
         from: *from,
         to: Some(spec.target),
@@ -235,11 +247,8 @@ fn run_all(
             }
         }
         missed
-    });
-    let runs = calls
-        .iter()
-        .map(|(from, spec)| run(state, env, spec, *from));
-    runs.collect()
+    })?;
+    Ok(())
 }
 
 /// A result is worth no more than the weakest of what it was made from.

@@ -18,8 +18,8 @@ use ethm_views::{
 use super::{RANGE, Reader, Result, Subject, line, missing, transaction_at, used_and_wrong};
 use crate::{
     protocol::{
-        Answer, Asked, Baseline, Cursor, Failed, FailedKind, LogCheck, Moved, Sent, Target, Thing,
-        Token, ValuePlace, Version, Viewed, Why, Written,
+        Answer, Asked, Baseline, Cursor, Failed, FailedKind, LogCheck, Moved, ResolvedName, Sent,
+        Target, Thing, Token, ValuePlace, Version, Viewed, Why, Written,
     },
     session::{Note, Watched, key, usage},
 };
@@ -99,10 +99,19 @@ impl Reader<'_> {
                 signature,
                 args,
             } => {
-                let (target, _) = self.account(contract)?;
-                let call = self.call(target, signature, args)?;
+                let (target, name) = self.account(contract)?;
+                let of_target = name.map(|name| ResolvedName {
+                    name,
+                    address: target,
+                });
+                let mut resolved: Vec<ResolvedName> = of_target.into_iter().collect();
+                let call = self.call(target, signature, args, &mut resolved)?;
                 let resumes = self.read.delta == Baseline::Since;
-                Ok(Answer::Viewed(Box::new(self.viewed(call, resumes)?)))
+                let viewed = Viewed {
+                    resolved,
+                    ..self.viewed(call, resumes)?
+                };
+                Ok(Answer::Viewed(Box::new(viewed)))
             }
             Why::Handle(handle) => match self.subject(&Target::Handle(handle.clone()))? {
                 // A handle is of a View that was seen, so what happened since
@@ -129,7 +138,15 @@ impl Reader<'_> {
         Ok(source.and_then(|source| serde_json::from_value(source.abi.clone()).ok()))
     }
 
-    fn call(&self, target: Address, signature: &str, args: &[String]) -> Result<ViewCall> {
+    /// The View that is meant. The ENS names among its arguments go into
+    /// `resolved`.
+    fn call(
+        &self,
+        target: Address,
+        signature: &str,
+        args: &[String],
+        resolved: &mut Vec<ResolvedName>,
+    ) -> Result<ViewCall> {
         let header = self.asked()?;
         let at = StatePoint::end(header.hash());
         let identity = self.layouts.identity(target, at)?;
@@ -145,12 +162,15 @@ impl Reader<'_> {
         // argument, and is said as what it is.
         let mut stopped = None;
         let mut names = |name: &str| {
-            let found = self.account(&named(name)?).map(|(account, _)| account);
-            found.map_err(|failed| {
+            let (address, name) = self.account(&named(name)?).map_err(|failed| {
                 let words = failed.message.clone();
                 stopped = Some(failed);
                 words
-            })
+            })?;
+            let found = name.map(|name| ResolvedName { name, address });
+            let is_new = |it: &ResolvedName| !resolved.contains(it);
+            resolved.extend(found.filter(is_new));
+            Ok(address)
         };
         let view = ViewCall::with_names(target, function, args, &mut names);
         match stopped {
@@ -240,6 +260,7 @@ impl Reader<'_> {
             names: self.names(&accounts, end)?,
             contradictions: naming.wrong.into_inner(),
             source_problem: self.problem(),
+            resolved: Vec::new(),
             call,
         })
     }

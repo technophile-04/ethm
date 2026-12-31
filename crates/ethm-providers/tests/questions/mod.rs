@@ -83,7 +83,7 @@ pub(crate) fn transactions() -> Vec<Unsent> {
         to: Some(to),
         value,
         data,
-        gas: None,
+        ..Unsent::default()
     };
     vec![
         transaction(WETH, U256::ONE, bytes!("d0e30db0")),

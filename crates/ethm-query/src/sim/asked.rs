@@ -1,9 +1,9 @@
 //! What `sim` is asked, as it was written.
 
 use alloy_consensus::{Transaction as _, TxEnvelope, transaction::SignerRecoverable};
-use alloy_eips::eip2718::Decodable2718;
+use alloy_eips::{eip2718::Decodable2718, eip2930::AccessListItem};
 use alloy_primitives::{Bytes, U256};
-use ethm_providers::Unsent;
+use ethm_providers::{AccessEntry, GasPrice, Unsent};
 use ethm_views::split;
 use serde::{Deserialize, Serialize};
 
@@ -146,7 +146,9 @@ pub fn hex(text: &str) -> Result<Bytes, String> {
         .ok_or_else(|| format!("`{start}` is no hex that starts with 0x"))
 }
 
-/// Reads a signed transaction, with its sender by its signature.
+/// Reads a signed transaction, with its sender by its signature and all that
+/// its code can read of it. Its nonce is no part of that: it is tried as the
+/// next one of its sender.
 pub(super) fn signed(raw: &[u8], chain_id: u64) -> Result<Unsent, String> {
     let mut rest = raw;
     let read = TxEnvelope::decode_2718(&mut rest).ok();
@@ -174,6 +176,20 @@ pub(super) fn signed(raw: &[u8], chain_id: u64) -> Result<Unsent, String> {
         value: read.value(),
         data: read.input().clone(),
         gas: Some(read.gas_limit()),
+        gas_price: Some(match read.max_priority_fee_per_gas() {
+            Some(tip) => GasPrice::Capped {
+                most: read.max_fee_per_gas(),
+                tip,
+            },
+            None => GasPrice::Flat(read.max_fee_per_gas()),
+        }),
+        access_list: read.access_list().map_or_else(Vec::new, |all| {
+            let entry = |it: &AccessListItem| AccessEntry {
+                address: it.address,
+                storage_keys: it.storage_keys.clone(),
+            };
+            all.iter().map(entry).collect()
+        }),
     })
 }
 
@@ -260,6 +276,8 @@ fn word(text: &str) -> Option<U256> {
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::B256;
+
     use super::*;
 
     #[test]
@@ -351,7 +369,31 @@ mod tests {
         let from = "0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F";
         assert_eq!(read.from.to_string(), from);
         assert_eq!(read.value, U256::from(10).pow(U256::from(18)));
+        assert_eq!(read.gas_price, Some(GasPrice::Flat(20_000_000_000)));
         assert!(signed(&raw, 8453).unwrap_err().contains("chain 1"));
         assert!(signed(&raw[..50], 1).is_err());
+    }
+
+    /// Signed with the key 1, which is nobody's. A contract sees the price,
+    /// and the list changes what the transaction costs.
+    #[test]
+    fn a_signed_transaction_keeps_its_price_and_its_access_list() {
+        let raw = alloy_primitives::hex!(
+            "02f8c80180843b9aca008506fc23ac00830186a094a0b86991c6218b36c1d19d4a2e9eb0ce3606eb480780f85bf85994a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48f842a00000000000000000000000000000000000000000000000000000000000000001a0000000000000000000000000000000000000000000000000000000000000000280a0f01d6b9018ab421dd410404cb869072065522bf85734008f105cf385a023a80fa01e9c9217f2fe133150ec692329f8f994bec9ee660e0847513e7ce4da21daf5b6"
+        );
+        let read = signed(&raw, 1).unwrap();
+        let from = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf";
+        assert_eq!(read.from.to_string(), from);
+        let price = GasPrice::Capped {
+            most: 30_000_000_000,
+            tip: 1_000_000_000,
+        };
+        assert_eq!(read.gas_price, Some(price));
+        assert_eq!((read.gas, read.value), (Some(100_000), U256::from(7)));
+        let [listed] = &read.access_list[..] else {
+            panic!("{:?}", read.access_list)
+        };
+        assert_eq!(Some(listed.address), read.to);
+        assert_eq!(listed.storage_keys, [1, 2].map(B256::with_last_byte));
     }
 }

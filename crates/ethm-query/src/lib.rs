@@ -20,6 +20,8 @@
 //! - what a node and a run here say differently of a transaction, and that
 //!   none of it is left out: `sim/compared.rs` (ADR 0019).
 //! - why a transaction reverted, by running it again: `replay.rs`.
+//! - in which blocks a View moved, and that one which no node answered for is
+//!   none of them: `why.rs`.
 //! - which names the storage writes of a simulation get: `writes.rs`. The
 //!   kernel gives them, and this crate says what it is given.
 //! - the Trust Badge (ADR 0015).
@@ -77,5 +79,5 @@ pub use sim::{
 pub use tail::{MOST_TAIL, MOST_TAIL_WHOLE, TailAsked, USUAL_TAIL};
 pub use target::{BlockAt, Target};
 pub use units::{UnitRules, UnitRulesError};
-pub use why::{USUAL_WHY, ViewStep, WhyAsked, WhyCard};
+pub use why::{Ending, USUAL_WHY, ViewGap, ViewStep, WhyAsked, WhyCard};
 pub use writes::Proofs;

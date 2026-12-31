@@ -11,7 +11,7 @@ use crate::{
     line::{Line, Page, Style},
     scope::Span,
     text::{self, at_idx, plural, standing},
-    words::{self, Room, grades, grouped, label, moved, quoted, raw, typed, word},
+    words::{self, Room, grades, grouped, label, moved, quoted, raw, typed, word_in},
 };
 
 /// The most values of a list, and the most changed values of a step, that go
@@ -23,39 +23,47 @@ fn block_number(number: u64) -> String {
 }
 
 /// One value a function returned or was given.
-pub(crate) fn value(value: &Value) -> String {
+pub(crate) fn value(value: &Value, room: Room) -> String {
     match value {
-        Value::Uint(number) => words::number(*number),
+        Value::Uint(number) => typed(&number.to_be_bytes::<32>(), ValueKind::Uint, 256, room),
         Value::Int(number) => typed(
             &number.into_raw().to_be_bytes::<32>(),
             ValueKind::Int,
             256,
-            Room::Ends,
+            room,
         ),
-        Value::Address(account) => words::address(*account),
+        Value::Address(account) => words::address_in(*account, room),
         Value::Bool(yes) => yes.to_string(),
         Value::Bytes(bytes) if bytes.is_empty() => "0x".into(),
-        Value::Bytes(bytes) => raw(bytes),
+        Value::Bytes(bytes) => words::raw_in(bytes, room),
         Value::String(text) => quoted(text),
         Value::List(all) => {
-            let mut shown: Vec<String> = all.iter().take(IN_LINE).map(self::value).collect();
-            if all.len() > IN_LINE {
+            let most = match room {
+                Room::Ends => IN_LINE,
+                Room::Whole => usize::MAX,
+            };
+            let mut shown: Vec<String> = all
+                .iter()
+                .take(most)
+                .map(|it| self::value(it, room))
+                .collect();
+            if all.len() > most {
                 shown.push(format!("… {} in all", all.len()));
             }
             format!("[{}]", shown.join(", "))
         }
         Value::Tuple(fields) => {
             let fields: Vec<Value> = fields.iter().map(|it| it.value.clone()).collect();
-            self::value(&Value::List(fields))
+            self::value(&Value::List(fields), room)
         }
     }
 }
 
 /// Values with the names their function gives them.
-fn listed(all: &[Output]) -> String {
+fn listed(all: &[Output], room: Room) -> String {
     let one = |output: &Output| match output.name.as_str() {
-        "" => value(&output.value),
-        name => format!("{} {}", label(name), value(&output.value)),
+        "" => value(&output.value, room),
+        name => format!("{} {}", label(name), value(&output.value, room)),
     };
     all.iter().map(one).collect::<Vec<_>>().join(", ")
 }
@@ -76,13 +84,13 @@ fn ended(outcome: &Outcome) -> String {
 
 /// A View from one outcome to another: only the values that differ. The two
 /// can be the same, when it moved and came back.
-fn change(call: &ViewCall, old: &Outcome, new: &Outcome) -> String {
+fn change(call: &ViewCall, old: &Outcome, new: &Outcome, room: Room) -> String {
     if old == new {
         return "back to what it was".into();
     }
     let (Some(before), Some(after)) = (call.outputs(old), call.outputs(new)) else {
         let whole = |outcome: &Outcome| match call.outputs(outcome) {
-            Some(values) => listed(&values),
+            Some(values) => listed(&values, room),
             None => ended(outcome),
         };
         return format!("{} → {}", whole(old), whole(new));
@@ -99,11 +107,19 @@ fn change(call: &ViewCall, old: &Outcome, new: &Outcome) -> String {
                 (true, "") => format!("value {} ", at + 1),
                 (true, name) => format!("{} ", label(name)),
             };
-            format!("{name}{} → {}", value(&old.value), value(&new.value))
+            format!(
+                "{name}{} → {}",
+                value(&old.value, room),
+                value(&new.value, room)
+            )
         })
         .collect();
-    let more = differ.len().saturating_sub(IN_LINE);
-    differ.truncate(IN_LINE);
+    let most = match room {
+        Room::Ends => IN_LINE,
+        Room::Whole => differ.len(),
+    };
+    let more = differ.len().saturating_sub(most);
+    differ.truncate(most);
     if more > 0 {
         differ.push(format!("and {more} more"));
     }
@@ -111,7 +127,7 @@ fn change(call: &ViewCall, old: &Outcome, new: &Outcome) -> String {
 }
 
 /// A Fact as the cause of a step.
-fn cause(chain: Chain, viewed: &Viewed, fact: &Fact) -> Vec<Line> {
+fn cause(chain: Chain, viewed: &Viewed, fact: &Fact, room: Room) -> Vec<Line> {
     let mut start = Line::from("   ")
         .handle(Thing::Write(Box::new(fact.clone())))
         .text(" ");
@@ -121,7 +137,7 @@ fn cause(chain: Chain, viewed: &Viewed, fact: &Fact) -> Vec<Line> {
             start = start.text(format!("{} ", label(name)));
         }
     }
-    changed(fact)
+    changed(fact, room)
         .into_iter()
         .map(|body| {
             start
@@ -133,10 +149,18 @@ fn cause(chain: Chain, viewed: &Viewed, fact: &Fact) -> Vec<Line> {
 }
 
 /// What a Fact changed, whatever it is of.
-fn changed(fact: &Fact) -> Vec<String> {
-    let whole = |what: &str| format!("{what}  {}", moved(fact.old.map(word), word(fact.new)));
+fn changed(fact: &Fact, room: Room) -> Vec<String> {
+    let whole = |what: &str| {
+        format!(
+            "{what}  {}",
+            moved(
+                fact.old.map(|old| word_in(old, room)),
+                word_in(fact.new, room)
+            )
+        )
+    };
     match &fact.kind {
-        FactKind::Storage(storage) => text::written(fact, storage, Room::Ends),
+        FactKind::Storage(storage) => text::written(fact, storage, room),
         FactKind::Balance => {
             let ether = moved(fact.old.map(text::ether), text::ether(fact.new));
             vec![format!("balance  {ether}")]
@@ -146,8 +170,8 @@ fn changed(fact: &Fact) -> Vec<String> {
     }
 }
 
-fn step(chain: Chain, viewed: &Viewed, found: &Moved, step: &CauseStep) -> Vec<Line> {
-    let change = change(&viewed.call, &step.before, &step.after);
+fn step(chain: Chain, viewed: &Viewed, found: &Moved, step: &CauseStep, room: Room) -> Vec<Line> {
+    let change = change(&viewed.call, &step.before, &step.after, room);
     let (idx, ids) = match &step.cause {
         Cause::Env(reads) if reads.is_empty() => {
             return vec![format!("  fork   {change}  the rules code runs by changed").into()];
@@ -167,13 +191,15 @@ fn step(chain: Chain, viewed: &Viewed, found: &Moved, step: &CauseStep) -> Vec<L
         },
     );
     let when = match found.transactions.get(&idx) {
-        Some(hash) => Line::from("  ").transaction(chain, when, *hash),
+        Some(hash) => Line::from("  ")
+            .transaction(chain, when, *hash)
+            .either("", format!("  {hash}")),
         None => format!("  {when}").into(),
     };
     let mut lines = vec![when.text(format!("  {change}"))];
     for id in ids {
         for fact in found.facts.iter().filter(|fact| fact.id() == *id) {
-            lines.extend(cause(chain, viewed, fact));
+            lines.extend(cause(chain, viewed, fact, room));
         }
     }
     lines
@@ -189,7 +215,7 @@ fn only_clock(found: &Moved) -> bool {
 
 /// The lines of each change, oldest first. Blocks in a row in which only
 /// time passed are one line.
-fn changes(chain: Chain, viewed: &Viewed) -> Vec<Vec<Line>> {
+fn changes(chain: Chain, viewed: &Viewed, room: Room) -> Vec<Vec<Line>> {
     let call = &viewed.call;
     let mut groups: Vec<Vec<Line>> = Vec::new();
     let mut left = viewed.moves.as_slice();
@@ -202,7 +228,7 @@ fn changes(chain: Chain, viewed: &Viewed) -> Vec<Vec<Line>> {
                 block_number(first.block.number),
                 block_number(last.block.number)
             );
-            let moved = change(call, &first.delta.old, &last.delta.new);
+            let moved = change(call, &first.delta.old, &last.delta.new, room);
             groups.push(vec![
                 format!("{blocks}  only the clock moved it").into(),
                 format!("  clock  {moved}").into(),
@@ -212,7 +238,7 @@ fn changes(chain: Chain, viewed: &Viewed) -> Vec<Vec<Line>> {
         }
         left = &left[1..];
         let number = block_number(first.block.number);
-        let whole = change(call, &first.delta.old, &first.delta.new);
+        let whole = change(call, &first.delta.old, &first.delta.new, room);
         groups.push(match first.delta.steps.as_deref() {
             None => vec![Line::from(format!(
                 "after block {} to {number}  {whole}  nothing here says why",
@@ -225,7 +251,7 @@ fn changes(chain: Chain, viewed: &Viewed) -> Vec<Vec<Line>> {
                 };
                 let mut lines = vec![title.into()];
                 for one in steps {
-                    lines.extend(step(chain, viewed, first, one));
+                    lines.extend(step(chain, viewed, first, one, room));
                 }
                 lines
             }
@@ -252,6 +278,7 @@ fn reads(viewed: &Viewed) -> String {
 
 /// Renders the daemon's answer to `why` for a View.
 pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Line> {
+    let room = Room::of(cap);
     let call = &found.call;
     let target = call.spec.target;
     let mut header = Line::new()
@@ -266,10 +293,10 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Li
         .then(standing(found.block));
 
     let args = call.args().unwrap_or_default();
-    let args: Vec<String> = args.iter().map(|arg| value(&arg.value)).collect();
+    let args: Vec<String> = args.iter().map(|arg| value(&arg.value, room)).collect();
     let outputs = call.outputs(&found.outcome);
     let answer = match outputs.as_deref() {
-        Some([one]) => value(&one.value),
+        Some([one]) => value(&one.value, room),
         Some(all) => plural(all.len() as u64, "value"),
         None => ended(&found.outcome),
     };
@@ -291,13 +318,16 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Li
     let mut page = Page::new(cap);
     page.push(header);
     page.push(view);
+    for it in &found.resolved {
+        page.push(text::resolved(&it.name));
+    }
     if let Some(all) = outputs.as_deref().filter(|all| all.len() > 1) {
         for (at, output) in all.iter().enumerate() {
             let name = match output.name.as_str() {
                 "" => format!("value {}", at + 1),
                 name => label(name),
             };
-            page.push(format!("  {name}  {}", value(&output.value)));
+            page.push(format!("  {name}  {}", value(&output.value, room)));
         }
     }
     if cap.is_none() {
@@ -306,7 +336,7 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Li
         }
     }
     for (_, wrong) in &found.contradictions {
-        let line = text::contradiction(Span::Range(&[]), wrong);
+        let line = text::contradiction(Span::Range(&[]), wrong, room);
         page.push(Line::new().styled(Style::Bad, format!("!! {line}")));
     }
     if let Some(reorg) = found.reorg {
@@ -363,7 +393,7 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, cap: Option<usize>) -> Vec<Li
     }
 
     // The newest change matters most, so the room goes to it first.
-    let mut groups = changes(chain, found);
+    let mut groups = changes(chain, found, room);
     page.room = page.room.map(|room| room.saturating_sub(90));
     let mut kept = Vec::new();
     let mut cut = 0u64;
@@ -435,7 +465,7 @@ fn no_event(logs: usize) -> String {
 }
 
 /// Renders the daemon's answer to `why` for a write.
-pub(crate) fn written(chain: Chain, found: &Written) -> Vec<Line> {
+pub(crate) fn written(chain: Chain, found: &Written, room: Room) -> Vec<Line> {
     let fact = &*found.fact;
     let named = |line: Line, account| {
         let line = line.account(chain, account, true);
@@ -455,18 +485,19 @@ pub(crate) fn written(chain: Chain, found: &Written) -> Vec<Line> {
     let header = match &found.by {
         Some(by) => header
             .text(" ")
-            .transaction(chain, format!("tx {}", by.index), by.hash),
+            .transaction(chain, format!("tx {}", by.index), by.hash)
+            .either("", format!(" {}", by.hash)),
         None => header.text(if fact.at.idx == 0 { " pre" } else { " post" }),
     };
     let mut lines = vec![header.text(" · ").then(standing(found.block))];
     for (_, wrong) in &found.contradictions {
-        let line = text::contradiction(Span::Range(&[]), wrong);
+        let line = text::contradiction(Span::Range(&[]), wrong, room);
         lines.push(Line::new().styled(Style::Bad, format!("!! {line}")));
     }
     let place = Line::from("write").handle(Thing::Write(found.fact.clone()));
     lines.push(named(place.text(" "), fact.account));
     lines.extend(
-        changed(fact)
+        changed(fact, room)
             .into_iter()
             .map(|body| Line::from(format!("  {body}  ")).styled(Style::Faint, grades(fact))),
     );
@@ -492,7 +523,7 @@ pub(crate) fn written(chain: Chain, found: &Written) -> Vec<Line> {
         (Some(call), _) => to.text(format!(
             " {}({})",
             label(&call.function),
-            listed(&call.args)
+            listed(&call.args, room)
         )),
         (None, 0) => to.text(" with no calldata"),
         (None, len) if len >= 4 && by.to.is_some() => to.text(format!(
@@ -525,11 +556,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use alloy_primitives::{Address, B256, U256};
-    use ethm_daemon::{BlockLine, Cursor, Names};
+    use ethm_daemon::{BlockLine, Cursor, Names, ResolvedName};
     use ethm_state::StatePoint;
     use ethm_views::{EnvReads, ReadSet, ViewDelta, function};
 
     use super::*;
+    use crate::scope::{Strict, viewed_refusal};
 
     fn returned(value: U256) -> Outcome {
         Outcome::Returned(value.to_be_bytes::<32>().into())
@@ -573,10 +605,11 @@ mod tests {
         }
     }
 
-    fn text(moves: Vec<Moved>, cap: Option<usize>) -> String {
+    fn followed(moves: Vec<Moved>) -> Viewed {
         let function = function("phase()(uint256)", 0, None).unwrap();
         let (first, last) = (&moves[0], &moves[moves.len() - 1]);
-        let found = Viewed {
+        Viewed {
+            resolved: Vec::new(),
             block: BlockLine {
                 number: last.block.number,
                 hash: last.block.hash,
@@ -596,8 +629,53 @@ mod tests {
             names: Names::new(),
             contradictions: Vec::new(),
             source_problem: None,
-        };
-        crate::line::write(&viewed(Chain::Hoodi, &found, cap), &[], false)
+        }
+    }
+
+    fn shown(found: &Viewed, cap: Option<usize>) -> String {
+        let mut lines = viewed(Chain::Hoodi, found, cap);
+        if cap.is_none() {
+            lines = crate::line::in_full(lines);
+        }
+        crate::line::write(&lines, &[], false)
+    }
+
+    fn text(moves: Vec<Moved>, cap: Option<usize>) -> String {
+        shown(&followed(moves), cap)
+    }
+
+    /// The View is proven, and nothing proves whom a name is for.
+    #[test]
+    fn an_address_that_a_node_gave_for_a_name_is_not_proven() {
+        let one = [U256::from(1), U256::from(2)];
+        let mut found = followed(vec![block(11, &one, true)]);
+        assert!(viewed_refusal(&found, Some(Strict::Unverified)).is_none());
+        found.resolved.push(ResolvedName {
+            name: "alice.eth".into(),
+            address: Address::repeat_byte(0xab),
+        });
+        let text = shown(&found, None);
+        let said = "alice.eth · resolved by the node, not checked";
+        assert!(text.contains(said), "{text}");
+        let refused = viewed_refusal(&found, Some(Strict::Unverified)).unwrap();
+        assert_eq!(refused.exit, 3);
+        assert!(refused.message.contains("alice.eth"), "{}", refused.message);
+    }
+
+    /// `--all` is for somebody who wants to copy it.
+    #[test]
+    fn with_no_cap_every_address_is_whole() {
+        let mut found = followed(vec![block(11, &[U256::from(1), U256::from(2)], true)]);
+        let function = function("owner(address)(address)", 1, None).unwrap();
+        let account = Address::repeat_byte(0xab);
+        let whole = account.to_string();
+        found.call = ViewCall::new(account, function, std::slice::from_ref(&whole)).unwrap();
+        found.outcome = Outcome::Returned(account.into_word().into());
+        found.moves = Vec::new();
+        let text = shown(&found, None);
+        assert_eq!(text.matches(&whole).count(), 3, "{text}");
+        assert!(!text.contains('…'), "{text}");
+        assert!(shown(&found, Some(crate::text::MAX_CHARS)).contains('…'));
     }
 
     #[test]

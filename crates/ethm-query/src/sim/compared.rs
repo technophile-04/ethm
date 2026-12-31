@@ -6,9 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use alloy_primitives::{Address, Bytes, U256, U512, address, b256};
+use alloy_primitives::{Address, Bytes, U256, U512, address, b256, hex};
 use ethm_providers::{Called, ETH, Simulated, SimulatedLog};
-use ethm_views::{Outcome, Ran};
+use ethm_views::{NotSent, Outcome, Ran};
 use serde::{Deserialize, Serialize};
 
 /// The account that ETH moves are logged by from the fork on in which the EVM
@@ -87,13 +87,21 @@ pub(super) fn is_eth(log: &SimulatedLog) -> bool {
         && log.topics[0] == TRANSFER
 }
 
-/// The logs that say what moved. A node that logs ETH itself after the fork
-/// says each move of it twice.
-pub(super) fn moves(logs: &[SimulatedLog]) -> impl Iterator<Item = &SimulatedLog> {
-    let by_system = logs.iter().any(|it| it.address == SYSTEM && is_eth(it));
-    let is_twice = move |it: &&SimulatedLog| by_system && it.address == ETH;
-    logs.iter()
-        .filter(move |it| !is_twice(it) && it.topics.first() == Some(&TRANSFER))
+/// The logs that say what moved. A node that has ETH in its EVM's own logs and
+/// in its trace says one move twice, and that is one. What only one of the two
+/// has stays: then they do not say the same.
+pub(super) fn moves(logs: &[SimulatedLog]) -> Vec<&SimulatedLog> {
+    let mut by_system: Vec<&SimulatedLog> = logs.iter().collect();
+    by_system.retain(|it| it.address == SYSTEM && is_eth(it));
+    let mut is_said = |it: &SimulatedLog| {
+        let same = |by: &&SimulatedLog| (&by.topics, &by.data) == (&it.topics, &it.data);
+        let at = by_system.iter().position(same);
+        at.map(|at| by_system.swap_remove(at)).is_some()
+    };
+    let mut moves: Vec<&SimulatedLog> = logs.iter().collect();
+    moves.retain(|it| it.topics.first() == Some(&TRANSFER));
+    moves.retain(|it| it.address != ETH || !is_said(it));
+    moves
 }
 
 type Net = BTreeMap<(Address, Address, U256), (U512, U512)>;
@@ -128,12 +136,14 @@ fn net(logs: &[SimulatedLog]) -> Net {
 }
 
 impl Compared {
-    /// Compares what a node says of transactions with what a run here gave.
-    /// Gas is no part of it: each client counts what is free in its own way.
-    pub(super) fn of(node: &[Simulated], here: &[Ran]) -> Self {
+    /// Compares what a node says of transactions with what a run here gave,
+    /// and with why it `stopped`. Each thing is compared whatever the others
+    /// are. Gas is no part of it: each client counts what is free in its own
+    /// way.
+    pub(super) fn of(node: &[Simulated], here: &[Ran], stopped: Option<&NotSent>) -> Self {
         let mut differences = Vec::new();
         for (transaction, (node, here)) in node.iter().zip(here).enumerate() {
-            let mut differs = |about, node: String, here: String| {
+            let mut differs = |about, (node, here): (String, String)| {
                 differences.push(Difference {
                     transaction,
                     about,
@@ -142,54 +152,48 @@ impl Compared {
                 });
             };
             let ours = ended(&here.outcome);
-            match (&node.outcome, &ours) {
-                (Called::Returned(_), Called::Reverted(_)) => {
-                    differs(Differs::Status, "succeeds".into(), "reverts".into());
-                    continue;
-                }
-                (Called::Reverted(_), Called::Returned(_)) => {
-                    differs(Differs::Status, "reverts".into(), "succeeds".into());
-                    continue;
-                }
-                (Called::Returned(node), Called::Returned(here))
-                | (Called::Reverted(node), Called::Reverted(here)) => {
-                    if node != here {
-                        differs(Differs::Returned, short(node), short(here));
-                    }
-                }
-            }
-            let emitted = |logs: &[SimulatedLog]| -> Vec<SimulatedLog> {
-                logs.iter().filter(|it| !is_eth(it)).cloned().collect()
+            let of = |ended: &Called| match ended {
+                Called::Returned(bytes) => ("succeeds", bytes.clone()),
+                Called::Reverted(bytes) => ("reverts", bytes.clone()),
             };
-            let (told, ours) = (emitted(&node.logs), emitted(&here.logs));
+            let ((is, said), (is_here, said_here)) = (of(&node.outcome), of(&ours));
+            if is != is_here {
+                differs(Differs::Status, (is.into(), is_here.into()));
+            }
+            if said != said_here {
+                differs(Differs::Returned, apart(&said, &said_here));
+            }
+            let (told, ours) = (events(&node.logs), events(&here.logs));
             if told != ours {
-                let first = told.iter().zip(&ours).position(|(one, other)| one != other);
-                let words = |count: usize| match first {
-                    Some(at) => format!("{count}, and another one at place {at}"),
-                    None => count.to_string(),
-                };
-                differs(Differs::Events, words(told.len()), words(ours.len()));
+                differs(Differs::Events, events_apart(&told, &ours));
             }
             let (told, ours) = (net(&node.logs), net(&here.logs));
-            if told != ours {
-                let words = |one: &Net, other: &Net| {
-                    let own = one.iter().find(|(key, it)| other.get(key) != Some(it));
-                    own.map_or(
-                        "nothing more".into(),
-                        |((account, token, _), (got, gave))| {
-                            format!("{account} gets {got} and gives {gave} of {token}")
-                        },
-                    )
-                };
-                differs(Differs::Movements, words(&told, &ours), words(&ours, &told));
+            let keys = told.keys().chain(ours.keys());
+            if let Some(key) = keys.min_by_key(|key| (told.get(key) == ours.get(key), **key))
+                && told.get(key) != ours.get(key)
+            {
+                let words = |of: &Net| net_words(key, of.get(key).copied());
+                differs(Differs::Movements, (words(&told), words(&ours)));
             }
         }
         if node.len() != here.len() {
+            let why = match stopped {
+                Some(NotSent::NotEnough { has, needs }) => {
+                    format!("its sender has {has} wei and needs {needs}")
+                }
+                Some(NotSent::Invalid(problem)) => problem.clone(),
+                None => "it did not run".into(),
+            };
+            let (can, cannot) = ("it can be sent".into(), format!("it cannot be sent: {why}"));
+            let (node_says, here_says) = match node.len() > here.len() {
+                true => (can, cannot),
+                false => ("it cannot be sent".into(), can),
+            };
             differences.push(Difference {
                 transaction: node.len().min(here.len()),
                 about: Differs::Status,
-                node: format!("{} can be sent", node.len()),
-                here: format!("{} can be sent", here.len()),
+                node: node_says,
+                here: here_says,
             });
         }
         match differences.is_empty() {
@@ -199,13 +203,89 @@ impl Compared {
     }
 }
 
-fn short(bytes: &Bytes) -> String {
-    match bytes.len() {
+/// What contracts emitted.
+fn events(logs: &[SimulatedLog]) -> Vec<&SimulatedLog> {
+    logs.iter().filter(|it| !is_eth(it)).collect()
+}
+
+/// What one side says and the other does not of bytes that differ.
+fn apart(one: &Bytes, other: &Bytes) -> (String, String) {
+    let both = one.iter().zip(other.iter());
+    let same = both.take_while(|(one, other)| one == other).count();
+    // The word that differs is what there is to see of a long one.
+    let start = same / 32 * 32;
+    let words = |it: &Bytes| match it.len() {
         0 => "no bytes".into(),
         // One value, and its zeros in front say nothing.
-        32 => format!("{:#x}", U256::from_be_slice(bytes)),
-        1..=36 => bytes.to_string(),
-        length => format!("{}… ({length} bytes)", Bytes::copy_from_slice(&bytes[..36])),
+        32 => format!("{:#x}", U256::from_be_slice(it)),
+        1..=36 => it.to_string(),
+        length => {
+            let word = &it[start.min(length)..(start + 32).min(length)];
+            match word.is_empty() {
+                true => format!("{length} bytes"),
+                false => format!(
+                    "{length} bytes, with {} at {start}",
+                    hex::encode_prefixed(word)
+                ),
+            }
+        }
+    };
+    (words(one), words(other))
+}
+
+/// The same for what was emitted: how many events, and the first that is not
+/// the same.
+fn events_apart(one: &[&SimulatedLog], other: &[&SimulatedLog]) -> (String, String) {
+    let same = one.iter().zip(other).take_while(|(it, is)| it == is);
+    let at = same.count();
+    let of = |own: &[&SimulatedLog], of_event: Option<String>| match of_event {
+        Some(words) => format!("{}, with {words} at place {at}", own.len()),
+        None => format!("{}, with none at place {at}", own.len()),
+    };
+    let (here, there) = (one.get(at), other.get(at));
+    let (own, its) = match (here, there) {
+        (Some(own), Some(its)) if own.address == its.address => {
+            let topics = own.topics.len().max(its.topics.len());
+            let differs = (0..topics).find(|it| own.topics.get(*it) != its.topics.get(*it));
+            match differs {
+                Some(topic) => {
+                    let words = |it: &SimulatedLog| match it.topics.get(topic) {
+                        Some(word) => format!("the topic {word}"),
+                        None => format!("{} topics", it.topics.len()),
+                    };
+                    (Some(words(own)), Some(words(its)))
+                }
+                None => {
+                    let (own, its) = apart(&own.data, &its.data);
+                    (
+                        Some(format!("the data {own}")),
+                        Some(format!("the data {its}")),
+                    )
+                }
+            }
+        }
+        (own, its) => {
+            let words = |it: &&SimulatedLog| format!("one of {}", it.address);
+            (own.map(words), its.map(words))
+        }
+    };
+    (of(one, own), of(other, its))
+}
+
+/// What an account gets or gives of one thing.
+fn net_words(
+    (account, token, item): &(Address, Address, U256),
+    of: Option<(U512, U512)>,
+) -> String {
+    let thing = match (*token == ETH, item.is_zero()) {
+        (true, _) => "wei".into(),
+        (false, true) => format!("of {token}"),
+        (false, false) => format!("of item {item} of {token}"),
+    };
+    match of {
+        Some((got, gave)) if gave.is_zero() => format!("{account} gets {got} {thing}"),
+        Some((_, gave)) => format!("{account} gives {gave} {thing}"),
+        None => format!("{account} gets and gives 0 {thing}"),
     }
 }
 
@@ -240,7 +320,7 @@ mod tests {
     }
 
     fn about(node: Simulated, here: Ran) -> Vec<Differs> {
-        match Compared::of(&[node], &[here]) {
+        match Compared::of(&[node], &[here], None) {
             Compared::Differ(all) => all.iter().map(|it| it.about).collect(),
             Compared::Agree => Vec::new(),
             other => panic!("{other:?}"),
@@ -260,7 +340,15 @@ mod tests {
 
         let (mut node, here) = both(&good, &logs);
         node.outcome = Called::Reverted(Bytes::new());
-        assert_eq!(about(node, here), [Differs::Status]);
+        node.logs.clear();
+        // One that differs in how it ends is not let off the rest.
+        let all = [
+            Differs::Status,
+            Differs::Returned,
+            Differs::Events,
+            Differs::Movements,
+        ];
+        assert_eq!(about(node, here), all);
 
         let (mut node, here) = both(&good, &logs);
         node.outcome = Called::Returned(vec![2].into());
@@ -278,7 +366,10 @@ mod tests {
         let (node, here) = both(&Outcome::Halted("OutOfGas".into()), &[]);
         assert_eq!(about(node, here), []);
         let (node, _) = both(&good, &[]);
-        assert!(matches!(Compared::of(&[node], &[]), Compared::Differ(_)));
+        assert!(matches!(
+            Compared::of(&[node], &[], None),
+            Compared::Differ(_)
+        ));
     }
 
     /// After the fork a node can have each move of ETH twice: from the EVM and
@@ -286,10 +377,67 @@ mod tests {
     #[test]
     fn eth_that_the_evm_logs_is_counted_once() {
         let logs = [log(SYSTEM, 1, 2, 7), log(ETH, 1, 2, 7)];
-        assert_eq!(moves(&logs).count(), 1);
+        assert_eq!(moves(&logs).len(), 1);
         let good = Outcome::Returned(Bytes::new());
         let (node, mut here) = both(&good, &logs);
         here.logs.pop();
         assert_eq!(about(node, here), []);
+    }
+    /// Two moves that are not the same are no one move, whoever logged them.
+    #[test]
+    fn eth_that_the_node_says_two_things_of_is_a_difference() {
+        let good = Outcome::Returned(Bytes::new());
+        let (mut node, here) = both(&good, &[log(ETH, 1, 2, 7)]);
+        node.logs.insert(0, log(SYSTEM, 1, 2, 9));
+        assert_eq!(moves(&node.logs).len(), 2);
+        assert_eq!(about(node, here), [Differs::Movements]);
+        // The same twice is two moves, and each is said twice.
+        let twice = [SYSTEM, SYSTEM, ETH, ETH].map(|by| log(by, 1, 2, 7));
+        assert_eq!(moves(&twice).len(), 2);
+    }
+
+    /// Two sides that are said in the same words tell nobody what is wrong.
+    #[test]
+    fn what_differs_is_what_is_said() {
+        let token = Address::repeat_byte(9);
+        let long = |last: u8| {
+            let mut bytes = vec![0; 96];
+            bytes[95] = last;
+            Bytes::from(bytes)
+        };
+        let good = |last: u8| Outcome::Returned(long(last));
+        let differ = |node: Simulated, here: Ran| match Compared::of(&[node], &[here], None) {
+            Compared::Differ(all) => all,
+            other => panic!("{other:?}"),
+        };
+        let (mut node, here) = both(&good(1), &[log(token, 1, 2, 5)]);
+        node.outcome = Called::Returned(long(2));
+        node.logs[0].data = long(3);
+        node.logs.push(log(token, 3, 4, 6));
+        let all = differ(node, here);
+        assert_eq!(all.len(), 3, "{all:?}");
+        for it in &all {
+            assert_ne!(it.node, it.here);
+        }
+        assert!(all[0].node.ends_with("02 at 64"), "{:?}", all[0]);
+
+        let (node, mut here) = both(&good(1), &[log(token, 1, 2, 5)]);
+        here.logs[0].topics[2] = Address::repeat_byte(7).into_word();
+        let all = differ(node, here);
+        assert_ne!(all[0].node, all[0].here);
+        // Both speak of the same account.
+        assert_eq!(all[1].node.split(' ').next(), all[1].here.split(' ').next());
+    }
+
+    /// Only the other run says that it cannot be sent, so it says why.
+    #[test]
+    fn one_that_only_the_node_would_send_has_the_reason() {
+        let (node, _) = both(&Outcome::Returned(Bytes::new()), &[]);
+        let stopped = NotSent::Invalid("too much gas".into());
+        let Compared::Differ(all) = Compared::of(&[node], &[], Some(&stopped)) else {
+            panic!("they differ")
+        };
+        assert_eq!((all.len(), all[0].transaction), (1, 0));
+        assert!(all[0].here.contains("too much gas"));
     }
 }

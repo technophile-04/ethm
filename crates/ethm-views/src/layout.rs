@@ -12,7 +12,7 @@ use crate::{
     call::ViewCall,
     env::BlockEnv,
     getter::{GetterSlot, NotGetter, probe},
-    run::{RunError, ViewError},
+    run::{FROM, RunError, ViewError, read_ahead},
     source::{Source, ToldState},
 };
 
@@ -123,6 +123,8 @@ fn probed(
         .running()
         .filter(|(_, code_hash)| *code_hash != KECCAK256_EMPTY)
         .ok_or(Problem::Unbound)?;
+    let first: Vec<_> = calls.iter().map(|it| (FROM, &it.spec)).collect();
+    read_ahead(state, env, &first).map_err(Problem::Run)?;
     for call in calls {
         let name = &call.function.name;
         let probe = probe(state, env, &call.spec).map_err(Problem::Run)?;

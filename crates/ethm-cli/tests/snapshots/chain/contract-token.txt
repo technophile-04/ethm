@@ -12,5 +12,5 @@ values
   _totalSupply  6,001,001,215,597 at 9 decimals  chain build
   _name  "Moonbase Solana"  chain build
   _symbol  "mbSOL"  chain build
-  _owner  0xf938…5aa7  chain build
+  _owner  0xf938F05245518a4AFf815575DCc5afe7936f5aa7  chain build
   _decimals  9  chain build

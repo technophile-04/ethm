@@ -34,7 +34,7 @@ use crate::{
     target::{BlockAt, Target},
     units::{POSITIONS, Place, Rule, UnitRules},
     why::WhyAsked,
-    writes::{Described, Proofs},
+    writes::{Described, Proofs, Tried},
 };
 
 /// `implementation()`, which a beacon answers.
@@ -95,6 +95,10 @@ pub struct Engine {
     /// The layouts of verified source, by the hash of the code. None is for
     /// code that has none.
     pub(crate) layouts: Arc<Memory<B256, Option<Described>>>,
+    /// What the getters of a contract said of its storage, by the code that it
+    /// runs and which of them were tried. None is for one whose functions say
+    /// nothing.
+    pub(crate) probed: Arc<Memory<Tried, Option<Described>>>,
 }
 
 /// What a handle names.
@@ -209,19 +213,25 @@ pub enum QueryError {
 
 /// The head that a checked header is.
 pub(crate) fn head_of(header: &Header) -> Head {
+    let fields = header.fields();
     Head {
         number: header.number(),
         hash: header.hash(),
         parent_hash: header.parent_hash(),
         timestamp: header.timestamp(),
         has_change_list: header.change_list_hash().is_some(),
+        gas_limit: fields.gas_limit,
+        base_fee: fields.base_fee_per_gas,
+        beneficiary: fields.beneficiary,
+        mix_hash: fields.mix_hash,
+        excess_blob_gas: fields.excess_blob_gas,
     }
 }
 
 impl QueryError {
     /// Whether something was served that does not pass its check. One that is
     /// only missing is no such thing.
-    fn is_failed_check(&self) -> bool {
+    pub(crate) fn is_failed_check(&self) -> bool {
         matches!(self, Self::Proof(error) if !error.is_missing())
     }
 
@@ -291,6 +301,7 @@ impl Engine {
             decimals: Arc::default(),
             web,
             layouts: Arc::default(),
+            probed: Arc::default(),
         }
     }
 
@@ -312,6 +323,7 @@ impl Engine {
             decimals: self.decimals.clone(),
             web: self.web.clone(),
             layouts: self.layouts.clone(),
+            probed: self.probed.clone(),
         }
     }
 
@@ -445,6 +457,7 @@ impl Engine {
             settled: BTreeSet::new(),
             wallets: BTreeMap::new(),
             tokens: BTreeMap::new(),
+            replaced: BTreeSet::new(),
             written: Vec::new(),
             notes: Vec::new(),
             asked_ens: false,
@@ -535,6 +548,9 @@ pub(crate) struct Command<'a> {
     settled: BTreeSet<Address>,
     pub(crate) wallets: BTreeMap<Address, Wallet>,
     tokens: BTreeMap<Address, Option<Token>>,
+    /// Accounts whose code the question takes to be another. What is known of
+    /// the code that they have says nothing of that one.
+    pub(crate) replaced: BTreeSet<Address>,
     /// Events whose whole signature is in the question.
     pub(crate) written: Vec<Event>,
     pub(crate) notes: Vec<String>,
@@ -745,8 +761,22 @@ impl Command<'_> {
         self.wanted.entry(address).or_default().is_target = true;
     }
 
+    /// What is known of a contract, unless it runs code that the question
+    /// takes to be another.
     pub(crate) fn contract(&self, address: Address) -> Option<Arc<Contract>> {
+        let known = self.contracts.get(&address)?;
+        (!self.is_replaced(address, known)).then(|| known.clone())
+    }
+
+    /// What was learned of a contract, whatever code the question gives it.
+    pub(crate) fn learned_of(&self, address: Address) -> Option<Arc<Contract>> {
         self.contracts.get(&address).cloned()
+    }
+
+    fn is_replaced(&self, address: Address, known: &Contract) -> bool {
+        let behind = known.running.as_ref().map(|it| it.address);
+        let mut codes = [Some(address), behind].into_iter().flatten();
+        codes.any(|it| self.replaced.contains(&it))
     }
 
     /// What is kept of a contract, without asking anybody. It may be of
@@ -764,7 +794,7 @@ impl Command<'_> {
     /// the same address, so nothing is kept of that.
     fn kept(&self, address: Address) -> Option<Arc<Contract>> {
         let kept = self.engine.contracts.get(&address);
-        kept.filter(|_| self.rpc.is_public())
+        kept.filter(|it| self.rpc.is_public() && !self.is_replaced(address, it))
     }
 
     /// The slots of a contract that can say whose code it runs.

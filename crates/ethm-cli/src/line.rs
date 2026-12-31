@@ -142,7 +142,7 @@ impl Line {
     }
 
     /// The same line with nothing cut to its ends.
-    pub(crate) fn in_full(mut self) -> Self {
+    fn in_full(mut self) -> Self {
         for span in &mut self.0 {
             if let Span::Text { text, whole, .. } = span
                 && let Some(whole) = whole.take()
@@ -342,6 +342,11 @@ impl Page {
     }
 }
 
+/// The same lines with nothing cut to its ends, for who asks for all of them:
+/// they want to copy what is named.
+pub(crate) fn in_full(lines: Vec<Line>) -> Vec<Line> {
+    lines.into_iter().map(Line::in_full).collect()
+}
 /// The things whose handles these lines print, each once, in the order they
 /// come.
 pub(crate) fn things(lines: &[Line]) -> Vec<Thing> {

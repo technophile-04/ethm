@@ -7,6 +7,8 @@ use ethm_eip8317::{
     EnvelopeError, KeyEnc, LayoutError, NamedValue, Root, SlotPath, Step, ValueKind,
 };
 
+use crate::text::MAX_CHARS;
+
 /// The most characters of outside text printed in one place.
 pub(crate) const QUOTE_CHARS: usize = 64;
 /// The most characters of one error message.
@@ -153,6 +155,16 @@ pub(crate) enum Room {
     Whole,
 }
 
+impl Room {
+    /// Who asks for more than a card wants to copy what is printed.
+    pub(crate) fn of(cap: Option<usize>) -> Self {
+        match cap {
+            Some(cap) if cap <= MAX_CHARS => Self::Ends,
+            _ => Self::Whole,
+        }
+    }
+}
+
 /// The longest bytes that are printed whole.
 pub(crate) const WHOLE_BYTES: usize = 32;
 
@@ -162,6 +174,24 @@ pub(crate) fn ends(hex: &str) -> String {
 
 pub(crate) fn address(address: Address) -> String {
     ends(&hex::encode(address))
+}
+
+pub(crate) fn address_in(account: Address, room: Room) -> String {
+    match room {
+        Room::Ends => address(account),
+        Room::Whole => account.to_checksum(None),
+    }
+}
+
+/// A name with dots in it, such as an ENS name or a compiler version. Like a
+/// [`label`] it is bare only when it is short and nothing in it can pass for
+/// something else.
+pub(crate) fn label_of_name(name: &str) -> String {
+    let plain = name.len() <= QUOTE_CHARS
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_+".contains(&byte));
+    if plain { name.into() } else { quoted(name) }
 }
 
 /// An unsigned integer: every digit while that stays readable, and its size
@@ -186,6 +216,15 @@ pub(crate) fn word(value: U256) -> String {
         ends(&hex::encode(&value.to_be_bytes::<32>()[12..]))
     } else {
         ends(&hex::encode(value.to_be_bytes::<32>()))
+    }
+}
+
+/// The same with every digit where there is room.
+pub(crate) fn word_in(value: U256, room: Room) -> String {
+    match room {
+        Room::Whole if value.bit_len() > 160 => raw_in(&value.to_be_bytes::<32>(), room),
+        Room::Whole if value.bit_len() > 128 => Address::from_word(value.into()).to_checksum(None),
+        _ => word(value),
     }
 }
 
@@ -218,10 +257,7 @@ pub(crate) fn typed(value: &[u8], kind: ValueKind, bits: u16, room: Room) -> Str
             let mut padded = [0u8; 20];
             let tail = &value[value.len().saturating_sub(20)..];
             padded[20 - tail.len()..].copy_from_slice(tail);
-            match room {
-                Room::Ends => address(Address::from(padded)),
-                Room::Whole => Address::from(padded).to_checksum(None),
-            }
+            address_in(Address::from(padded), room)
         }
         ValueKind::Bool => (!number.is_zero()).to_string(),
         ValueKind::Bytes => raw_in(value, room),
@@ -241,7 +277,7 @@ pub(crate) fn shown(value: &NamedValue, bytes: &[u8], room: Room) -> String {
 }
 
 /// The same, all of it where there is room.
-fn raw_in(value: &[u8], room: Room) -> String {
+pub(crate) fn raw_in(value: &[u8], room: Room) -> String {
     match room {
         Room::Whole if value.len() <= WHOLE_BYTES => format!("0x{}", hex::encode(value)),
         _ => raw(value),
@@ -251,13 +287,7 @@ fn raw_in(value: &[u8], room: Room) -> String {
 fn key(step_key: &[u8], enc: KeyEnc, kind: Option<ValueKind>, room: Room) -> String {
     match (enc, kind) {
         (KeyEnc::Word, Some(kind)) => typed(step_key, kind, 256, room),
-        (KeyEnc::Word, None) => match (U256::from_be_slice(step_key), room) {
-            (number, Room::Whole) if number.bit_len() > 160 => raw_in(step_key, room),
-            (number, Room::Whole) if number.bit_len() > 128 => {
-                Address::from_word(number.into()).to_checksum(None)
-            }
-            (number, _) => word(number),
-        },
+        (KeyEnc::Word, None) => word_in(U256::from_be_slice(step_key), room),
         (_, Some(ValueKind::String)) => quoted(&String::from_utf8_lossy(step_key)),
         _ => raw_in(step_key, room),
     }
@@ -267,7 +297,7 @@ fn key(step_key: &[u8], enc: KeyEnc, kind: Option<ValueKind>, room: Room) -> Str
 /// `slot 8[0xa3f5…fd74].items+355,047`.
 pub(crate) fn path(path: &SlotPath, room: Room) -> String {
     let mut out = match path.root() {
-        Root::Slot(slot) => format!("slot {}", word(*slot)),
+        Root::Slot(slot) => format!("slot {}", word_in(*slot, room)),
         Root::Erc1967(role) => format!("erc1967.{}", role.name()),
         Root::Erc7201(id) => format!("erc7201({})", quoted(id)),
         Root::Keccak(id) => format!("keccak({})", quoted(id)),

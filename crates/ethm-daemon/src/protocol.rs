@@ -861,6 +861,15 @@ pub enum SourcePart {
     Layout(serde_json::Value),
 }
 
+/// An ENS name with the address that a node said it has. Nothing checked that.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedName {
+    /// The name.
+    pub name: String,
+    /// The address.
+    pub address: Address,
+}
+
 /// The answer to `why` for a View.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Viewed {
@@ -868,6 +877,9 @@ pub struct Viewed {
     pub block: BlockLine,
     /// The View.
     pub call: ViewCall,
+    /// The ENS names in the question. The View asks about these addresses, and
+    /// that they are the ones that were meant is not proven.
+    pub resolved: Vec<ResolvedName>,
     /// What it returned.
     pub outcome: Outcome,
     /// Everything it read.

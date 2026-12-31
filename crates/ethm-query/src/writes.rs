@@ -12,10 +12,10 @@ use std::{
 };
 
 use alloy_json_abi::{Function, JsonAbi};
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256};
 use ethm_core::{Class, Fact, LayoutSet, prepare};
 use ethm_eip8317::{Layout, LayoutEnvelope, LayoutPart, PartRole, Step};
-use ethm_providers::{Fetch, FetchFrom, Unsent, Web, in_parallel};
+use ethm_providers::{Fetch, FetchFrom, StateOverrides, Unsent, Web, in_parallel};
 use ethm_registry::{Getters, Layouts, from_source};
 use ethm_state::{CodeIdentity, Delegate, Header, Source, Sourcify, State, StatePoint, Target};
 use ethm_views::{BlockEnv, Simulation, ToldState, ViewCall, ViewSpec, probe_layout_told};
@@ -64,8 +64,17 @@ pub(crate) enum Ground<'a> {
 /// A layout with the evidence for each of its files.
 #[derive(Clone, Debug)]
 pub(crate) struct Described {
-    layout: Layout,
+    pub(crate) layout: Layout,
     envelopes: Vec<LayoutEnvelope>,
+}
+
+/// Which functions of which code were tried as getters.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Tried {
+    contract: (Address, B256),
+    /// The code that decides what its storage means.
+    running: (Address, B256),
+    functions: Vec<FixedBytes<4>>,
 }
 
 impl Command<'_> {
@@ -77,6 +86,7 @@ impl Command<'_> {
         env: &BlockEnv,
         ran: &Simulation,
         transactions: &[Unsent],
+        taken: &StateOverrides,
     ) -> Result<Vec<Fact>, QueryError> {
         let chain_id = self.engine.chain.chain_id;
         let (input, hints, prestate) = ran.decodable(chain_id, transactions);
@@ -92,7 +102,7 @@ impl Command<'_> {
         let written: Vec<Address> = written.into_iter().take(MOST_NAMED).collect();
         let told = match ground {
             Ground::Proven(proofs, header) => {
-                let layouts = proven_layouts(*proofs, header, &written)?;
+                let layouts = proven_layouts(*proofs, header, &written, taken)?;
                 return Ok(decode(&layouts));
             }
             Ground::Told(told) => told,
@@ -124,17 +134,11 @@ impl Command<'_> {
             if calls.is_empty() {
                 return None;
             }
-            let identity = identity(*account, contract)?;
-            // Names are worth nothing when they take the answer with them.
-            probe_layout_told(told, env, &identity, &calls).ok()?
+            self.of_getters(told, env, &identity(*account, contract)?, &calls)
         });
         let mut is_known_better = false;
         for ((account, _), probed) in open.into_iter().zip(of_getters) {
-            if let Some(probed) = probed {
-                let described = Described {
-                    layout: probed.layout,
-                    envelopes: vec![probed.envelope],
-                };
+            if let Some(described) = probed {
                 layouts = assigned(layouts, account, described);
                 is_known_better = true;
             }
@@ -145,9 +149,40 @@ impl Command<'_> {
         })
     }
 
+    /// The layout that getters give. Which slot one returns is up to the code,
+    /// so it holds for as long as the contract runs that.
+    fn of_getters(
+        &self,
+        told: &ToldState,
+        env: &BlockEnv,
+        identity: &CodeIdentity,
+        calls: &[ViewCall],
+    ) -> Option<Described> {
+        let (running, code_hash) = identity.running()?;
+        let tried = Tried {
+            contract: (identity.account, identity.code_hash),
+            running: (running, code_hash),
+            functions: calls.iter().map(|it| it.function.selector()).collect(),
+        };
+        if let Some(known) = self.engine.probed.get(&tried) {
+            return known;
+        }
+        // Names are worth nothing when they take the answer with them.
+        let probed = probe_layout_told(told, env, identity, calls).ok()?;
+        let described = probed.map(|it| Described {
+            layout: it.layout,
+            envelopes: vec![it.envelope],
+        });
+        // A chain on somebody's own machine can start again.
+        if self.rpc.is_public() {
+            self.engine.probed.keep(tried, described.clone());
+        }
+        described
+    }
+
     /// The compiler's layout of the code that a contract runs, with that of the
     /// proxy in front of it when there is one.
-    fn of_source(&self, account: Address, contract: &Contract) -> Option<Described> {
+    pub(crate) fn of_source(&self, account: Address, contract: &Contract) -> Option<Described> {
         let own = || self.layout_of(account, contract.code.hash);
         let Some(running) = &contract.running else {
             return own();
@@ -227,12 +262,19 @@ fn proven_layouts(
     proofs: Proofs<'_>,
     header: &Header,
     accounts: &[Address],
+    taken: &StateOverrides,
 ) -> Result<LayoutSet, QueryError> {
     let chooser = Layouts::new(proofs.state, Vec::new(), None).asking(proofs.getters);
     let block = header.hash();
     let found = in_parallel(accounts, |account| {
         let identity = chooser.identity(*account, StatePoint::end(block))?;
-        chooser.describe(&identity, block)
+        // Code that is taken to be another has no layout of this one.
+        let behind = identity.running().map(|(running, _)| running);
+        let mut codes = [Some(*account), behind].into_iter().flatten();
+        match codes.any(|it| taken.codes.contains_key(&it)) {
+            true => Ok(None),
+            false => chooser.describe(&identity, block),
+        }
     });
     let mut layouts = LayoutSet::empty();
     for (account, described) in accounts.iter().zip(found) {

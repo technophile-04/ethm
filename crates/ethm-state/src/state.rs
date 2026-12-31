@@ -632,22 +632,27 @@ impl State {
         present(found.swap_remove(0)).map(drop)
     }
 
-    /// Asks for all of these places in one go. A problem comes back when one
-    /// of them is read.
-    pub(crate) fn fetch_ahead(&self, places: BTreeMap<Address, Vec<U256>>, at: StatePoint) {
-        if let Ok(at) = self.state_before(at) {
-            let proofs = places
-                .iter()
-                .flat_map(|(account, slots)| proofs(*account, slots, at));
-            self.gather(&proofs.collect::<Vec<_>>());
-        }
+    /// Asks for all of these places in one go. What is only missing is found
+    /// out when it is read, and what was served and refused is an error here:
+    /// by the time it is read, the same node can say that it has none.
+    pub(crate) fn fetch_ahead(
+        &self,
+        places: BTreeMap<Address, Vec<U256>>,
+        at: StatePoint,
+    ) -> Result<()> {
+        let Some(at) = unless(self.state_before(at), StateError::is_missing)? else {
+            return Ok(());
+        };
+        let proofs = places
+            .iter()
+            .flat_map(|(account, slots)| proofs(*account, slots, at));
+        unrefused(self.gather(&proofs.collect::<Vec<_>>()))
     }
 
-    /// Asks for all of these places and for the code of each account, in one
-    /// go. A problem comes back when one of them is read.
-    pub(crate) fn fetch_with_code(&self, places: &Places, at: StatePoint) {
-        let Ok(at) = self.state_before(at) else {
-            return;
+    /// The same with the code of each account.
+    pub(crate) fn fetch_with_code(&self, places: &Places, at: StatePoint) -> Result<()> {
+        let Some(at) = unless(self.state_before(at), StateError::is_missing)? else {
+            return Ok(());
         };
         let wants = places.iter().flat_map(|(account, slots)| {
             let holder = *account;
@@ -655,7 +660,7 @@ impl State {
             let proofs: Vec<Want> = proofs(holder, &slots, at).collect();
             proofs.into_iter().chain([Want::Code { holder, at }])
         });
-        self.gather(&wants.collect::<Vec<_>>());
+        unrefused(self.gather(&wants.collect::<Vec<_>>()))
     }
 
     /// What the backend expects these runs to read, when their state is that
@@ -2205,6 +2210,12 @@ fn all<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
 /// backend and a failed check are still errors.
 fn present<T>(read: Result<T>) -> Result<Option<T>> {
     unless(read, is_absent)
+}
+
+/// An error when one of these was served and did not pass its check.
+fn unrefused(read: Vec<Result<()>>) -> Result<()> {
+    let mut read = read.into_iter();
+    read.try_for_each(|it| unless(it, StateError::is_missing).map(drop))
 }
 
 /// An answer, or `None` when its error `can_miss`.

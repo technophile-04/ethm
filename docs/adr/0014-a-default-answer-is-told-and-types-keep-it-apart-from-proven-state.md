@@ -4,7 +4,7 @@
 
 This page decides the rule ahead of most of the code. The crate and its guardrail are here now. The commands still answer on the proven path until `ethm-query`, the crate that will answer each question, exists.
 
-**Types keep the two apart.** Told data is made in `ethm-providers`, which links no kernel crate: not `ethm-core`, not `ethm-eip8317` and not `ethm-registry`. It cannot name a checked input, so no mistake in it can make one. `cargo xtask guardrails` fails on such a dependency, although those crates are below it. The proven path uses the same transport, and what comes back is only bytes to it until `State` had them checked. Told data is cached in another directory than proven data.
+**Types keep the two apart.** Told data is made in `ethm-providers`, which links no kernel crate: not `ethm-core`, not `ethm-eip8317` and not `ethm-registry`. It cannot name a checked input, so no mistake in it can make one. `cargo xtask guardrails` fails on such a dependency, also through another crate or behind a feature that is off, although those crates are below it. The proven path uses the same transport, and what comes back is only bytes to it until `State` had them checked. Told data is cached in another directory than proven data.
 
 **A missing proof and a failed one are two answers.** When there is nothing to check, because the node cannot give the proof or the chain has no trusted head, the answer stays told and one line says why. With `--strict` that is exit 3, and the answer is still printed. When a proof is there and does not hold, that is exit 4 and nothing is printed. A failed proof never falls back to the node's word: a node that serves a wrong proof is the case the check is for.
 

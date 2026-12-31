@@ -47,20 +47,17 @@ impl Endpoint {
             });
         };
         let method = call.method;
-        let message: String = error["message"]
+        let start = |text: &str| text.chars().take(200).collect::<String>();
+        let said = error["message"]
             .as_str()
-            .unwrap_or("an error with no message")
-            .chars()
-            .take(200)
-            .collect();
+            .unwrap_or("an error with no message");
+        // What kind of error it is comes from the node's own words.
+        let message = start(said);
+        let shown = start(&self.without_key(said));
         if says_later(status, &error["code"], &message) {
-            return Err(self.failed(format!("{method}: {message}")));
+            return Err(self.failed(format!("{method}: {shown}")));
         }
-        let refused = format!(
-            "{} refused {method}: {}",
-            self.name(),
-            self.without_key(&message)
-        );
+        let refused = format!("{} refused {method}: {shown}", self.name());
         Err(if call.is_state && says_too_old(&error["code"], &message) {
             EndpointError::TooOld(refused)
         } else {
@@ -315,10 +312,15 @@ impl Node {
         let id = text(&id?).and_then(|id| u64::from_str_radix(id.strip_prefix("0x")?, 16).ok());
         let (expected, name) = &self.chain;
         if id != Some(*expected) {
-            return Err(self.endpoint.failed(format!(
-                "is chain {}, and {name} is chain {expected}",
-                id.map_or("unknown".into(), |id| id.to_string()),
-            )));
+            // No word of this is the node's, and the name of the chain can be
+            // in the URL too.
+            return Err(EndpointError::Unreachable {
+                endpoint: self.endpoint.name().into(),
+                problem: format!(
+                    "is chain {}, and {name} is chain {expected}",
+                    id.map_or("unknown".into(), |id| id.to_string()),
+                ),
+            });
         }
         let _ = self.on_chain.set(());
         Ok(())
@@ -531,10 +533,47 @@ mod tests {
             answers.last_mut().unwrap()["result"] = json!("0x1");
             (200, json!(answers).to_string())
         });
-        let rpc = hoodi(&node);
+        let rpc = Node::new(&format!("{}/hoodi", node.url), 560_048, "hoodi");
         for answer in rpc.ask(&codes(3), None) {
             let error = answer.unwrap_err().to_string();
             assert!(error.contains("is chain 1, and hoodi"), "{error}");
+        }
+    }
+
+    /// A node can repeat what it was asked, in whole or in part, and its text
+    /// is cut. No piece of a key is left at the cut or anywhere before it.
+    #[test]
+    fn a_node_that_repeats_its_url_does_not_show_the_key() {
+        const KEY: &str = "k3y-0123456789abcdef";
+        let node = Served::by(|path, body| {
+            let call: Value = serde_json::from_slice(body).unwrap();
+            let said = call["params"][0].as_str().unwrap().replace("PATH", path);
+            let error = json!({ "code": -32000, "message": said });
+            (200, json!({ "id": 1, "error": error }).to_string())
+        });
+        let host = &node.url;
+        for url in [
+            format!("{host}/v2/{KEY}"),
+            format!("{host}/{KEY}/"),
+            format!("{host}/?chain=1&apikey={KEY}"),
+            format!("{host}/rpc?{KEY}"),
+        ] {
+            let endpoint = Endpoint::new(&url);
+            for said in [
+                format!("no route for {url}"),
+                "no route for PATH".into(),
+                format!("{KEY} is not a key"),
+                // The cut goes through the key.
+                format!("{} {url}", "x".repeat(199 - url.len() + 8)),
+                format!("{} {KEY}", "x".repeat(190)),
+                format!("{} PATH rate limit", "x".repeat(170)),
+                format!("rate limit for PATH, {KEY}"),
+            ] {
+                let error = endpoint.call("eth_call", json!([said]), "it").unwrap_err();
+                let error = error.to_string();
+                assert!(!error.contains("k3y"), "{url}: {said}: {error}");
+                assert!(error.contains(host.as_str()), "{error}");
+            }
         }
     }
 

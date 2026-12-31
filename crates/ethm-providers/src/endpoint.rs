@@ -75,11 +75,75 @@ fn public_name(url: &str) -> String {
     }
 }
 
+/// A part of a URL shorter than this is no key.
+const LEAST_KEY: usize = 4;
+/// A part this long is taken out wherever it stands, and a shorter one only
+/// where it is a word of its own.
+const SURELY_KEY: usize = 8;
+
+/// The parts of a URL that may be a key, longest first: the user and the
+/// password, each segment of the path and each value of the query, as they are
+/// written and as they are read.
+fn maybe_keys(url: &str) -> Vec<String> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let (authority, rest) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let user = authority.rsplit_once('@').map_or("", |(user, _)| user);
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let values = query
+        .split(['&', '#'])
+        .map(|pair| pair.split_once('=').map_or(pair, |(_, value)| value));
+    let parts = user.split(':').chain(path.split(['/', '#'])).chain(values);
+    let mut keys: Vec<String> = parts
+        .flat_map(|part| [part.to_owned(), percent_decoded(part)])
+        .filter(|part| part.len() >= LEAST_KEY)
+        .collect();
+    keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    keys.dedup();
+    keys
+}
+
+fn percent_decoded(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, after @ ..] = rest {
+        let escaped = after
+            .get(..2)
+            .filter(|_| *first == b'%')
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        bytes.push(escaped.unwrap_or(*first));
+        rest = if escaped.is_some() {
+            &after[2..]
+        } else {
+            after
+        };
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// `text` with `…` where `key` was.
+fn without(text: &str, key: &str) -> String {
+    let in_word = |it: char| it.is_alphanumeric() || it == '_' || it == '-';
+    let mut kept = String::with_capacity(text.len());
+    let mut from = 0;
+    for (at, _) in text.match_indices(key) {
+        let end = at + key.len();
+        let alone = !text[..at].ends_with(in_word) && !text[end..].starts_with(in_word);
+        if alone || key.len() >= SURELY_KEY {
+            kept.push_str(&text[from..at]);
+            kept.push('…');
+            from = end;
+        }
+    }
+    kept + &text[from..]
+}
+
 /// One HTTP endpoint. What it says of itself and of its errors never has the
 /// part of its URL that may be a key.
 pub struct Endpoint {
     url: String,
     name: String,
+    /// What is taken out of text that somebody else wrote.
+    maybe_keys: Vec<String>,
     /// The largest answer to read.
     pub(crate) most: u64,
     /// How long to wait for one.
@@ -92,6 +156,7 @@ impl Endpoint {
         Self {
             url: url.trim_end_matches('/').into(),
             name: public_name(url),
+            maybe_keys: maybe_keys(url),
             most: MAX_ANSWER,
             longest: ANSWER,
         }
@@ -129,14 +194,19 @@ impl Endpoint {
     pub fn failed(&self, problem: impl ToString) -> EndpointError {
         EndpointError::Unreachable {
             endpoint: self.name.clone(),
-            // The library may repeat the URL it was given.
+            // The library and the server may repeat what they were given.
             problem: self.without_key(&problem.to_string()),
         }
     }
 
-    /// Text that somebody else wrote, without this endpoint's URL in it.
+    /// Text that somebody else wrote, without this endpoint's URL or any part
+    /// of it that may be a key. Text is cut only after this: half a key is no
+    /// longer found.
     pub(crate) fn without_key(&self, text: &str) -> String {
-        text.replace(&self.url, &self.name)
+        let text = text.replace(&self.url, &self.name);
+        self.maybe_keys
+            .iter()
+            .fold(text, |text, key| without(&text, key))
     }
 
     /// Sends one request, a `POST` when there is a body. A connection that
@@ -305,6 +375,31 @@ mod tests {
         ] {
             assert!(!Endpoint::new(url).is_private(), "{url}");
         }
+    }
+
+    /// Any part of a URL can be the key. A short one is only taken out where
+    /// it stands alone, so that it does not eat the words around it.
+    #[test]
+    fn what_may_be_a_key_is_taken_out_of_foreign_text() {
+        let endpoint = Endpoint::new("https://user:pa55@node.example/eth/a%2Fb-c0d3f?key=SECRET");
+        for (said, shown) in [
+            ("user or pa55 is wrong", "… or … is wrong"),
+            ("no key SECRET", "no key …"),
+            ("/eth/a%2Fb-c0d3f?key=SECRET", "/eth/…?key=…"),
+            ("a/b-c0d3f", "…"),
+            ("users of eth_call: SECRETS", "users of eth_call: SECRETS"),
+            (
+                "https://user:pa55@node.example/eth/a%2Fb-c0d3f?key=SECRET/head",
+                "https://node.example/head",
+            ),
+        ] {
+            assert_eq!(endpoint.without_key(said), shown);
+        }
+        let plain = Endpoint::new("http://localhost:8545");
+        assert_eq!(
+            plain.without_key("chain 1 is not here"),
+            "chain 1 is not here"
+        );
     }
 
     /// Nothing listens on port 1, and the error names the host alone.

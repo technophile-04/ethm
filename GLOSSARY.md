@@ -65,7 +65,7 @@ A value that a **Provider** said and nothing checked. It never becomes a checked
 _Avoid_: Unverified value, cached value
 
 **Label**:
-A name that the rules or a user's own files give an address. Only a Label or an ENS name can stand for an address in a question. A name read from the chain, such as a token's symbol, never does.
+A name that the rules or a user's own files give an address. Only a Label, an ENS name or the **Handle** of an account can stand for an address in a question. A name read from the chain, such as a token's symbol, never does.
 _Avoid_: Tag, alias
 
 ### Reading a chain

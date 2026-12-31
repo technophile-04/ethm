@@ -18,6 +18,7 @@ This amends [ADR 0004](0004-trust-grades-are-separate-claims.md), which ruled ou
 | `partial abi` | Source that matches all but its metadata. The names may be those of another version. |
 | `local abi` | A build artifact on this machine with the same deployed bytecode. |
 | `4byte` | A signature database matched the selector. Others may match it too. |
+| `label` | The rules or a user's own files give the address this name. It says nothing about the code there. |
 | `no abi` | Nothing describes it, and raw words are shown. |
 
 **The two are never added up.** Exact source does not make a told value better, and a proof says nothing about a name. There is no word for both.

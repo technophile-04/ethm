@@ -9,7 +9,7 @@ use std::{
     process,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -184,6 +184,9 @@ pub struct Partly {
     pub says: Option<B256>,
     /// Whether it is a running node, whose answers are kept on disk.
     pub live: bool,
+    /// Counts the proofs it was asked for and refused, when it keeps no old
+    /// state.
+    pub refused: Option<AtomicUsize>,
 }
 
 impl StateBackend for Partly {
@@ -207,6 +210,10 @@ impl StateBackend for Partly {
             .ok_or_else(|| BackendError::NotFound("pruned history unavailable".into()))
     }
     fn proof(&self, account: Address, slots: &[U256], at: B256) -> Result<Vec<u8>, BackendError> {
+        if let Some(refused) = &self.refused {
+            refused.fetch_add(1, Ordering::Relaxed);
+            return Err(BackendError::TooOld("historical state".into()));
+        }
         self.node.proof(account, slots, at)
     }
     fn code(&self, code_hash: B256, holder: Address, at: B256) -> Result<Bytes, BackendError> {

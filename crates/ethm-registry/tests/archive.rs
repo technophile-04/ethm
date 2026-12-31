@@ -20,6 +20,7 @@ fn partly(
         serves,
         says: None,
         live: false,
+        refused: None,
     })
 }
 
@@ -118,6 +119,7 @@ fn a_reorg_at_the_same_height_is_followed() {
         serves: |_, block| Some(block),
         says: Some(orphan),
         live: false,
+        refused: None,
     });
     let round = |head| {
         fork.moves_to(head);

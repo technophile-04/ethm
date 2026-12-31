@@ -92,7 +92,7 @@ hoodi block 4,317,229 tx 40 @tx3 · 2 writes · named 2 (100%) located 0 (0%) da
 0x22a1…df1c @c4  EEZ  2 writes
   @w6  tx 40  verificationByRollup[1].lastVerifiedBlock  4,317,222 → 4,317,229  chain hash build
   @w7  tx 40  rollups[1].root  0x9ca1…5169 → 0xde61…f13d  chain hash build
-$ ethm inspect @w6
+$ ethm inspect @w6 --all
 @w6 · hoodi block 4,317,229 0x8e84bacaef2e03f4c2af550d9d534585c7f31cb32de5a11e234850826a25d377 · checked · not final
 fact_id     0xc4b9b0edfeb93cd55e537e4a50dfd317132bfa255e1fe8b722f553e3519dfb81
 account     0x22a1a2e27197503ed8ac96e2650f9250883adf1c @c4
@@ -184,6 +184,7 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | Setting | Effect |
 | --- | --- |
 | `--rpc`, `ETHM_RPC_<NETWORK>` | Your own node, or `fixture:<directory>` for a recorded chain |
+| `--block finalized` | Read a block that cannot be undone. On mainnet that is 64 blocks or more behind the head, and public nodes take up to half a minute for one proof of state that old, or refuse it. `ethm` gives the default node under a second and then exits 5: `--rpc` names a node that keeps all state |
 | `--bal-rpc`, `ETHM_BAL_RPC_<NETWORK>` | Another node for Change Lists, when the first does not serve them |
 | `--beacon`, `ETHM_BEACON_<NETWORK>` | The light client's beacon node, or `none`. Headers are then unverified, and nothing gets `chain`. A node that does not answer has the same effect, and the answer says so. A head that fails a check is an error |
 | `--registry`, `ETHM_REGISTRY` | A directory or a URL with layouts, for blocks and contracts nobody asked Sourcify about. See [Make a registry](#make-a-registry) |
@@ -270,7 +271,7 @@ Mainnet headers do not carry the commitment until the fork activates there. The 
 
 ```console
 $ ethm diff fixtures/blocks/mainnet-26743249-reth.json --tx 0 --layout fixtures/layouts/eip-8317/example-usdc-v2-2.json
-mainnet block 26,743,249 tx 0 · 3 writes · named 0 (0%) located 3 (100%) dark 0 (0%) · UNVERIFIED: this pre-fork header commits to no Change List, so no value has the chain grade
+mainnet block 26,743,249 tx 0 · 3 writes · named 0 (0%) located 3 (100%) dark 0 (0%) · UNVERIFIED: this pre-fork header commits to no Change List
 0xa0b8…eb48  3 writes
   tx 0  allowed[0x9aae…fc51][0x55fe…44b8]?  → 1.157e77  hash
   tx 0  balanceAndBlacklistStates[0x55fe…44b8].balance?  → 45,965,654,751,453  hash
@@ -325,7 +326,7 @@ cargo xtask record-chain hoodi-upgrade
 
 ## Make a registry
 
-Without one, `ethm` asks Sourcify about each contract you name, and a whole block has no names. With `--registry` it takes them from a **Registry**: a directory of plain files, on your disk or on any static web server. `ethm` checks every file it takes against one hash, the root of a **Snapshot**.
+Without one, `ethm` asks Sourcify about each contract you name, and a whole block has no names. When a contract you name is from before compilers gave storage layouts, as USDT and WETH are, `ethm` runs its public getters to see which slot each returns, and names those with the grade `getter`. [ADR 0013](docs/adr/0013-a-contract-nothing-describes-is-asked-for-its-own-getters.md) has the limits. With `--registry` it takes them from a **Registry**: a directory of plain files, on your disk or on any static web server. `ethm` checks every file it takes against one hash, the root of a **Snapshot**.
 
 ```sh
 ethm show latest --registry <directory>
@@ -400,7 +401,7 @@ error: the layout does not pass, for 2 reasons
 
 In a pull request, run it with `--check`, which writes nothing. It exits 0 or 4. [ADR 0012](docs/adr/0012-a-layout-earns-tested-only-from-writes-that-could-have-shown-it-wrong.md) has the rule.
 
-`archive` keeps each block with its Change List, which nodes drop after about a day and a half. It runs until it is stopped, and asks again for every block it misses. `--fallback-bal-rpc` names a second node for those. `compare` holds two archives that were filled apart against each other. These are the blocks around the fork on Hoodi. The first of them commits to nothing:
+`archive` keeps each block with its Change List, which nodes drop after about a day and a half. It runs until it is stopped, and asks again for every block it misses. `--fallback-bal-rpc` names a second node for those. `compare` holds two archives that were filled apart against each other. A long round says on stderr how far it is. These are the blocks around the fork on Hoodi. The first of them commits to nothing:
 
 ```console
 $ ethm-registry archive --network hoodi --rpc fixture:fixtures/chains/hoodi-fork --from 4219716 --once
@@ -468,6 +469,8 @@ most unnamed writes, 10 of 10
 ```
 
 `ethm show`, `tail` and `diff` use the recipes and the hints of the registry you give them, and mark a place that comes from one with `(hint)`.
+
+`gate`, `score` and `check-names` on a block more than a few minutes old read state from then. A public node refuses that, and the job stops at once with exit 5: give it `--rpc <archive-node>`, and `--bal-rpc <bal-node>` when that node serves no Change Lists.
 
 `score --keep` puts the rows into the tree, and `probe --worst 20` starts with the contracts that would name the most. `snapshot --verify` checks a whole tree with no network. All of them exit 4 when a check fails and 5 when something is not available. [ADR 0009](docs/adr/0009-a-registry-is-a-tree-of-files-under-one-hash.md) has the reasons, and [ADR 0011](docs/adr/0011-a-recipe-is-data-that-makes-key-hints.md) those for recipes and traces.
 

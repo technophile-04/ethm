@@ -40,6 +40,12 @@ const HISTORY_BLOCKS: u64 = 8_191;
 const WALK: u64 = 8;
 /// How many times to go back 8,191 blocks: about four and a half days.
 const HOPS: usize = 4;
+/// How far behind the head every node has the state at hand.
+const AT_HAND: u64 = 8;
+/// How long a node that did not have some old state is not asked for more of
+/// it. One command asks for the same block many times, and the next command
+/// may reach another machine behind the same name.
+const REFUSED: Duration = Duration::from_secs(10);
 /// Slots per proof request. Nodes refuse very long ones.
 const SLOTS_PER_PROOF: usize = 100;
 /// Requests at one time to one node.
@@ -169,6 +175,12 @@ impl StateError {
     pub fn is_missing(&self) -> bool {
         matches!(self, Self::Backend(_))
     }
+
+    /// Whether it is missing because it is state from too long ago for this
+    /// node. Another node can have it.
+    pub fn is_too_old(&self) -> bool {
+        matches!(self, Self::Backend(BackendError::TooOld(_)))
+    }
 }
 
 type Result<T, E = StateError> = std::result::Result<T, E>;
@@ -187,10 +199,12 @@ pub struct HeadView {
 }
 
 impl HeadView {
-    /// The block to start from to reach `number`: the final one when that is
-    /// enough, since what comes before it stays.
+    /// The block to start from to reach `number`: the final one when headers
+    /// alone lead there. Further back it takes a proof, and every node has
+    /// the state of the newest block to make it from.
     fn last_before(&self, number: u64) -> &Header {
-        if number <= self.finalized.number() {
+        let finalized = self.finalized.number();
+        if (finalized.saturating_sub(WALK)..=finalized).contains(&number) {
             &self.finalized
         } else {
             &self.latest
@@ -285,6 +299,17 @@ struct Memory {
     unserved: Vec<B256>,
     /// The head by a live node's own word, and when it said so.
     said: Option<(Instant, HeadView)>,
+    /// The blocks whose state the backend did not have, when it said so, and
+    /// what it said.
+    too_old: HashMap<B256, (Instant, String)>,
+}
+
+/// A block whose state a node may no longer have at hand.
+struct OldState {
+    block: B256,
+    number: u64,
+    /// How many blocks came since.
+    behind: u64,
 }
 
 /// One network's chain data, checked.
@@ -358,8 +383,95 @@ impl State {
     /// What the backend says to each of `wants`: one answer for each, in
     /// their order, also when it left some out. Nothing follows from one it
     /// left out, so that is a failed request and not a missing thing.
+    ///
+    /// A proof of old state is waited for only as long as the backend has
+    /// patience for, and one that is not there is not asked for again soon.
     fn ask(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
-        let mut answers = self.backend.fetch_batch(wants);
+        let Some(old) = self.old_state(wants) else {
+            let mut answers = self.fetch(wants, None);
+            for answer in &mut answers {
+                // Every node has it, so another node is no better.
+                if let Err(BackendError::TooOld(problem)) = answer {
+                    *answer = Err(BackendError::NotFound(std::mem::take(problem)));
+                }
+            }
+            return answers;
+        };
+        let known = self.memory().too_old.get(&old.block).cloned();
+        if let Some((_, problem)) = known.filter(|(at, _)| at.elapsed() < REFUSED) {
+            return vec![Err(BackendError::TooOld(problem)); wants.len()];
+        }
+        let patience = self.backend.patience();
+        let until = patience.map(|patience| Instant::now() + patience);
+        let mut answers = self.fetch(wants, until);
+        let late = until.is_some_and(|until| Instant::now() >= until);
+        let OldState { number, behind, .. } = old;
+        let state = format!("the state at block {number}, {behind} blocks behind the head");
+        let mut refused = None;
+        for answer in &mut answers {
+            let problem = match answer {
+                Err(BackendError::TooOld(problem)) => format!("{state}: {problem}"),
+                Err(BackendError::Unreachable { endpoint, .. }) if late => format!(
+                    "{state}: {endpoint} gave no proof of it in {:.1} s",
+                    patience.unwrap_or_default().as_secs_f32()
+                ),
+                _ => continue,
+            };
+            refused.get_or_insert_with(|| problem.clone());
+            *answer = Err(BackendError::TooOld(problem));
+        }
+        if let Some(problem) = refused {
+            let mut memory = self.memory();
+            remember(
+                &mut memory.too_old,
+                BLOCKS,
+                old.block,
+                (Instant::now(), problem),
+            );
+        }
+        answers
+    }
+
+    /// The old state that `wants` need a proof of. All of them are about one
+    /// block when one is.
+    fn old_state(&self, wants: &[Want]) -> Option<OldState> {
+        if !self.is_live() {
+            return None;
+        }
+        let block = wants.iter().find_map(|want| match want {
+            Want::Proof { at, .. } => Some(*at),
+            _ => None,
+        })?;
+        // What checks the proof needs this header too.
+        let number = self.header(block).ok()?.number();
+        let behind = self.behind(number)?;
+        (behind > AT_HAND).then_some(OldState {
+            block,
+            number,
+            behind,
+        })
+    }
+
+    /// How far a block is below the last head that was seen here.
+    fn behind(&self, number: u64) -> Option<u64> {
+        let memory = self.memory();
+        let heads = [
+            memory.head.as_ref(),
+            memory.said.as_ref().map(|(_, head)| head),
+        ];
+        let head = heads.into_iter().flatten().map(|it| it.latest.number());
+        Some(head.max()?.saturating_sub(number))
+    }
+
+    /// Whether every node can prove the state of a block, for it is one of
+    /// the newest.
+    pub fn is_at_hand(&self, block: &Header) -> bool {
+        let behind = self.behind(block.number());
+        behind.is_some_and(|behind| behind <= AT_HAND)
+    }
+
+    fn fetch(&self, wants: &[Want], until: Option<Instant>) -> Vec<Result<Bytes, BackendError>> {
+        let mut answers = self.backend.fetch_batch(wants, until);
         answers.resize_with(wants.len(), || {
             Err(BackendError::Unreachable {
                 endpoint: self.backend.capabilities().name,
@@ -1317,7 +1429,12 @@ impl State {
         let (state, values) = match self.kept_proof(account, slots, at) {
             Some(kept) => kept,
             None => {
-                let served = self.backend.proof(account, slots, at)?;
+                let mut served = self.ask(&[Want::Proof {
+                    account,
+                    slots: slots.to_vec(),
+                    at,
+                }]);
+                let served = served.pop().expect("each want has an answer")?;
                 self.take_proof(account, slots, at, &served)?
             }
         };
@@ -1548,10 +1665,7 @@ impl State {
         let gathered = wants.iter().zip(self.gather(&wants));
         let gone: BTreeSet<Address> = gathered
             .filter_map(|(want, result)| match (want, result) {
-                (Want::Proof { account, .. }, Err(error)) => {
-                    matches!(error, StateError::Backend(BackendError::NotFound(_)))
-                        .then_some(*account)
-                }
+                (Want::Proof { account, .. }, Err(error)) => is_absent(&error).then_some(*account),
                 _ => None,
             })
             .collect();
@@ -1912,12 +2026,20 @@ fn proofs(account: Address, slots: &[U256], at: B256) -> impl Iterator<Item = Wa
     })
 }
 
+/// Whether the backend answered, and does not have it.
+fn is_absent(error: &StateError) -> bool {
+    matches!(
+        error,
+        StateError::Backend(BackendError::NotFound(_) | BackendError::TooOld(_))
+    )
+}
+
 /// An answer, or `None` when the backend does not have it. An unreachable
 /// backend and a failed check are still errors.
 fn present<T>(read: Result<T>) -> Result<Option<T>> {
     match read {
         Ok(value) => Ok(Some(value)),
-        Err(StateError::Backend(BackendError::NotFound(_))) => Ok(None),
+        Err(error) if is_absent(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }

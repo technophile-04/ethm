@@ -467,9 +467,9 @@ impl<'a> Ask<'a> {
         let Answer::Inspected(found) = self.ask(self.read(verb, None, files)?)? else {
             return Err(unexpected().into());
         };
-        let network = self.network;
+        let (network, cap) = (self.network, self.limits().cap);
         self.finish(
-            || cards::inspected(network, handle, &found),
+            || cards::inspected(network, handle, &found, cap),
             |refusal| json::inspected(network, &found, refusal),
             Vec::new,
             scope::inspect_refusal(&found, self.globals.strict),

@@ -1,6 +1,6 @@
 //! The backend seam: raw bytes in, nothing trusted.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{BlockError, BlockInput, RawBlock, verify::Transactions};
@@ -93,6 +93,10 @@ pub enum BackendError {
     /// The backend answered that it does not have it.
     #[error("{0}")]
     NotFound(String),
+    /// The backend keeps no state from so long ago, or takes longer to work
+    /// it out than a reader waits. A node that keeps all state has it.
+    #[error("{0}")]
+    TooOld(String),
     /// The backend could not be reached, will not answer now, or gave an
     /// answer that is not one. Nothing follows from it about the chain.
     #[error("{endpoint}: {problem}")]
@@ -148,12 +152,25 @@ pub trait StateBackend: Send + Sync {
     /// `wait`, and gives the head then.
     fn subscribe(&self, after: B256, wait: Duration) -> Result<B256, BackendError>;
 
+    /// How long to wait for a proof of old state, which some nodes can only
+    /// make by undoing every block since. `None` is as long as it takes.
+    fn patience(&self) -> Option<Duration> {
+        None
+    }
+
     /// The answer to each of `wants`, in their order: the bytes the method
     /// for one of its kind gives, or why there are none.
     ///
     /// A backend that waits for each request answers them all in one. It is
     /// only faster, so a reader can ask for the same thing by itself after.
-    fn fetch_batch(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
+    /// Nobody waits for an answer after `until`.
+    fn fetch_batch(
+        &self,
+        wants: &[Want],
+        until: Option<Instant>,
+    ) -> Vec<Result<Bytes, BackendError>> {
+        // A backend with no patience to tell answers at once.
+        let _ = until;
         let one = |want: &Want| match want {
             Want::Header(id) => self.header(*id),
             Want::ChangeList(hash) => self.change_list(*hash).map(Bytes::from),

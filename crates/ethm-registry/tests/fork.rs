@@ -4,7 +4,13 @@
 
 mod common;
 
-use std::{fs, sync::Arc};
+use std::{
+    fs,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use alloy_consensus::Header;
 use alloy_primitives::{B256, Bytes, keccak256};
@@ -12,8 +18,8 @@ use alloy_rlp::Decodable;
 use common::{FIRST_AFTER, Fork, LAST_BEFORE, NEXT, Partly, Scratch, fixtures};
 use ethm_core::verify;
 use ethm_registry::{
-    ArchiveError, Archived, LocalTree, Pinned, Row, compare, ingest_answers, score, seal,
-    verify as whole,
+    ArchiveError, Archived, ChooseError, LocalTree, Pinned, Row, compare, ingest_answers, score,
+    seal, verify as whole,
 };
 use ethm_state::{
     BackendError, BlockId, Network, RecordedBlock, RecordedHead, ServedBlock, State, StateBackend,
@@ -75,6 +81,40 @@ fn the_label_changes_with_the_first_committed_block_and_nothing_else() {
     assert_eq!(score(&again, Some(&pinned), &block).unwrap(), after);
 }
 
+/// A block of a busy network writes to hundreds of accounts. A node that
+/// keeps no state from then refuses each of them, and a row that says so of
+/// all of them counts nothing: it is an error, after the first refusals.
+#[test]
+fn a_block_too_old_for_the_node_is_no_row() {
+    let fork = Fork::at(NEXT);
+    let (scratch, _) = registry();
+    let pinned = scratch.read().unwrap();
+    let mut head = NEXT;
+    for number in 0..8 {
+        let tag = number.to_string();
+        head = fork.chain.add_child(head, b"[]", &tag).unwrap();
+    }
+    fork.moves_to(head);
+    let node = Arc::new(Partly {
+        node: fork.chain.clone(),
+        name: "node",
+        serves: |_, block| Some(block),
+        says: None,
+        live: true,
+        refused: Some(AtomicUsize::new(0)),
+    });
+    let state = fork.state(node.clone());
+    state.find(BlockId::Latest).unwrap();
+    let block = state.block(FIRST_AFTER).unwrap();
+    let Err(ChooseError::State(error)) = score(&state, Some(&pinned), &block) else {
+        panic!("it has a row");
+    };
+    assert!(error.is_too_old() && error.is_missing(), "{error}");
+    // As many as are asked at one time.
+    let refused = node.refused.as_ref().unwrap().load(Ordering::Relaxed);
+    assert!((1..=6).contains(&refused), "{refused}");
+}
+
 /// In a batch, a node is asked for what the snapshot does not have and for
 /// nothing else. Each answer is in the place of its question.
 #[test]
@@ -93,6 +133,7 @@ fn a_batch_asks_the_node_only_for_what_the_snapshot_lacks() {
         },
         says: None,
         live: false,
+        refused: None,
     };
     let archived = Archived::new(scratch.read().unwrap(), Network::Hoodi, Arc::new(node));
     let list = |hash| Ok(fork.chain.block(hash).unwrap().change_list.into());
@@ -108,7 +149,7 @@ fn a_batch_asks_the_node_only_for_what_the_snapshot_lacks() {
         answers.into_iter().map(|it| it.map(read)).collect()
     };
     assert_eq!(
-        canonical(archived.fetch_batch(&wants)),
+        canonical(archived.fetch_batch(&wants, None)),
         canonical(vec![
             header(NEXT),
             list(FIRST_AFTER),
@@ -274,6 +315,7 @@ fn a_block_that_was_read_before_does_not_stand_in() {
                 serves,
                 says: None,
                 live: true,
+                refused: None,
             }),
             Arc::new(RecordedHead(fork.chain.clone())),
             fork.chain.clone(),

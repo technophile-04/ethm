@@ -1,0 +1,15 @@
+{
+  "network": "mainnet",
+  "rpc": "https://ethereum-rpc.publicnode.com",
+  "about": "four contracts as someone meets them who has no registry: USDT and WETH, verified with no layout, stETH, whose balance is computed, and a proxy whose code says its version",
+  "latest": 26748013,
+  "finalized": 26748013,
+  "blocks": [26748013],
+  "proofs": "latest",
+  "commands": [
+    "show 0xdac17f958d2ee523a2206206994597c13d831ec7 --block 26748013",
+    "show 0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2 --block 26748013",
+    "show 0xae7ab96520de3a18e5e111b5eaab095312d7fe84 --block 26748013",
+    "show 0x23b2c62946350f4246f9f9d027e071f0264fd113 --block 26748013"
+  ]
+}

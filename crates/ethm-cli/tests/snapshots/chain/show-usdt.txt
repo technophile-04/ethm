@@ -1,0 +1,15 @@
+$ ethm show 0xdac17f958d2ee523a2206206994597c13d831ec7
+mainnet 0xdac1…1ec7 @c1 at block 26,748,013 · state checked, writes UNVERIFIED: this pre-fork header commits to no Change List
+code    0xb44f…ea55
+source  TetherToken · partial match, so its names may be another version's · 0.4.18+commit.9cf6e910
+layout  0x7027…6c4f · from public getters, so it has their slots alone
+token   calls itself "USDT" · 6 decimals  view chain
+recent  last 1 block: 41 writes · named 41 (100%) located 0 (0%) dark 0 (0%)
+balance 0.000000000000000042 ETH
+values
+  owner  0xc6cd…a828  chain getter
+  totalSupply  80,277,818,764.390603 at 6 decimals  chain getter
+  basisPointsRate  0  chain getter
+  maximumFee  0  chain getter
+  decimals  6  chain getter
+  upgradedAddress  0x0000…0000  chain getter

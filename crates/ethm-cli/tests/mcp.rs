@@ -12,6 +12,9 @@ use common::{HOODI, PROXY, User, VIEWS, budget, said, tokens};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "0x79a6e25e15181f8593b6f0c77e63665429d39312";
+/// Transactions 40 and 41 of block 4,317,229.
+const BEFORE: &str = "0x07a7e371178afbdd6ad7af680ab388a7602e0485b65537326dc59f8aeffd201a";
+const UPGRADE: &str = "0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82";
 const HOLDER: &str = "0x1b4b1811f172ef5c313228a1046f0264bc361c8c";
 
 const CORE: [&str; 6] = [
@@ -565,6 +568,9 @@ fn a_tool_says_what_its_command_prints() {
         }
     }
     assert!(refused >= 4);
+    for (name, text) in &texts {
+        assert!(text.chars().count() <= 1_000, "{name}: {text}");
+    }
     texts.retain(|(name, text)| *name != "inspect" && !text.is_empty());
     assert_eq!(budget(&texts).1, Vec::<String>::new());
 }
@@ -974,6 +980,60 @@ fn a_batch_runs_in_order_and_stops_at_the_first_failure() {
         let early = user.run(&["inspect", "@w1", "--session", "three"]);
         assert_ne!(early.code, 0, "{}", early.stdout);
     }
+}
+
+/// The name in the second part of an answer: `session <name>: …`.
+fn session_of(result: &Value) -> &str {
+    let text = result["content"][1]["text"].as_str();
+    let text = text.unwrap_or_else(|| panic!("no session is named: {result}"));
+    let name = text.strip_prefix("session ").unwrap();
+    name.split_once(':').unwrap().0
+}
+
+/// Two agents, or one agent twice, copy the batch of the manual word for
+/// word. Each has to get the write it asked about: with one session called
+/// `new`, `@w1` of the second batch was the write of the first.
+#[test]
+fn a_new_session_is_new_each_time() {
+    let user = User::on(HOODI);
+    let mut client = user.mcp(&["--tools=all"]);
+    let batch = |transaction: &str| {
+        json!({ "session": "new", "steps": [
+            { "tool": "ethm_show", "arguments": { "target": transaction } },
+            { "tool": "ethm_why", "arguments": { "target": "@w1" } },
+        ] })
+    };
+    let first = client.call("ethm_batch", &batch(UPGRADE));
+    let second = client.call("ethm_batch", &batch(BEFORE));
+    let why = |result: &Value| {
+        let text = said(result).to_string();
+        text.split_once("[2/2] ethm_why\n").unwrap().1.to_string()
+    };
+    let of = |result: &Value| why(result).lines().next().unwrap().to_string();
+    assert!(of(&first).contains(" tx 41 @tx1 "), "{}", said(&first));
+    assert!(of(&second).contains(" tx 40 @tx1 "), "{}", said(&second));
+
+    // The caller learns the name, in the text and in the object, and goes on
+    // in either session.
+    let names = [session_of(&first), session_of(&second)];
+    assert_ne!(names[0], names[1]);
+    for (result, name) in [&first, &second].into_iter().zip(names) {
+        assert_eq!(result["structuredContent"]["session"], name);
+        let again = json!({ "target": "@w1", "session": name });
+        let again = client.call("ethm_why", &again);
+        assert_eq!(said(&again), why(result));
+        assert!(again["structuredContent"].get("session").is_none());
+    }
+
+    // One tool by itself, and an answer that a policy fails: its handles are
+    // there to be asked about.
+    let show = json!({ "target": "4317229", "strict": "dark", "session": "new" });
+    let failed = client.call("ethm_show", &show);
+    assert_eq!(failed["isError"], true);
+    let name = session_of(&failed);
+    assert!(!names.contains(&name));
+    let write = client.call("ethm_inspect", &json!({ "handle": "@w1", "session": name }));
+    assert_eq!(write["isError"], false, "{write}");
 }
 
 #[test]

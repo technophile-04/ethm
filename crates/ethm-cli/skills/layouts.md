@@ -5,6 +5,7 @@ A name needs a layout: a file that says which slot holds which variable. `ethm` 
 | `layout` line of a card | What it means |
 | --- | --- |
 | the compiler's own for this code | The source is an exact match. Names earn `build`. |
+| from public getters | No compiler described this code, so its own read functions were run here to see which slot each returns. Names earn `getter`. |
 | anything else | The names print as `name?` and earn nothing. |
 
 ## Read the deployed layout
@@ -23,6 +24,8 @@ slot, byte offset, name, type · --json gives the EIP-8317 file
   slot 151 +0  __gapFromOldAddressResolver  t_array(t_uint256)50_storage
 … not shown: 7 entries · add --all to list them
 ```
+
+Getters name a mapping, a number or an address that a function returns as it is stored. What a function computes, such as `balanceOf` of stETH, is never a name of a slot: ask `why` for it. A proxy that keeps its implementation in a place of its own, as Aragon's do, is described by its own functions alone.
 
 With `--json` this is an EIP-8317 Layout File that other tools can read.
 
@@ -51,7 +54,7 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 
 ```console
 $ ethm diff fixtures/blocks/mainnet-26743249-reth.json --tx 0 --layout fixtures/layouts/eip-8317/example-usdc-v2-2.json
-mainnet block 26,743,249 tx 0 · 3 writes · named 0 (0%) located 3 (100%) dark 0 (0%) · UNVERIFIED: this pre-fork header commits to no Change List, so no value has the chain grade
+mainnet block 26,743,249 tx 0 · 3 writes · named 0 (0%) located 3 (100%) dark 0 (0%) · UNVERIFIED: this pre-fork header commits to no Change List
 0xa0b8…eb48  3 writes
   tx 0  allowed[0x9aae…fc51][0x55fe…44b8]?  → 1.157e77  hash
   tx 0  balanceAndBlacklistStates[0x55fe…44b8].balance?  → 45,965,654,751,453  hash

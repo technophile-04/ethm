@@ -10,15 +10,15 @@ use ethm_core::{Fact, Header, ValueGrade, Verdict};
 use ethm_eip8317::Contradiction;
 use ethm_state::{BlockId, CodeIdentity, StatePoint, in_parallel};
 use ethm_views::{
-    BlockEnv, CallError, Cause, JsonAbi, ReadSet, Value, ViewCall, ViewDelta, ViewError, ViewEval,
-    called, eval, eval_at, follow, function, probe_getter,
+    BlockEnv, CallError, Cause, JsonAbi, ReadSet, StateMutability, Value, ViewCall, ViewDelta,
+    ViewError, ViewEval, called, eval, eval_at, follow, function, probe_getter,
 };
 
 use super::{RANGE, Reader, Result, Subject, line, missing, transaction_at, used_and_wrong};
 use crate::{
     protocol::{
         Answer, Asked, Baseline, Cursor, Failed, FailedKind, LogCheck, Moved, Sent, Target, Thing,
-        Token, ValuePlace, Viewed, Why, Written,
+        Token, ValuePlace, Version, Viewed, Why, Written,
     },
     session::{Note, Watched, key, usage},
 };
@@ -74,7 +74,7 @@ fn cursor(header: &Header) -> Cursor {
 fn served<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(found) => Ok(Some(found)),
-        Err(error) if error.kind == FailedKind::Missing => Ok(None),
+        Err(error) if error.kind.is_missing() => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -240,7 +240,7 @@ impl Reader<'_> {
             let Some(identity) = served(identity)? else {
                 return Ok(true);
             };
-            let described = self.layouts.describe(&identity)?;
+            let described = self.layouts.describe(&identity, at.block)?;
             if described.is_some_and(|described| self.layouts.is_given(&described.layout)) {
                 return Ok(true);
             }
@@ -264,7 +264,7 @@ impl Reader<'_> {
             format!("{apart} blocks is more than the {RANGE} that are followed")
         } else {
             match self.followed(call, from, prev.clone(), to, naming) {
-                Err(error) if error.kind == FailedKind::Missing => error.message,
+                Err(error) if error.kind.is_missing() => error.message,
                 other => return other,
             }
         };
@@ -516,5 +516,46 @@ impl Reader<'_> {
             }),
             checked: decimals_checked && symbol_checked,
         }))
+    }
+
+    /// What a contract says of its version, when its verified ABI has a
+    /// `version()` that takes nothing and returns text.
+    ///
+    /// Like [`token`](Self::token) it is left out when it is not served.
+    pub(super) fn version(
+        &self,
+        identity: &CodeIdentity,
+        at: StatePoint,
+    ) -> Result<Option<Version>> {
+        let Some(abi) = self.abi(identity)? else {
+            return Ok(None);
+        };
+        let mut all = abi.function("version").into_iter().flatten();
+        let Some(function) = all.find(|function| {
+            let reads = matches!(
+                function.state_mutability,
+                StateMutability::View | StateMutability::Pure
+            );
+            let outputs: Vec<&str> = function.outputs.iter().map(|output| &*output.ty).collect();
+            reads && function.inputs.is_empty() && outputs == ["string"]
+        }) else {
+            return Ok(None);
+        };
+        let call = ViewCall::new(identity.account, function.clone(), &[])?;
+        let env = BlockEnv::of(self.state, &self.state.header(at.block)?)?;
+        let state = self.state.at(at)?;
+        let Some(ran) = served(eval(state, &env, &call.spec).map_err(Failed::from))? else {
+            return Ok(None);
+        };
+        let output = call
+            .outputs(&ran.outcome)
+            .and_then(|mut outputs| outputs.pop());
+        Ok(match output.map(|output| output.value) {
+            Some(Value::String(text)) if !text.is_empty() => Some(Version {
+                text,
+                checked: ran.inputs == ValueGrade::Chain,
+            }),
+            _ => None,
+        })
     }
 }

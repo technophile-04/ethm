@@ -1,4 +1,4 @@
-mainnet block 26,743,249 · 217 writes · named 0 (0%) located 167 (77%) dark 50 (23%) · UNVERIFIED: this pre-fork header commits to no Change List, so no value has the chain grade
+mainnet block 26,743,249 · 217 writes · named 0 (0%) located 167 (77%) dark 50 (23%) · UNVERIFIED: this pre-fork header commits to no Change List
 tx 29  0x812b…019e  code changed
 tx 44  0xcc8e…a7d2  code changed
 dark  0xba9a…aa31  6 writes  dark
@@ -10,5 +10,6 @@ dark  0xfbb8…69af  4 writes  dark
   tx 2  slot 2[0x7d01…0e4f]  → 137,000,000  hash
   tx 7  slot 2[0xe811…3d73]  → 53,370,000  hash
   tx 7  slot 2[0xde1c…fe78]  → 2,824,204,842,124  hash
+  tx 10  slot 2[0x7829…e947]  → 1,535,760,000  hash
 logs  2 Approval, 102 Transfer matched their writes
-… not shown: 163 located, 32 dark in 16 contracts · add --all to list them
+… not shown: 162 located, 32 dark in 16 contracts · add --all to list them

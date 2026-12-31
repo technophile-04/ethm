@@ -17,8 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{B256, U256};
-use common::{HOODI, LEGACY, MAINNET, PROXY, SEPOLIA, User, VIEWS, budget, root};
+use alloy_primitives::{Address, B256, U256, keccak256};
+use common::{GETTERS, HOODI, LEGACY, MAINNET, PROXY, SEPOLIA, User, VIEWS, budget, root};
 use ethm_eip8317::Layout;
 use ethm_state::{FixtureBackend, Network};
 use serde_json::{Value, json};
@@ -31,6 +31,12 @@ const TOKEN: &str = "0x79a6e25e15181f8593b6f0c77e63665429d39312";
 const HOLDER: &str = "0x1b4b1811f172ef5c313228a1046f0264bc361c8c";
 const MULTICALL: &str = "0xca11bde05977b3631167028862be2a173976ca11";
 const STETH: &str = "0xae7ab96520de3a18e5e111b5eaab095312d7fe84";
+const USDT: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+const WETH: &str = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+/// The `AnchorStateRegistry` proxy of OP Mainnet.
+const REGISTRY: &str = "0x23b2c62946350f4246f9f9d027e071f0264fd113";
+/// The block of that recording.
+const GETTERS_AT: &str = "26748013";
 const WHALE: &str = "0xf977814e90da44bfa03b6295a0616a897441acec";
 /// The block's time and the holder's tokens, in one call.
 const BOTH: &str = "[(0xca11bde05977b3631167028862be2a173976ca11,true,0x0f28c97d),(0x79a6e25e15181f8593b6f0c77e63665429d39312,true,0x70a082310000000000000000000000001b4b1811f172ef5c313228a1046f0264bc361c8c)]";
@@ -40,7 +46,7 @@ type Chain = (&'static str, &'static str);
 /// Every stored snapshot: its name, the chain, the arguments and the exit
 /// code. Words in capitals stand for the constants here. Those of one chain run in this order in
 /// one session, so the later ones use handles of the earlier ones.
-const SNAPSHOTS: [(&str, Chain, &str, i32); 44] = [
+const SNAPSHOTS: [(&str, Chain, &str, i32); 49] = [
     ("show-proxy", HOODI, "show P", 0),
     (
         "show-before-it-was-created",
@@ -139,6 +145,11 @@ const SNAPSHOTS: [(&str, Chain, &str, i32); 44] = [
         0,
     ),
     ("show-ens-name", MAINNET, "show ens.eth", 0),
+    ("show-usdt", GETTERS, "show USDT", 0),
+    ("show-weth", GETTERS, "show WETH", 0),
+    ("show-steth", GETTERS, "show STETH", 0),
+    ("show-version", GETTERS, "show REGISTRY", 0),
+    ("show-mainnet-block", GETTERS, "show latest", 0),
     (
         "why-computed-balance",
         LEGACY,
@@ -157,6 +168,9 @@ fn arguments(line: &str) -> Vec<&str> {
             "HOLDER" => HOLDER,
             "MULTICALL" => MULTICALL,
             "STETH" => STETH,
+            "USDT" => USDT,
+            "WETH" => WETH,
+            "REGISTRY" => REGISTRY,
             "WHALE" => WHALE,
             "BOTH" => BOTH,
             word => word,
@@ -201,8 +215,11 @@ fn the_text_is_what_the_stored_snapshots_say() {
         assert_eq!(text, stored, "{name}");
         answers.push((name, ran.stdout));
     }
-    // `inspect` prints whole hashes and has no cap: a reader is there to
-    // check, and asks for one thing.
+    // `inspect` prints whole hashes, which are many tokens for their length.
+    // A reader is there to check, and asks for one thing.
+    for (name, text) in &answers {
+        assert!(text.chars().count() <= 1_000, "{name}: {text}");
+    }
     // An error goes to the other stream, so nothing was answered.
     answers.retain(|(name, text)| !name.starts_with("inspect") && !text.is_empty());
     let (tokens, broken) = budget(&answers);
@@ -395,6 +412,65 @@ fn sets(slots: impl IntoIterator<Item = (u64, U256)>) -> Vec<u8> {
         "storageReads": [], "balanceChanges": [], "nonceChanges": [], "codeChanges": [],
     }]))
     .unwrap()
+}
+
+/// The slot of a key in a `mapping`, as Solidity has it.
+fn slot_in(mapping: u64, key: &str) -> String {
+    let key: Address = key.parse().unwrap();
+    let place = [key.into_word(), U256::from(mapping).into()].concat();
+    keccak256(place).to_string()
+}
+
+/// USDT and WETH are verified, by compilers that gave no storage layout.
+/// Their own getters name what they write, with no registry. The mappings are
+/// where their sources have them: `balances` of USDT is slot 2, and
+/// `balanceOf` of WETH is slot 3. Who has a balance is in the Transfer logs.
+#[test]
+fn writes_of_a_contract_nothing_describes_are_named_by_its_getters() {
+    let user = User::on(GETTERS);
+    let mut named = 0;
+    for (token, mapping) in [(USDT, 2), (WETH, 3)] {
+        let line = ["tail", token, "--from", GETTERS_AT, "--json", "--all"];
+        let answer = user.run(&line).json();
+        let facts = answer["data"]["blocks"][0]["facts"].as_array().unwrap();
+        for fact in facts {
+            let steps = fact["path"]["steps"].as_array().map_or(0, Vec::len);
+            let key = fact["path"]["steps"][0]["key"].as_str().unwrap_or_default();
+            if steps != 1 || fact["naming"]["entry"]["text"] != "balanceOf" {
+                continue;
+            }
+            let holder = format!("0x{}", &key[26..]);
+            assert_eq!(fact["slot"], slot_in(mapping, &holder), "{fact}");
+            assert_eq!(fact["grades"]["name"], json!(["getter"]), "{fact}");
+            named += 1;
+        }
+        let coverage = &answer["data"]["blocks"][0]["coverage"];
+        assert_eq!(coverage["named"], coverage["writes"], "{token}: {coverage}");
+    }
+    assert!(named >= 40, "{named}");
+}
+
+/// The verb changes and the block does not, so what stands behind it is said
+/// in the same words.
+#[test]
+fn a_block_from_before_the_fork_is_told_in_one_way() {
+    let user = User::on(GETTERS);
+    let lines = [
+        vec!["show", USDT],
+        vec!["show", GETTERS_AT],
+        vec!["tail", USDT, "--from", GETTERS_AT],
+        vec!["diff", USDT, "--last", "1"],
+        vec!["source", USDT],
+        vec!["inspect", "@w1"],
+    ];
+    for line in lines {
+        let text = user.text(&line);
+        let first = text.lines().next().unwrap();
+        let words = " · state checked, writes UNVERIFIED: this pre-fork header commits to no Change \
+                     List";
+        assert!(first.ends_with(words), "{line:?}: {first}");
+        assert_eq!(text.matches("UNVERIFIED").count(), 1, "{line:?}: {text}");
+    }
 }
 
 /// The slot of `_owner`, an address.
@@ -661,6 +737,42 @@ fn following_gives_handles_to_what_it_prints() {
     for handle in ["@c1", "@tx1"] {
         assert_eq!(moving.user.run(&["inspect", handle]).code, 2, "{handle}");
     }
+}
+
+/// A look back further than one answer goes says what it left out, and the
+/// command that reads that. Without an end that command would show the same
+/// newest blocks again, for ever.
+#[test]
+fn the_command_for_blocks_that_were_not_read_reads_them() {
+    let moving = Moving::new();
+    let from = 4_317_231;
+    for number in 0..70 {
+        let owner = sets([(OWNER, U256::from(number + 1))]);
+        moving.grow(&owner);
+    }
+    let read = |line: &[&str]| -> Vec<u64> {
+        let answer = moving.user.run(&[line, &["--json", "--all"]].concat());
+        assert_eq!(answer.code, 0, "{}", answer.stderr);
+        let answer = answer.json();
+        let blocks = answer["data"]["blocks"].as_array().unwrap();
+        let numbers = blocks.iter().map(|it| it["number"].as_u64().unwrap());
+        numbers.collect()
+    };
+    let start = ["tail", PROXY, "--from", &from.to_string()];
+    let text = moving.user.text(&start);
+    let rest = text.lines().find(|line| line.contains(" not read: "));
+    let (what, line) = rest.unwrap().split_once(" · ").unwrap();
+    assert_eq!(what, format!("… 38 blocks not read: {from}..{}", from + 37));
+    let end = from + 31;
+    assert_eq!(
+        line,
+        format!("ethm tail {PROXY} --from {from} --block {end}")
+    );
+
+    // As it is printed, and as it was before: the newest ones once more.
+    let line: Vec<&str> = line.split(' ').skip(1).collect();
+    assert_eq!(read(&line), (from..=end).collect::<Vec<_>>());
+    assert_eq!(read(&start), (from + 38..from + 70).collect::<Vec<_>>());
 }
 
 /// A block with no write in it can still be on another branch.
@@ -1268,11 +1380,18 @@ fn another_build_takes_over_and_keeps_the_sessions() {
     user.text(&["show", PROXY]);
     let old = pid(&user);
     let newer = user.home.join("ethm-newer");
-    fs::copy(env!("CARGO_BIN_EXE_ethm"), &newer).unwrap();
-    let file = fs::File::options().append(true).open(&newer).unwrap();
-    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(1_000))
-        .unwrap();
-    drop(file);
+    // Other programs write the file. A test on another thread may fork while
+    // this process has it open to write, and then the kernel refuses to run
+    // it until that child has started its own program.
+    for (program, args) in [
+        ("cp", vec![env!("CARGO_BIN_EXE_ethm").as_ref()]),
+        // A build is told from another by its time.
+        ("touch", vec!["-t".as_ref(), "202001010000".as_ref()]),
+    ] {
+        let mut command = std::process::Command::new(program);
+        let args: Vec<&std::ffi::OsStr> = args;
+        assert!(command.args(args).arg(&newer).status().unwrap().success());
+    }
     user.use_program(&newer);
     let held = user.text(&["inspect", "@c1"]);
     assert!(held.contains(PROXY), "{held}");
@@ -1315,7 +1434,7 @@ fn stopping_and_asking_for_status_start_nothing() {
     user.text(&["show", PROXY]);
     let status = user.text(&["daemon", "status"]);
     for part in [
-        "protocol 6",
+        "protocol 7",
         "default",
         "hoodi",
         "recording hoodi-upgrade",

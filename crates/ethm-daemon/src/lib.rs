@@ -33,6 +33,7 @@ pub use protocol::{
     Inspected, LayoutLine, LiveValue, LogCheck, Moved, Names, NetworkLine, PROTOCOL, RangeDiff,
     Read, RegistryAt, RegistryLine, Reorg, Reply, Request, Seen, Sent, SessionLine, Shown, Since,
     SlotCheck, SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, Status,
-    Tail, TailBlock, Target, Thing, Token, Upgrade, ValuePlace, Verb, Viewed, Why, Written,
+    TAIL, Tail, TailBlock, Target, Thing, Token, Upgrade, ValuePlace, Verb, Version, Viewed, Why,
+    Written,
 };
 pub use server::{ServeError, serve};

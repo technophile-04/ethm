@@ -287,6 +287,10 @@ pub(crate) fn card(network: Network, card: &Card, refusal: Option<&Failure>) -> 
             "supply_slot": token.supply.map(|place| word(place.slot)),
             "tokens": view_tokens(token.checked),
         })),
+        "version": card.version.as_ref().map(|version| json!({
+            "text": untrusted_up_to(200, &version.text),
+            "tokens": view_tokens(version.checked),
+        })),
         "values": values,
         "unchanged": card.unchanged,
         "upgrades": upgrades(&card.upgrades),

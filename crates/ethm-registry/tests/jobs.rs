@@ -233,7 +233,53 @@ fn an_archive_goes_through_the_fork_and_agrees_with_another() {
     assert!(one.refused(&compare, 4).contains("1 blocks differ"));
     // Nobody has the blocks before the recording.
     let line = format!("archive --once --from 4219714 {}", fork(&chain));
-    assert_eq!(one.refused(&line, 5), "error: 2 blocks are missing\n");
+    let error = one.refused(&line, 5);
+    assert!(
+        error.starts_with("error: 2 blocks are missing\nhint: nodes drop a Change List"),
+        "{error}"
+    );
+    assert!(error.contains("--bal-rpc <bal-node>") && error.contains("of hoodi"));
+
+    // An archive of another network, and a range that is still to come.
+    let compare = format!("compare {} --network mainnet", tree.display());
+    let error = one.refused(&compare, 5);
+    assert!(
+        error.starts_with(
+            "error: the two archives have no range of mainnet in common: the first has no \
+             block of it, the second has no block of it\nhint: --network "
+        ),
+        "{error}"
+    );
+    let line = format!("archive --once --from 4219719 {}", fork(&chain));
+    assert_eq!(
+        one.refused(&line, 5),
+        "error: no block of that range is settled yet: the last one of hoodi is 4219718, and the \
+         head is 4219718\n"
+    );
+}
+
+/// Filling a day takes minutes, and what was kept is only printed at the end.
+#[test]
+fn a_long_round_says_how_far_it_is() {
+    let me = Operator::new();
+    let chain = Fork::at(NEXT);
+    let mut head = NEXT;
+    for number in 0..70 {
+        let tag = number.to_string();
+        head = chain.chain.add_child(head, b"[]", &tag).unwrap();
+    }
+    chain.moves_to(head);
+    let (code, out, error) = me.run(&format!("archive --once --from 4219716 {}", fork(&chain)));
+    assert_eq!(code, 0, "{error}");
+    assert!(out.contains("4219716-4219788: 73 of 73 blocks"), "{out}");
+    let blocks: Vec<&str> = error.lines().filter(|it| it.contains("blocks")).collect();
+    assert_eq!(
+        blocks,
+        [
+            "hoodi: 32 of 73 blocks, 0 missing",
+            "hoodi: 64 of 73 blocks, 0 missing"
+        ]
+    );
 }
 
 /// Text of a contract's author on the operator's terminal: it starts no new

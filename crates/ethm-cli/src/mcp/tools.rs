@@ -7,6 +7,8 @@
 //! can turn into an option. An argument that is in no row does not exist, and
 //! no row has one that reads a file or names a node.
 
+use std::hash::{BuildHasher, RandomState};
+
 use clap::Parser;
 use serde_json::{Map, Value, json};
 
@@ -27,6 +29,9 @@ const BATCH_ANSWERS: usize = 4;
 /// the text may have. It holds the facts the text shows, and it is what a
 /// host may put before its model too.
 const OBJECT: usize = 4;
+
+/// The `session` of a call that wants one nobody has used.
+const NEW: &str = "new";
 
 /// What a value is in JSON, and how it is written in a command.
 #[derive(Clone, Copy)]
@@ -437,7 +442,7 @@ pub(super) fn list(set: ToolSet) -> Vec<Value> {
                     },
                 },
                 "network": NETWORK.schema(),
-                "session": SESSION.schema(),
+                "session": { "type": "string", "description": "new: one that nobody has used; the answer names it" },
             },
             "required": ["steps"],
             "additionalProperties": false,
@@ -453,6 +458,7 @@ pub(super) fn list(set: ToolSet) -> Vec<Value> {
                     },
                     "required": ["tool", "answer"],
                 } },
+                "session": { "type": "string" },
             },
             "required": ["steps"],
         },
@@ -503,6 +509,7 @@ pub(super) fn call(set: ToolSet, globals: &Globals, params: &Value) -> Result<Va
         Some(Value::Object(given)) => given,
         Some(_) => return Err(Fault::params("arguments is an object")),
     };
+    let (given, minted) = &in_new_session(given);
     let has_all = set == ToolSet::All;
     let (kept, ended) = match name {
         BATCH if has_all => batch(given, globals),
@@ -527,17 +534,44 @@ pub(super) fn call(set: ToolSet, globals: &Globals, params: &Value) -> Result<Va
             }
         },
     };
-    Ok(match ended {
+    let mut result = match ended {
         Ok(()) => {
             let mut result = said(&kept.text, false);
             result["structuredContent"] = kept.object;
+            if let Some(name) = minted {
+                result["structuredContent"]["session"] = json!(name);
+            }
             result
         }
         // A program gets no object it could take for an answer. The text
         // says what a terminal would show: the answer when there is one, then
         // what is wrong with it.
         Err(failure) => said(&refused(&kept.text, failure), true),
-    })
+    };
+    // Beside the answer and not in it: that is what the command prints. An
+    // answer that a policy failed made handles too.
+    if let (Some(name), Some(parts)) = (minted, result["content"].as_array_mut()) {
+        let text = format!("session {name}: give it to a later call to use these handles\n");
+        parts.push(json!({ "type": "text", "text": text }));
+    }
+    Ok(result)
+}
+
+/// The arguments with a name of its own in place of `new`, and that name.
+/// Two agents that share a daemon both write `new`, so as a plain name it
+/// would give one of them the handles of the other.
+fn in_new_session(given: &Map<String, Value>) -> (Map<String, Value>, Option<String>) {
+    let mut given = given.clone();
+    let minted = match given.get_mut(SESSION.name) {
+        Some(session) if session == NEW => {
+            // The keys of a `RandomState` come from the system's randomness.
+            let name = format!("{NEW}-{:016x}", RandomState::new().hash_one(NEW));
+            *session = json!(name);
+            Some(name)
+        }
+        _ => None,
+    };
+    (given, minted)
 }
 
 fn said(text: &str, is_error: bool) -> Value {

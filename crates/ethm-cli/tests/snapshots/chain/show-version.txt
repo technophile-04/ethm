@@ -1,0 +1,19 @@
+$ ethm show 0x23b2c62946350f4246f9f9d027e071f0264fd113
+mainnet 0x23b2…d113 @c4 at block 26,748,013 · state checked, writes UNVERIFIED: this pre-fork header commits to no Change List
+code    erc1967 → 0xb11b…4165 @c5  0xfe13…cd23 · proxy 0xfa8c…7998
+source  AnchorStateRegistry · partial match, so its names may be another version's · 0.8.15+commit.e14f2714
+layout  0x192f…9239 · from a partial match, so no name has a grade
+version 5.1.0  view chain
+recent  last 1 block: no writes
+values
+  _initialized?  2  chain
+  _initializing?  false  chain
+  spacer_0_2_20?  0x2290…b290  chain
+  disputeGameFactory?  0xe596…2fa9  chain
+  anchorGame?  0x950f…509f  chain
+  startingAnchorRoot.root?  0xbd4a…1d68  chain
+  startingAnchorRoot.l2SequenceNumber?  1,788,842,855  chain
+  respectedGameType?  9  chain
+  retirementTimestamp?  1,753,379,243  chain
+  ethLockbox?  0x28ca…0624  chain
+  disputeGameFinalityDelaySeconds?  302,400  chain

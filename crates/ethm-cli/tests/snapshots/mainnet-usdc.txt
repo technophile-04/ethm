@@ -1,4 +1,4 @@
-mainnet block 26,743,249 · 217 writes · named 0 (0%) located 167 (77%) dark 50 (23%) · UNVERIFIED: this pre-fork header commits to no Change List, so no value has the chain grade
+mainnet block 26,743,249 · 217 writes · named 0 (0%) located 167 (77%) dark 50 (23%) · UNVERIFIED: this pre-fork header commits to no Change List
 tx 29  0x812b…019e  code changed
 tx 44  0xcc8e…a7d2  code changed
 dark  0xba9a…aa31  6 writes  dark
@@ -9,5 +9,6 @@ dark  0xfbb8…69af  4 writes  dark
   tx 0  allowed[0x9aae…fc51][0x55fe…44b8]?  → 1.157e77  hash
   tx 0  balanceAndBlacklistStates[0x55fe…44b8].balance?  → 45,965,654,751,453  hash
   tx 0  balanceAndBlacklistStates[0x55fe…44b8].blacklisted?  → false  hash
+  tx 1  allowed[0x937f…1e81][0x55fe…44b8]?  → 1.157e77  hash
 logs  2 Approval, 102 Transfer matched their writes
-… not shown: 165 located, 32 dark in 16 contracts · add --all to list them
+… not shown: 164 located, 32 dark in 16 contracts · add --all to list them

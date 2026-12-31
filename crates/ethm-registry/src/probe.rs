@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use alloy_primitives::{Address, B256, FixedBytes, keccak256};
+use alloy_primitives::{Address, B256};
 use ethm_core::Header;
 use ethm_eip8317::{LayoutId, Status};
 use ethm_state::{DelegationRules, State, StateError, StatePoint};
@@ -16,12 +16,10 @@ use ethm_views::{
 use serde_json::Value;
 
 use crate::{
+    getters::{in_code, known},
     solc::Converted,
     tree::{LocalTree, RegistryError},
 };
-
-/// Read functions many contracts have, one signature on a line.
-const GETTERS: &str = include_str!("../rules/getters.txt");
 
 /// Why a contract could not be probed.
 #[derive(Debug, thiserror::Error)]
@@ -117,7 +115,10 @@ pub fn probe(
     }
     let views = if calls.is_empty() {
         let running = identity.running().map_or(contract, |(address, _)| address);
-        in_code(contract, &state.code(running, at)?, &known(more))?
+        // In the order of the alphabet, so that the file does not depend on
+        // where a signature was listed.
+        let signatures: BTreeSet<String> = known(more).into_iter().collect();
+        in_code(contract, &state.code(running, at)?, signatures)?
     } else {
         given(contract, calls)?
     };
@@ -145,13 +146,6 @@ pub fn probe(
     })
 }
 
-/// The signatures of functions many contracts have, and those in `more`.
-pub(crate) fn known(more: &str) -> BTreeSet<String> {
-    let lines = GETTERS.lines().chain(more.lines()).map(str::trim);
-    let lines = lines.filter(|line| !line.is_empty());
-    lines.map(str::to_owned).collect()
-}
-
 /// Calls written as signatures with their arguments after a space each.
 pub(crate) fn given(contract: Address, calls: &[String]) -> Result<Vec<ViewCall>, CallError> {
     let one = |call: &String| {
@@ -162,60 +156,4 @@ pub(crate) fn given(contract: Address, calls: &[String]) -> Result<Vec<ViewCall>
         ViewCall::new(contract, function, &args)
     };
     calls.iter().map(one).collect()
-}
-
-/// Calls of the functions among `signatures` whose selectors are in `code`,
-/// with made-up arguments.
-pub(crate) fn in_code(
-    contract: Address,
-    code: &[u8],
-    signatures: &BTreeSet<String>,
-) -> Result<Vec<ViewCall>, CallError> {
-    let selectors = selectors(code);
-    let mut views = Vec::new();
-    for signature in signatures {
-        // The number of arguments is only asked for a bare name.
-        let function = function(signature, 0, None)?;
-        let types: Vec<&str> = function.inputs.iter().map(|input| &*input.ty).collect();
-        if selectors.contains(&function.selector())
-            && let Some(args) = arguments(&types)
-        {
-            views.push(ViewCall::new(contract, function, &args)?);
-        }
-    }
-    Ok(views)
-}
-
-/// Every selector code compares with: what it pushes in four bytes or fewer.
-fn selectors(code: &[u8]) -> BTreeSet<FixedBytes<4>> {
-    let mut found = BTreeSet::new();
-    let mut at = 0;
-    while let Some(op) = code.get(at) {
-        // PUSH1 is 0x60 and PUSH32 is 0x7f.
-        let width = match op {
-            0x60..=0x7f => usize::from(op - 0x5f),
-            _ => 0,
-        };
-        if (1..=4).contains(&width)
-            && let Some(bytes) = code.get(at + 1..at + 1 + width)
-        {
-            found.insert(FixedBytes::left_padding_from(bytes));
-        }
-        at += 1 + width;
-    }
-    found
-}
-
-/// Made-up arguments that are nothing else than arguments, so that a key is
-/// told from a position. `None` when a type is too small for that.
-fn arguments(types: &[&str]) -> Option<Vec<String>> {
-    let made_up = |(at, ty): (usize, &&str)| {
-        let word = keccak256(format!("ethm probe argument {at}"));
-        match *ty {
-            "address" => Some(Address::from_word(word).to_string()),
-            "uint256" | "bytes32" => Some(word.to_string()),
-            _ => None,
-        }
-    };
-    types.iter().enumerate().map(made_up).collect()
 }

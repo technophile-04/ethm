@@ -23,6 +23,9 @@ pub(crate) const VIEWS: (&str, &str) = ("hoodi", "fixtures/chains/hoodi-views");
 pub(crate) const LEGACY: (&str, &str) = ("mainnet", "fixtures/chains/mainnet-legacy");
 /// `ens.eth`, at block 26,745,351. The header has no commitment yet.
 pub(crate) const MAINNET: (&str, &str) = ("mainnet", "fixtures/chains/mainnet-ens");
+/// USDT, WETH and stETH with their sources, which give no layout, and an
+/// Optimism proxy, at block 26,748,013.
+pub(crate) const GETTERS: (&str, &str) = ("mainnet", "fixtures/chains/mainnet-getters");
 /// The first block of Hoodi whose header commits to its Change List,
 /// 4,219,717, with the one before it and the one after it.
 pub(crate) const FORK: (&str, &str) = ("hoodi", "fixtures/chains/hoodi-fork");
@@ -248,7 +251,16 @@ impl Drop for Mcp {
 
 /// The text of a tool's result: its one piece of content.
 pub(crate) fn said(result: &Value) -> &str {
-    assert_eq!(result["content"].as_array().unwrap().len(), 1, "{result}");
+    let parts = result["content"].as_array().unwrap();
+    match parts.as_slice() {
+        [_] => {}
+        // A call that asked for a new session is told its name.
+        [_, name] => assert!(
+            name["text"].as_str().unwrap().starts_with("session new-"),
+            "{result}"
+        ),
+        _ => panic!("{result}"),
+    }
     assert_eq!(result["content"][0]["type"], "text");
     result["content"][0]["text"].as_str().unwrap()
 }

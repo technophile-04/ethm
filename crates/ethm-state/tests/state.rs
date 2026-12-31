@@ -7,9 +7,9 @@ use std::{
     collections::BTreeSet,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_consensus::Header as FullHeader;
@@ -596,8 +596,8 @@ fn a_header_after_the_fork_without_the_commitment_is_refused() {
 fn an_answer_left_out_of_a_batch_is_a_failed_request() {
     struct Short(Arc<FixtureBackend>, usize);
     impl StateBackend for Short {
-        fn fetch_batch(&self, wants: &[Want]) -> Vec<Answer<Bytes>> {
-            let mut answers = self.0.fetch_batch(wants);
+        fn fetch_batch(&self, wants: &[Want], until: Option<Instant>) -> Vec<Answer<Bytes>> {
+            let mut answers = self.0.fetch_batch(wants, until);
             answers.truncate(self.1);
             answers
         }
@@ -919,6 +919,128 @@ fn a_refused_proof_takes_no_known_value_out_of_the_prestate() {
     assert_eq!(read(), [None, None]);
     state.listed(upgrade).unwrap();
     assert_eq!(read(), [Some(SECOND.into_word().into()), None]);
+}
+
+/// A running node that proves the state of recent blocks and not of old
+/// ones: it refuses, or it takes longer than anyone waits.
+struct Forgets {
+    honest: Arc<FixtureBackend>,
+    refuses: bool,
+    asked: AtomicUsize,
+}
+
+const PATIENCE: Duration = Duration::from_millis(40);
+
+impl StateBackend for Forgets {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            live: true,
+            name: "the node".into(),
+        }
+    }
+    fn head(&self) -> Answer<B256> {
+        self.honest.head()
+    }
+    fn header(&self, id: BlockId) -> Answer<Bytes> {
+        self.honest.header(id)
+    }
+    fn block(&self, hash: B256) -> Answer<ServedBlock> {
+        self.honest.block(hash)
+    }
+    fn proof(&self, account: Address, slots: &[U256], at: B256) -> Answer<Vec<u8>> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        if self.refuses {
+            return Err(BackendError::TooOld("the node refused eth_getProof".into()));
+        }
+        self.honest.proof(account, slots, at)
+    }
+    fn code(&self, hash: B256, holder: Address, at: B256) -> Answer<Bytes> {
+        self.honest.code(hash, holder, at)
+    }
+    fn call(&self, to: Address, data: &[u8], at: B256) -> Answer<Bytes> {
+        self.honest.call(to, data, at)
+    }
+    fn block_of(&self, transaction: B256) -> Answer<Option<B256>> {
+        self.honest.block_of(transaction)
+    }
+    fn subscribe(&self, after: B256, wait: Duration) -> Answer<B256> {
+        self.honest.subscribe(after, wait)
+    }
+    fn patience(&self) -> Option<Duration> {
+        Some(PATIENCE)
+    }
+    fn fetch_batch(&self, wants: &[Want], until: Option<Instant>) -> Vec<Answer<Bytes>> {
+        match until {
+            // It works on the proof, and whoever asked hangs up.
+            Some(until) if !self.refuses => {
+                self.asked.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                wants.iter().map(|_| Err(away("the node"))).collect()
+            }
+            _ => wants
+                .iter()
+                .map(|want| match want {
+                    Want::Header(id) => self.header(*id),
+                    Want::Proof { account, slots, at } => {
+                        self.proof(*account, slots, *at).map(Bytes::from)
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// State from too long ago is refused once and for all of it. A command asks
+/// for one block's state many times over, and used to wait for each.
+#[test]
+fn old_state_that_a_node_does_not_have_is_asked_for_once() {
+    for refuses in [true, false] {
+        let chain = copy("hoodi-upgrade", &format!("forgets-{refuses}"));
+        let mut head = chain.head().unwrap();
+        let read = end(&hoodi(), 4_317_230);
+        assert_eq!(read.block, head);
+        for number in 0..8 {
+            head = chain.add_child(head, b"[]", &format!("{number}")).unwrap();
+        }
+        chain.set_heads(head, read.block);
+        let node = Arc::new(Forgets {
+            honest: chain.clone(),
+            refuses,
+            asked: AtomicUsize::new(0),
+        });
+        let slots = |slot: B256| {
+            let state = over(
+                Network::Hoodi,
+                node.clone(),
+                &chain,
+                Arc::new(RecordedHead(chain.clone())),
+            );
+            state.find(BlockId::Latest).unwrap();
+            let one = |slot: B256| state.slots(PROXY, &[slot.into()], read);
+            [one(slot), one(slot)].map(|it| it.map_err(|error| (error.is_too_old(), error)))
+        };
+        // Eight blocks behind the head every node has it at hand, so one
+        // that does not answer is waited for and one that refuses is wrong.
+        for near in slots(IMPLEMENTATION) {
+            match near {
+                Ok(values) => assert_eq!(Address::from_word(values[0].into()), SECOND),
+                Err((is_too_old, error)) => assert!(refuses && !is_too_old, "{error}"),
+            }
+        }
+
+        let head = chain.add_child(head, b"[]", "one more").unwrap();
+        chain.set_heads(head, read.block);
+        let before = node.asked.load(Ordering::Relaxed);
+        for old in slots(IMPLEMENTATION) {
+            let (is_too_old, error) = old.unwrap_err();
+            assert!(is_too_old && error.is_missing(), "{error}");
+            let text = error.to_string();
+            let says = "the state at block 4317230, 9 blocks behind the head: the node ";
+            assert!(text.starts_with(says), "{text}");
+        }
+        assert_eq!(node.asked.load(Ordering::Relaxed), before + 1);
+    }
 }
 
 /// Code that is known can decide what an account runs: no code is nothing,

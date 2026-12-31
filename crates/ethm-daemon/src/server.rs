@@ -14,11 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ethm_registry::{Pinned, Registry};
-use ethm_state::{Endpoints, Network, OpenError, State, in_parallel};
+use ethm_registry::{Getters, Pinned, Registry};
+use ethm_state::{Endpoints, Network, OpenError, in_parallel};
 
 use crate::{
-    answer::{Answered, Reader, line},
+    answer::{Answered, Chain, Reader, line},
     home::Home,
     protocol::{
         Failed, FailedKind, NetworkLine, PROTOCOL, Read, RegistryAt, RegistryLine, Reply, Request,
@@ -163,7 +163,7 @@ struct Server {
     life: Mutex<Life>,
     changed: Condvar,
     sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
-    networks: Mutex<BTreeMap<Source, Arc<State>>>,
+    networks: Mutex<BTreeMap<Source, Arc<Chain>>>,
     registries: Mutex<BTreeMap<RegistryAt, Arc<Registry>>>,
 }
 
@@ -310,10 +310,10 @@ impl Server {
         match request {
             Request::Read(read) => {
                 let session = self.session(&read.session)?;
-                let state = self.state(&read)?;
+                let chain = self.chain(&read)?;
                 let registry = self.registry(&read)?;
                 let registry = pinned(registry.as_deref())?;
-                let (reply, notes) = answered(&state, &session, &read, registry)?;
+                let (reply, notes) = answered(&chain, &session, &read, registry)?;
                 let reply = encode(&reply)?;
                 held(&session).keep(notes, &self.home.session(&read.session))?;
                 Ok(reply)
@@ -350,7 +350,7 @@ impl Server {
 
     // --- Networks ---
 
-    fn state(&self, read: &Read) -> Result<Arc<State>, Failed> {
+    fn chain(&self, read: &Read) -> Result<Arc<Chain>, Failed> {
         let key = (read.network, read.endpoints.clone());
         if let Some(known) = held(&self.networks).get(&key) {
             return Ok(known.clone());
@@ -367,11 +367,15 @@ impl Server {
                     message: error.to_string(),
                 },
             })?;
+        let chain = Chain {
+            state,
+            getters: Getters::default(),
+        };
         let mut networks = held(&self.networks);
         if networks.len() >= MAX_STATES {
             networks.retain(|_, one| Arc::strong_count(one) > 1);
         }
-        Ok(networks.entry(key).or_insert(Arc::new(state)).clone())
+        Ok(networks.entry(key).or_insert(Arc::new(chain)).clone())
     }
 
     fn registry(&self, read: &Read) -> Result<Option<Arc<Registry>>, Failed> {
@@ -404,9 +408,10 @@ impl Server {
         sessions.sort_by(|one, other| one.name.cmp(&other.name));
         let open: Vec<_> = held(&self.networks)
             .iter()
-            .map(|((network, _), state)| (*network, state.clone()))
+            .map(|((network, _), chain)| (*network, chain.clone()))
             .collect();
-        let networks = in_parallel(&open, |(network, state)| {
+        let networks = in_parallel(&open, |(network, chain)| {
+            let state = &chain.state;
             let head = state.head();
             NetworkLine {
                 network: *network,
@@ -468,12 +473,12 @@ fn encode(reply: &Reply) -> Result<Vec<u8>, Failed> {
 /// To look again could take a request, and could fail an answer that is here
 /// already.
 fn answered(
-    state: &State,
+    chain: &Chain,
     session: &Mutex<Session>,
     read: &Read,
     (registry, no_registry): (Option<Arc<Pinned>>, Option<String>),
 ) -> Result<(Reply, Vec<Note>), Failed> {
-    let reader = Reader::new(state, session, read, registry, no_registry)?;
+    let reader = Reader::new(chain, session, read, registry, no_registry)?;
     let Answered {
         answer,
         problem,
@@ -492,8 +497,8 @@ mod tests {
 
     use alloy_primitives::{Address, address};
     use ethm_state::{
-        Anchor, BackendError, BlockId, FixtureBackend, HeadTrust, RecordedHead, Store, TrustError,
-        TrustedHead,
+        Anchor, BackendError, BlockId, FixtureBackend, HeadTrust, RecordedHead, State, Store,
+        TrustError, TrustedHead,
     };
 
     use super::*;
@@ -555,9 +560,12 @@ mod tests {
         Arc::new(FixtureBackend::open(dir, Network::Hoodi).unwrap())
     }
 
-    fn over(chain: Arc<FixtureBackend>, trust: Arc<dyn TrustedHead>) -> State {
+    fn over(chain: Arc<FixtureBackend>, trust: Arc<dyn TrustedHead>) -> Chain {
         let nowhere = Store::new("/nowhere");
-        State::new(Network::Hoodi, chain.clone(), trust, chain, nowhere)
+        Chain {
+            state: State::new(Network::Hoodi, chain.clone(), trust, chain, nowhere),
+            getters: Getters::default(),
+        }
     }
 
     /// Asks what the proxy did in the newest block.
@@ -605,7 +613,7 @@ mod tests {
                 (0..200).filter(told).count()
             });
             while !troubled.is_finished() {
-                assert_eq!(state.head().unwrap().problem, None);
+                assert_eq!(state.state.head().unwrap().problem, None);
             }
             assert_eq!(troubled.join().unwrap(), 200);
         });

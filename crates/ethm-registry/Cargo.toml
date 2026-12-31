@@ -12,7 +12,7 @@ publish.workspace = true
 # The jobs that make a registry, and their command. A reader has no use for
 # them, so `ethm` is built without.
 default = ["ops"]
-ops = ["dep:clap", "dep:ethm-views", "dep:parquet", "ethm-eip8317/declared"]
+ops = ["dep:clap", "dep:parquet", "ethm-eip8317/declared"]
 
 [[bin]]
 name = "ethm-registry"
@@ -25,7 +25,7 @@ alloy-primitives = { workspace = true, features = ["std", "serde"] }
 ethm-core.workspace = true
 ethm-eip8317.workspace = true
 ethm-state.workspace = true
-ethm-views = { workspace = true, optional = true }
+ethm-views.workspace = true
 clap = { workspace = true, optional = true }
 parquet = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std"] }

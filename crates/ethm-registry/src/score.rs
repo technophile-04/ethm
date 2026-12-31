@@ -163,7 +163,8 @@ impl Row {
 /// Scores a block with the state before it: which code each account runs, and
 /// so which layout is for it.
 ///
-/// What no node serves is counted as `unread`. A file of the registry that
+/// What no node serves is counted as `unread`. A block whose state is too old
+/// for the node is an error, for then no account can be read. A file of the registry that
 /// cannot be read is an error: a row without it would say less than the
 /// snapshot it names.
 pub fn score(
@@ -177,7 +178,7 @@ pub fn score(
     let chooser = Layouts::new(state, Vec::new(), registry.cloned()).whole();
     let read = in_parallel(&accounts, |account| {
         let identity = match chooser.identity(*account, before) {
-            Err(error) if error.is_missing() => return Ok(None),
+            Err(error) if error.is_missing() && !error.is_too_old() => return Ok(None),
             identity => identity?,
         };
         Ok(Some(identity.running()))
@@ -200,7 +201,7 @@ pub fn score(
             return Ok(None);
         };
         match state.code(*address, before) {
-            Err(error) if error.is_missing() => Ok(None),
+            Err(error) if error.is_missing() && !error.is_too_old() => Ok(None),
             code => code.map(Some),
         }
     });

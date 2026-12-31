@@ -4,6 +4,7 @@ mod why;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    iter,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::Duration,
@@ -15,7 +16,7 @@ use ethm_core::{
     Verdict, prepare, prepare_for,
 };
 use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId};
-use ethm_registry::{ChooseError, Described, Given, Layouts, Pinned, from_source};
+use ethm_registry::{ChooseError, Described, Getters, Given, Layouts, Pinned, from_source};
 use ethm_state::{
     Block, BlockId, CodeIdentity, HeadView, Listed, ProofBudget, Source, State, StateError,
     StatePoint, in_parallel,
@@ -27,16 +28,14 @@ use crate::{
     protocol::{
         Answer, Baseline, BlockLine, Card, Changes, Cursor, Failed, FailedKind, Inspected,
         LayoutLine, LiveValue, Names, RangeDiff, Read, Reorg, Seen, Shown, Since, SlotCheck,
-        SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, Tail, TailBlock,
-        Target, Thing, Upgrade, Verb,
+        SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, TAIL, Tail,
+        TailBlock, Target, Thing, Upgrade, Verb, Version,
     },
     session::{Mark, Note, Session, key, usage},
 };
 
 /// The blocks a card counts writes and looks for upgrades in.
 const RECENT: u64 = 4;
-/// The most blocks one `tail` shows.
-const TAIL: u64 = 32;
 /// The most blocks one `diff` reads.
 const RANGE: u64 = 256;
 /// The most contracts of a transaction a layout is looked up for.
@@ -56,7 +55,9 @@ type Result<T, E = Failed> = std::result::Result<T, E>;
 impl From<StateError> for Failed {
     fn from(error: StateError) -> Self {
         Self {
-            kind: if error.is_missing() {
+            kind: if error.is_too_old() {
+                FailedKind::TooOld
+            } else if error.is_missing() {
                 FailedKind::Missing
             } else {
                 FailedKind::Check
@@ -95,6 +96,13 @@ pub(crate) struct Answered {
     pub(crate) notes: Vec<Note>,
 }
 
+/// One network as the daemon reads it, and what its contracts said of
+/// themselves.
+pub(crate) struct Chain {
+    pub(crate) state: State,
+    pub(crate) getters: Getters,
+}
+
 /// One request being answered.
 pub(crate) struct Reader<'a> {
     state: &'a State,
@@ -121,7 +129,7 @@ enum Subject {
 
 impl<'a> Reader<'a> {
     pub(crate) fn new(
-        state: &'a State,
+        Chain { state, getters }: &'a Chain,
         session: &'a Mutex<Session>,
         read: &'a Read,
         registry: Option<Arc<Pinned>>,
@@ -151,7 +159,7 @@ impl<'a> Reader<'a> {
             state,
             session,
             read,
-            layouts: Layouts::new(state, given, registry),
+            layouts: Layouts::new(state, given, registry).asking(getters),
             no_registry,
             notes: Mutex::default(),
             head_problem: Mutex::default(),
@@ -587,6 +595,7 @@ impl<'a> Reader<'a> {
             source,
             proxy_source,
             described,
+            version,
         } = named?;
         self.uses_given(
             described
@@ -638,6 +647,7 @@ impl<'a> Reader<'a> {
             source_problem: self.problem(),
             layout: described.as_ref().map(layout_line),
             token: token?,
+            version,
             values,
             unchanged: compared.unchanged,
             upgrades,
@@ -666,15 +676,20 @@ impl<'a> Reader<'a> {
             (source, own.map(joined).transpose())
         });
         let (source, proxy_source) = (source?, proxy_source?.flatten());
-        let described = self.layouts.describe(identity)?;
-        if let Some(described) = &described {
-            // They are kept, and a problem comes back when they are read.
-            let _ = self.state.slots(account, &fixed(&described.layout), at);
-        }
+        let described = self.layouts.describe(identity, at.block)?;
+        let version = thread::scope(|scope| {
+            let version = scope.spawn(|| self.version(identity, at));
+            if let Some(described) = &described {
+                // They are kept, and a problem comes back when they are read.
+                let _ = self.state.slots(account, &fixed(&described.layout), at);
+            }
+            joined(version)
+        })?;
         Ok(Sources {
             source,
             proxy_source,
             described,
+            version,
         })
     }
 
@@ -942,17 +957,19 @@ impl<'a> Reader<'a> {
             }
             let chain = self.state.range(first, &last)?;
             if asked.is_empty() {
-                for block in self.state.blocks(&chain)? {
-                    blocks.push(self.tail_block(&head, &block, Some(&block), &asked)?);
-                }
+                let whole = self.state.blocks(&chain)?;
+                blocks = first_and_then_all(&whole, |block| {
+                    self.tail_block(&head, block, Some(block), &asked)
+                })?;
             } else {
                 let lists = self.state.lists(&chain)?;
                 let whole = self.whole(&lists, |listed| {
                     asked.iter().any(|account| listed.may_concern(*account))
                 })?;
-                for (listed, whole) in lists.iter().zip(whole) {
-                    blocks.push(self.tail_block(&head, listed, whole.as_deref(), &asked)?);
-                }
+                let read: Vec<_> = lists.iter().zip(whole).collect();
+                blocks = first_and_then_all(&read, |(listed, whole)| {
+                    self.tail_block(&head, listed, whole.as_deref(), &asked)
+                })?;
             }
         }
         let mut reached = Cursor {
@@ -1213,7 +1230,11 @@ impl<'a> Reader<'a> {
                     block: self.line(&header)?,
                     identity,
                     source: source.as_deref().map(source_line),
-                    layout: self.layouts.describe(&identity)?.as_ref().map(layout_line),
+                    layout: self
+                        .layouts
+                        .describe(&identity, at.block)?
+                        .as_ref()
+                        .map(layout_line),
                 })
             }
             Subject::Transaction(hash) => {
@@ -1261,15 +1282,16 @@ impl<'a> Reader<'a> {
                     .and_then(|storage| storage.naming.as_ref())
                     .map(|naming| naming.layout);
                 let evidence = match (named, &identity) {
-                    (Some(LayoutId(id)), Some(identity)) => {
-                        self.layouts.describe(identity)?.and_then(|described| {
+                    (Some(LayoutId(id)), Some(identity)) => self
+                        .layouts
+                        .describe(identity, at.block)?
+                        .and_then(|described| {
                             described
                                 .envelopes
                                 .iter()
                                 .find(|envelope| envelope.layout().0 == id)
                                 .map(|envelope| Bytes::from(envelope.to_json()))
-                        })
-                    }
+                        }),
                     _ => None,
                 };
                 Ok(Inspected::Write {
@@ -1353,6 +1375,7 @@ struct Sources {
     /// The one of the proxy, when the contract is one.
     proxy_source: Option<Arc<Source>>,
     described: Option<Described>,
+    version: Option<Version>,
 }
 
 /// The fixed slots of a layout that a card reads.
@@ -1420,6 +1443,23 @@ fn add(to: &mut Coverage, more: Coverage) {
     to.named += more.named;
     to.located += more.located;
     to.dark += more.dark;
+}
+
+/// Reads the first of `items` alone and then the others at the same time. The
+/// first one finds what the others use too, such as the getters of a contract.
+/// One after another, a node that takes seconds for each block would take
+/// minutes for them all, and the first blocks would be old by the end.
+fn first_and_then_all<T: Sync, R: Send>(
+    items: &[T],
+    read: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let Some((first, others)) = items.split_first() else {
+        return Ok(Vec::new());
+    };
+    let first = read(first)?;
+    iter::once(Ok(first))
+        .chain(in_parallel(others, read))
+        .collect()
 }
 
 fn transaction_at(transactions: &[B256], idx: u32) -> Option<B256> {
@@ -1578,4 +1618,38 @@ fn source_part(source: &Source, want: &SourceWant) -> Result<SourcePart> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        time::Instant,
+    };
+
+    use super::*;
+
+    #[test]
+    fn the_first_is_read_alone_and_the_others_at_the_same_time() {
+        let (started, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let read = |item: &usize| {
+            if *item == 0 {
+                thread::sleep(Duration::from_millis(50));
+                done.store(true, SeqCst);
+                return Ok((*item, started.load(SeqCst) == 0));
+            }
+            let after_the_first = done.load(SeqCst);
+            started.fetch_add(1, SeqCst);
+            // One that is read alone never sees the other start.
+            let late = Instant::now() + Duration::from_secs(5);
+            while started.load(SeqCst) < 2 && Instant::now() < late {
+                thread::yield_now();
+            }
+            Ok((*item, after_the_first && started.load(SeqCst) == 2))
+        };
+        let found = first_and_then_all(&[0, 1, 2], read).unwrap();
+        assert_eq!(found, [(0, true), (1, true), (2, true)]);
+        let none: Vec<usize> = first_and_then_all(&[], |item: &usize| Ok(*item)).unwrap();
+        assert!(none.is_empty());
+    }
 }

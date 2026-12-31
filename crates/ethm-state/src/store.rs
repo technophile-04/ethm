@@ -22,7 +22,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::SystemTime,
@@ -68,6 +68,9 @@ pub struct Store {
     written: Arc<AtomicU64>,
     /// Whether whole blocks are kept here.
     blocks: bool,
+    /// Held by whoever adds to a file. It is read and written again, and two
+    /// at once would keep what one of them has.
+    adding: Arc<Mutex<()>>,
 }
 
 impl Store {
@@ -78,7 +81,12 @@ impl Store {
             limit: None,
             written: Arc::default(),
             blocks: true,
+            adding: Arc::default(),
         }
+    }
+
+    fn adding(&self) -> MutexGuard<'_, ()> {
+        self.adding.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The same store, kept at `limit` bytes or a little more: it is trimmed
@@ -168,6 +176,7 @@ impl Store {
     }
 
     pub(crate) fn keep_header(&self, hash: B256, header_rlp: &Bytes) {
+        let _adding = self.adding();
         if !self.dir.join(format!("blocks/{hash}.json")).exists() {
             let header_rlp = header_rlp.clone();
             self.write_block(
@@ -190,6 +199,7 @@ impl Store {
     /// Keeps a Change List beside the header. A file that has one has it
     /// from a whole block.
     pub(crate) fn keep_change_list(&self, hash: B256, header_rlp: &Bytes, change_list: &[u8]) {
+        let _adding = self.adding();
         if self.blocks && self.change_list(hash).is_none() {
             self.write_block(
                 hash,
@@ -220,6 +230,7 @@ impl Store {
         if !self.blocks {
             return;
         }
+        let _adding = self.adding();
         self.write_block(
             hash,
             &BlockFile {
@@ -268,6 +279,7 @@ impl Store {
             return;
         };
         let file = proof_file(at, account);
+        let _adding = self.adding();
         let kept = self
             .read_json(&file)
             .and_then(|mut kept| match kept["storageProof"].take() {
@@ -420,6 +432,26 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The getters of a contract are run at the same time, and each proves
+    /// its own slot of one account.
+    #[test]
+    fn proofs_kept_at_the_same_time_are_all_kept() {
+        let dir = scratch("parallel");
+        let store = Store::new(&dir);
+        let proof = |slot: u8| json!({ "storageProof": [{ "key": format!("{slot:#x}") }] });
+        std::thread::scope(|scope| {
+            for slot in 1..=32 {
+                let (store, proof) = (store.clone(), proof(slot).to_string());
+                scope.spawn(move || {
+                    store.keep_proof(Address::ZERO, B256::ZERO, proof.as_bytes());
+                });
+            }
+        });
+        let slots: Vec<U256> = (1..=32).map(U256::from).collect();
+        assert!(store.proof(Address::ZERO, &slots, B256::ZERO).is_some());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

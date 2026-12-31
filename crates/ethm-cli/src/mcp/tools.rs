@@ -7,6 +7,8 @@
 //! can turn into an option. An argument that is in no row does not exist, and
 //! no row has one that reads a file or names a node.
 
+use std::hash::{BuildHasher, RandomState};
+
 use clap::Parser;
 use serde_json::{Map, Value, json};
 
@@ -27,6 +29,9 @@ const BATCH_ANSWERS: usize = 4;
 /// the text may have. It holds the facts the text shows, and it is what a
 /// host may put before its model too.
 const OBJECT: usize = 4;
+
+/// The `session` of a call that wants one nobody has used.
+const NEW: &str = "new";
 
 /// What a value is in JSON, and how it is written in a command.
 #[derive(Clone, Copy)]
@@ -391,7 +396,7 @@ fn answer((reading, globals): Question) -> (Kept, Result<(), Failure>) {
     if ended.is_ok() {
         kept.object = object::neutral(kept.object);
         if !globals.all {
-            kept.object = bounded(kept.object, globals.max_chars * OBJECT);
+            kept.object = bounded(kept.object, globals.most_chars() * OBJECT);
         }
     }
     (kept, ended)
@@ -437,7 +442,7 @@ pub(super) fn list(set: ToolSet) -> Vec<Value> {
                     },
                 },
                 "network": NETWORK.schema(),
-                "session": SESSION.schema(),
+                "session": { "type": "string", "description": "new: one that nobody has used; the answer names it" },
             },
             "required": ["steps"],
             "additionalProperties": false,
@@ -453,6 +458,7 @@ pub(super) fn list(set: ToolSet) -> Vec<Value> {
                     },
                     "required": ["tool", "answer"],
                 } },
+                "session": { "type": "string" },
             },
             "required": ["steps"],
         },
@@ -503,6 +509,18 @@ pub(super) fn call(set: ToolSet, globals: &Globals, params: &Value) -> Result<Va
         Some(Value::Object(given)) => given,
         Some(_) => return Err(Fault::params("arguments is an object")),
     };
+    let (given, minted) = match name {
+        // These two make no handles.
+        STATUS | SKILL => (given.clone(), None),
+        _ => in_new_session(given),
+    };
+    let given = &given;
+    let named = minted
+        .as_ref()
+        .map(|name| format!("session {name}: give it to a later call to use these handles\n"));
+    // A host puts every part of an answer before its model.
+    let taken = named.as_ref().map_or(0, String::len);
+    let globals = &globals.with_chars(|most| most.saturating_sub(taken));
     let has_all = set == ToolSet::All;
     let (kept, ended) = match name {
         BATCH if has_all => batch(given, globals),
@@ -527,17 +545,45 @@ pub(super) fn call(set: ToolSet, globals: &Globals, params: &Value) -> Result<Va
             }
         },
     };
-    Ok(match ended {
+    // What failed before there was an answer made no handles.
+    let named = named.filter(|_| ended.is_ok() || kept.has_answer);
+    let mut result = match ended {
         Ok(()) => {
             let mut result = said(&kept.text, false);
             result["structuredContent"] = kept.object;
+            if let Some(name) = &minted {
+                result["structuredContent"]["session"] = json!(name);
+            }
             result
         }
         // A program gets no object it could take for an answer. The text
         // says what a terminal would show: the answer when there is one, then
         // what is wrong with it.
         Err(failure) => said(&refused(&kept.text, failure), true),
-    })
+    };
+    // Beside the answer and not in it: that is what the command prints. An
+    // answer that a policy failed made handles too.
+    if let (Some(text), Some(parts)) = (named, result["content"].as_array_mut()) {
+        parts.push(json!({ "type": "text", "text": text }));
+    }
+    Ok(result)
+}
+
+/// The arguments with a name of its own in place of `new`, and that name.
+/// Two agents that share a daemon both write `new`, so as a plain name it
+/// would give one of them the handles of the other.
+fn in_new_session(given: &Map<String, Value>) -> (Map<String, Value>, Option<String>) {
+    let mut given = given.clone();
+    let minted = match given.get_mut(SESSION.name) {
+        Some(session) if session == NEW => {
+            // The keys of a `RandomState` come from the system's randomness.
+            let name = format!("{NEW}-{:016x}", RandomState::new().hash_one(NEW));
+            *session = json!(name);
+            Some(name)
+        }
+        _ => None,
+    };
+    (given, minted)
 }
 
 fn said(text: &str, is_error: bool) -> Value {
@@ -590,6 +636,7 @@ fn batch(given: &Map<String, Value>, server: &Globals) -> (Kept, Result<(), Fail
     for (position, (tool, question)) in steps.into_iter().enumerate() {
         let (one, ended) = answer(question);
         kept.text += &format!("[{}/{all}] {}\n{}", position + 1, tool.name(), one.text);
+        kept.has_answer |= one.has_answer;
         if ended.is_err() {
             return (kept, ended);
         }
@@ -611,11 +658,8 @@ fn steps(given: &Map<String, Value>, server: &Globals) -> Result<Vec<Step>, Fail
     let steps = steps
         .filter(|steps| (1..=STEPS).contains(&steps.len()))
         .ok_or_else(wrong)?;
-    let room = server.max_chars * BATCH_ANSWERS / steps.len();
-    let server = Globals {
-        max_chars: room.min(server.max_chars),
-        ..server.clone()
-    };
+    let count = steps.len();
+    let server = server.with_chars(|most| most.min(most * BATCH_ANSWERS / count));
     steps
         .iter()
         .map(|step| {

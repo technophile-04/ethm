@@ -1,0 +1,13 @@
+$ ethm show latest
+mainnet block 26,748,013 · 161 writes · named 0 (0%) located 136 (84%) dark 25 (16%) · state checked, writes UNVERIFIED: this pre-fork header commits to no Change List
+!! 70 Transfer logs without matching storage writes across 3 contracts
+tx 61 @tx1  0xcf2e…c751 @c6  code changed
+tx 67 @tx2  0x4de2…b2f3 @c7  code changed
+dark  0xe37a…402f @c8  8 writes  dark
+dark  0x383c…3814 @c9  3 writes  dark
+dark  0x5f4a…c685 @c10  3 writes  dark
+dark  0x000f…ac02 @c11  2 writes  dark
+0xdac1…1ec7 @c1  41 writes
+  @w1  tx 1 @tx3  slot 2[0xf89d…aa40]  → 29,161,071,387,391  hash
+logs  1 Approval, 60 Transfer matched their writes
+… not shown: 135 located, 9 dark in 7 contracts · add --all to list them

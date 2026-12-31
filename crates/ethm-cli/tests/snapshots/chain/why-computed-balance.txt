@@ -1,4 +1,4 @@
 $ ethm why 0xae7ab96520de3a18e5e111b5eaab095312d7fe84 balanceOf(address)(uint256) 0xf977814e90da44bfa03b6295a0616a897441acec
-mainnet 0xae7a…fe84 @c1 at block 26,745,932 · checked
+mainnet 0xae7a…fe84 @c1 at block 26,745,932 · state checked, writes UNVERIFIED: this pre-fork header commits to no Change List
 balanceOf(0xf977…acec) @v1  430,571,551,668,172,323  view chain · reads 8 slots in 4 accounts
 note  the state before this block is not served, so nothing to compare with

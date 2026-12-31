@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use alloy_primitives::{Address, B256, U256};
 use ethm_core::{Class, Coverage, CrossCheck, Fact, FactKind, StorageFact, Verdict};
 use ethm_daemon::{
-    BlockLine, Changes, RangeDiff, Since, Standing, Tail, TailBlock, Thing, Upgrade,
+    BlockLine, Changes, RangeDiff, Since, Standing, TAIL, Tail, TailBlock, Thing, Upgrade,
 };
 use ethm_eip8317::Contradiction;
 use ethm_state::{CodeIdentity, Delegate, Network};
@@ -29,6 +29,9 @@ pub(crate) const RERUN: &str = "add --all to list them";
 /// Dark contracts listed one per line when the answer is capped. The rest
 /// are counted in the last line.
 const DARK_LINES: usize = 4;
+/// Failed checks of one kind listed one per line when the answer is capped.
+/// More of them are one line with their number.
+const CHECK_LINES: usize = 3;
 /// The least room worth giving to one block of several.
 const BLOCK_ROOM: usize = 160;
 
@@ -258,13 +261,25 @@ pub(crate) fn counts(coverage: Coverage) -> String {
     )
 }
 
+/// The same for a block that was read from a file. No state is read then, so
+/// nothing says that it was checked.
+fn standing_of_file(block: BlockLine) -> Line {
+    match block.standing {
+        Standing::NoCommitment => Line::new().styled(
+            Style::Warn,
+            "UNVERIFIED: this pre-fork header commits to no Change List",
+        ),
+        _ => standing(block),
+    }
+}
+
 /// What stands behind a block, and whether it can still be undone.
 pub(crate) fn standing(block: BlockLine) -> Line {
     let line = match block.standing {
         Standing::Checked => Line::from("checked"),
         Standing::NoCommitment => Line::new().styled(
             Style::Warn,
-            "UNVERIFIED: this pre-fork header commits to no Change List, so no value has the chain grade",
+            "state checked, writes UNVERIFIED: this pre-fork header commits to no Change List",
         ),
         Standing::UntrustedHeader => Line::new().styled(
             Style::Warn,
@@ -337,10 +352,36 @@ fn body(scope: &Scope, page: &mut Page, limits: Limits) -> Cut {
     for (_, found) in &scope.contradictions {
         offer(page, bad(contradiction(scope.span, found)));
     }
+    let mut failed: BTreeMap<(&str, bool), Vec<&CrossCheck>> = BTreeMap::new();
     for check in &scope.checks {
         if check.verdict != Verdict::Matched {
-            offer(page, bad(check_line(scope, check)));
+            let kind = (check.event.name(), check.log.is_some());
+            failed.entry(kind).or_default().push(check);
         }
+    }
+    for ((event, logged), checks) in failed {
+        if !capped || checks.len() <= CHECK_LINES {
+            for check in checks {
+                offer(page, bad(check_line(scope, check)));
+            }
+            continue;
+        }
+        let of: BTreeSet<Address> = checks.iter().map(|check| check.account).collect();
+        let (count, contracts) = (checks.len() as u64, plural(of.len() as u64, "contract"));
+        offer(
+            page,
+            bad(if logged {
+                format!(
+                    "{} without matching storage writes across {contracts}",
+                    plural(count, &format!("{event} log"))
+                )
+            } else {
+                format!(
+                    "{} to {event} slots without a matching log across {contracts}",
+                    plural(count, "write")
+                )
+            }),
+        );
     }
 
     // 2. Code changes.
@@ -513,7 +554,11 @@ fn header(scope: &Scope) -> Line {
     }
     header
         .text(format!(" · {} · ", counts(scope.coverage())))
-        .then(standing(scope.block))
+        .then(if scope.handles {
+            standing(scope.block)
+        } else {
+            standing_of_file(scope.block)
+        })
 }
 
 /// Renders one block or one part of it.
@@ -634,10 +679,18 @@ fn tail_breaks(tail: &Tail) -> Vec<Line> {
         ));
     }
     if let Some((first, last)) = tail.skipped {
+        // Without an end the same newest blocks would be shown again, and
+        // with one that is too late the first of those.
+        let contracts: String = tail
+            .contracts
+            .iter()
+            .map(|it| format!("{it:#x} "))
+            .collect();
         lines.push(
             format!(
-                "… {} since the last look not read: {first}..{last} · ethm tail --from {first}",
-                plural(last - first + 1, "block")
+                "… {} not read: {first}..{last} · ethm tail {contracts}--from {first} --block {}",
+                plural(last - first + 1, "block"),
+                last.min(first + TAIL - 1)
             )
             .into(),
         );

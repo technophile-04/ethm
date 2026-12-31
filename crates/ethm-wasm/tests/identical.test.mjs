@@ -141,7 +141,7 @@ test("an account and its slots are proven from a checked header", () => {
     assert.throws(() => ethm.verifyStorage(changed, account.storage_root), /storage/);
     assert.throws(() => ethm.verifyStorage(proof, state_root), /storage/);
   }
-  assert.deepEqual(there.sort(), [false, true]);
+  assert.deepEqual(there.sort(), [false, true, true]);
 });
 
 test("a name of a layout leads to the slot the decoder found it at", () => {

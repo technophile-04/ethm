@@ -42,7 +42,7 @@ calls  0xd5cb…fe1d EtnaSignalService upgradeTo(newImplementation 0x33be…ac66
 logs   log 0 Upgraded matched
 ```
 
-`ethm_tail` looks once and returns. Call it again for what is new. Give each agent its own `session`, or they take each other's place in the chain.
+`ethm_tail` looks once and returns. Call it again for what is new. Give each agent its own `session`, or they take each other's place in the chain. `"session": "new"` makes one that nobody has used, on each call again. Its name comes after the answer, as `session new-…`, and in `structuredContent.session`: pass that name to go on in it.
 
 ## What comes back
 
@@ -72,7 +72,7 @@ After exit 3 the answer is whole and you decide. After exit 4 do not use the val
 
 ## Several in one call
 
-`ethm_batch` runs up to 8 calls in order, in one session, and stops at the first that fails. Handles count up in a session, so in a new one the first contract is `@c1` and the first write `@w1`, and a later step can name them. All steps share the room of four answers.
+`ethm_batch` runs up to 8 calls in order, in one session, and stops at the first that fails. Handles count up in a session, so in a `new` one the first contract is `@c1` and the first write `@w1`, and a later step can name them. All steps share the room of four answers.
 
 ```mcp
 > ethm_batch {"session": "new", "steps": [{"tool": "ethm_show", "arguments": {"target": "0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82"}}, {"tool": "ethm_why", "arguments": {"target": "@w1"}}]}

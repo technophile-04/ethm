@@ -9,7 +9,7 @@ use std::{
     process,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -20,7 +20,7 @@ use ethm_core::{BlockInput, ChangeList, TxView};
 use ethm_registry::{Archive, LocalTree, Pinned, Registry, RegistryError};
 use ethm_state::{
     BackendError, BlockId, Capabilities, FixtureBackend, Network, RecordedHead, ServedBlock, State,
-    StateBackend, Store,
+    StateBackend, Store, Want,
 };
 
 /// An empty directory that is gone when the test is.
@@ -184,6 +184,20 @@ pub struct Partly {
     pub says: Option<B256>,
     /// Whether it is a running node, whose answers are kept on disk.
     pub live: bool,
+    /// The state it says is too old for it.
+    pub refuses: fn(&Want) -> bool,
+    /// How often it said so.
+    pub refused: AtomicUsize,
+}
+
+impl Partly {
+    fn has(&self, want: &Want) -> Result<(), BackendError> {
+        if (self.refuses)(want) {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(BackendError::TooOld("historical state".into()));
+        }
+        Ok(())
+    }
 }
 
 impl StateBackend for Partly {
@@ -207,9 +221,16 @@ impl StateBackend for Partly {
             .ok_or_else(|| BackendError::NotFound("pruned history unavailable".into()))
     }
     fn proof(&self, account: Address, slots: &[U256], at: B256) -> Result<Vec<u8>, BackendError> {
+        let wanted = slots.to_vec();
+        self.has(&Want::Proof {
+            account,
+            slots: wanted,
+            at,
+        })?;
         self.node.proof(account, slots, at)
     }
     fn code(&self, code_hash: B256, holder: Address, at: B256) -> Result<Bytes, BackendError> {
+        self.has(&Want::Code { holder, at })?;
         self.node.code(code_hash, holder, at)
     }
     fn call(&self, to: Address, data: &[u8], at: B256) -> Result<Bytes, BackendError> {

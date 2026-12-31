@@ -10,9 +10,9 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::{Address, B256, Bytes};
@@ -20,11 +20,11 @@ use clap::{Args, Parser, Subcommand};
 use ethm_core::{BlockInput, Prestate};
 use ethm_eip8317::Layout;
 use ethm_registry::{
-    Archive, ArchiveError, Archived, CHECKED, ChooseError, Compared, Gate, Given, IngestError,
-    Ingested, Judged, Layouts, LocalTree, NameCheck, Pinned, ProbeFailed, Probed, Proposal, Reason,
-    RecordedTraces, Registry, RegistryError, Round, Row, Said, Tier, TraceNode, TraceSource,
-    check_names, collect_hints, compare, ingest_answers, ingest_export, note_names, plan, probe,
-    score, score_alone, seal, verify, worklist,
+    Archive, ArchiveError, Archived, CHECKED, ChooseError, Compared, Gate, Given, Going,
+    IngestError, Ingested, Judged, Layouts, LocalTree, NameCheck, Pinned, ProbeFailed, Probed,
+    Proposal, Reason, RecordedTraces, Registry, RegistryError, Round, Row, Said, Tier, TraceNode,
+    TraceSource, check_names, collect_hints, compare, ingest_answers, ingest_export, note_names,
+    plan, probe, score, score_alone, seal, verify, worklist,
 };
 use ethm_state::{
     BlockId, Endpoints, Network, OpenError, RecordedBlock, State, StateBackend, StateError,
@@ -34,6 +34,13 @@ use ethm_views::{ProbeError, ViewError};
 
 /// How often a running archive looks for a new block.
 const SLOT: Duration = Duration::from_secs(12);
+/// How long an archive that works says nothing, in time and in blocks.
+const QUIET: Duration = Duration::from_secs(5);
+const QUIET_BLOCKS: usize = 32;
+/// What reads a block from long ago. Many nodes that keep all state do not
+/// answer `eth_getBlockAccessList`, so it can take two.
+const ARCHIVE_NODE: &str = "a job on old blocks takes a node that keeps all state, and one that \
+                            still has their Change Lists: --rpc <archive-node> --bal-rpc <bal-node>";
 /// Contracts printed of the list of those with the most unnamed writes.
 const WORST: usize = 10;
 /// Characters printed of one piece of text that is not of this program.
@@ -320,6 +327,8 @@ impl Node {
 struct Failure {
     code: u8,
     message: String,
+    /// What to do about it, when there is something.
+    hint: Option<String>,
 }
 
 impl Failure {
@@ -327,6 +336,7 @@ impl Failure {
         Self {
             code: 2,
             message: message.to_string(),
+            hint: None,
         }
     }
 
@@ -334,6 +344,7 @@ impl Failure {
         Self {
             code: 4,
             message: message.to_string(),
+            hint: None,
         }
     }
 
@@ -341,6 +352,7 @@ impl Failure {
         Self {
             code: 5,
             message: message.to_string(),
+            hint: None,
         }
     }
 
@@ -351,11 +363,24 @@ impl Failure {
             Self::check(message)
         }
     }
+
+    fn hint(self, hint: impl Into<String>) -> Self {
+        Self {
+            hint: Some(hint.into()),
+            ..self
+        }
+    }
 }
 
 impl From<StateError> for Failure {
     fn from(error: StateError) -> Self {
-        Self::either(error.is_missing(), error)
+        let is_too_old = error.is_too_old();
+        let failure = Self::either(error.is_missing(), error);
+        if is_too_old {
+            failure.hint(ARCHIVE_NODE)
+        } else {
+            failure
+        }
     }
 }
 
@@ -367,7 +392,10 @@ impl From<RegistryError> for Failure {
 
 impl From<ArchiveError> for Failure {
     fn from(error: ArchiveError) -> Self {
-        Self::either(error.is_missing(), error)
+        match error {
+            ArchiveError::State(error) => error.into(),
+            ArchiveError::Registry(error) => error.into(),
+        }
     }
 }
 
@@ -405,6 +433,7 @@ impl From<ProbeFailed> for Failure {
             ProbeFailed::Probe(ProbeError::Layout(_)) => Self {
                 code: 1,
                 message: error.to_string(),
+                hint: None,
             },
         }
     }
@@ -435,6 +464,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             eprintln!("error: {}", escaped(&failure.message));
+            if let Some(hint) = failure.hint {
+                eprintln!("hint: {hint}");
+            }
             ExitCode::from(failure.code)
         }
     }
@@ -698,7 +730,10 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
             network,
             from,
             to,
-        } => compared(&compare(&tree, &LocalTree::new(other), network, from, to)?),
+        } => {
+            let done = compare(&tree, &LocalTree::new(other), network, from, to)?;
+            compared(network, &done)
+        }
         Command::Score {
             node,
             block,
@@ -780,7 +815,7 @@ fn named_in(
         layout: proposal.layout().clone(),
         envelope: None,
     };
-    let chooser = Layouts::new(state, vec![given], registry);
+    let chooser = Layouts::new(state, vec![given], registry).whole();
     let mut last = None;
     for number in blocks {
         let block = state.block(state.find(BlockId::Number(*number))?.hash())?;
@@ -979,18 +1014,30 @@ fn archive(
         backends,
         parts.trust,
         Store::new(&cache),
-    );
+    )
+    .telling(progress(node.network));
     loop {
         match archive.round(from, to) {
             Ok(round) => {
                 print_round(node.network, &round);
                 if once {
                     if round.range.is_none() {
-                        return Err(Failure::missing("no block of that range is settled yet"));
+                        return Err(Failure::missing(format!(
+                            "no block of that range is settled yet: the last one of {} is {}, and \
+                             the head is {}",
+                            node.network, round.settled, round.head
+                        )));
                     }
                     return match round.missing.len() {
                         0 => Ok(()),
-                        count => Err(Failure::missing(format!("{count} blocks are missing"))),
+                        count => Err(
+                            Failure::missing(format!("{count} blocks are missing")).hint(format!(
+                                "nodes drop a Change List about a day and a half after its block: \
+                                 --bal-rpc <bal-node> or --fallback-bal-rpc <bal-node> names one \
+                                 of {} that still has them",
+                                node.network
+                            )),
+                        ),
                     };
                 }
             }
@@ -1001,6 +1048,34 @@ fn archive(
         }
         thread::sleep(SLOT);
     }
+}
+
+/// Says on stderr how far a round is, every few seconds and every 32 blocks.
+/// What was kept is printed when the round is over.
+fn progress(network: Network) -> impl Fn(Going) + Sync {
+    let last = Mutex::new((Instant::now(), 0));
+    move |going| {
+        let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+        let (done, text) = match going {
+            Going::Headers { at, first } => (0, format!("headers down to {at}, of {first}")),
+            Going::Blocks { done, of, missing } => {
+                (done, format!("{done} of {of} blocks, {missing} missing"))
+            }
+        };
+        let (at, before) = *last;
+        if is_news(before, done, at.elapsed()) {
+            eprintln!("{network}: {text}");
+            *last = (Instant::now(), done);
+        }
+    }
+}
+
+/// Whether to say that `done` blocks are there, `quiet` after it was said of
+/// `before`.
+fn is_news(before: usize, done: usize, quiet: Duration) -> bool {
+    // A count that went down is that of another round.
+    let new = done.checked_sub(before);
+    quiet >= QUIET || (done > 0 && new.is_none_or(|new| new >= QUIET_BLOCKS))
 }
 
 fn print_round(network: Network, round: &Round) {
@@ -1045,9 +1120,17 @@ fn print_round(network: Network, round: &Round) {
     );
 }
 
-fn compared(compared: &Compared) -> Result<(), Failure> {
+fn compared(network: Network, compared: &Compared) -> Result<(), Failure> {
     let Some((first, last)) = compared.range else {
-        return Err(Failure::missing("the two archives have no range in common"));
+        let [one, other] = compared.reach.map(|reach| match reach {
+            Some((first, last)) => format!("has {first}-{last}"),
+            None => "has no block of it".into(),
+        });
+        return Err(Failure::missing(format!(
+            "the two archives have no range of {network} in common: the first {one}, the \
+             second {other}"
+        ))
+        .hint("--network chooses the network, and `archive --from <block> --to <block>` fills a range"));
     };
     for (number, what) in &compared.differences {
         println!("  {number}: {}", escaped(what));
@@ -1164,5 +1247,35 @@ fn print_rest(rows: &[Row]) {
             dark.code_hash
                 .map_or("code not read".into(), |hash| format!("code {hash}"))
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_is_said_every_few_seconds_and_every_32_blocks() {
+        let soon = Duration::from_millis(4_999);
+        let late = Duration::from_secs(5);
+        for (before, done, quiet, is_said) in [
+            (0, 31, soon, false),
+            (0, 32, soon, true),
+            (32, 63, soon, false),
+            (32, 64, soon, true),
+            (32, 33, late, true),
+            // The headers come before the first block.
+            (0, 0, soon, false),
+            (0, 0, late, true),
+            // Another round starts.
+            (64, 1, soon, true),
+            (64, 0, soon, false),
+        ] {
+            assert_eq!(
+                is_news(before, done, quiet),
+                is_said,
+                "{before} {done} {quiet:?}"
+            );
+        }
     }
 }

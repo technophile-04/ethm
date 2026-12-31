@@ -15,7 +15,7 @@ use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
 use serde::{Deserialize, Serialize};
 
 /// The version of the shapes below.
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 
 /// One request of the CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -263,6 +263,9 @@ pub enum FailedKind {
     Check,
     /// The backend does not have it, or was not reached.
     Missing,
+    /// The same, because it takes state from too long ago for this node.
+    /// Another node can have it.
+    TooOld,
     /// The handle was unused for so long that its place was given away.
     RefExpired,
     /// A reorg dropped what the handle names.
@@ -271,6 +274,13 @@ pub enum FailedKind {
     Session,
     /// A bug.
     Internal,
+}
+
+impl FailedKind {
+    /// Whether the answer is only not there, and nothing is wrong.
+    pub fn is_missing(self) -> bool {
+        matches!(self, Self::Missing | Self::TooOld)
+    }
 }
 
 /// A failure, in words that are not yet safe to print.
@@ -504,6 +514,8 @@ pub struct Card {
     pub layout: Option<LayoutLine>,
     /// What it says of itself as a token.
     pub token: Option<Token>,
+    /// What it says of its own version.
+    pub version: Option<Version>,
     /// The values at fixed slots. After a baseline, the changed ones.
     pub values: Vec<LiveValue>,
     /// How many values are not in `values` because they did not change.
@@ -534,6 +546,16 @@ pub struct Token {
     /// amount of the token.
     pub supply: Option<ValuePlace>,
     /// Whether everything these ran on was checked.
+    pub checked: bool,
+}
+
+/// The answer of a contract's own `version()`. The author can put any text
+/// there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    /// The text.
+    pub text: String,
+    /// Whether everything it ran on was checked.
     pub checked: bool,
 }
 
@@ -580,6 +602,9 @@ pub struct TailBlock {
     pub upgrades: Vec<Upgrade>,
 }
 
+/// The most blocks one `tail` shows.
+pub const TAIL: u64 = 32;
+
 /// The answer to `tail`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tail {
@@ -591,7 +616,7 @@ pub struct Tail {
     pub names: Names,
     /// The blocks, oldest first.
     pub blocks: Vec<TailBlock>,
-    /// Blocks since the last look that are too many to show, first and last.
+    /// Blocks before these that are more than [`TAIL`] shows, first and last.
     pub skipped: Option<(u64, u64)>,
     /// The reorg since the last look.
     pub reorg: Option<Reorg>,

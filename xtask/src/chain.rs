@@ -4,7 +4,10 @@
 //! So a recording is made by asking a live node what the tests will ask, and
 //! copying what was kept. `recording.json` in the directory says what to ask:
 //! `commands` of the binary, `probes` of getters, and blocks to have `traces`
-//! of, from the node in `trace_rpc`. It names the blocks too,
+//! of, from the node in `trace_rpc`. With `"proofs": "latest"` it holds the
+//! state before and after its last block alone: a card of a busy contract reads
+//! that of the blocks before it too, and it is most of the size. It names the
+//! blocks too,
 //! and a recording can be made again from it alone. A block in `rebuilt` has a
 //! Change List no node served, see [`crate::rebuild`].
 
@@ -81,17 +84,18 @@ pub(crate) fn run(args: &Args) -> Result {
     ask(&commands, network, rpc, &home.0.join("live"))?;
 
     // A recording's head is a block of the past, and the node says which.
-    let head = |number: u64| -> Result<B256> {
+    let head = |number: u64| -> Result<(B256, B256)> {
         let block = call(
             rpc,
             "eth_getBlockByNumber",
             json!([format!("{number:#x}"), false]),
         )?;
         let hash: B256 = serde_json::from_value(block["hash"].clone())?;
-        verify::header(&wire::header_rlp(&serde_json::to_vec(&block)?)?, hash)?;
-        Ok(hash)
+        let header = verify::header(&wire::header_rlp(&serde_json::to_vec(&block)?)?, hash)?;
+        Ok((hash, header.parent_hash()))
     };
-    let (latest, finalized) = (head(number("latest")?)?, head(number("finalized")?)?);
+    let (latest, before) = head(number("latest")?)?;
+    let (finalized, _) = head(number("finalized")?)?;
     probe::live(&plan, &kept, latest)?;
     score(network, rpc, &kept, &numbers("scores"))?;
     let traced = numbers("traces");
@@ -111,7 +115,12 @@ pub(crate) fn run(args: &Args) -> Result {
         stage.0.join("HEAD"),
         json!({ "latest": latest, "finalized": finalized }).to_string(),
     )?;
-    let size = copy(&kept, &stage.0, &whole)?;
+    let proofs_at = match plan["proofs"].as_str() {
+        None => None,
+        Some("latest") => Some([before, latest]),
+        Some(other) => return Err(format!("`proofs` is latest, not {other}").into()),
+    };
+    let size = copy(&kept, &stage.0, &whole, proofs_at)?;
     let staged = format!("fixture:{}", stage.0.display());
     ask(&commands, network, &staged, &home.0.join("staged"))
         .map_err(|error| format!("the new recording was not used: {error}"))?;
@@ -238,8 +247,14 @@ fn swap(new: &Path, old: &Path) -> Result {
     Ok(())
 }
 
-/// Copies what the daemon kept. Only the blocks in `whole` keep their bodies.
-fn copy(from: &Path, to: &Path, whole: &BTreeSet<u64>) -> Result<u64> {
+/// Copies what the daemon kept. Only the blocks in `whole` keep their bodies,
+/// and with `proofs_at` only proofs of the state of those are copied.
+fn copy(
+    from: &Path,
+    to: &Path,
+    whole: &BTreeSet<u64>,
+    proofs_at: Option<[B256; 2]>,
+) -> Result<u64> {
     let mut size = 0;
     for kind in KINDS {
         let (from, to) = (from.join(kind), to.join(kind));
@@ -249,6 +264,15 @@ fn copy(from: &Path, to: &Path, whole: &BTreeSet<u64>) -> Result<u64> {
         fs::create_dir_all(&to)?;
         for file in fs::read_dir(&from)? {
             let file = file?;
+            // The name of a proof starts with the hash of its block.
+            let is_of = |at: B256| {
+                file.file_name()
+                    .to_string_lossy()
+                    .starts_with(&at.to_string())
+            };
+            if kind == "proofs" && proofs_at.is_some_and(|all| !all.into_iter().any(is_of)) {
+                continue;
+            }
             let mut bytes = fs::read(file.path())?;
             if kind == "blocks" {
                 let block: Value = serde_json::from_slice(&bytes)?;

@@ -362,7 +362,7 @@ impl<'a> Gate<'a> {
                 slots: needs.slots.iter().copied().filter(of_runs).collect(),
                 codes: Vec::new(),
             };
-            state.prestate(block, &needs, accounts, ProofBudget::ASKED)
+            state.prestate_unless_too_old(block, &needs, accounts, ProofBudget::ASKED)
         })
     }
 

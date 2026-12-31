@@ -11,6 +11,7 @@ use serde_json::Value;
 
 const TEST_DOLLAR_PROOF: &str = "sepolia-12443495-0x4eef93356089c7997528b764cbd937416c259d61.json";
 const ABSENT_PROOF: &str = "sepolia-12443495-0x000000000000000000000000000000dead00be02.json";
+const SMALL_VALUE_PROOF: &str = "mainnet-26748443-0xdac17f958d2ee523a2206206994597c13d831ec7.json";
 
 #[test]
 fn transactions_and_receipts_hash_to_the_roots_in_the_header() {
@@ -223,6 +224,40 @@ fn a_proof_for_another_claim_is_refused() {
     assert!(refused(
         verify::storage(&full, state.storage_root()).map(|_| ())
     ));
+}
+
+/// Reth lists the last node of a small value by itself too, although it is
+/// shorter than a hash and so stands inside the node before it.
+#[test]
+fn a_node_that_is_listed_again_after_its_parent_is_no_failed_proof() {
+    let recorded = proof(SMALL_VALUE_PROOF);
+    let header = verify::header(&recorded.header_rlp, recorded.hash).unwrap();
+    let (claim, slots) = wire::proof(&recorded.proof_json).unwrap();
+    let root = verify::account(&claim, header.state_root())
+        .unwrap()
+        .storage_root();
+    let small = &slots[0];
+    assert!(small.proof.last().unwrap().len() < 32);
+    assert_eq!(verify::storage(small, root).unwrap(), U256::from(0x40));
+
+    // What clients serve that do not list it.
+    let mut once = small.clone();
+    once.proof.pop();
+    assert_eq!(verify::storage(&once, root).unwrap(), U256::from(0x40));
+
+    // The parent is what proves the value.
+    let mut no_parent = small.clone();
+    no_parent.proof.remove(small.proof.len() - 2);
+    let mut more = small.clone();
+    more.value += U256::from(1);
+    let mut empty = small.clone();
+    empty.value = U256::ZERO;
+    for wrong in [no_parent, more, empty] {
+        assert!(matches!(
+            verify::storage(&wrong, root),
+            Err(VerifyError::Proof("storage value"))
+        ));
+    }
 }
 
 #[test]

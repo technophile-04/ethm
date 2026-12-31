@@ -22,6 +22,13 @@ use crate::{
 
 const CONNECT: Duration = Duration::from_secs(5);
 const ANSWER: Duration = Duration::from_secs(30);
+/// How long to wait for a proof of old state. The public node a network has
+/// by default is made to serve the newest blocks. It undoes one block after
+/// another for older state, and that took up to 29 seconds for one proof 80
+/// blocks back, where a node that keeps all state takes a tenth of one. Who
+/// names a node has chosen it, and waits longer.
+const OLD_BY_DEFAULT: Duration = Duration::from_millis(800);
+const OLD_BY_CHOICE: Duration = Duration::from_secs(10);
 /// How often to ask for the head while waiting for a new one. A slot is 12
 /// seconds.
 const POLL: Duration = Duration::from_secs(2);
@@ -36,6 +43,9 @@ const BATCH: usize = 24;
 /// again within a minute.
 const IDLE: usize = 8;
 const IDLE_AGE: Duration = Duration::from_secs(55);
+
+/// How long to wait before a request is sent again.
+const PAUSE: Duration = Duration::from_millis(400);
 
 /// The method that a node of its own can be named for.
 const LISTS: &str = "eth_getBlockAccessList";
@@ -129,19 +139,31 @@ impl Endpoint {
 
     /// Sends one request, a `POST` when there is a body. A connection that
     /// fails and an answer that says to come back are tried once more. An
-    /// answer that is longer than what is read is `None`.
-    fn send(&self, path: &str, body: Option<&Value>) -> Result<Option<Served>, BackendError> {
+    /// answer that is longer than what is read is `None`. With `patience`, the
+    /// time starts when it is sent, and no answer after it is `TooOld`.
+    fn send(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        patience: Option<Duration>,
+    ) -> Result<Option<Served>, BackendError> {
+        let until = patience.map(|patience| Instant::now() + patience);
+        let left = || until.map(|until| until.saturating_duration_since(Instant::now()));
         let url = format!("{}{path}", self.url);
         // An answer cannot send a reader on to a server that anyone in
         // between can speak for.
         let tls = url.starts_with("https://");
         let once = || -> Result<Served, ureq::Error> {
+            let longest = left().map_or(self.longest, |left| left.min(self.longest));
+            if longest.is_zero() {
+                return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+            }
             let response = match body {
                 Some(body) => agent()
                     .post(&url)
                     .config()
                     .https_only(tls)
-                    .timeout_global(Some(self.longest))
+                    .timeout_global(Some(longest))
                     .build()
                     .header("content-type", "application/json")
                     .send(body.to_string())?,
@@ -149,7 +171,7 @@ impl Endpoint {
                     .get(&url)
                     .config()
                     .https_only(tls)
-                    .timeout_global(Some(self.longest))
+                    .timeout_global(Some(longest))
                     .build()
                     .header("accept", "application/json")
                     .call()?,
@@ -168,6 +190,13 @@ impl Endpoint {
         // time, so it is not asked for again.
         let whole = |answer: Result<Served, ureq::Error>| match answer {
             Ok((_, bytes)) if bytes.len() as u64 > self.most => Ok(None),
+            Err(_) if left().is_some_and(|left| left.is_zero()) => {
+                Err(BackendError::TooOld(format!(
+                    "{} gave no proof of it in {:.1} s",
+                    self.name,
+                    patience.unwrap_or_default().as_secs_f32()
+                )))
+            }
             answer => answer.map(Some).map_err(|error| self.failed(error)),
         };
         let first = once();
@@ -175,16 +204,21 @@ impl Endpoint {
             Ok((status, _)) => *status == 429 || *status >= 500,
             Err(_) => true,
         };
-        if !again {
+        if !again || left().is_some_and(|left| left <= PAUSE) {
             return whole(first);
         }
-        thread::sleep(Duration::from_millis(400));
+        thread::sleep(PAUSE);
         whole(once())
     }
 
     /// The same for one question, whose answer has to fit.
-    fn send_one(&self, path: &str, body: Option<&Value>) -> Result<Served, BackendError> {
-        self.send(path, body)?.ok_or_else(|| {
+    fn send_one(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        patience: Option<Duration>,
+    ) -> Result<Served, BackendError> {
+        self.send(path, body, patience)?.ok_or_else(|| {
             self.failed(format!(
                 "the answer is over {} MB, which is the most that is read",
                 self.most >> 20
@@ -194,7 +228,7 @@ impl Endpoint {
 
     /// `GET`s a path. `None` is an answer of 404.
     pub fn get(&self, path: &str) -> Result<Option<Vec<u8>>, BackendError> {
-        match self.send_one(path, None)? {
+        match self.send_one(path, None, None)? {
             (200, body) => Ok(Some(body)),
             (404, _) => Ok(None),
             (status, _) => Err(self.failed(format!("answered {status}"))),
@@ -210,12 +244,12 @@ impl Endpoint {
         params: Value,
         what: &str,
     ) -> Result<Value, BackendError> {
-        let result = self.ask(&Call::new(method, params, what))?;
+        let result = self.ask(&Call::new(method, params, what), None)?;
         serde_json::from_str(result.get()).map_err(|error| self.failed(error))
     }
 
-    fn ask(&self, call: &Call) -> Result<Json, BackendError> {
-        let (status, body) = self.send_one("", Some(&call.request(1)))?;
+    fn ask(&self, call: &Call, patience: Option<Duration>) -> Result<Json, BackendError> {
+        let (status, body) = self.send_one("", Some(&call.request(1)), patience)?;
         let answer = serde_json::from_slice(&body).map_err(|_| {
             let method = call.method;
             self.failed(format!("{method} answered {status} with no JSON"))
@@ -241,11 +275,16 @@ impl Endpoint {
         if says_later(status, &error["code"], &message) {
             return Err(self.failed(format!("{method}: {message}")));
         }
-        Err(BackendError::NotFound(format!(
+        let refused = format!(
             "{} refused {method}: {}",
             self.name,
             message.replace(&self.url, &self.name)
-        )))
+        );
+        Err(if call.is_state && says_too_old(&error["code"], &message) {
+            BackendError::TooOld(refused)
+        } else {
+            BackendError::NotFound(refused)
+        })
     }
 }
 
@@ -261,6 +300,9 @@ struct Call {
     params: Value,
     /// What it asks for, for the message that there is none.
     what: String,
+    /// Whether it is about state, which a node can be without for an old
+    /// block that it has.
+    is_state: bool,
 }
 
 impl Call {
@@ -269,6 +311,7 @@ impl Call {
             method,
             params,
             what: what.into(),
+            is_state: matches!(method, "eth_getProof" | "eth_getCode" | "eth_call"),
         }
     }
 
@@ -337,6 +380,42 @@ struct Answer<'a> {
     error: Option<Value>,
 }
 
+/// Several requests for the state of one old block.
+struct Old {
+    /// How long each is waited for, from when it is sent. A node that has the
+    /// state can still be asked for more than it takes at one time.
+    patience: Duration,
+    /// Why the first of them had none. The others are then not sent.
+    gone: OnceLock<BackendError>,
+}
+
+impl Old {
+    fn new(patience: Duration) -> Self {
+        Self {
+            patience,
+            gone: OnceLock::new(),
+        }
+    }
+
+    fn patience(old: Option<&Self>) -> Option<Duration> {
+        old.map(|old| old.patience)
+    }
+
+    fn gone(&self) -> Option<BackendError> {
+        self.gone.get().cloned()
+    }
+
+    /// Takes note of an error that says the state is not there.
+    fn seen(old: Option<&Self>, error: BackendError) -> BackendError {
+        if let Some(old) = old
+            && matches!(error, BackendError::TooOld(_))
+        {
+            let _ = old.gone.set(error.clone());
+        }
+        error
+    }
+}
+
 /// One node, which several calls can be sent to in one request.
 struct Node {
     network: Network,
@@ -359,23 +438,34 @@ impl Node {
     }
 
     fn find(&self, call: Call) -> Result<Json, BackendError> {
-        let mut answers = self.ask(&[call]);
+        let mut answers = self.ask(&[call], None);
         answers.pop().expect("each call has an answer")
     }
 
     /// The answer to each call, in their order.
-    fn ask(&self, calls: &[Call]) -> Vec<Result<Json, BackendError>> {
+    fn ask(&self, calls: &[Call], patience: Option<Duration>) -> Vec<Result<Json, BackendError>> {
+        let old = patience.map(Old::new);
         let some: Vec<&[Call]> = calls.chunks(BATCH).collect();
-        let answers = in_parallel(&some, |calls| self.together(calls));
-        answers.into_iter().flatten().collect()
+        let answers = in_parallel(&some, |calls| self.together(calls, old.as_ref()));
+        let answers = calls.iter().zip(answers.into_iter().flatten());
+        answers
+            .map(|(call, answer)| match answer {
+                // Only state is ever too old. The rest was just late.
+                Err(BackendError::TooOld(why)) if !call.is_state => Err(self.endpoint.failed(why)),
+                answer => answer,
+            })
+            .collect()
     }
 
     /// Asks in one request. What only the batch was too much for is asked
     /// again by itself.
-    fn together(&self, calls: &[Call]) -> Vec<Result<Json, BackendError>> {
+    fn together(&self, calls: &[Call], old: Option<&Old>) -> Vec<Result<Json, BackendError>> {
+        if let Some(gone) = old.and_then(Old::gone) {
+            return vec![Err(gone); calls.len()];
+        }
         let greets = self.on_network.get().is_none();
         if self.one_by_one.get().is_some() || (calls.len() == 1 && !greets) {
-            return self.each(calls);
+            return self.each(calls, old);
         }
         let failed = |error: BackendError| vec![Err(error); calls.len()];
         // The number of a call is its place, and the greeting comes last.
@@ -383,26 +473,30 @@ impl Node {
         if greets {
             requests.push(Call::chain_id().request(calls.len()));
         }
-        let (status, body) = match self.endpoint.send("", Some(&Value::Array(requests))) {
-            Ok(Some(answered)) => answered,
-            // Each answer can still be short enough by itself.
-            Ok(None) => return self.each(calls),
-            Err(error) => return failed(error),
-        };
+        let (status, body) =
+            match self
+                .endpoint
+                .send("", Some(&Value::Array(requests)), Old::patience(old))
+            {
+                Ok(Some(answered)) => answered,
+                // Each answer can still be short enough by itself.
+                Ok(None) => return self.each(calls, old),
+                Err(error) => return failed(Old::seen(old, error)),
+            };
         let Ok(answers) = serde_json::from_slice::<Vec<Answer<'_>>>(&body) else {
             // One answer for all of them, or none.
             let one = serde_json::from_slice::<Answer<'_>>(&body);
             let refused = one.map(|one| self.endpoint.read(status, &calls[0], &one));
             return match refused {
-                Ok(Err(BackendError::NotFound(_))) => {
+                Ok(Err(BackendError::NotFound(_) | BackendError::TooOld(_))) => {
                     let _ = self.one_by_one.set(());
-                    self.each(calls)
+                    self.each(calls, old)
                 }
                 Ok(Err(later)) => failed(later),
                 _ if status == 429 || status >= 500 => {
                     failed(self.endpoint.failed(format!("answered {status}")))
                 }
-                _ => self.each(calls),
+                _ => self.each(calls, old),
             };
         };
         let mut answers: HashMap<u64, Answer<'_>> = answers
@@ -419,7 +513,8 @@ impl Node {
             .zip(calls)
             .map(|(id, call)| {
                 let answer = answers.remove(&id)?;
-                match self.endpoint.read(status, call, &answer) {
+                let read = self.endpoint.read(status, call, &answer);
+                match read.map_err(|error| Old::seen(old, error)) {
                     Err(BackendError::Unreachable { .. }) => None,
                     Err(BackendError::NotFound(why)) if is_too_much(&why) => None,
                     read => Some(read),
@@ -431,7 +526,7 @@ impl Node {
             .zip(calls)
             .filter_map(|(found, call)| found.is_none().then_some(call))
             .collect();
-        let again = in_parallel(&again, |call| self.endpoint.ask(call));
+        let again = in_parallel(&again, |call| self.alone(call, old));
         let missing = found.iter_mut().filter(|found| found.is_none());
         for (missing, answer) in missing.zip(again) {
             *missing = Some(answer);
@@ -439,13 +534,21 @@ impl Node {
         found.into_iter().flatten().collect()
     }
 
-    fn each(&self, calls: &[Call]) -> Vec<Result<Json, BackendError>> {
+    fn each(&self, calls: &[Call], old: Option<&Old>) -> Vec<Result<Json, BackendError>> {
         if self.on_network.get().is_none()
-            && let Err(other) = self.greeted(self.endpoint.ask(&Call::chain_id()))
+            && let Err(other) = self.greeted(self.alone(&Call::chain_id(), old))
         {
             return vec![Err(other); calls.len()];
         }
-        in_parallel(calls, |call| self.endpoint.ask(call))
+        in_parallel(calls, |call| self.alone(call, old))
+    }
+
+    fn alone(&self, call: &Call, old: Option<&Old>) -> Result<Json, BackendError> {
+        if let Some(gone) = old.and_then(Old::gone) {
+            return Err(gone);
+        }
+        let answer = self.endpoint.ask(call, Old::patience(old));
+        answer.map_err(|error| Old::seen(old, error))
     }
 
     /// Takes a node's chain id.
@@ -508,6 +611,25 @@ fn says_later(status: u16, code: &Value, message: &str) -> bool {
         || WORDS.iter().any(|word| message.contains(word))
 }
 
+/// Whether an error says that the node does not keep state from so long ago.
+/// No standard gives this a code, and each client has its own words for it.
+fn says_too_old(code: &Value, message: &str) -> bool {
+    const WORDS: [&str; 6] = [
+        // Reth, and the public nodes that run it.
+        "maximum proof window",
+        // Geth.
+        "historical state",
+        "missing trie node",
+        // Services that sell it.
+        "archive",
+        // Erigon and Nethermind.
+        "pruned",
+        "state is not available",
+    ];
+    let message = message.to_ascii_lowercase();
+    code.as_i64() == Some(4444) || WORDS.iter().any(|word| message.contains(word))
+}
+
 /// Whether an error is about how much was asked for in one request.
 fn is_too_much(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
@@ -530,6 +652,8 @@ pub struct VerifiedRpc {
     rpc: Node,
     /// Where Change Lists come from when `rpc` does not keep them.
     change_lists: Option<Node>,
+    /// How long to wait for a proof of old state.
+    patience: Duration,
 }
 
 impl VerifiedRpc {
@@ -540,20 +664,25 @@ impl VerifiedRpc {
         Self {
             rpc: Node::new(network, rpc_url),
             change_lists: bal_rpc_url.map(|url| Node::new(network, url)),
+            patience: if rpc_url == network.config().rpc_url {
+                OLD_BY_DEFAULT
+            } else {
+                OLD_BY_CHOICE
+            },
         }
     }
 
     /// The answer to each call, in their order, from the node that has it.
-    fn ask(&self, calls: Vec<Call>) -> Vec<Result<Json, BackendError>> {
+    fn ask(&self, calls: Vec<Call>, patience: Option<Duration>) -> Vec<Result<Json, BackendError>> {
         let Some(node) = &self.change_lists else {
-            return self.rpc.ask(&calls);
+            return self.rpc.ask(&calls, patience);
         };
         let is_list: Vec<bool> = calls.iter().map(|call| call.method == LISTS).collect();
         let (lists, others): (Vec<Call>, Vec<Call>) =
             calls.into_iter().partition(|call| call.method == LISTS);
         let (lists, others) = thread::scope(|scope| {
-            let lists = scope.spawn(|| node.ask(&lists));
-            let others = self.rpc.ask(&others);
+            let lists = scope.spawn(|| node.ask(&lists, patience));
+            let others = self.rpc.ask(&others, patience);
             match lists.join() {
                 Ok(lists) => (lists, others),
                 Err(panic) => std::panic::resume_unwind(panic),
@@ -565,7 +694,7 @@ impl VerifiedRpc {
     }
 
     fn one(&self, want: Want) -> Result<Bytes, BackendError> {
-        let mut answers = self.fetch_batch(&[want]);
+        let mut answers = self.fetch_batch(&[want], None);
         answers.pop().expect("each want has an answer")
     }
 }
@@ -596,11 +725,12 @@ impl StateBackend for VerifiedRpc {
 
     fn block(&self, hash: B256) -> Result<ServedBlock, BackendError> {
         // All are by hash, so a reorg in between cannot mix two blocks.
-        let answers = self.ask(vec![
+        let calls = vec![
             Call::header(BlockId::Hash(hash), true),
             Call::receipts(hash),
             Call::change_list(hash),
-        ]);
+        ];
+        let answers = self.ask(calls, None);
         let [block, receipts, change_list] =
             <[_; 3]>::try_from(answers).expect("each call has an answer");
         let block = block?;
@@ -663,8 +793,16 @@ impl StateBackend for VerifiedRpc {
         }
     }
 
-    fn fetch_batch(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
-        let answers = self.ask(wants.iter().map(Call::of).collect());
+    fn patience(&self) -> Option<Duration> {
+        Some(self.patience)
+    }
+
+    fn fetch_batch(
+        &self,
+        wants: &[Want],
+        patience: Option<Duration>,
+    ) -> Vec<Result<Bytes, BackendError>> {
+        let answers = self.ask(wants.iter().map(Call::of).collect(), patience);
         let answers = wants.iter().zip(answers);
         answers
             .map(|(want, answer)| self.rpc.bytes(want, answer?))
@@ -723,10 +861,10 @@ mod tests {
             (200, json!(answers).to_string())
         });
         let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
-        assert!(right(&rpc.fetch_batch(&codes(10))));
+        assert!(right(&rpc.fetch_batch(&codes(10), None)));
         assert_eq!(sizes(&node), [11]);
         // The node is known by now, and too much for one request is several.
-        assert!(right(&rpc.fetch_batch(&codes(60))));
+        assert!(right(&rpc.fetch_batch(&codes(60), None)));
         let mut more = sizes(&node)[1..].to_vec();
         more.sort_unstable();
         assert_eq!(more, [12, 24, 24]);
@@ -745,9 +883,9 @@ mod tests {
             (200, said.to_string())
         });
         let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
-        assert!(right(&rpc.fetch_batch(&codes(5))));
+        assert!(right(&rpc.fetch_batch(&codes(5), None)));
         // It is not tried again: one refused batch, the greeting and five.
-        assert!(right(&rpc.fetch_batch(&codes(5))));
+        assert!(right(&rpc.fetch_batch(&codes(5), None)));
         assert_eq!(sizes(&node).iter().filter(|size| **size > 0).count(), 1);
         assert_eq!(node.bodies().len(), 12);
     }
@@ -766,10 +904,10 @@ mod tests {
         let mut rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
         let one = answer(&Call::of(&codes(1)[0]).request(1)).to_string().len();
         rpc.rpc.endpoint.most = one as u64;
-        assert!(right(&rpc.fetch_batch(&codes(5))));
+        assert!(right(&rpc.fetch_batch(&codes(5), None)));
 
         rpc.rpc.endpoint.most -= 1;
-        for answer in rpc.fetch_batch(&codes(5)) {
+        for answer in rpc.fetch_batch(&codes(5), None) {
             let error = answer.unwrap_err().to_string();
             assert!(error.contains("the answer is over"), "{error}");
         }
@@ -801,7 +939,7 @@ mod tests {
             (200, said.to_string())
         });
         let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
-        let mut answers = rpc.fetch_batch(&codes(6));
+        let mut answers = rpc.fetch_batch(&codes(6), None);
         let gone = answers.remove(3).unwrap_err();
         assert!(matches!(gone, BackendError::NotFound(_)), "{gone}");
         answers.insert(3, Ok(Address::repeat_byte(4).0.into()));
@@ -818,7 +956,7 @@ mod tests {
             (200, json!(answers).to_string())
         });
         let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
-        for answer in rpc.fetch_batch(&codes(3)) {
+        for answer in rpc.fetch_batch(&codes(3), None) {
             let error = answer.unwrap_err().to_string();
             assert!(error.contains("is chain 1, and hoodi"), "{error}");
         }
@@ -842,7 +980,7 @@ mod tests {
         let rpc = VerifiedRpc::new(Network::Hoodi, &rpc.url, Some(&lists.url));
         let mut wants = codes(2);
         wants.insert(1, Want::ChangeList(B256::ZERO));
-        let mut answers = rpc.fetch_batch(&wants);
+        let mut answers = rpc.fetch_batch(&wants, None);
         assert_eq!(answers.remove(1).unwrap()[..], *b"[\"right\"]");
         assert!(right(&answers));
     }
@@ -891,6 +1029,113 @@ mod tests {
         ] {
             assert!(!says_later(200, &json!(code), message), "{message}");
         }
+    }
+
+    /// What nodes said when asked for state from long ago: public ones on
+    /// mainnet and Hoodi, and clients in their sources.
+    #[test]
+    fn a_node_that_keeps_no_old_state_is_told_from_one_that_lacks_a_block() {
+        for (code, message) in [
+            (
+                4444,
+                "distance to target block exceeds maximum proof window",
+            ),
+            (4444, "pruned history unavailable"),
+            (-32000, "state not available: historical state is pruned"),
+            (-32000, "historical state 0xab is not available"),
+            (-32000, "missing trie node 0xab (path )"),
+            (-32701, "Archive requests require a personal token"),
+        ] {
+            assert!(says_too_old(&json!(code), message), "{message}");
+        }
+        for (code, message) in [
+            (-32000, "header not found"),
+            (-32601, "the method eth_getBlockAccessList does not exist"),
+            (-32005, "daily request count exceeded"),
+        ] {
+            assert!(!says_too_old(&json!(code), message), "{message}");
+        }
+    }
+
+    /// A public node that has to undo hundreds of blocks for a proof is
+    /// silent for half a minute. The one who asks says how long is enough,
+    /// and no second try goes past that.
+    #[test]
+    fn nobody_waits_for_an_answer_after_its_time() {
+        let node = Served::by(|_, _| {
+            thread::sleep(Duration::from_secs(5));
+            (503, String::new())
+        });
+        let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        let start = Instant::now();
+        // More than is asked for at one time, and no more is asked then.
+        for answer in rpc.fetch_batch(&codes(200), Some(Duration::from_millis(100))) {
+            let error = answer.unwrap_err();
+            assert!(matches!(error, BackendError::TooOld(_)), "{error:?}");
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(node.bodies().len() <= 6);
+        // A header is not state, so another node is no better.
+        let header = Want::Header(BlockId::Hash(B256::ZERO));
+        let answers = rpc.fetch_batch(&[header], Some(Duration::from_millis(100)));
+        assert!(matches!(answers[0], Err(BackendError::Unreachable { .. })));
+    }
+
+    /// A node that has all state is asked for a lot of it at once, and the last
+    /// requests wait for the first. That is not the node's time.
+    #[test]
+    fn the_time_of_a_request_starts_when_it_is_sent() {
+        let node = Served::by(|_, body| {
+            let calls: Vec<Value> = serde_json::from_slice(body).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            (
+                200,
+                json!(calls.iter().map(answer).collect::<Vec<_>>()).to_string(),
+            )
+        });
+        let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        let start = Instant::now();
+        // Seven requests, and six go at one time.
+        let patience = Duration::from_millis(700);
+        assert!(right(&rpc.fetch_batch(&codes(150), Some(patience))));
+        assert!(start.elapsed() > patience);
+    }
+
+    /// A node can be without the Change List of an old block, and nobody who
+    /// keeps old state is better at that.
+    #[test]
+    fn only_state_is_too_old() {
+        let node = Served::by(|_, body| {
+            let refused = |call: &Value| match call["method"].as_str().unwrap() {
+                "eth_chainId" => answer(call),
+                _ => json!({ "id": call["id"], "error": {
+                    "code": 4444, "message": "pruned history unavailable" } }),
+            };
+            let calls: Vec<Value> = serde_json::from_slice(body).unwrap();
+            (
+                200,
+                json!(calls.iter().map(refused).collect::<Vec<_>>()).to_string(),
+            )
+        });
+        let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        let (account, at) = (Address::ZERO, B256::ZERO);
+        let slots = Vec::new();
+        let wants = [
+            Want::Proof { account, slots, at },
+            Want::Code {
+                holder: account,
+                at,
+            },
+            Want::ChangeList(at),
+            Want::Header(BlockId::Hash(at)),
+        ];
+        let is_old = |answer: &Result<Bytes, _>| matches!(answer, Err(BackendError::TooOld(_)));
+        let answers = rpc.fetch_batch(&wants, None);
+        assert_eq!(
+            answers.iter().map(is_old).collect::<Vec<_>>(),
+            [true, true, false, false]
+        );
+        assert!(matches!(answers[2], Err(BackendError::NotFound(_))));
     }
 
     /// An answer that is too long is said to be, and its first part is not

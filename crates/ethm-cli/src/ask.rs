@@ -54,6 +54,9 @@ pub(crate) struct Ask<'a> {
 pub(crate) struct Kept {
     pub(crate) text: String,
     pub(crate) object: Value,
+    /// Whether a question got its answer, so that there are handles to ask
+    /// about.
+    pub(crate) has_answer: bool,
 }
 
 fn variable(name: &str) -> Option<String> {
@@ -287,7 +290,7 @@ impl<'a> Ask<'a> {
     /// head takes room too.
     fn limits(&self) -> Limits {
         let note: usize = self.head_note().iter().map(|line| line.width() + 1).sum();
-        let cap = self.globals.max_chars.saturating_sub(note);
+        let cap = self.globals.most_chars().saturating_sub(note);
         Limits {
             cap: (!self.globals.all).then_some(cap),
             only: None,
@@ -345,6 +348,7 @@ impl<'a> Ask<'a> {
             self.kept = Some(Kept {
                 text: line::write(&lines, &handles, false),
                 object: json::with_refs(self.network, object, &things, &handles),
+                has_answer: true,
             });
         } else if self.globals.json {
             match &refusal {
@@ -467,9 +471,12 @@ impl<'a> Ask<'a> {
         let Answer::Inspected(found) = self.ask(self.read(verb, None, files)?)? else {
             return Err(unexpected().into());
         };
+        // Who inspects a line wants to check it, so nothing is left out unless
+        // they say how long it may be.
+        let cap = self.globals.max_chars.and(self.limits().cap);
         let network = self.network;
         self.finish(
-            || cards::inspected(network, handle, &found),
+            || cards::inspected(network, handle, &found, cap),
             |refusal| json::inspected(network, &found, refusal),
             Vec::new,
             scope::inspect_refusal(&found, self.globals.strict),
@@ -813,6 +820,7 @@ pub(crate) fn status_of_daemon(decorate: bool) -> Result<Kept, Failure> {
     Ok(Kept {
         text: line::write(&lines, &[], decorate),
         object: json::status(status.as_deref()),
+        has_answer: true,
     })
 }
 

@@ -12,6 +12,9 @@ use common::{HOODI, PROXY, User, VIEWS, budget, said, tokens};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "0x79a6e25e15181f8593b6f0c77e63665429d39312";
+/// Transactions 40 and 41 of block 4,317,229.
+const BEFORE: &str = "0x07a7e371178afbdd6ad7af680ab388a7602e0485b65537326dc59f8aeffd201a";
+const UPGRADE: &str = "0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82";
 const HOLDER: &str = "0x1b4b1811f172ef5c313228a1046f0264bc361c8c";
 
 const CORE: [&str; 6] = [
@@ -565,7 +568,11 @@ fn a_tool_says_what_its_command_prints() {
         }
     }
     assert!(refused >= 4);
+    // `inspect` leaves nothing out.
     texts.retain(|(name, text)| *name != "inspect" && !text.is_empty());
+    for (name, text) in &texts {
+        assert!(text.chars().count() <= 1_000, "{name}: {text}");
+    }
     assert_eq!(budget(&texts).1, Vec::<String>::new());
 }
 
@@ -644,9 +651,11 @@ fn tampered_data_is_refused_and_nothing_of_it_is_said() {
         let ran = user.run(&["show", target]);
         assert_eq!((ran.code, ran.stdout.as_str()), (4, ""), "{}", ran.stderr);
         let mut client = user.mcp(&[]);
-        let result = client.call("ethm_show", &json!({ "target": target }));
+        let result = client.call("ethm_show", &json!({ "target": target, "session": "new" }));
         assert_eq!(result["isError"], true);
         assert!(result.get("structuredContent").is_none());
+        // It made no handles, so no session is named.
+        assert_eq!(result["content"].as_array().unwrap().len(), 1, "{result}");
         let text = said(&result);
         assert!(
             text.starts_with("error: ") && text.ends_with("exit: 4 check_failed\n"),
@@ -974,6 +983,147 @@ fn a_batch_runs_in_order_and_stops_at_the_first_failure() {
         let early = user.run(&["inspect", "@w1", "--session", "three"]);
         assert_ne!(early.code, 0, "{}", early.stdout);
     }
+}
+
+/// The name in the second part of an answer: `session <name>: …`.
+fn session_of(result: &Value) -> &str {
+    let text = result["content"][1]["text"].as_str();
+    let text = text.unwrap_or_else(|| panic!("no session is named: {result}"));
+    let name = text.strip_prefix("session ").unwrap();
+    name.split_once(':').unwrap().0
+}
+
+/// Two agents, or one agent twice, copy the batch of the manual word for
+/// word. Each has to get the write it asked about: with one session called
+/// `new`, `@w1` of the second batch was the write of the first.
+#[test]
+fn a_new_session_is_new_each_time() {
+    let user = User::on(HOODI);
+    let mut client = user.mcp(&["--tools=all"]);
+    let batch = |transaction: &str| {
+        json!({ "session": "new", "steps": [
+            { "tool": "ethm_show", "arguments": { "target": transaction } },
+            { "tool": "ethm_why", "arguments": { "target": "@w1" } },
+        ] })
+    };
+    let first = client.call("ethm_batch", &batch(UPGRADE));
+    let second = client.call("ethm_batch", &batch(BEFORE));
+    let why = |result: &Value| {
+        let text = said(result).to_string();
+        text.split_once("[2/2] ethm_why\n").unwrap().1.to_string()
+    };
+    let of = |result: &Value| why(result).lines().next().unwrap().to_string();
+    assert!(of(&first).contains(" tx 41 @tx1 "), "{}", said(&first));
+    assert!(of(&second).contains(" tx 40 @tx1 "), "{}", said(&second));
+
+    // The caller learns the name, in the text and in the object, and goes on
+    // in either session.
+    let names = [session_of(&first), session_of(&second)];
+    assert_ne!(names[0], names[1]);
+    for (result, name) in [&first, &second].into_iter().zip(names) {
+        assert_eq!(result["structuredContent"]["session"], name);
+        let again = json!({ "target": "@w1", "session": name });
+        let again = client.call("ethm_why", &again);
+        assert_eq!(said(&again), why(result));
+        assert!(again["structuredContent"].get("session").is_none());
+    }
+
+    // One tool by itself, and an answer that a policy fails: its handles are
+    // there to be asked about.
+    let show = json!({ "target": "4317229", "strict": "dark", "session": "new" });
+    let failed = client.call("ethm_show", &show);
+    assert_eq!(failed["isError"], true);
+    let name = session_of(&failed);
+    assert!(!names.contains(&name));
+    let write = client.call("ethm_inspect", &json!({ "handle": "@w1", "session": name }));
+    assert_eq!(write["isError"], false, "{write}");
+}
+
+/// A call that failed before it had an answer made no handles, so there is no
+/// session to go on in.
+#[test]
+fn a_new_session_that_has_no_handles_is_not_named() {
+    let user = User::on(HOODI);
+    let mut client = user.mcp(&["--tools=all"]);
+    let missing = json!({ "tool": "ethm_inspect", "arguments": { "handle": "@w900" } });
+    let show = json!({ "tool": "ethm_show", "arguments": { "target": "4317229" } });
+    let batch = |steps: &[&Value]| json!({ "session": "new", "steps": steps });
+    // Each with its exit code, and whether something was answered.
+    for (tool, given, exit, named) in [
+        (
+            "ethm_show",
+            json!({ "target": "no contract", "session": "new" }),
+            2,
+            false,
+        ),
+        (
+            "ethm_inspect",
+            json!({ "handle": "@w1", "session": "new" }),
+            2,
+            false,
+        ),
+        (
+            "ethm_show",
+            json!({ "target": "4317229", "color": "red", "session": "new" }),
+            2,
+            false,
+        ),
+        ("ethm_batch", batch(&[&missing, &show]), 2, false),
+        ("ethm_batch", batch(&[&show, &missing]), 2, true),
+        ("ethm_status", json!({ "session": "new" }), 2, false),
+        (
+            "ethm_skill",
+            json!({ "topic": "core", "session": "new" }),
+            2,
+            false,
+        ),
+        (
+            "ethm_show",
+            json!({ "target": "4317229", "strict": "dark", "session": "new" }),
+            3,
+            true,
+        ),
+    ] {
+        let result = client.call(tool, &given);
+        let text = said(&result);
+        assert!(
+            text.contains(&format!("\nexit: {exit} ")),
+            "{tool} {given}: {text}"
+        );
+        let parts = result["content"].as_array().unwrap().len();
+        assert_eq!(parts, 1 + usize::from(named), "{tool} {given}: {result}");
+    }
+}
+
+/// A host puts every part before its model, so the name of the session has
+/// its room in the same characters.
+#[test]
+fn the_name_of_a_new_session_is_within_the_room_of_an_answer() {
+    let user = User::on(HOODI);
+    let mut cut = 0;
+    for most in (400..1_200).step_by(20) {
+        let mut client = user.mcp(&["--max-chars", &most.to_string()]);
+        for (tool, given) in [
+            (
+                "ethm_source",
+                json!({ "contract": PROXY, "session": "new" }),
+            ),
+            (
+                "ethm_show",
+                json!({ "target": "4317229", "session": "new" }),
+            ),
+        ] {
+            let result = client.call(tool, &given);
+            assert_eq!(result["isError"], false, "{result}");
+            session_of(&result);
+            let parts = result["content"].as_array().unwrap().iter();
+            let texts: Vec<&str> = parts.map(|it| it["text"].as_str().unwrap()).collect();
+            let length: usize = texts.iter().map(|text| text.chars().count()).sum();
+            assert!(length <= most, "{length} of {most}: {texts:?}");
+            cut += usize::from(texts[0].contains("--all"));
+        }
+    }
+    assert!(cut > 0);
 }
 
 #[test]

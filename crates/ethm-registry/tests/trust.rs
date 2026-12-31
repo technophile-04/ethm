@@ -63,7 +63,7 @@ fn no_rules() -> DelegationRules {
 fn token(state: &State, registry: &Arc<Pinned>) -> (LayoutGrade, Vec<String>, bool) {
     let layouts = Layouts::new(state, Vec::new(), Some(registry.clone()));
     let identity = layouts.identity(TOKEN, StatePoint::end(NEXT)).unwrap();
-    let described = layouts.describe(&identity).unwrap().unwrap();
+    let described = layouts.describe(&identity, NEXT).unwrap().unwrap();
     let names: Vec<String> = described.layout.labels().map(str::to_owned).collect();
     let build = names.iter().any(|name| {
         let mut all = described.envelopes.iter();

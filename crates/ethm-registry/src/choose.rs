@@ -16,6 +16,7 @@ use ethm_state::{
 use serde_json::json;
 
 use crate::{
+    getters::Getters,
     registry::{Candidate, Pinned},
     solc::from_source,
     tree::RegistryError,
@@ -96,6 +97,7 @@ pub struct Layouts<'a> {
     registry: Option<Arc<Pinned>>,
     rules: DelegationRules,
     whole: bool,
+    getters: Option<&'a Getters>,
     problem: Mutex<Option<String>>,
 }
 
@@ -120,17 +122,34 @@ impl<'a> Layouts<'a> {
                 .map_or_else(DelegationRules::default, |pinned| pinned.rules().clone()),
             registry,
             whole: false,
+            getters: None,
             problem: Mutex::default(),
         }
     }
 
-    /// The same, but a registry that does not answer is an error. For a
-    /// reader that keeps what it finds, and so must not find less today.
+    /// The same, but a registry that does not answer is an error, and so is
+    /// a block whose state is too old for the node. For a reader that keeps what it finds, and so must not find less today.
     pub fn whole(self) -> Self {
         Self {
             whole: true,
             ..self
         }
+    }
+
+    /// The same, and a contract whose code nothing describes is asked itself.
+    /// For a reader that waits for one contract. What a job keeps must not
+    /// depend on who asked before.
+    pub fn asking(self, getters: &'a Getters) -> Self {
+        Self {
+            getters: Some(getters),
+            ..self
+        }
+    }
+
+    /// Whether an answer can go on without the state of an account. One that
+    /// is kept cannot when the whole block is too old for the node.
+    fn can_miss(&self, error: &StateError) -> bool {
+        error.is_missing() && !(self.whole && error.is_too_old())
     }
 
     /// Which code an account runs at a point.
@@ -242,7 +261,7 @@ impl<'a> Layouts<'a> {
                 Ok(steps) => Ok(steps.iter().any(|(_, identity)| {
                     self.given.iter().any(|given| self.is_for(given, identity))
                 })),
-                Err(error) if error.is_missing() => Ok(false),
+                Err(error) if self.can_miss(&error) => Ok(false),
                 Err(error) => Err(error),
             }
         });
@@ -267,13 +286,21 @@ impl<'a> Layouts<'a> {
     ///
     /// Every given file that is for the account is part of it: one can have
     /// the slots of a proxy and another those of its implementation.
-    pub fn describe(&self, identity: &CodeIdentity) -> Result<Option<Described>, ChooseError> {
-        self.describe_within(identity, Reach::Source)
+    ///
+    /// `asked` is the block the question is about. It decides nothing but
+    /// where the getters of a contract are run.
+    pub fn describe(
+        &self,
+        identity: &CodeIdentity,
+        asked: B256,
+    ) -> Result<Option<Described>, ChooseError> {
+        self.describe_within(identity, asked, Reach::Source)
     }
 
     fn describe_within(
         &self,
         identity: &CodeIdentity,
+        asked: B256,
         reach: Reach,
     ) -> Result<Option<Described>, ChooseError> {
         let mut given: Vec<&Given> = Vec::new();
@@ -309,7 +336,11 @@ impl<'a> Layouts<'a> {
         let Some((address, code_hash)) = identity.running().filter(|_| identity.has_code()) else {
             return Ok(None);
         };
-        let Some(alone) = self.known(address, code_hash, reach)? else {
+        let alone = match self.known(address, code_hash, reach)? {
+            None if reach == Reach::Source => self.asked(identity, asked)?,
+            known => known,
+        };
+        let Some(alone) = alone else {
             return Ok(None);
         };
         if code_hash == identity.code_hash {
@@ -378,6 +409,41 @@ impl<'a> Layouts<'a> {
         Ok(None)
     }
 
+    /// What the public getters of a contract say, when they may be asked.
+    ///
+    /// They are run at the end of the block the reader asked about, or on the
+    /// newest state when a node may not have that one any more. A contract
+    /// that runs other code there is not asked: the answer would be about
+    /// that.
+    fn asked(
+        &self,
+        identity: &CodeIdentity,
+        asked: B256,
+    ) -> Result<Option<Described>, ChooseError> {
+        let Some(getters) = self.getters else {
+            return Ok(None);
+        };
+        let at = if self.state.is_at_hand(&self.state.header(asked)?) {
+            asked
+        } else {
+            self.state.head()?.latest.hash()
+        };
+        let at = StatePoint::end(at);
+        let now = match self.identity(identity.account, at) {
+            Err(error) if error.is_missing() => return Ok(None),
+            now => now?,
+        };
+        if now.running() != identity.running() {
+            return Ok(None);
+        }
+        let source = self.source(identity)?;
+        let abi = source.as_deref().map(|source| &source.abi);
+        match getters.describe(self.state, identity, at, abi) {
+            Err(error) if error.is_missing() => Ok(None),
+            described => Ok(described?),
+        }
+    }
+
     /// The compiler's layout for the verified source of some code.
     fn compiled(
         &self,
@@ -428,7 +494,7 @@ impl<'a> Layouts<'a> {
         wrote.truncate(most);
         let found = in_parallel(&wrote, |(_, account)| {
             let steps = match self.timeline(*account, block) {
-                Err(error) if error.is_missing() => {
+                Err(error) if self.can_miss(&error) => {
                     self.note(&error);
                     return Ok(None);
                 }
@@ -474,7 +540,7 @@ impl<'a> Layouts<'a> {
                         account,
                         from_idx,
                         code_hash: identity.code_hash,
-                        described: self.describe_within(&identity, reach)?,
+                        described: self.describe_within(&identity, block.header.hash(), reach)?,
                     })
                 })
                 .collect()

@@ -133,6 +133,11 @@ impl From<Failed> for Failure {
                 "not_available",
                 "the node does not have it; try a newer block, or another node with --rpc",
             ),
+            FailedKind::TooOld => (
+                5,
+                "not_available",
+                "old state takes a node that keeps all of it: --rpc <archive-node>",
+            ),
             FailedKind::RefExpired => (
                 6,
                 "ref_expired",

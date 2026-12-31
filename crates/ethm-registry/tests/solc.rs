@@ -30,12 +30,21 @@ fn recorded() -> Vec<(B256, Vec<u8>)> {
 
 #[test]
 fn every_variable_is_where_the_compiler_put_it() {
-    let (mut variables, mut exact, mut partial) = (0, 0, 0);
+    let (mut variables, mut exact, mut partial, mut older) = (0, 0, 0, 0);
     for (hash, body) in recorded() {
         let source = Source::read(&body, hash).unwrap();
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        // Compilers give one from 0.5.13 on. An older one is an error, and
+        // not a layout with nothing in it.
+        if answer["storageLayout"].is_null() {
+            let version = answer["compilation"]["compilerVersion"].as_str().unwrap();
+            assert!(version.starts_with("0.4."), "{}: {version}", source.name);
+            assert!(from_source(&source).is_err(), "{}", source.name);
+            older += 1;
+            continue;
+        }
         let converted =
             from_source(&source).unwrap_or_else(|error| panic!("{}: {error}", source.name));
-        let answer: Value = serde_json::from_slice(&body).unwrap();
         for entry in answer["storageLayout"]["storage"].as_array().unwrap() {
             let slot: U256 = entry["slot"].as_str().unwrap().parse().unwrap();
             let offset = entry["offset"].as_u64().unwrap();
@@ -54,8 +63,8 @@ fn every_variable_is_where_the_compiler_put_it() {
         }
     }
     assert!(
-        variables > 40 && exact > 3 && partial > 0,
-        "{variables} {exact} {partial}"
+        variables > 40 && exact > 3 && partial > 0 && older == 3,
+        "{variables} {exact} {partial} {older}"
     );
 }
 

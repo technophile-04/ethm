@@ -15,7 +15,8 @@ use ethm_state::{CodeIdentity, State, StatePoint};
 use ethm_views::{BlockEnv, GetterSlot, ViewCall, probe_getter};
 
 use crate::{
-    probe::{ProbeFailed, given, in_code, known},
+    getters::{in_code, known},
+    probe::{ProbeFailed, given},
     tree::{LocalTree, RegistryError},
 };
 
@@ -84,7 +85,7 @@ pub fn check_names(
     let labels: Vec<(&str, BTreeSet<String>)> =
         layout.labels().map(|label| (label, names(label))).collect();
     let views = if calls.is_empty() {
-        let mut signatures = known(more);
+        let mut signatures: BTreeSet<String> = known(more).into_iter().collect();
         for name in labels.iter().flat_map(|(_, names)| names) {
             signatures.extend(SHAPES.map(|shape| format!("{name}{shape}(uint256)")));
         }
@@ -93,7 +94,7 @@ pub fn check_names(
             labels.iter().any(|(_, names)| names.contains(name))
         };
         signatures.retain(is_named);
-        in_code(contract, &state.code(running, at)?, &signatures)?
+        in_code(contract, &state.code(running, at)?, signatures)?
     } else {
         given(contract, calls)?
     };

@@ -184,6 +184,7 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | Setting | Effect |
 | --- | --- |
 | `--rpc`, `ETHM_RPC_<NETWORK>` | Your own node, or `fixture:<directory>` for a recorded chain |
+| `--block finalized` | Read a block that cannot be undone. On mainnet that is 64 blocks or more behind the head, and public nodes take up to half a minute for one proof of state that old, or refuse it. For state more than 40 blocks behind the head, `ethm` gives the default node 0.8 seconds for a request, and one you name 10, and then exits 5: `--rpc` names a node that keeps all state. Newer state, such as for a `tail`, is waited for |
 | `--bal-rpc`, `ETHM_BAL_RPC_<NETWORK>` | Another node for Change Lists, when the first does not serve them |
 | `--beacon`, `ETHM_BEACON_<NETWORK>` | The light client's beacon node, or `none`. Headers are then unverified, and nothing gets `chain`. A node that does not answer has the same effect, and the answer says so. A head that fails a check is an error |
 | `--registry`, `ETHM_REGISTRY` | A directory or a URL with layouts, for blocks and contracts nobody asked Sourcify about. See [Make a registry](#make-a-registry) |
@@ -270,7 +271,7 @@ Mainnet headers do not carry the commitment until the fork activates there. The 
 
 ```console
 $ ethm diff fixtures/blocks/mainnet-26743249-reth.json --tx 0 --layout fixtures/layouts/eip-8317/example-usdc-v2-2.json
-mainnet block 26,743,249 tx 0 · 3 writes · named 0 (0%) located 3 (100%) dark 0 (0%) · UNVERIFIED: this pre-fork header commits to no Change List, so no value has the chain grade
+mainnet block 26,743,249 tx 0 · 3 writes · named 0 (0%) located 3 (100%) dark 0 (0%) · UNVERIFIED: this pre-fork header commits to no Change List
 0xa0b8…eb48  3 writes
   tx 0  allowed[0x9aae…fc51][0x55fe…44b8]?  → 1.157e77  hash
   tx 0  balanceAndBlacklistStates[0x55fe…44b8].balance?  → 45,965,654,751,453  hash
@@ -289,7 +290,7 @@ There is no network switch behind this. Trust is decided per block by what the b
 | `--tx <index or hash>` | Only one transaction |
 | `--layout <file>` | Add an [EIP-8317](https://eips.ethereum.org/EIPS/eip-8317) Layout File. Its evidence is read from `<name>.envelope.json` beside it. Repeatable. |
 | `--json` | One typed object with every Fact, never cut. Decoded integers are decimal strings; addresses, hashes, slots and raw words are `0x` hex. |
-| `--max-chars <n>`, `--all` | The text cap (default 1,000 characters, under 400 tokens), or no cap |
+| `--max-chars <n>`, `--all` | The text cap (default 1,000 characters, under 400 tokens, and none for `inspect`), or no cap |
 | `--strict[=dark\|unnamed\|unverified]` | Exit 3 when the scope has a Dark Write (`dark`, the default), any write without a proven name, dark or located (`unnamed`), or a value the header does not commit to (`unverified`). Each policy checks only its own question. |
 
 Exit codes: 0 success, 1 a bug, 2 usage, 3 `--strict` failed, 4 a check failed (a header or who signed it, a Change List, a proof, a layout the chain contradicts, or `--check-slot`), 5 not available (a node, the data, or the daemon itself), 6 a handle that expired or that a reorg dropped.
@@ -325,7 +326,7 @@ cargo xtask record-chain hoodi-upgrade
 
 ## Make a registry
 
-Without one, `ethm` asks Sourcify about each contract you name, and a whole block has no names. With `--registry` it takes them from a **Registry**: a directory of plain files, on your disk or on any static web server. `ethm` checks every file it takes against one hash, the root of a **Snapshot**.
+Without one, `ethm` asks Sourcify about each contract you name, and a whole block has no names. When a contract you name is from before compilers gave storage layouts, as USDT and WETH are, `ethm` runs its public getters to see which slot each returns, and names those with the grade `getter`. [ADR 0013](docs/adr/0013-a-contract-nothing-describes-is-asked-for-its-own-getters.md) has the limits. With `--registry` it takes them from a **Registry**: a directory of plain files, on your disk or on any static web server. `ethm` checks every file it takes against one hash, the root of a **Snapshot**.
 
 ```sh
 ethm show latest --registry <directory>
@@ -400,7 +401,7 @@ error: the layout does not pass, for 2 reasons
 
 In a pull request, run it with `--check`, which writes nothing. It exits 0 or 4. [ADR 0012](docs/adr/0012-a-layout-earns-tested-only-from-writes-that-could-have-shown-it-wrong.md) has the rule.
 
-`archive` keeps each block with its Change List, which nodes drop after about a day and a half. It runs until it is stopped, and asks again for every block it misses. `--fallback-bal-rpc` names a second node for those. `compare` holds two archives that were filled apart against each other. These are the blocks around the fork on Hoodi. The first of them commits to nothing:
+`archive` keeps each block with its Change List, which nodes drop after about a day and a half. It runs until it is stopped, and asks again for every block it misses. `--fallback-bal-rpc` names a second node for those. `compare` holds two archives that were filled apart against each other. A long round says on stderr how far it is. These are the blocks around the fork on Hoodi. The first of them commits to nothing:
 
 ```console
 $ ethm-registry archive --network hoodi --rpc fixture:fixtures/chains/hoodi-fork --from 4219716 --once
@@ -468,6 +469,8 @@ most unnamed writes, 10 of 10
 ```
 
 `ethm show`, `tail` and `diff` use the recipes and the hints of the registry you give them, and mark a place that comes from one with `(hint)`.
+
+`gate`, `score` and `check-names` on a block more than a few minutes old read state from then. A public node refuses that, and the job stops at once with exit 5: give it `--rpc <archive-node>`, and `--bal-rpc <bal-node>` when that node serves no Change Lists.
 
 `score --keep` puts the rows into the tree, and `probe --worst 20` starts with the contracts that would name the most. `snapshot --verify` checks a whole tree with no network. All of them exit 4 when a check fails and 5 when something is not available. [ADR 0009](docs/adr/0009-a-registry-is-a-tree-of-files-under-one-hash.md) has the reasons, and [ADR 0011](docs/adr/0011-a-recipe-is-data-that-makes-key-hints.md) those for recipes and traces.
 

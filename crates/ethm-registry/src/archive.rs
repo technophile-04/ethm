@@ -86,11 +86,36 @@ type Chain = BTreeMap<u64, B256>;
 /// The first and the last number of a stretch.
 type Stretch = (u64, u64);
 
+/// How far a round is. A long one takes many minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Going {
+    /// The headers are followed down to the first block, and this is where
+    /// they are.
+    Headers {
+        /// The number of the lowest header so far.
+        at: u64,
+        /// The number of the last one to follow.
+        first: u64,
+    },
+    /// The blocks are fetched, from the first up.
+    Blocks {
+        /// Those that were asked for so far.
+        done: usize,
+        /// All that were not there.
+        of: usize,
+        /// Those of `done` that no node served.
+        missing: usize,
+    },
+}
+
 /// What a round did, and what is still to do.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Round {
     /// The number of the head.
     pub head: u64,
+    /// The last block that will not be undone: it is final, or far enough
+    /// below the head.
+    pub settled: u64,
     /// The first and the last block the archive should have now. `None` when
     /// every block that was asked for can still be undone.
     pub range: Option<(u64, u64)>,
@@ -114,6 +139,8 @@ pub struct Archive<'a> {
     /// The headers of the network: which of them are on the chain, and which
     /// are refused, is decided here as for every other reader.
     state: State,
+    /// Who is told how far a round is.
+    told: Box<dyn Fn(Going) + Sync + 'a>,
 }
 
 /// What the archive of a chain knows of itself, kept beside it.
@@ -223,14 +250,22 @@ impl StateBackend for Nodes {
         self.ask(|node| node.subscribe(after, wait))
     }
 
-    fn fetch_batch(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
+    fn patience(&self) -> Option<Duration> {
+        self.0.iter().filter_map(|node| node.patience()).max()
+    }
+
+    fn fetch_batch(
+        &self,
+        wants: &[Want],
+        patience: Option<Duration>,
+    ) -> Vec<Result<Bytes, BackendError>> {
         let none = BackendError::NotFound("no node was given".into());
         let mut answers = vec![Err(none); wants.len()];
         for node in &self.0 {
             let missing = |place: &usize| answers[*place].is_err();
             let places: Vec<usize> = (0..wants.len()).filter(missing).collect();
             let left: Vec<Want> = places.iter().map(|place| wants[*place].clone()).collect();
-            for (place, answer) in places.into_iter().zip(node.fetch_batch(&left)) {
+            for (place, answer) in places.into_iter().zip(node.fetch_batch(&left, patience)) {
                 answers[place] = answer;
             }
         }
@@ -256,7 +291,15 @@ impl<'a> Archive<'a> {
             network,
             backends,
             state: State::new(network, nodes, trust, sources, store.without_blocks()),
+            told: Box::new(|_| ()),
         }
+    }
+
+    /// Tells how far each round is, after every few requests.
+    #[must_use]
+    pub fn telling(mut self, told: impl Fn(Going) + Sync + 'a) -> Self {
+        self.told = Box::new(told);
+        self
     }
 
     /// Fills the archive from block `from` up to the last block that will not
@@ -293,6 +336,7 @@ impl<'a> Archive<'a> {
 
         let mut round = Round {
             head: latest.number(),
+            settled,
             range: (first <= last).then_some((first, last)),
             trusted: head.trusted,
             ..Round::default()
@@ -317,7 +361,7 @@ impl<'a> Archive<'a> {
             .filter(|(number, hash)| !is_there(&have, number, hash))
             .map(|(number, hash)| (*number, *hash))
             .collect();
-        for some in wanted.chunks(AT_ONCE) {
+        for (turn, some) in wanted.chunks(AT_ONCE).enumerate() {
             let header_from = if head.trusted {
                 HeaderFrom::LightClient
             } else {
@@ -354,6 +398,11 @@ impl<'a> Archive<'a> {
             for (file, bytes) in files {
                 self.tree.write(&file, &bytes)?;
             }
+            (self.told)(Going::Blocks {
+                done: turn * AT_ONCE + some.len(),
+                of: wanted.len(),
+                missing: round.missing.len(),
+            });
         }
 
         // What the names of the files say now is not written down.
@@ -412,6 +461,7 @@ impl<'a> Archive<'a> {
             let low = low.max(at.saturating_sub(HEADERS - 1));
             let headers = self.headers(low, at, hash)?;
             chain.extend(headers.iter().map(|one| (one.number(), one.hash())));
+            (self.told)(Going::Headers { at: low, first });
             if low == first {
                 break;
             }
@@ -589,6 +639,9 @@ fn blocks_in(tree: &LocalTree, network: Network) -> Result<Have, RegistryError> 
 /// How two archives of one network differ.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Compared {
+    /// The first and the last block of each archive. `None` for one that has
+    /// no block of the network.
+    pub reach: [Option<(u64, u64)>; 2],
     /// The first and the last block that was looked at. `None` when the two
     /// have no range in common.
     pub range: Option<(u64, u64)>,
@@ -611,10 +664,16 @@ pub fn compare(
 ) -> Result<Compared, RegistryError> {
     let trees = [one, other];
     let have = [blocks_in(one, network)?, blocks_in(other, network)?];
-    let ends = |pick: fn(&Have) -> Option<u64>| Some((pick(&have[0])?, pick(&have[1])?));
-    let first = ends(|all| all.keys().next().copied()).map(|(one, other)| one.max(other));
-    let last = ends(|all| all.keys().next_back().copied()).map(|(one, other)| one.min(other));
-    let mut compared = Compared::default();
+    let reach = have
+        .each_ref()
+        .map(|all| Some((*all.keys().next()?, *all.keys().next_back()?)));
+    let both = reach[0].zip(reach[1]);
+    let first = both.map(|(one, other)| one.0.max(other.0));
+    let last = both.map(|(one, other)| one.1.min(other.1));
+    let mut compared = Compared {
+        reach,
+        ..Compared::default()
+    };
     let (Some(first), Some(last)) = (from.or(first), to.or(last)) else {
         return Ok(compared);
     };
@@ -751,14 +810,22 @@ impl StateBackend for Archived {
         self.node.subscribe(after, wait)
     }
 
-    fn fetch_batch(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
+    fn patience(&self) -> Option<Duration> {
+        self.node.patience()
+    }
+
+    fn fetch_batch(
+        &self,
+        wants: &[Want],
+        patience: Option<Duration>,
+    ) -> Vec<Result<Bytes, BackendError>> {
         let kept = in_parallel(wants, |want| match want {
             Want::ChangeList(hash) => self.kept(*hash),
             _ => None,
         });
         let left = wants.iter().zip(&kept).filter(|(_, kept)| kept.is_none());
         let left: Vec<Want> = left.map(|(want, _)| want.clone()).collect();
-        let mut answers = self.node.fetch_batch(&left).into_iter();
+        let mut answers = self.node.fetch_batch(&left, patience).into_iter();
         kept.into_iter()
             .map(|kept| match kept {
                 Some(block) => Ok(block.change_list.into()),

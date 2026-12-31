@@ -1,0 +1,9 @@
+{
+  "about": "Amounts of two tokens are added up when their events have them in one place.",
+  "file": "crates/ethm-query/src/logs.rs",
+  "find": "|(at, of)| (at, place.contract, pool, of)",
+  "replace": "|(at, _)| (at, place.contract, pool, TokenOf::Own)",
+  "package": "ethm-query",
+  "test": "logs",
+  "caught_by": "a_pair_that_is_a_token_too_is_held_to_the_tokens_it_names"
+}

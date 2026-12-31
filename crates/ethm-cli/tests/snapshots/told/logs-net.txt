@@ -1,0 +1,16 @@
+$ ethm logs USDC Transfer --last 5 --net --top 5
+mainnet USDC 0xa0b8…eb48 @c1 · Transfer · blocks 26,751,236..26,751,240 (48 s) · rpc · partial abi
+449 events in 285 transactions
+net of USDC 0xa0b8…eb48 · 465 accounts moved by 449 events · the 5 largest each way
+  +8,000,000  0x2bc5…44cf @c2 · in @tx1
+  +5,243,539.93  0x55fe…44b8 @c3 · largest +3,639,668.89 @tx2
+  +5,000,000  0xb1d7…33f7 @c4 · in @tx3
+  +1,500,000  0x5a34…99c0 @c5 · in @tx4
+  +721,372.54  0xe963…3a86 @c6 · in @tx5
+  -7,999,999.9999  0x755b…702f @c7 · largest -8,000,000 @tx1
+  -5,000,000  0x933b…fb9a @c8 · in @tx3
+  -3,639,668.89  0x8ca6…c5e8 @c9 · in @tx2
+  -2,308,936.19  0x2b82…53b6 @c10 · in @tx6
+  -1,999,995  0xf993…4243 @c11 · in @tx7
+next     ethm show @tx1 · ethm show @c7
+… not shown: 455 accounts · add --all to list them

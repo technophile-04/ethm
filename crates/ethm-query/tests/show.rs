@@ -4,12 +4,12 @@
 mod common;
 mod questions;
 
-use alloy_primitives::{U256, address, b256, uint};
+use alloy_primitives::{U256, U512, address, b256, uint};
 use common::{changed, engine, round_trips};
-use ethm_providers::NameOrigin;
+use ethm_providers::{NameOrigin, RpcCall};
 use ethm_query::{
-    Answer, BlockCard, ContractCard, Data, Money, NameWord, Primary, QueryError, Reading, Shown,
-    TransactionCard, ValueWord, WalletCard,
+    Answer, BlockCard, ContractCard, Data, Money, NameWord, Older, Primary, QueryError, Reading,
+    Shown, TransactionCard, ValueWord, WalletCard,
 };
 use ethm_state::ProxyPattern;
 use ethm_views::Value;
@@ -55,11 +55,14 @@ fn a_contract_is_named_by_the_best_source_there_is() {
     let (engine, replay) = engine("mainnet-commands");
     let ask = || questions::show(&engine, questions::POOL_MANAGER).unwrap();
     let (cold, trips) = round_trips(&replay, ask);
-    assert_eq!(trips, 2, "what is there, and what it says");
+    assert_eq!(
+        trips, 3,
+        "what is there, what it says, and beside that what it emitted"
+    );
     let (warm, trips) = round_trips(&replay, ask);
     assert_eq!(
-        trips, 2,
-        "the head, and both at once when the first is known"
+        trips, 3,
+        "the head, and all at once when the first is known"
     );
     assert_eq!(warm, cold);
 
@@ -82,8 +85,8 @@ fn a_proxy_is_shown_with_the_code_it_runs() {
     // One more for the code behind it.
     let ask = || questions::show(&engine, "USDC").unwrap();
     let (answer, trips) = round_trips(&replay, ask);
-    assert_eq!(trips, 3);
-    assert_eq!(round_trips(&replay, ask).1, 2);
+    assert_eq!(trips, 4);
+    assert_eq!(round_trips(&replay, ask).1, 3);
     // Its Label does not hide how well the source of its functions fits.
     assert_eq!(answer.trust.names, Some(NameWord::PartialAbi));
     let card = contract(answer);
@@ -112,26 +115,68 @@ fn a_proxy_is_shown_with_the_code_it_runs() {
 #[test]
 fn a_wallet_is_found_by_its_name() {
     let (engine, replay) = engine("mainnet-commands");
-    let ask = || questions::show(&engine, "shivbhonde.eth").unwrap();
+    let ask = || questions::show(&engine, "vitalik.eth").unwrap();
     let (answer, trips) = round_trips(&replay, ask);
-    // The block, the name, whose name it is and all it holds.
-    assert_eq!(trips, 4);
-    assert_eq!(
-        (answer.trust.values, answer.trust.names),
-        (ValueWord::Rpc, None)
-    );
+    // Eight to find its older transactions and read them. The others are the
+    // block, the name, whose name it is, all it holds, the code that it runs
+    // and how what it did is called.
+    assert_eq!(trips, 15);
+    assert_eq!(answer.trust.values, ValueWord::Rpc);
     let card = wallet(answer);
-    assert_eq!(card.ens_name.as_deref(), Some("shivbhonde.eth"));
+    assert_eq!(card.ens_name.as_deref(), Some("vitalik.eth"));
     let ens = card.ens.unwrap();
     assert!(ens.resolver.is_some());
     assert_eq!(ens.primary, Primary::Same);
-    assert_eq!(card.delegate, None);
     assert_eq!((card.checked, card.silent), (32, 0));
     let weth = card.tokens.iter().find_map(|it| match it {
         Money::Amount(amount) if amount.token.symbol == "WETH" => Some(amount.scaled()),
         _ => None,
     });
-    assert_eq!(weth.as_deref(), Some("1.059695246384533865"));
+    assert_eq!(weth.as_deref(), Some("2.20636856589838168"));
+}
+
+/// The node has all state, so the transactions are found by when the nonce went
+/// up, however long ago that was. No index of the chain is asked.
+#[test]
+fn a_node_with_all_state_says_what_a_wallet_did_last() {
+    let (engine, _) = engine("mainnet-commands");
+    let answer = questions::show(&engine, "vitalik.eth").unwrap();
+    let at = answer.at.unwrap().number;
+    let card = wallet(answer);
+    let did = card.activity.unwrap();
+    assert_eq!((did.blocks.from, did.blocks.to), (at - 49, at));
+    assert_eq!(did.transactions.len(), 5);
+    assert_eq!((did.more, did.older), (false, None));
+    let blocks: Vec<u64> = did.transactions.iter().map(|it| it.block).collect();
+    assert!(blocks.is_sorted_by(|one, other| one >= other), "{blocks:?}");
+    assert!(blocks[0] < at - 100_000, "{blocks:?}");
+    let own = did.transactions.iter();
+    assert!(own.clone().all(|it| it.from == card.account));
+    let mut called = own.map(|it| it.call.as_ref()?.name.as_deref());
+    assert_eq!(called.next_back(), Some(Some("setContenthash")));
+}
+
+/// A node that keeps the state of the last blocks says so in one round trip,
+/// and nobody else is asked.
+#[test]
+fn a_node_without_old_state_says_that_there_is_more() {
+    let (engine, replay) = engine("mainnet-pruned");
+    let (answer, trips) = round_trips(&replay, || {
+        questions::show(&engine, questions::SHOWN[3]).unwrap()
+    });
+    let card = wallet(answer);
+    let did = card.activity.unwrap();
+    assert_eq!(did.older, Some(Older::NotKept));
+    assert!(
+        did.transactions
+            .iter()
+            .all(|it| it.block >= did.blocks.from)
+    );
+    let counts = replay.asked().into_iter().filter(|it| {
+        let is_count = |it: &RpcCall| it.method == "eth_getTransactionCount";
+        it.iter().filter(|it| is_count(it)).count() == 3
+    });
+    assert_eq!(counts.count(), 1, "in one of {trips} round trips");
 }
 
 #[test]
@@ -222,20 +267,14 @@ fn a_block_adds_up() {
     assert_eq!(card.transactions, receipts.len());
 }
 
-/// The hashes in the recording, the swap first.
-fn recorded_transactions(replay: &ethm_providers::ReplayRpc) -> Vec<String> {
-    let exchanges = replay.recording().exchanges.iter();
-    let asked = exchanges.filter(|it| it.method == "eth_getTransactionByHash");
-    asked
-        .map(|it| it.params[0].as_str().unwrap().to_owned())
-        .collect()
-}
+/// A swap over a router that is paid in ETH, and a transaction that failed.
+const SWAP: &str = "0xbc92464e9ee7bbbb60a60f02212681e045810eeb7f3b88397d082379bca2838f";
+const REVERTED: &str = "0x7e6f4a68858fda8f00e712caae57bf5a9960798e9d92e38feadf9894df0b81db";
 
 #[test]
 fn a_transaction_says_what_moved() {
     let (engine, replay) = engine("mainnet-commands");
-    let hash = &recorded_transactions(&replay)[0];
-    let (answer, trips) = round_trips(&replay, || questions::show(&engine, hash));
+    let (answer, trips) = round_trips(&replay, || questions::show(&engine, SWAP));
     assert_eq!(
         trips, 2,
         "the transaction, then what its contracts are called"
@@ -258,7 +297,7 @@ fn a_transaction_says_what_moved() {
         panic!("{sender:?}");
     };
     assert!(eth.token.is_native() && eth.negative);
-    assert_eq!(eth.raw, card.value);
+    assert_eq!(eth.raw, U512::from(card.value));
     assert_eq!(got.scaled(), "0.047909955082769124");
     // The pool gave wstETH for WETH, and the router between kept none.
     let pool = address!("109830a1aaad605bbf02a9dfa7b0b92ec2fb7daa");
@@ -280,9 +319,8 @@ fn a_transaction_says_what_moved() {
 
 #[test]
 fn a_swap_is_read_in_the_tokens_of_its_pool() {
-    let (engine, replay) = engine("mainnet-commands");
-    let hash = &recorded_transactions(&replay)[0];
-    let card = transaction(questions::show(&engine, hash).unwrap());
+    let (engine, _) = engine("mainnet-commands");
+    let card = transaction(questions::show(&engine, SWAP).unwrap());
     let names: Vec<_> = card
         .events
         .iter()
@@ -308,9 +346,8 @@ fn a_swap_is_read_in_the_tokens_of_its_pool() {
 
 #[test]
 fn a_transaction_that_reverted_moved_nothing() {
-    let (engine, replay) = engine("mainnet-commands");
-    let hash = &recorded_transactions(&replay)[1];
-    let card = transaction(questions::show(&engine, hash).unwrap());
+    let (engine, _) = engine("mainnet-commands");
+    let card = transaction(questions::show(&engine, REVERTED).unwrap());
     assert_eq!(card.succeeded, Some(false));
     assert_eq!((card.moved.len(), card.events.len()), (0, 0));
     assert_eq!(
@@ -348,13 +385,13 @@ fn a_symbol_stands_for_no_address() {
 /// Nothing here was held against a header, so no answer can say it was.
 #[test]
 fn what_a_node_says_is_never_proven() {
-    let (engine, replay) = engine("mainnet-commands");
+    let (engine, _) = engine("mainnet-commands");
     let mut answers: Vec<Answer> = questions::SHOWN
         .iter()
         .map(|it| questions::show(&engine, it).unwrap())
         .collect();
-    for hash in recorded_transactions(&replay) {
-        answers.push(questions::show(&engine, &hash).unwrap());
+    for hash in [SWAP, REVERTED] {
+        answers.push(questions::show(&engine, hash).unwrap());
     }
     answers.push(questions::ask(&engine, &questions::quotes()).unwrap());
     for answer in answers {

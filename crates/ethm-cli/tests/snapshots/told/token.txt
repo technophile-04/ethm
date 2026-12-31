@@ -1,23 +1,23 @@
 $ ethm show USDC
-mainnet USDC 0xa0b8…eb48 @c6 at block 26,750,029 · rpc · partial abi
-code     zeppelinos proxy → 0x4350…02dd @c7 · 0xcdfb…e3ea · 22.9 KB
+mainnet USDC 0xa0b8…eb48 @c7 at block 26,750,029 · rpc · partial abi
+code     zeppelinos proxy → 0x4350…02dd @c8 · 0xcdfb…e3ea · 22.9 KB
 source   FiatTokenV2_2 · partial match · solc 0.6.12 · 23 files
 holds    0 ETH
+recent   last 10 blocks: 751 Transfer · 84 Approval · 11 Mint · 3 Burn · 3 of other kinds
 reads    name() "USD Coin"
          symbol() "USDC"
          decimals() 6
          totalSupply() 46,993,761,060.403451 "USDC"
-         owner() 0xfcb1…ae3a @c8
+         owner() 0xfcb1…ae3a @c9
          paused() false
          version() "2"
-         blacklister() 0x0a06…78f9 @c9
+         blacklister() 0x0a06…78f9 @c10
          currency() "USD"
-         masterMinter() 0xe982…de17 @c10
-         pauser() 0x4914…8566 @c11
+         masterMinter() 0xe982…de17 @c11
+         pauser() 0x4914…8566 @c12
          rescuer() 0x0
          CANCEL_AUTHORIZATION_TYPEHASH() 0x158b…7429
          DOMAIN_SEPARATOR() 0x06c3…e335
          PERMIT_TYPEHASH() 0x6e71…26c9
-         RECEIVE_WITH_AUTHORIZATION_TYPEHASH() 0xd099…3de8
-         TRANSFER_WITH_AUTHORIZATION_TYPEHASH() 0x7c7c…2267
-next     ethm inspect @c6 · ethm source @c6
+next     ethm logs @c7 Transfer --last 50 --net --top 5 · ethm source @c7 --abi
+… not shown: 2 reads · add --all to list them

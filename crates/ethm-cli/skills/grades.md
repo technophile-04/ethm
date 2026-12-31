@@ -1,6 +1,6 @@
 # Grades: what each word proves
 
-The proven commands print grades: `inspect`, `tail`, `diff`, `why`, and `show --writes`. `show` and `call` alone print what a node said, and their first line says `rpc`.
+What is proven has grades: `inspect`, `why`, and `show`, `tail` and `diff` with `--writes`. Without it these print what a node said, as `call` and `logs` do, and their first line says `rpc`.
 
 A grade is one claim about one line. Claims are listed side by side and never added up to a score, for a reader may need one and not another.
 
@@ -37,7 +37,7 @@ logs  1 Upgraded matched their writes
 `--strict` exits 3 when a value is not proven: it has no `chain`, or a node alone said it. `--strict=dark` does so when the scope has a dark write, and `--strict=unnamed` when any write has no proven name. The answer is printed all the same.
 
 ```console
-$ ethm tail 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --from 4317229 --strict=unnamed
+$ ethm tail 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --writes --from 4317229 --strict=unnamed
 hoodi blocks 4,317,229..4,317,230 · 0xd5cb…fe1d @c1 EtnaSignalService · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%) · checked · not final
 block 4,317,229 · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
 !! tx 41 @tx1  runs 0x33be…ac66 @c2, before 0x98cb…1437 @c3
@@ -52,7 +52,7 @@ hint: the answer is complete; drop --strict to accept it
 A proxy runs other code than its own, and an upgrade can happen in the middle of a block. Names come from the code that ran at that exact point: writes before an upgrade are named by the old layout, and writes after it by the new one. `inspect` prints the code hash that was used.
 
 ```console
-$ ethm tail 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --from 4317225 --max-chars 700
+$ ethm tail 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --writes --from 4317225 --max-chars 700
 hoodi blocks 4,317,225..4,317,230 · 0xd5cb…fe1d @c1 EtnaSignalService · 5 writes · named 3 (60%) located 2 (40%) dark 0 (0%) · checked · not final
 block 4,317,225 · 4 writes · named 3 (75%) located 1 (25%) dark 0 (0%)
 !! tx 0 @tx2  runs 0x98cb…1437 @c3, before no code

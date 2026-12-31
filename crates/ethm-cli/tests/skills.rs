@@ -131,6 +131,8 @@ fn core_fits_in_its_room_and_tells_to_check_the_deployed_layout() {
 fn every_topic_in_the_list_can_be_read_and_names_its_version() {
     let user = User::on(HOODI);
     let list = user.text(&["skills", "list"]);
+    // It is what somebody types who knows nothing yet.
+    assert_eq!(user.text(&["skills"]), list);
     let topics: Vec<&str> = list
         .lines()
         .map(|line| line.split_whitespace().next().unwrap())

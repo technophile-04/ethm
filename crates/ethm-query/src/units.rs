@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use alloy_json_abi::Event;
-use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256, U512, keccak256};
 use ethm_providers::ContractCall;
 use ethm_views::Value;
 use serde::Deserialize;
@@ -26,7 +26,7 @@ const POOL_KEYS: [u8; 4] = [0x86, 0xb6, 0xbe, 0x7d];
 pub(crate) const POSITIONS: &str = "UniswapV4PositionManager";
 
 /// Which token something is an amount of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Source {
     /// The contract itself.
     Own,
@@ -42,6 +42,9 @@ pub(crate) struct Rule {
     amounts: Vec<(usize, Source)>,
     price: Option<(usize, Source, Source)>,
     only: Option<String>,
+    /// Whether its amounts are allowances. What one allows can be more than
+    /// there is, so they have no sum.
+    allows: bool,
 }
 
 /// The Unit Rules.
@@ -83,6 +86,8 @@ struct Written {
     #[serde(default)]
     price: BTreeMap<usize, (String, String)>,
     only: Option<String>,
+    #[serde(default)]
+    allows: bool,
 }
 
 impl UnitRules {
@@ -126,6 +131,11 @@ impl UnitRules {
         self.functions.get(&selector.0)
     }
 
+    /// The events of the standards.
+    pub(crate) fn events(&self) -> impl Iterator<Item = &Event> {
+        self.events.values().map(|(event, _)| event)
+    }
+
     /// The event of a standard that a log is, with its rule.
     pub(crate) fn of_event(&self, topics: &[B256]) -> Option<&(Event, Rule)> {
         self.events.get(&(*topics.first()?, topics.len()))
@@ -158,6 +168,7 @@ impl Written {
             amounts: amounts.collect::<Result<_, _>>()?,
             price,
             only: self.only.clone(),
+            allows: self.allows,
         })
     }
 }
@@ -201,7 +212,8 @@ impl Place<'_> {
 }
 
 impl Rule {
-    fn sources(&self) -> impl Iterator<Item = Source> {
+    /// Which tokens it speaks of. One can be there twice.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = Source> {
         let of_price = self.price.iter().flat_map(|(_, one, other)| [*one, *other]);
         self.amounts
             .iter()
@@ -214,6 +226,22 @@ impl Rule {
         self.only
             .as_deref()
             .is_none_or(|label| place.label == Some(label))
+    }
+
+    /// Which values are amounts, and of which token each.
+    pub(crate) fn amounts(&self, place: &Place<'_>) -> impl Iterator<Item = (usize, Source)> {
+        let holds = self.holds(place);
+        self.amounts.iter().filter(move |_| holds).copied()
+    }
+
+    /// Whether its amounts can be added up.
+    pub(crate) fn has_sums(&self) -> bool {
+        !self.allows
+    }
+
+    /// Whether the tokens are those of a pool, and not of the contract.
+    pub(crate) fn is_of_pool(&self) -> bool {
+        self.sources().any(|it| matches!(it, Source::OfPool(_)))
     }
 
     /// The tokens it needs that are known already.
@@ -316,7 +344,7 @@ impl Shown {
             _ => return false,
         };
         self.reading = Some(Reading::Amount(Amount {
-            raw,
+            raw: U512::from(raw),
             negative,
             token,
         }));

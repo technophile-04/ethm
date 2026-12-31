@@ -1,0 +1,15 @@
+$ ethm logs USDC WETH --last 5 --involving PoolManager --net
+mainnet USDC 0xa0b8…eb48 @c1, WETH 0xc02a…6cc2 @c25 · blocks 26,751,236..26,751,240 (48 s) · rpc · partial abi
+45 events in 25 transactions · 45 Transfer
+net of USDC 0xa0b8…eb48 · 12 accounts moved by 24 events · the largest each way
+  +42,175.242587  PoolManager 0x0000…8a90 @c22 · largest +36,800 @tx15
+  -55,348.229937  0x8f10…f996 @c26 · largest -36,800 @tx15
+net of WETH 0xc02a…6cc2 · 13 accounts moved by 21 events · the 3 largest each way
+  +4.846555  0x4367…f551 @c27 · in @tx16
+  +4.213696  0x0000…2149 @c28 · in @tx17
+  +0.227361  0xe6ff…e718 @c29 · in @tx18
+  -4.846555  0x77ff…5d5b @c30 · in @tx16
+  -4.213696  0x11aa…9423 @c31 · largest +12.928406 @tx17
+  -0.227361  0xc2c2…f664 @c32 · in @tx18
+next     ethm show @tx15 · ethm show @c26
+… not shown: 17 accounts · add --all to list them

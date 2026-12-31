@@ -1,0 +1,9 @@
+{
+  "about": "Logs are proven by a header that nobody vouches for.",
+  "file": "crates/ethm-query/src/logs/fetched.rs",
+  "find": "is_proven &= state.is_trusted(header)?;",
+  "replace": "state.is_trusted(header)?;",
+  "package": "ethm-query",
+  "test": "proven",
+  "caught_by": "a_header_that_nobody_vouches_for_proves_nothing"
+}

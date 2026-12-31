@@ -62,7 +62,7 @@ cargo xtask bench-state
 ```text
 ethm-cli        the `ethm` binary: arguments, text, JSON, skills, MCP
 ethm-daemon     sessions, handles, baselines, head and reorg feed
-ethm-query      what `show` and `call` answer, as a node tells it
+ethm-query      what a question is answered, as a node tells it
 ethm-registry   layouts, evidence, recipes, hints, archive, gate; `ethm-registry` binary
 ethm-views      local revm, Read Sets, why, the getter probe
 ethm-state      backends, trusted headers, slot journal, code identity

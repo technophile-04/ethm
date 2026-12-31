@@ -39,10 +39,6 @@ fn a_name_resolves_with_one_call() {
     let (node, at) = replay("mainnet-names");
     let ens = ens(node.clone());
     for (name, expected) in [
-        (
-            "shivbhonde.eth",
-            address!("1A2d838c4bbd1e73d162d0777d142c1d783Cb831"),
-        ),
         ("vitalik.eth", questions::VITALIK),
         (
             "ur.integration-tests.eth",

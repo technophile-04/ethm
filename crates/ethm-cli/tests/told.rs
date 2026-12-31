@@ -1,4 +1,4 @@
-//! `show` and `call` as the binary prints them, by what live nodes said once.
+//! What the binary prints of what a node says, by what live nodes said once.
 //! `cargo xtask record-rpc` recorded the answers under `fixtures/rpc`.
 
 mod common;
@@ -12,11 +12,18 @@ use std::{
 };
 
 use common::{HOODI, PROXY, Ran, User, budget, root};
+use ethm_providers::Recording;
 use serde_json::{Value, json};
 
-const MAINNET: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-commands.json");
-const BASE: (&str, &str) = ("base", "fixtures/rpc/base-show.json");
-const HOODI_BLOCK: (&str, &str) = ("hoodi", "fixtures/rpc/hoodi-show.json");
+const MAINNET: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-commands.json.gz");
+const BASE: (&str, &str) = ("base", "fixtures/rpc/base-show.json.gz");
+const HOODI_BLOCK: (&str, &str) = ("hoodi", "fixtures/rpc/hoodi-show.json.gz");
+
+const LOGS: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-logs.json.gz");
+const CHANGES: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-changes.json.gz");
+const PRUNED: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-pruned.json.gz");
+const ON_BASE: (&str, &str) = ("base", "fixtures/rpc/base-changes.json.gz");
+const ON_HOODI: (&str, &str) = ("hoodi", "fixtures/rpc/hoodi-changes.json.gz");
 
 const POOL_MANAGER: &str = "0x000000000004444c5dc75cB358380D2e3dE08A90";
 /// Runs the code of another account, and has many tokens.
@@ -117,6 +124,123 @@ const SNAPSHOTS: &[Asked] = &[
     ),
     ("block", HOODI_BLOCK, &["show", "latest"], 0),
     ("block-final", HOODI_BLOCK, &["show", "finalized"], 0),
+    ("wallet-pruned", PRUNED, &["show", DELEGATED], 0),
+    (
+        "logs-net",
+        LOGS,
+        &[
+            "logs", "USDC", "Transfer", "--last", "5", "--net", "--top", "5",
+        ],
+        0,
+    ),
+    (
+        "logs",
+        LOGS,
+        &["logs", "USDC", "Transfer", "--last", "5"],
+        0,
+    ),
+    (
+        "logs-by-transaction",
+        LOGS,
+        &[
+            "logs", "USDC", "Transfer", "--last", "5", "--tx", "--top", "3",
+        ],
+        0,
+    ),
+    (
+        "logs-group-by",
+        LOGS,
+        &[
+            "logs", "USDC", "Transfer", "--last", "5", "--group", "to", "--by", "value", "--top",
+            "3",
+        ],
+        0,
+    ),
+    (
+        "logs-by-value",
+        LOGS,
+        &[
+            "logs", "USDC", "Transfer", "--last", "5", "--by", "value", "--top", "3",
+        ],
+        0,
+    ),
+    (
+        "logs-where",
+        LOGS,
+        &[
+            "logs",
+            "USDC",
+            "Transfer",
+            "--last",
+            "5",
+            "--where",
+            "to=PoolManager",
+            "--top",
+            "3",
+        ],
+        0,
+    ),
+    (
+        "logs-involving",
+        LOGS,
+        &[
+            "logs",
+            "USDC",
+            "WETH",
+            "--last",
+            "5",
+            "--involving",
+            "PoolManager",
+            "--net",
+        ],
+        0,
+    ),
+    (
+        "logs-of-all-kinds",
+        LOGS,
+        &["logs", "USDC", "--last", "5"],
+        0,
+    ),
+    (
+        "logs-group",
+        LOGS,
+        &[
+            "logs",
+            "PoolManager",
+            "Swap",
+            "--last",
+            "10",
+            "--group",
+            "id",
+            "--top",
+            "5",
+        ],
+        0,
+    ),
+    (
+        "logs-no-such-event",
+        LOGS,
+        &["logs", "USDC", "Nothing", "--last", "5"],
+        2,
+    ),
+    ("tail", CHANGES, &["tail", V3_POOL, "--last", "4"], 0),
+    ("diff-token", CHANGES, &["diff", "USDC"], 0),
+    ("diff", CHANGES, &["diff", V3_POOL, "--last", "10"], 0),
+    (
+        "logs-of-base",
+        ON_BASE,
+        &["logs", "USDC", "Transfer", "--last", "3", "--net"],
+        0,
+    ),
+    ("tail-of-base", ON_BASE, &["tail", "USDC", "--last", "2"], 0),
+    ("diff-of-base", ON_BASE, &["diff", "USDC"], 0),
+    ("tail-of-all", ON_HOODI, &["tail", "--last", "5"], 0),
+    (
+        "tail-with-writes",
+        ON_HOODI,
+        &["tail", "BeaconDeposit", "--last", "5"],
+        0,
+    ),
 ];
 
 fn run_all(more: &[&str]) -> Vec<(&'static Asked, Ran)> {
@@ -188,7 +312,7 @@ fn every_answer_has_one_envelope() {
             let next = next.as_str().unwrap();
             let handle = next.split(' ').find(|word| word.starts_with('@'));
             if let Some(handle) = handle {
-                assert!(answer["refs"][handle].is_string(), "{name}: {next}");
+                assert!(!answer["refs"][handle].is_null(), "{name}: {next}");
             }
         }
     }
@@ -264,7 +388,8 @@ fn strict_turns_down_what_a_node_said() {
 fn a_hostile_symbol_is_only_text() {
     // The token with the Label `SHIB` clears the screen, and then it starts a
     // line of its own.
-    let text = fs::read_to_string(root().join(MAINNET.1)).unwrap();
+    let recording = Recording::open(&root().join(MAINNET.1)).unwrap();
+    let text = serde_json::to_string(&recording).unwrap();
     for (put, shown) in [
         ("1b5b324a", r#""\u{1b}[2J""#),
         ("0a212120", r#""\u{a}!! ""#),
@@ -524,6 +649,46 @@ fn a_malformed_line_is_wrong_by_itself() {
     }
 }
 
+/// The room is what somebody pays for, so nothing is worth going over it. How
+/// far to trust an answer and that there is more go last. A line is a mark and
+/// its end at the least.
+#[test]
+fn no_card_is_longer_than_its_cap() {
+    let ask = |recording: (&'static str, &'static str), lines: &[&[&str]]| {
+        let user = User::on(recording);
+        for line in lines {
+            for most in [0, 2, 20, 50, 80, 120, 150, 200, 300] {
+                let cap = most.to_string();
+                let text = user.text(&[*line, &["--max-chars", &cap]].concat());
+                assert!(text.chars().count() <= most, "{most} {line:?}: {text}");
+                if most >= 80 {
+                    let first = text.lines().next().unwrap();
+                    assert!(
+                        first.starts_with("mainnet") && first.contains(" · rpc"),
+                        "{text}"
+                    );
+                    assert!(
+                        text.lines().last().unwrap().starts_with('…'),
+                        "{most}: {text}"
+                    );
+                }
+            }
+        }
+    };
+    let logs = ["logs", "USDC", "Transfer", "--last", "5"];
+    let with = |more: &[&'static str]| [&logs[..], more].concat();
+    let lines = [with(&[]), with(&["--net"]), with(&["--group", "to"])];
+    ask(LOGS, &lines.each_ref().map(|it| &it[..]));
+    ask(MAINNET, &[&["show", "vitalik.eth"], &["show", "USDC"]]);
+    ask(
+        CHANGES,
+        &[
+            &["tail", V3_POOL, "--last", "4"],
+            &["diff", V3_POOL, "--last", "10"],
+        ],
+    );
+}
+
 /// A command that is printed can be run, however little room there is.
 #[test]
 fn a_tight_cap_names_no_command_without_its_handle() {
@@ -600,4 +765,22 @@ fn a_question_that_is_too_large_is_refused() {
         assert_eq!((ran.code, ran.stdout.as_str()), (2, ""), "{}", ran.stderr);
         assert!(ran.stderr.contains("is the most"), "{}", ran.stderr);
     }
+}
+
+/// A block can be named by how far back it is, so nobody has to work out its
+/// number from what another command printed.
+#[test]
+fn a_block_is_named_by_how_far_back_it_is() {
+    let user = User::on(LOGS);
+    let ask = |blocks: &[&str]| {
+        let line = ["logs", "USDC", "Transfer", "--top", "2", "--json"];
+        let answer = user.run(&[&line, blocks].concat());
+        assert_eq!(answer.code, 0, "{}", answer.shown());
+        answer.json()["data"].clone()
+    };
+    let last = ask(&["--last", "5"]);
+    assert_eq!(ask(&["--from", "-4"]), last);
+    assert_eq!(ask(&["--from=latest-4", "--to", "latest"]), last);
+    let block = user.run(&["show", "USDC", "--block", "latest-x"]);
+    assert_eq!(block.code, 2, "{}", block.shown());
 }

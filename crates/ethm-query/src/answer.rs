@@ -1,7 +1,7 @@
 //! What a question is answered with, as types.
 
-use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256};
-use ethm_providers::{ChainId, NameOrigin, ResolvedBy};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256, U512};
+use ethm_providers::{ChainId, NameOrigin, Pinned, ResolvedBy};
 use ethm_state::ProxyPattern;
 use ethm_views::{Value, ViewCall};
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,14 @@ pub enum Data {
         /// which may be at another node.
         round_trips: Option<usize>,
     },
+    /// One event.
+    Event(Box<DecodedEvent>),
+    /// What contracts emitted.
+    Logs(Box<LogsCard>),
+    /// What happened in the last blocks.
+    Tail(Box<TailCard>),
+    /// What changed between two blocks.
+    Diff(Box<DiffCard>),
 }
 
 /// A name, and where it came from.
@@ -112,7 +120,7 @@ pub enum Money {
         /// The token.
         token: Party,
         /// How many, without the sign.
-        raw: U256,
+        raw: U512,
         /// Whether it is less than nothing.
         negative: bool,
     },
@@ -190,6 +198,31 @@ pub struct ContractCard {
     pub reads: Vec<Read>,
     /// How many of those functions it has.
     pub readable: usize,
+    /// What it emitted lately. None when nobody said in time.
+    pub recent: Option<Recent>,
+}
+
+/// What a contract emitted lately.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recent {
+    /// The blocks that were read.
+    pub blocks: Blocks,
+    /// How many events there are.
+    pub count: usize,
+    /// How many of each kind, the most frequent first.
+    pub kinds: Vec<(Kind, usize)>,
+    /// How to look at the most frequent kind further.
+    pub further: Option<Further>,
+}
+
+/// What `logs` can make of a kind of event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Further {
+    /// What each account gained and lost.
+    Net,
+    /// How many there are for each value of this field.
+    Group(String),
 }
 
 /// What ENS says of an account.
@@ -235,10 +268,58 @@ pub struct WalletCard {
     pub balance: U256,
     /// What it holds of the tokens that were checked.
     pub tokens: Vec<Money>,
-    /// How many tokens were checked.
+    /// How many tokens with a Label were checked.
     pub checked: usize,
+    /// How many others were, because they moved lately.
+    pub checked_recent: usize,
     /// How many of those gave no answer.
     pub silent: usize,
+    /// What it did lately. None when nobody said.
+    pub activity: Option<ActivityCard>,
+}
+
+/// What an account did lately.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityCard {
+    /// The blocks in which everything was looked at.
+    pub blocks: Blocks,
+    /// Its last transactions and those that moved a token to it or from it,
+    /// the newest first. Its own can be older than the blocks.
+    pub transactions: Vec<ActivityLine>,
+    /// Whether there are more in the blocks.
+    pub more: bool,
+    /// Why older transactions of its own are not here. None when nothing is
+    /// left out.
+    pub older: Option<Older>,
+}
+
+/// Why older transactions are missing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Older {
+    /// The node does not keep state from so long ago.
+    NotKept,
+    /// Something else.
+    Failed(String),
+}
+
+/// A transaction as an account sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityLine {
+    /// Its hash.
+    pub hash: B256,
+    /// Its block.
+    pub block: u64,
+    /// Who sent it.
+    pub from: Party,
+    /// Whom it calls. None when it makes a contract.
+    pub to: Option<Party>,
+    /// Whether it succeeded.
+    pub succeeded: Option<bool>,
+    /// The function it calls. None when it calls nothing.
+    pub call: Option<Kind>,
+    /// What the account gained and lost by it.
+    pub net: Vec<Money>,
 }
 
 /// A block.
@@ -322,6 +403,12 @@ pub struct Moved {
 pub struct DecodedEvent {
     /// Its place in the block.
     pub index: u64,
+    /// The block.
+    pub block: u64,
+    /// The hash of the block.
+    pub block_hash: B256,
+    /// The transaction that made it.
+    pub transaction: B256,
     /// The contract that emitted it.
     pub emitter: Party,
     /// The event's name. None when nobody knows it.
@@ -368,6 +455,317 @@ pub struct TransactionCard {
     pub moved: Vec<Moved>,
     /// What was emitted, in order.
     pub events: Vec<DecodedEvent>,
+}
+
+/// Blocks from one to another, both included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocks {
+    /// The first.
+    pub from: u64,
+    /// The last.
+    pub to: u64,
+    /// How many seconds there are between the two. None when nobody said.
+    pub seconds: Option<u64>,
+    /// The first one that was asked for, when there was too much to read all.
+    pub asked: Option<u64>,
+}
+
+impl Blocks {
+    /// How many there are.
+    pub fn count(&self) -> u64 {
+        (self.to + 1).saturating_sub(self.from)
+    }
+}
+
+/// An account that a question named.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subject {
+    /// The account.
+    pub account: Party,
+    /// The ENS name it was asked for by.
+    pub ens_name: Option<String>,
+}
+
+/// A kind of event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kind {
+    /// Its name. None when nobody knows it.
+    pub name: Option<String>,
+    /// Who says so. None for an event of a standard, or when nobody does.
+    pub origin: Option<NameOrigin>,
+}
+
+/// What contracts emitted in some blocks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsCard {
+    /// The contracts. Every one when there is none here.
+    pub targets: Vec<Subject>,
+    /// The event that was asked for.
+    pub event: Option<String>,
+    /// The blocks that were read.
+    pub blocks: Blocks,
+    /// How many events there are.
+    pub count: usize,
+    /// How many transactions made them.
+    pub transactions: usize,
+    /// How many there are of each kind, the most frequent first.
+    pub kinds: Vec<(Kind, usize)>,
+    /// What was asked to be made of them.
+    pub found: Found,
+}
+
+/// What was made of logs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Found {
+    /// Those that were picked, in the order that was asked for.
+    Events(Vec<DecodedEvent>),
+    /// How many there are for each value of some fields.
+    Groups {
+        /// The fields.
+        fields: Vec<String>,
+        /// Those groups that were picked.
+        groups: Vec<Group>,
+        /// How many groups there are.
+        total: usize,
+    },
+    /// What moved, by token, the one that moved most often first.
+    Net {
+        /// Those tokens that were picked.
+        flows: Vec<Flow>,
+        /// How many tokens moved.
+        tokens: usize,
+    },
+}
+
+impl Found {
+    pub(crate) fn groups(fields: &[String], groups: Vec<Group>, total: usize) -> Self {
+        Self::Groups {
+            fields: fields.to_vec(),
+            groups,
+            total,
+        }
+    }
+}
+
+/// The logs that have some values in common.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    /// What they have in common.
+    pub key: Vec<GroupKey>,
+    /// How many there are.
+    pub count: usize,
+    /// The sum of each field that is an amount, by field and token.
+    pub sums: Vec<(String, Amount)>,
+}
+
+/// One value that the logs of a group have in common.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupKey {
+    /// A field of the event.
+    Field(Shown),
+    /// The contract that emitted them.
+    Contract(Party),
+    /// The transaction that made them.
+    Transaction {
+        /// Its hash.
+        hash: B256,
+        /// Its block.
+        block: u64,
+    },
+    /// The block.
+    Block(u64),
+    /// The kind of event.
+    Event(Kind),
+}
+
+/// What moved of one token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flow {
+    /// The token.
+    pub token: Party,
+    /// How many events say so.
+    pub events: usize,
+    /// How many accounts have more or less of it after.
+    pub accounts: usize,
+    /// Those that gained the most.
+    pub gained: Vec<NetLine>,
+    /// Those that lost the most.
+    pub lost: Vec<NetLine>,
+}
+
+/// What an account gained or lost of one token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetLine {
+    /// The account.
+    pub account: Party,
+    /// All of it together.
+    pub net: Money,
+    /// The most that moved at once.
+    pub largest: Money,
+    /// The transaction that moved that.
+    pub by: B256,
+}
+
+/// What happened in the last blocks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailCard {
+    /// The accounts that were asked about. Every one when there is none here.
+    pub targets: Vec<Subject>,
+    /// The blocks that were read. There can be none.
+    pub blocks: Blocks,
+    /// The Views of the session on the accounts.
+    pub followed: Vec<Followed>,
+    /// What there is in the blocks.
+    pub found: Tailed,
+    /// Whether the last block commits to a Change List, so that its writes can
+    /// be proven.
+    pub has_change_lists: bool,
+    /// The last block, for the next look to go on after.
+    pub last: Pinned,
+    /// Whether blocks of the look before are not on the chain any more.
+    pub is_reorg: bool,
+}
+
+/// What there is in some blocks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tailed {
+    /// The blocks that have something about the accounts, oldest first.
+    Targets(Vec<TailBlock>),
+    /// Every block, oldest first.
+    Blocks(Vec<BlockLine>),
+}
+
+/// A View, with what it returned at both ends of some blocks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Followed {
+    /// The View.
+    pub view: NamedView,
+    /// What it returned before the first block.
+    pub before: Vec<Shown>,
+    /// What it returned after the last one.
+    pub after: Vec<Shown>,
+}
+
+/// A block as one line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockLine {
+    /// Its number.
+    pub number: u64,
+    /// Its hash.
+    pub hash: B256,
+    /// Its time in seconds.
+    pub time: u64,
+    /// The rest of it.
+    pub block: BlockCard,
+}
+
+/// What a block has about some accounts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailBlock {
+    /// Its number.
+    pub number: u64,
+    /// Its hash.
+    pub hash: B256,
+    /// Its time in seconds.
+    pub time: u64,
+    /// How many events there are of each kind, those that the accounts emitted
+    /// first.
+    pub kinds: Vec<(Kind, usize)>,
+    /// How many transactions call the accounts, by function.
+    pub calls: Vec<(Kind, usize)>,
+    /// What the accounts gained and lost.
+    pub net: Vec<Moved>,
+    /// The Views that returned something else after it.
+    pub moves: Vec<ViewMove>,
+    /// The transactions, in order.
+    pub transactions: Vec<TailTransaction>,
+}
+
+/// A View that moved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewMove {
+    /// Its place among those that are followed.
+    pub view: usize,
+    /// What it returned before.
+    pub before: Vec<Shown>,
+    /// What it returned after.
+    pub after: Vec<Shown>,
+}
+
+/// A transaction that is about some accounts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailTransaction {
+    /// Its hash.
+    pub hash: B256,
+    /// Who sent it.
+    pub from: Party,
+    /// Whom it calls. None when it makes a contract.
+    pub to: Option<Party>,
+    /// Whether it succeeded. None when nobody was asked.
+    pub succeeded: Option<bool>,
+    /// The function it calls.
+    pub call: Option<Kind>,
+    /// What it emitted that is about the accounts.
+    pub events: Vec<DecodedEvent>,
+    /// What the accounts gained and lost by it.
+    pub net: Vec<Moved>,
+}
+
+/// What changed of a contract between two blocks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffCard {
+    /// The block at whose end it starts.
+    pub from: At,
+    /// The block at whose end it ends.
+    pub to: At,
+    /// The blocks between, whose events were read.
+    pub blocks: Blocks,
+    /// Whether the two ends were compared. A node need not have old state.
+    pub is_compared: bool,
+    /// Whose code it runs, when that changed.
+    pub runs: Option<RunChange>,
+    /// What it held at the start of the chain's own coin, in wei.
+    pub balance: U256,
+    /// The functions that returned something else.
+    pub changed: Vec<ReadChange>,
+    /// How many gave the same answer.
+    pub same: usize,
+    /// How many events there are.
+    pub count: usize,
+    /// How many of each kind.
+    pub kinds: Vec<(Kind, usize)>,
+    /// The newest event of some of the kinds.
+    pub samples: Vec<DecodedEvent>,
+    /// Whether the last block commits to a Change List, so that the writes can
+    /// be proven.
+    pub has_change_lists: bool,
+    /// The contract at the end.
+    pub after: ContractCard,
+}
+
+/// That a contract runs other code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunChange {
+    /// Whose code it ran before. None when it was its own.
+    pub before: Option<Party>,
+    /// Whose code it runs now.
+    pub after: Option<Party>,
+    /// The block and the transaction that changed it, when an event says so.
+    pub by: Option<(u64, B256)>,
+}
+
+/// A function that returned something else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadChange {
+    /// The function.
+    pub function: String,
+    /// What it returned before. None when it was not there or gave nothing.
+    pub before: Option<Vec<Shown>>,
+    /// What it returned after.
+    pub after: Option<Vec<Shown>>,
 }
 
 /// A View, and who named what it returns.
@@ -459,7 +857,7 @@ impl EnsCard {
 
 impl Money {
     /// So much of a token, or a bare number of it when it has no decimals.
-    pub(crate) fn new(token: Result<Token, Party>, raw: U256, negative: bool) -> Self {
+    pub(crate) fn new(token: Result<Token, Party>, raw: U512, negative: bool) -> Self {
         match token {
             Ok(token) => Self::Amount(Amount {
                 raw,

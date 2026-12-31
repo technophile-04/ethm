@@ -3,16 +3,20 @@
 mod common;
 mod questions;
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::{Address, B256, Bytes, U256, b256, hex};
 use common::{replay, rpc};
 use ethm_providers::{
-    BlockRange, BlockRef, Called, ChainRpc, ContractCall, ETH, Failure, Hints, LogFilter,
-    MULTICALL3, Pinned, ReplayRpc, Rpc, RpcCall, RpcError, StateAnswer, StateQuery,
+    BlockRange, BlockRef, CallBlock, Called, ChainRpc, ContractCall, ETH, Failure, Hints,
+    LogFilter, MULTICALL3, Pinned, ReplayRpc, Rpc, RpcCall, RpcError, RpcFailure, StateAnswer,
+    StateQuery,
 };
 use serde_json::{
     Value, json,
@@ -227,11 +231,11 @@ fn logs_of_a_range_in_parts_are_those_of_the_range() {
     let filter = questions::new_owners();
     let halved = rpc.logs(&filter, window(at)).unwrap();
     assert!(!halved.is_empty());
-    // All 8, 2 of 4, 4 of 2, and 8 of 1.
+    // All 8, and then 8 of 1: it wants the name of a contract for more.
     let sizes = |from: usize| -> Vec<usize> { node.asked()[from..].iter().map(Vec::len).collect() };
-    assert_eq!(sizes(0), [1, 2, 4, 8]);
+    assert_eq!(sizes(0), [1, 8]);
     assert_eq!(rpc.logs(&filter, window(at)).unwrap(), halved);
-    assert_eq!(sizes(4), [8], "the width is remembered");
+    assert_eq!(sizes(2), [8], "the width is remembered");
 
     let mut addresses: Vec<_> = halved.iter().map(|log| log.address).collect();
     addresses.sort();
@@ -241,7 +245,7 @@ fn logs_of_a_range_in_parts_are_those_of_the_range() {
         ..filter
     };
     assert_eq!(rpc.logs(&named, window(at)).unwrap(), halved);
-    assert_eq!(sizes(5), [1], "a named contract has a width of its own");
+    assert_eq!(sizes(3), [1], "a named contract has a width of its own");
     let places = halved.iter().map(|log| (log.block_number, log.log_index));
     assert!(places.is_sorted());
 }
@@ -505,6 +509,40 @@ fn a_node_that_takes_no_hash_is_asked_by_the_number() {
     assert!(failures.all(|it| matches!(it.failure, Failure::Refused(_))));
 }
 
+/// Calls in many blocks go out together, and the answers of each are of it, for
+/// a node that takes no hash too.
+#[test]
+fn calls_in_many_blocks_are_one_round_trip() {
+    let pinned = |number| Pinned {
+        number,
+        hash: block_hash(number),
+    };
+    let mut call = ContractCall::new(questions::USDC, questions::DECIMALS);
+    call.from = Some(questions::VITALIK);
+    let asked = [
+        (CallBlock::At(pinned(1)), vec![call.clone()]),
+        (CallBlock::At(pinned(0)), vec![call.clone(), call.clone()]),
+        (CallBlock::Before(pinned(1)), vec![call]),
+    ];
+    for takes_no_hash in [false, true] {
+        let node = OutOfOrder {
+            takes_no_hash,
+            ..OutOfOrder::default()
+        };
+        let rpc = Rpc::new(Arc::new(node), None);
+        for _ in 0..2 {
+            let said = rpc.call_in_blocks(&asked);
+            let block = |it: &Result<Called, RpcFailure>| returned(it.as_ref().unwrap())[0];
+            let blocks = said.iter().map(|of| of.iter().map(block).collect());
+            let blocks: Vec<Vec<u8>> = blocks.collect();
+            assert_eq!(blocks, [vec![1], vec![0, 0], vec![0]], "{takes_no_hash}");
+        }
+        if !takes_no_hash {
+            assert_eq!(rpc.round_trips(), 2);
+        }
+    }
+}
+
 /// Each receipt is read as that of the transaction at its place, so receipts
 /// in another order, or of other transactions, are none.
 #[test]
@@ -555,4 +593,28 @@ fn a_transaction_comes_with_its_receipt() {
     let receipt = sent.receipt.unwrap();
     assert_eq!(receipt.transaction_hash, hash);
     assert_eq!(receipt.from, sent.transaction.from);
+}
+
+/// Whatever is asked, a node that is held to a time hears nothing after it, and
+/// what holds it to a later one does not give it more.
+#[test]
+fn nothing_is_sent_once_the_time_is_over() {
+    let (rpc, node, at) = rpc("mainnet-calls");
+    let over = rpc.until(Some(Instant::now()));
+    let later = Some(Instant::now() + Duration::from_secs(60));
+    let asked = || node.asked().len();
+    let one = BlockRange {
+        from: at.number,
+        to: at.number,
+    };
+    for late in [over.until(None), over.until(later), over] {
+        let why = late.head(BlockRef::Latest).unwrap_err();
+        assert!(matches!(why.failure, Failure::Unreachable(_)), "{why}");
+        assert!(late.code(MULTICALL3, at).is_err());
+        assert!(late.logs(&LogFilter::default(), one).is_err());
+        assert_eq!((asked(), late.round_trips()), (0, 0));
+    }
+    // It is only those questions that have no time, and not the node.
+    let _ = rpc.head(BlockRef::Latest);
+    assert_eq!((asked(), rpc.round_trips()), (1, 1));
 }

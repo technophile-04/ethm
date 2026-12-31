@@ -6,7 +6,7 @@ mod questions;
 
 use alloy_primitives::Address;
 use common::{engine, round_trips};
-use ethm_providers::{BlockRef, NameOrigin};
+use ethm_providers::{BlockRef, NameOrigin, Pinned};
 use ethm_query::{
     Answer, Asked, CallText, Called, Calls, Data, HandleError, Handles, Meant, NamedView,
     OutputSelector, QueryError, Reading, Returned, Shown,
@@ -170,7 +170,7 @@ fn a_whole_signature_needs_no_abi_first() {
 #[test]
 fn a_name_stands_for_its_address_in_an_argument() {
     let (engine, _) = engine("mainnet-commands");
-    let allowance = questions::call("WETH", "allowance", &["shivbhonde.eth", "Permit2"]);
+    let allowance = questions::call("WETH", "allowance", &["vitalik.eth", "Permit2"]);
     let answer = questions::ask(&engine, &allowance).unwrap();
     let called = calls(answer).remove(0);
     let arguments = called.view.as_ref().unwrap().args().unwrap();
@@ -196,6 +196,14 @@ impl Handles for Session {
     fn accounts(&self) -> Vec<Address> {
         vec![self.0.call.spec.target]
     }
+
+    fn views(&self) -> Vec<NamedView> {
+        Vec::new()
+    }
+
+    fn place(&self, _: &[Address]) -> Option<Pinned> {
+        None
+    }
 }
 
 #[test]
@@ -214,7 +222,7 @@ fn a_view_runs_again_by_its_handle() {
             ..Calls::default()
         };
         let asked = Asked {
-            at: BlockRef::Latest,
+            at: BlockRef::Latest.into(),
             handles: &session,
             until: None,
         };
@@ -223,10 +231,10 @@ fn a_view_runs_again_by_its_handle() {
     let again = ask("@v1").unwrap();
     assert_eq!(calls(again)[0].returned, calls(first)[0].returned);
     assert!(matches!(ask("@c1"), Err(QueryError::Usage(_))));
-    assert_eq!(
-        ask("@v2"),
-        Err(QueryError::Handle(HandleError::Gone("@v2 is gone".into())))
-    );
+    let Err(QueryError::Handle(error)) = ask("@v2") else {
+        panic!("it has no such handle");
+    };
+    assert_eq!(error, HandleError::Gone("@v2 is gone".into()));
 }
 
 #[test]

@@ -1,0 +1,9 @@
+{
+  "about": "A default answer asks the source of trust for a head, and does not take only one that is there.",
+  "file": "crates/ethm-state/src/trust.rs",
+  "find": "Ok(self.0.at_hand())",
+  "replace": "self.0.anchor()",
+  "package": "ethm-state",
+  "test": "state",
+  "caught_by": "only_a_head_that_is_at_hand_is_used_beside_an_answer"
+}

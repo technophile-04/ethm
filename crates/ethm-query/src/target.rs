@@ -2,6 +2,7 @@
 
 use alloy_primitives::{Address, B256, hex};
 use ethm_providers::BlockRef;
+use serde::{Deserialize, Serialize};
 
 /// What a question is about, before anything was looked up.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,7 +12,7 @@ pub enum Target {
     /// The hash of a transaction.
     Transaction(B256),
     /// A block.
-    Block(BlockRef),
+    Block(BlockAt),
     /// A handle of the session, such as `@c1`.
     Handle(String),
     /// An ENS name. It has a dot.
@@ -39,7 +40,8 @@ impl Target {
                 )),
             };
         }
-        if let Some(block) = block_ref(text) {
+        // `-10` alone is most likely an option that somebody got wrong.
+        if let Some(block) = BlockAt::read(text).filter(|_| !text.starts_with('-')) {
             return Ok(Self::Block(block));
         }
         if is_name(text) {
@@ -68,18 +70,73 @@ fn is_name(text: &str) -> bool {
         && !text.ends_with('.')
 }
 
-/// A block as it is named: its number, `latest` or `finalized`.
-pub fn block_ref(text: &str) -> Option<BlockRef> {
-    match text {
-        "latest" => Some(BlockRef::Latest),
-        "finalized" => Some(BlockRef::Finalized),
-        // `26,748,996` is how a card prints it.
-        number if number.starts_with(|it: char| it.is_ascii_digit()) => number
-            .replace([',', '_'], "")
-            .parse()
-            .ok()
-            .map(BlockRef::Number),
-        _ => None,
+/// A whole number: only digits, or groups of three with one kind of separator
+/// between them, as a card prints `26,748,996`. A separator anywhere else is
+/// most likely a slip, and the number without it would be another block.
+fn number(text: &str) -> Option<u64> {
+    let is_digits = |it: &str| !it.is_empty() && it.bytes().all(|it| it.is_ascii_digit());
+    let separator = text.chars().find(|it| [',', '_'].contains(it));
+    let Some(separator) = separator else {
+        return is_digits(text).then(|| text.parse().ok())?;
+    };
+    let (first, rest) = text.split_once(separator)?;
+    let is_grouped = is_digits(first)
+        && first.len() <= 3
+        && rest
+            .split(separator)
+            .all(|it| it.len() == 3 && is_digits(it));
+    is_grouped.then(|| text.replace(separator, "").parse().ok())?
+}
+
+/// A block as a question names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockAt {
+    /// One that a node can be asked for as it is.
+    Is(BlockRef),
+    /// The one that is so many before the newest one. Which that is, is found
+    /// out in the command that asks, so nobody has to ask for the head first.
+    Back(u64),
+}
+
+impl Default for BlockAt {
+    fn default() -> Self {
+        Self::Is(BlockRef::Latest)
+    }
+}
+
+impl From<BlockRef> for BlockAt {
+    fn from(block: BlockRef) -> Self {
+        Self::Is(block)
+    }
+}
+
+impl BlockAt {
+    /// Reads a block: its number, its hash, `latest`, `finalized`, or how far
+    /// it is before the newest one, as `-10` or `latest-10`.
+    pub fn read(text: &str) -> Option<Self> {
+        let back = text.strip_prefix("latest").unwrap_or(text);
+        if let Some(back) = back.strip_prefix('-') {
+            return number(back).map(Self::Back);
+        }
+        Some(Self::Is(match text {
+            "latest" => BlockRef::Latest,
+            "finalized" => BlockRef::Finalized,
+            hash if hash.starts_with("0x") => BlockRef::Hash(hash.parse().ok()?),
+            _ => BlockRef::Number(number(text)?),
+        }))
+    }
+
+    /// The number of the block, when `head` is the newest one. None when it is
+    /// named in a way that only a node can answer, or is before the first.
+    pub(crate) fn number(self, head: u64) -> Option<u64> {
+        match self {
+            Self::Is(BlockRef::Latest) => Some(head),
+            Self::Is(BlockRef::Number(number)) => Some(number),
+            Self::Is(BlockRef::At(at)) => Some(at.number),
+            Self::Is(BlockRef::Finalized | BlockRef::Hash(_)) => None,
+            Self::Back(back) => head.checked_sub(back),
+        }
     }
 }
 
@@ -94,10 +151,17 @@ mod tests {
         for (text, target) in [
             (address, Target::Account(address.parse().unwrap())),
             (&hash, Target::Transaction(B256::repeat_byte(0xab))),
-            ("latest", Target::Block(BlockRef::Latest)),
-            ("finalized", Target::Block(BlockRef::Finalized)),
-            ("26748996", Target::Block(BlockRef::Number(26_748_996))),
-            ("26,748,996", Target::Block(BlockRef::Number(26_748_996))),
+            ("latest", Target::Block(BlockRef::Latest.into())),
+            ("finalized", Target::Block(BlockRef::Finalized.into())),
+            (
+                "26748996",
+                Target::Block(BlockRef::Number(26_748_996).into()),
+            ),
+            (
+                "26,748,996",
+                Target::Block(BlockRef::Number(26_748_996).into()),
+            ),
+            ("latest-10", Target::Block(BlockAt::Back(10))),
             ("@c1", Target::Handle("@c1".into())),
             ("vitalik.eth", Target::Ens("vitalik.eth".into())),
             ("Vitalik.ETH", Target::Ens("vitalik.eth".into())),
@@ -123,5 +187,43 @@ mod tests {
         ] {
             assert!(Target::read(wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_block_can_be_named_by_how_far_back_it_is() {
+        for (text, block) in [
+            ("-10", BlockAt::Back(10)),
+            ("latest-1,000", BlockAt::Back(1_000)),
+            ("-0", BlockAt::Back(0)),
+            ("-1_000_000", BlockAt::Back(1_000_000)),
+            ("17", BlockRef::Number(17).into()),
+            ("latest", BlockRef::Latest.into()),
+        ] {
+            assert_eq!(BlockAt::read(text), Some(block), "{text}");
+        }
+        for wrong in [
+            "",
+            "-",
+            "--1",
+            "latest+1",
+            "latest-",
+            "finalized-1",
+            "-x",
+            "0x12",
+            // A separator that is not where a card has it.
+            "latest-4,,_",
+            "4,,_",
+            "1,2",
+            "12,34,567",
+            "1234,567",
+            "1,234_567",
+            "1,234,",
+            ",123",
+            "-1_",
+        ] {
+            assert_eq!(BlockAt::read(wrong), None, "{wrong}");
+        }
+        assert_eq!(BlockAt::Back(3).number(10), Some(7));
+        assert_eq!(BlockAt::Back(11).number(10), None);
     }
 }

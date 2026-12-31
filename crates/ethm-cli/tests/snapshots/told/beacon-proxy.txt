@@ -1,10 +1,11 @@
 $ ethm show 0x1acce0fAAAa064bCe5E460B7d4E844FdF9f5417f
-mainnet TopUpV2 0x1acc…417f @c12 at block 26,750,029 · rpc · partial abi
-code     erc1967 beacon proxy → 0xb71d…68cc @c13 · 0x329b…311c · 4.0 KB
+mainnet TopUpV2 0x1acc…417f @c13 at block 26,750,029 · rpc · partial abi
+code     erc1967 beacon proxy → 0xb71d…68cc @c14 · 0x329b…311c · 4.0 KB
 source   TopUpV2 · partial match · solc 0.8.28 · 14 files
 holds    0 ETH
-reads    owner() result 0xf4e1…d8cf @c14
-         weth() WETH 0xc02a…6cc2 @c15
-         DISPATCHER() 0x418e…6a29 @c16
-         ETH() 0xeeee…eeee @c17
-next     ethm inspect @c12 · ethm source @c12
+recent   last 10 blocks: no events
+reads    owner() result 0xf4e1…d8cf @c15
+         weth() WETH 0xc02a…6cc2 @c16
+         DISPATCHER() 0x418e…6a29 @c17
+         ETH() 0xeeee…eeee @c18
+next     ethm inspect @c13 · ethm source @c13

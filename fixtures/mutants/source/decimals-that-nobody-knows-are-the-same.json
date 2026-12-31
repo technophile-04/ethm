@@ -1,0 +1,9 @@
+{
+  "about": "Amounts are scaled though nobody says what decimals a token had in one of their blocks.",
+  "file": "crates/ethm-query/src/spans.rs",
+  "find": "                None => None,",
+  "replace": "                None => Some(true),",
+  "package": "ethm-query",
+  "test": "logs",
+  "caught_by": "a_block_that_nobody_knows_the_decimals_of_leaves_whole_numbers"
+}

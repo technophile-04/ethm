@@ -15,7 +15,7 @@ use std::{
 };
 
 use ethm_providers::{Labels, in_parallel};
-use ethm_registry::{Getters, Pinned, Registry};
+use ethm_registry::{Pinned, Registry};
 use ethm_state::{Chain, Endpoints, OpenError};
 
 use crate::{
@@ -314,7 +314,10 @@ impl Server {
         match request {
             Request::Read(read) => {
                 let session = self.session(&read.session)?;
-                let chain = self.chain(&read)?;
+                let mut chain = self.chain(read.chain, &read.endpoints)?;
+                if read.is_beside {
+                    chain = chain.at_hand();
+                }
                 let registry = self.registry(&read)?;
                 let registry = pinned(registry.as_deref())?;
                 let own = self.home.labels(read.chain.into());
@@ -327,7 +330,9 @@ impl Server {
             }
             Request::Ask(query) => {
                 let session = self.session(&query.session)?;
-                let answer = self.told.answer(&query, &session)?;
+                let answer = self
+                    .told
+                    .answer(&query, &session, |chain, from| self.chain(chain, from))?;
                 // What was used is not the first to expire.
                 held(&session).save(&self.home.session(&query.session))?;
                 encode(&Reply::Told(Box::new(answer)))
@@ -365,27 +370,21 @@ impl Server {
 
     // --- Chains ---
 
-    fn chain(&self, read: &Read) -> Result<Arc<OpenChain>, Failed> {
-        let key = (read.chain, read.endpoints.clone());
+    fn chain(&self, chain: Chain, from: &Endpoints) -> Result<Arc<OpenChain>, Failed> {
+        let key = (chain, from.clone());
         if let Some(known) = held(&self.chains).get(&key) {
             return Ok(known.clone());
         }
         // Opening sends nothing, so two clients at once cost nothing.
-        let cache = self.home.chain(read.chain);
-        let state = read
-            .endpoints
-            .open(read.chain, &cache)
-            .map_err(|error| match error {
-                OpenError::Url => usage(error.to_string()),
-                OpenError::Recording(_) => Failed {
-                    kind: FailedKind::Missing,
-                    message: error.to_string(),
-                },
-            })?;
-        let chain = OpenChain {
-            state,
-            getters: Getters::default(),
-        };
+        let cache = self.home.chain(chain);
+        let state = from.open(chain, &cache).map_err(|error| match error {
+            OpenError::Url => usage(error.to_string()),
+            OpenError::Recording(_) => Failed {
+                kind: FailedKind::Missing,
+                message: error.to_string(),
+            },
+        })?;
+        let chain = OpenChain::new(state);
         let mut chains = held(&self.chains);
         if chains.len() >= MAX_STATES {
             chains.retain(|_, one| Arc::strong_count(one) > 1);
@@ -513,9 +512,10 @@ mod tests {
     };
 
     use alloy_primitives::{Address, address};
+    use ethm_query::BlockAt;
     use ethm_state::{
-        Anchor, BackendError, BlockId, FixtureBackend, HeadTrust, RecordedHead, State, Store,
-        TrustError, TrustedHead,
+        Anchor, BackendError, FixtureBackend, HeadTrust, RecordedHead, State, Store, TrustError,
+        TrustedHead,
     };
 
     use super::*;
@@ -543,6 +543,10 @@ mod tests {
             })
         }
 
+        fn at_hand(&self) -> Option<Anchor> {
+            None
+        }
+
         fn trust(&self) -> HeadTrust {
             self.heads.trust()
         }
@@ -566,6 +570,10 @@ mod tests {
             }))
         }
 
+        fn at_hand(&self) -> Option<Anchor> {
+            None
+        }
+
         fn trust(&self) -> HeadTrust {
             self.heads.trust()
         }
@@ -579,10 +587,13 @@ mod tests {
 
     fn over(chain: Arc<FixtureBackend>, trust: Arc<dyn TrustedHead>) -> OpenChain {
         let nowhere = Store::new("/nowhere");
-        OpenChain {
-            state: State::new(Chain::Hoodi, chain.clone(), trust, chain, nowhere),
-            getters: Getters::default(),
-        }
+        OpenChain::new(State::new(
+            Chain::Hoodi,
+            chain.clone(),
+            trust,
+            chain,
+            nowhere,
+        ))
     }
 
     /// Asks what the proxy did in the newest block.
@@ -593,11 +604,14 @@ mod tests {
             endpoints: Endpoints::default(),
             registry: None,
             layouts: Vec::new(),
-            block: BlockId::Latest,
+            block: BlockAt::default(),
             delta: Baseline::Ignore,
+            is_beside: false,
             verb: Verb::Tail {
                 contracts: vec![Target::Account(PROXY)],
                 from: None,
+                last: None,
+                moves: true,
                 after: None,
                 wait_ms: 0,
             },

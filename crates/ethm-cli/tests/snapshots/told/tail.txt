@@ -1,0 +1,9 @@
+$ ethm tail 0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640 --last 4
+mainnet UniswapV3Pool 0x88e6…5640 @c1 · blocks 26,751,237..26,751,240 (36 s) · rpc · 4byte
+block 26,751,237  7 Swap · 14 Transfer · net -1,438.657091 "USDC" +0.902972 "WETH"
+  @tx1  Swap amount0 39.9968 "USDC", amount1 -0.0246798 "WETH", sqrtPriceX96 1,619.816834 "USDC" per "WETH", 4 more fields @e1 and 2 more events · from 0xada5…f7cb @c2
+  … 6 more
+block 26,751,238  1 Swap · 2 Transfer · net +18,848.581087 "USDC" -11.627147 "WETH"
+  @tx2  Swap amount0 18,848.581087 "USDC", amount1 -11.627147 "WETH", sqrtPriceX96 1,620.815661 "USDC" per "WETH", 4 more fields @e2 and 2 more events · from 0xc8df…ebfe @c3
+2 blocks with no events or calls
+next     ethm show @tx1

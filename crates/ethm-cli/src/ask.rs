@@ -16,12 +16,15 @@ use ethm_core::{Class, Fact};
 use ethm_daemon::{
     Answer, Baseline, Build, Client, ConnectError, Cursor, Failed, FailedKind, GivenFile,
     GivenLayout, Home, Query, Question, Read, RegistryAt, Reply, Request, Shown, SlotVerdict,
-    SourceWant, Tail, Target, Thing, Verb, Why,
+    SourceWant, TAIL, Tail, Target, Thing, Verb, Why,
 };
-use ethm_providers::{BlockRef, ChainId, GivenAbi, MAINNET, NodeChoice};
-use ethm_query::{CallText, Calls, Function};
-use ethm_registry::{Pinned, Registry};
-use ethm_state::{BlockId, Chain, Endpoints};
+use ethm_providers::{BlockRef, ChainId, GivenAbi, MAINNET, NodeChoice, Pinned};
+use ethm_query::{
+    BlockAt, BlocksAsked, CallText, Calls, Data, DiffAsked, Function, Last, LogsAsked, LogsForm,
+    TailAsked,
+};
+use ethm_registry::Registry;
+use ethm_state::{Chain, Endpoints};
 use serde_json::{Value, json};
 
 use crate::{
@@ -32,7 +35,8 @@ use crate::{
     line::{self, Line},
     scope::{self, Scope},
     text::{self, Limits},
-    told, why,
+    told::{self, Writes},
+    why,
 };
 
 /// How long one question of a followed `tail` waits for a new block.
@@ -43,6 +47,13 @@ const RETRY: Duration = Duration::from_secs(3);
 const RETRIES: u32 = 10;
 /// How long a question to a node may take when nobody says otherwise.
 const TOLD: Duration = Duration::from_secs(10);
+/// How long an answer that is told waits for what was written in its blocks.
+const WRITES: Duration = Duration::from_millis(1_500);
+
+/// How many events or groups `logs` prints when nobody says, and how many
+/// accounts each way.
+const ROWS: usize = 10;
+const NET: usize = 5;
 
 /// The largest batch. It has room for the most calls, each with much in it.
 const BATCH: u64 = 4 << 20;
@@ -111,16 +122,6 @@ fn project() -> Option<PathBuf> {
     here.ancestors().find(has_settings).map(Path::to_path_buf)
 }
 
-/// The block as the told path names it.
-fn block_ref(block: BlockId) -> BlockRef {
-    match block {
-        BlockId::Latest => BlockRef::Latest,
-        BlockId::Finalized => BlockRef::Finalized,
-        BlockId::Number(number) => BlockRef::Number(number),
-        BlockId::Hash(hash) => BlockRef::Hash(hash),
-    }
-}
-
 /// The calls of a batch: the lines of a file, or of stdin when it is `-`.
 fn batch(file: &Path) -> Result<Vec<Result<CallText, String>>, Failure> {
     let mut bytes = Vec::new();
@@ -181,7 +182,7 @@ fn registry(globals: &Globals) -> Result<Option<RegistryAt>, Failure> {
 }
 
 /// The registry of `--registry` as it is now, read by this process.
-pub(crate) fn pinned(globals: &Globals) -> Result<Arc<Pinned>, Failure> {
+pub(crate) fn pinned(globals: &Globals) -> Result<Arc<ethm_registry::Pinned>, Failure> {
     let RegistryAt { at, root } = registry(globals)?
         .ok_or_else(|| Failure::usage("name the registry with --registry".into()))?;
     let (home, _) = here()?;
@@ -326,13 +327,66 @@ impl<'a> Ask<'a> {
                 };
                 self.call(calls, &named.abi)
             }
+            Reading::Logs {
+                what,
+                last,
+                from,
+                to,
+                fields,
+                involving,
+                group,
+                net,
+                tx,
+                top,
+                by,
+                named,
+            } => {
+                let form = match (net, tx) {
+                    (true, _) => LogsForm::Net,
+                    (_, true) => LogsForm::Groups(vec!["tx".into()]),
+                    _ if !group.is_empty() => LogsForm::Groups(group),
+                    _ => LogsForm::Events,
+                };
+                let mut blocks = BlocksAsked { last, from, to };
+                // A block that is named by itself is all that is meant.
+                if self.globals.block.is_some() && blocks == BlocksAsked::default() {
+                    blocks.last = Some(Last::Blocks(1));
+                }
+                let asked = LogsAsked {
+                    what,
+                    blocks,
+                    fields,
+                    involving,
+                    form,
+                    by,
+                    // An object has all, and text says how many it goes without.
+                    most: top.or(match self.globals.all || self.globals.json {
+                        true => None,
+                        false if net => Some(NET),
+                        false => Some(ROWS),
+                    }),
+                };
+                self.logs(asked, &named.abi)
+            }
             Reading::Tail {
                 contracts,
+                last,
                 from,
+                to,
                 follow,
+                writes,
                 only,
+                named,
                 given,
-            } => self.tail(&contracts, from, only, follow, &given.layout),
+            } => self.tail(&Tailing {
+                contracts: &contracts,
+                blocks: BlocksAsked { last, from, to },
+                only_writes: writes || only.is_some() || !given.layout.is_empty(),
+                only: only.map(Into::into),
+                follow,
+                abis: &named.abi,
+                layouts: &given.layout,
+            }),
             Reading::Diff { tx: Some(_), .. } => Err(Failure::usage(
                 "--tx is for a recorded block; `ethm show <hash> --writes` has those of a transaction".into(),
             )
@@ -341,9 +395,25 @@ impl<'a> Ask<'a> {
                 target,
                 range,
                 last,
+                writes,
                 tx: None,
+                named,
                 given,
-            } => self.diff(&target, range.as_deref(), last, &given.layout),
+            } => {
+                let (after, to) = match &range {
+                    Some(range) => args::range(range)?,
+                    None => (None, None),
+                };
+                self.diff(&Diffing {
+                    target: &target,
+                    after,
+                    last,
+                    to,
+                    only_writes: writes || !given.layout.is_empty(),
+                    abis: &named.abi,
+                    layouts: &given.layout,
+                })
+            }
             Reading::Inspect { target, given } => self.inspect(&target, &given.layout),
             Reading::Why {
                 target,
@@ -425,7 +495,7 @@ impl<'a> Ask<'a> {
     fn query(
         &mut self,
         question: Question,
-        at: BlockId,
+        at: BlockAt,
         files: &[PathBuf],
     ) -> Result<Told, Failure> {
         let node = self.node()?;
@@ -437,41 +507,56 @@ impl<'a> Ask<'a> {
             true => Vec::new(),
             false => self.within(move || abis(&files))?,
         };
+        // Waiting for a block is not answering.
+        let usual = match &question {
+            Question::Tail { wait_ms, .. } => TOLD + Duration::from_millis(*wait_ms),
+            _ => TOLD,
+        };
         let query = Query {
             session: self.session.clone(),
             node,
             ens: NodeChoice::new(Some(ChainId(MAINNET.chain_id)), None, of_mainnet).ok(),
-            at: block_ref(at),
+            at,
             abis,
             project: project(),
-            within_ms: self.left(Some(TOLD)).map(|it| it.as_millis() as u64),
+            within_ms: self.left(Some(usual)).map(|it| it.as_millis() as u64),
             question,
         };
-        match self.send(&Request::Ask(Box::new(query)), Some(TOLD))? {
+        match self.send(&Request::Ask(Box::new(query)), Some(usual))? {
             Reply::Told(answer) => Ok(*answer),
             _ => Err(unexpected()),
         }
         .map(|answer| Told {
             answer,
             is_recorded,
+            writes: None,
         })
     }
 
     /// Prints an answer that a node gave, in the form asked for.
     fn tell(&mut self, told: &Told) -> Result<(), Reported> {
+        let cap = (!self.globals.all).then_some(self.globals.most_chars());
+        self.tell_within(told, cap)
+    }
+
+    /// Prints an answer in at most `cap` characters, or all of it.
+    fn tell_within(&mut self, told: &Told, cap: Option<usize>) -> Result<(), Reported> {
         let answer = &told.answer;
         let asks_proof = self.globals.strict.is_some();
         let refusal =
             told::unanswered(answer).or_else(|| told::refusal(answer).filter(|_| asks_proof));
-        let cap = (!self.globals.all).then_some(self.globals.most_chars());
-        let lines = told::card(answer, told.ago(), cap);
+        let extra = told::Extra {
+            ago: told.ago(),
+            writes: told.writes.as_ref(),
+        };
+        let lines = told::card(answer, extra, cap);
         let is_json = self.globals.json && self.kept.is_none();
         let things = match is_json {
-            true => told::things(answer),
+            true => told::things(answer, extra),
             false => line::things(&lines),
         };
         let handles = self.mint(answer.chain, things.clone())?;
-        let object = || told::object(answer, refusal.as_ref(), &things, &handles);
+        let object = || told::object(answer, extra, refusal.as_ref(), &things, &handles);
         if self.kept.is_some() {
             self.kept = Some(Kept {
                 text: line::write(&lines, &handles, false),
@@ -497,7 +582,7 @@ impl<'a> Ask<'a> {
             )
             .into());
         }
-        let at = self.globals.block.unwrap_or(BlockId::Latest);
+        let at = self.globals.block.unwrap_or_default();
         let mut told = self.query(Question::Call(calls), at, abis)?;
         if self.wants_proof() {
             let note = match Chain::of(told.answer.chain) {
@@ -507,6 +592,141 @@ impl<'a> Ask<'a> {
             told.answer.trust.notes.push(note);
         }
         self.tell(&told)
+    }
+
+    fn logs(&mut self, asked: LogsAsked, abis: &[PathBuf]) -> Result<(), Reported> {
+        if self.globals.delta {
+            return Err(Failure::usage(
+                "`logs` keeps no place: `ethm tail` has what is new since the last look".into(),
+            )
+            .into());
+        }
+        let at = self.globals.block.unwrap_or_default();
+        let question = |proofs| Question::Logs {
+            asked: asked.clone(),
+            proofs,
+        };
+        let proven = self.proven_first(self.if_asked(), abis, |it| {
+            let chain = it.provable()?;
+            let proofs = it.endpoints(chain)?;
+            let proven = it.query(question(Some(proofs)), at, abis)?;
+            it.tell(&proven)
+        })?;
+        let Some(note) = proven.note() else {
+            return Ok(());
+        };
+        let mut told = self.query(question(None), at, abis)?;
+        told.answer.trust.notes.extend(note);
+        self.tell(&told)
+    }
+
+    /// Whether only writes can be meant: `--delta` compares them, and so does
+    /// the recording of a whole chain, which has nothing of what nodes tell.
+    fn has_only_writes(&self) -> Result<bool, Failure> {
+        if self.globals.delta {
+            return Ok(true);
+        }
+        let node = self.node()?;
+        let recorded = node.url().strip_prefix("fixture:");
+        Ok(recorded.is_some_and(|it| Path::new(it).is_dir()))
+    }
+
+    /// How far a question that a node can answer has to be proven.
+    fn if_asked(&self) -> Proof {
+        match self.wants_proof() {
+            true => Proof::First,
+            false => Proof::None,
+        }
+    }
+
+    /// Answers with proof what is asked for so, and says what the told answer
+    /// has to say in its place where a chain has none.
+    ///
+    /// A proof that is there and does not hold is no answer, and nothing that
+    /// is only told goes in its place.
+    fn proven_first(
+        &mut self,
+        proof: Proof,
+        abis: &[PathBuf],
+        prove: impl FnOnce(&mut Self) -> Result<(), Reported>,
+    ) -> Result<Proven, Reported> {
+        if proof == Proof::Only && !abis.is_empty() {
+            return Err(Failure::usage(
+                "--abi names what a node says, and what is proven is named by --layout".into(),
+            )
+            .into());
+        }
+        if proof == Proof::None {
+            return Ok(Proven::NotAsked);
+        }
+        match prove(self) {
+            // What cannot be proven is still answered, and it says so.
+            Err(Reported::Before(failure))
+                if proof == Proof::First && failure.code == "not_available" =>
+            {
+                Ok(Proven::Without(format!("not proven: {}", failure.message)))
+            }
+            ended => ended.map(|()| Proven::Answered),
+        }
+    }
+
+    /// What the contracts of an answer wrote in its blocks, by their Change
+    /// Lists. It comes over another line to the daemon, and an answer that is
+    /// there does not wait long for it, and not at all for the beacon chain.
+    ///
+    /// The last block is named by its hash: a head that is at hand can be some
+    /// blocks behind it.
+    fn writes(&self, told: &mut Told) -> Option<Writes> {
+        let chain = Chain::of(told.answer.chain)?;
+        let account = |it: &ethm_query::Subject| Target::Account(it.account.address);
+        let (last, count, verb) = match &told.answer.data {
+            Data::Tail(it) if it.has_change_lists && !it.targets.is_empty() => {
+                let count = it.blocks.count();
+                let verb = Verb::Tail {
+                    contracts: it.targets.iter().map(account).collect(),
+                    from: None,
+                    last: Some(count),
+                    moves: false,
+                    after: None,
+                    wait_ms: 0,
+                };
+                (it.last.hash, count, verb)
+            }
+            Data::Diff(it) if it.has_change_lists => {
+                let count = it.to.number - it.from.number;
+                let verb = Verb::Diff {
+                    contract: Target::Account(it.after.account.address),
+                    after: None,
+                    last: Some(count),
+                };
+                (it.to.hash, count, verb)
+            }
+            _ => return None,
+        };
+        // A longer range is a question of its own.
+        if count == 0 || count > TAIL {
+            return None;
+        }
+        let mut read = self.read_on(chain, verb, None, &[]).ok()?;
+        read.block = BlockRef::Hash(last).into();
+        read.is_beside = true;
+        let within = self.left(Some(WRITES)).map(|it| it.min(WRITES));
+        let until = within.map(|it| Instant::now() + it);
+        let (home, build) = here().ok()?;
+        let mut line = Client::connect(home, build, None, until).ok()?;
+        match line.ask_within(&Request::Read(Box::new(read)), within) {
+            Ok(Reply::Answer { answer, .. }) => Writes::of(answer),
+            // What does not pass is not left out in silence.
+            Ok(Reply::Failed(failed)) if failed.kind == FailedKind::Check => {
+                let note = format!(
+                    "its Change Lists did not pass their check: {}",
+                    failed.message
+                );
+                told.answer.trust.notes.push(note);
+                None
+            }
+            _ => None,
+        }
     }
 
     fn show(&mut self, showing: &Showing<'_>) -> Result<(), Reported> {
@@ -519,34 +739,27 @@ impl<'a> Ask<'a> {
             || showing.writes
             || !showing.check_slots.is_empty()
             || !showing.layouts.is_empty();
-        if only_proven && !showing.abis.is_empty() {
-            return Err(Failure::usage(
-                "--abi names what a node says, and what is proven is named by --layout".into(),
-            )
-            .into());
-        }
-        let mut note = None;
-        if only_proven || self.wants_proof() {
-            match self.show_proven(target.clone(), block, showing) {
-                // What cannot be proven is still answered, and it says so.
-                Err(Reported::Before(failure))
-                    if !only_proven && failure.code == "not_available" =>
-                {
-                    note = Some(format!("not proven: {}", failure.message));
-                }
-                ended => return ended,
-            }
-        } else if self.globals.delta {
+        let proof = match only_proven {
+            true => Proof::Only,
+            false => self.if_asked(),
+        };
+        let proven = self.proven_first(proof, showing.abis, |it| {
+            it.show_proven(target.clone(), block, showing)
+        })?;
+        if self.globals.delta && matches!(proven, Proven::NotAsked) {
             return Err(Failure::usage(
                 "--delta is for what is proven: `ethm inspect <contract> --delta`, or `ethm show <block> --writes --delta`".into(),
             )
             .into());
         }
+        let Some(note) = proven.note() else {
+            return Ok(());
+        };
         let question = match target {
             Target::Block => Question::Block,
             _ => Question::Show(showing.target.into()),
         };
-        let at = block.or(self.globals.block).unwrap_or(BlockId::Latest);
+        let at = block.or(self.globals.block).unwrap_or_default();
         let mut told = self.query(question, at, showing.abis)?;
         told.answer.trust.notes.extend(note);
         self.tell(&told)
@@ -585,11 +798,11 @@ impl<'a> Ask<'a> {
     fn prove(
         &mut self,
         verb: Verb,
-        block: Option<BlockId>,
+        block: Option<BlockAt>,
         files: &[PathBuf],
     ) -> Result<Answer, Failure> {
         self.chain = self.provable()?;
-        let read = self.read(verb, block, files)?;
+        let read = self.read_on(self.chain, verb, block, files)?;
         match self.send(&Request::Read(Box::new(read)), None)? {
             Reply::Answer { answer, problem } => {
                 self.problem = problem;
@@ -599,32 +812,45 @@ impl<'a> Ask<'a> {
         }
     }
 
-    fn read(&self, verb: Verb, block: Option<BlockId>, files: &[PathBuf]) -> Result<Read, Failure> {
+    /// Where the parts of a proof come from.
+    fn endpoints(&self, chain: Chain) -> Result<Endpoints, Failure> {
         let globals = self.globals;
-        let rpc = endpoint(globals.rpc.as_ref(), "RPC", self.chain)
+        let rpc = endpoint(globals.rpc.as_ref(), "RPC", chain)
             .or_else(|| variable("ETH_RPC_URL"))
             .map(recording)
             .transpose()?;
+        Ok(Endpoints {
+            rpc,
+            bal_rpc: endpoint(globals.bal_rpc.as_ref(), "BAL_RPC", chain),
+            beacon: endpoint(globals.beacon.as_ref(), "BEACON", chain),
+            checkpoint: globals.checkpoint,
+        })
+    }
+
+    fn read_on(
+        &self,
+        chain: Chain,
+        verb: Verb,
+        block: Option<BlockAt>,
+        files: &[PathBuf],
+    ) -> Result<Read, Failure> {
+        let globals = self.globals;
         if let (Some(_), Some(_)) = (block, globals.block) {
             return Err(twice());
         }
         Ok(Read {
             session: self.session.clone(),
-            chain: self.chain,
-            endpoints: Endpoints {
-                rpc,
-                bal_rpc: endpoint(globals.bal_rpc.as_ref(), "BAL_RPC", self.chain),
-                beacon: endpoint(globals.beacon.as_ref(), "BEACON", self.chain),
-                checkpoint: globals.checkpoint,
-            },
+            chain,
+            endpoints: self.endpoints(chain)?,
             registry: registry(globals)?,
             layouts: given(files)?,
-            block: block.or(globals.block).unwrap_or(BlockId::Latest),
+            block: block.or(globals.block).unwrap_or_default(),
             delta: match (globals.delta, globals.full) {
                 (false, _) => Baseline::Ignore,
                 (true, false) => Baseline::Since,
                 (true, true) => Baseline::Reset,
             },
+            is_beside: false,
             verb,
         })
     }
@@ -716,7 +942,7 @@ impl<'a> Ask<'a> {
     fn show_proven(
         &mut self,
         target: Target,
-        block: Option<BlockId>,
+        block: Option<BlockAt>,
         showing: &Showing<'_>,
     ) -> Result<(), Reported> {
         let verb = Verb::Show {
@@ -775,27 +1001,46 @@ impl<'a> Ask<'a> {
         }
     }
 
-    fn diff(
-        &mut self,
-        target: &str,
-        range: Option<&str>,
-        last: Option<u64>,
-        files: &[PathBuf],
-    ) -> Result<(), Reported> {
-        let (contract, block) = args::target(target)?;
+    fn diff(&mut self, diffing: &Diffing<'_>) -> Result<(), Reported> {
+        let (contract, block) = args::target(diffing.target)?;
         if block.is_some() || matches!(contract, Target::Block | Target::Transaction(_)) {
             return Err(Failure::usage(
                 "`diff` compares a contract at two blocks; `ethm show <block> --writes` has what one block wrote".into(),
             )
             .into());
         }
-        let (after, to) = range.map(args::range).transpose()?.unwrap_or_default();
+        if diffing.to.is_some() && self.globals.block.is_some() {
+            return Err(twice().into());
+        }
+        let proof = match diffing.only_writes || self.has_only_writes()? {
+            true => Proof::Only,
+            false => self.if_asked(),
+        };
+        let proven =
+            self.proven_first(proof, diffing.abis, |it| it.diff_proven(contract, diffing))?;
+        let Some(note) = proven.note() else {
+            return Ok(());
+        };
+        let asked = DiffAsked {
+            target: diffing.target.into(),
+            after: diffing.after,
+            last: diffing.last,
+            to: diffing.to,
+        };
+        let at = self.globals.block.unwrap_or_default();
+        let mut told = self.query(Question::Diff(asked), at, diffing.abis)?;
+        told.answer.trust.notes.extend(note);
+        told.writes = self.writes(&mut told);
+        self.tell(&told)
+    }
+
+    fn diff_proven(&mut self, contract: Target, diffing: &Diffing<'_>) -> Result<(), Reported> {
         let verb = Verb::Diff {
             contract,
-            after,
-            last,
+            after: diffing.after,
+            last: count(diffing.last)?,
         };
-        let Answer::Diff(range) = self.prove(verb, to, files)? else {
+        let Answer::Diff(range) = self.prove(verb, diffing.to, diffing.layouts)? else {
             return Err(unexpected().into());
         };
         let (chain, limits) = (self.chain, self.limits());
@@ -811,6 +1056,9 @@ impl<'a> Ask<'a> {
 
     fn inspect(&mut self, text: &str, files: &[PathBuf]) -> Result<(), Reported> {
         let (target, _) = args::target(text)?;
+        if matches!(&target, Target::Handle(handle) if handle.starts_with("@e")) {
+            return self.inspect_event(text);
+        }
         let is_contract = match &target {
             Target::Account(_) | Target::Name(_) | Target::Label(_) => true,
             Target::Handle(handle) => handle.starts_with("@c"),
@@ -844,6 +1092,33 @@ impl<'a> Ask<'a> {
             Vec::new,
             scope::inspect_refusal(&found, self.globals.strict),
         )
+    }
+
+    /// An event is in a receipt, and that is held against the header of its
+    /// block. Who does not insist on that hears what the node says where a
+    /// chain has no proof.
+    fn inspect_event(&mut self, handle: &str) -> Result<(), Reported> {
+        let cap = self.limits_of_whole().cap;
+        let question = |proofs| Question::Event {
+            handle: handle.into(),
+            proofs,
+        };
+        let proof = match self.globals.strict {
+            Some(_) => Proof::Only,
+            None => Proof::First,
+        };
+        let proven = self.proven_first(proof, &[], |it| {
+            let chain = it.provable()?;
+            let proofs = it.endpoints(chain)?;
+            let proven = it.query(question(Some(proofs)), BlockAt::default(), &[])?;
+            it.tell_within(&proven, cap)
+        })?;
+        let Some(note) = proven.note() else {
+            return Ok(());
+        };
+        let mut told = self.query(question(None), BlockAt::default(), &[])?;
+        told.answer.trust.notes.extend(note);
+        self.tell_within(&told, cap)
     }
 
     fn source(
@@ -928,15 +1203,87 @@ impl<'a> Ask<'a> {
         }
     }
 
-    fn tail(
+    fn tail(&mut self, tailing: &Tailing<'_>) -> Result<(), Reported> {
+        if tailing.follow && self.globals.timeout.is_some() {
+            return Err(Failure::usage("--follow never ends, so not --timeout".into()).into());
+        }
+        if tailing.follow && (self.globals.block.is_some() || tailing.blocks.to.is_some()) {
+            return Err(Failure::usage(
+                "--follow has no last block, so not --to and not --block".into(),
+            )
+            .into());
+        }
+        if tailing.blocks.to.is_some() && self.globals.block.is_some() {
+            return Err(twice().into());
+        }
+        let proof = match tailing.only_writes || self.has_only_writes()? {
+            true => Proof::Only,
+            false => self.if_asked(),
+        };
+        let proven = self.proven_first(proof, tailing.abis, |it| it.tail_proven(tailing))?;
+        let Some(note) = proven.note() else {
+            return Ok(());
+        };
+        let question = |since: Option<Pinned>, wait: Duration| Question::Tail {
+            asked: TailAsked {
+                targets: tailing.contracts.to_vec(),
+                blocks: match since {
+                    Some(_) => BlocksAsked::default(),
+                    None => tailing.blocks,
+                },
+                since,
+            },
+            wait_ms: wait.as_millis() as u64,
+        };
+        let at = self.globals.block.unwrap_or_default();
+        let mut told = self.query(question(None, Duration::ZERO), at, tailing.abis)?;
+        loop {
+            let Data::Tail(card) = &told.answer.data else {
+                return Err(unexpected().into());
+            };
+            let last = card.last;
+            told.answer.trust.notes.extend(note.clone());
+            told.writes = self.writes(&mut told);
+            self.tell(&told)?;
+            if !tailing.follow {
+                return Ok(());
+            }
+            // After the first look, one that found no new block says nothing.
+            told = self.again(|it| {
+                let next = it.query(question(Some(last), FOLLOW), at, tailing.abis)?;
+                let is_new = matches!(&next.answer.data, Data::Tail(it) if it.blocks.count() > 0 || it.is_reorg);
+                Ok(is_new.then_some(next))
+            })?;
+        }
+    }
+
+    /// Asks until there is something to print. A node that is down for a moment
+    /// is no reason to stop watching. What does not verify is.
+    fn again<T>(
         &mut self,
-        contracts: &[String],
-        from: Option<u64>,
-        only: Option<args::Only>,
-        follow: bool,
-        files: &[PathBuf],
-    ) -> Result<(), Reported> {
-        let contracts: Vec<Target> = contracts
+        mut ask: impl FnMut(&mut Self) -> Result<Option<T>, Failure>,
+    ) -> Result<T, Reported> {
+        let mut failures = 0;
+        loop {
+            match ask(self) {
+                Ok(Some(found)) => return Ok(found),
+                Ok(None) => failures = 0,
+                Err(failure) if failure.exit == 5 && failures < RETRIES => {
+                    failures += 1;
+                    self.say(&failure);
+                    thread::sleep(RETRY);
+                }
+                Err(failure) => {
+                    self.say(&failure);
+                    return Err(Reported::After(failure));
+                }
+            }
+        }
+    }
+
+    fn tail_proven(&mut self, tailing: &Tailing<'_>) -> Result<(), Reported> {
+        let contracts: Vec<Target> = tailing
+            .contracts
             .iter()
             .map(|contract| match args::target(contract)? {
                 (target, None) => Ok(target),
@@ -945,28 +1292,24 @@ impl<'a> Ask<'a> {
                 )),
             })
             .collect::<Result<_, _>>()?;
-        if follow && self.globals.timeout.is_some() {
-            return Err(Failure::usage("--follow never ends, so not --timeout".into()).into());
-        }
-        if follow && self.globals.block.is_some() {
-            return Err(Failure::usage("--follow has no last block, so not --block".into()).into());
-        }
-        let question = |from: Option<u64>, after: Option<Cursor>, wait: Duration| Verb::Tail {
+        let last = count(tailing.blocks.last)?;
+        let question = |after: Option<Cursor>, wait: Duration| Verb::Tail {
             contracts: contracts.clone(),
-            from,
+            from: tailing.blocks.from.filter(|_| after.is_none()),
+            last: last.filter(|_| after.is_none()),
+            moves: true,
             after,
             wait_ms: wait.as_millis() as u64,
         };
-        let only = only.map(Into::into);
-        let Answer::Tail(first) = self.prove(question(from, None, Duration::ZERO), None, files)?
-        else {
+        let (only, files) = (tailing.only, tailing.layouts);
+        let first = self.prove(question(None, Duration::ZERO), tailing.blocks.to, files)?;
+        let Answer::Tail(first) = first else {
             return Err(unexpected().into());
         };
-        if !follow {
+        if !tailing.follow {
             return self.tail_once(*first, only);
         }
         let mut tail = first;
-        let mut failures = 0;
         self.say_problem(None);
         loop {
             // The first look always says where it starts. After it, a look
@@ -985,32 +1328,18 @@ impl<'a> Ask<'a> {
                 }
             }
             let after = tail.head;
-            tail = loop {
-                let before = self.problem.clone();
-                let next = self.prove(question(None, Some(after), FOLLOW), None, files);
-                self.say_problem(before.as_deref());
-                match next {
-                    Ok(Answer::Tail(next)) if next.blocks.is_empty() && next.reorg.is_none() => {
-                        failures = 0;
+            tail = self.again(|it| {
+                let before = it.problem.clone();
+                let next = it.prove(question(Some(after), FOLLOW), None, files);
+                it.say_problem(before.as_deref());
+                match next? {
+                    Answer::Tail(next) if next.blocks.is_empty() && next.reorg.is_none() => {
+                        Ok(None)
                     }
-                    Ok(Answer::Tail(next)) => {
-                        failures = 0;
-                        break next;
-                    }
-                    Ok(_) => return Err(unexpected().into()),
-                    // A node that is down for a moment is no reason to stop
-                    // watching. What does not verify is.
-                    Err(failure) if failure.exit == 5 && failures < RETRIES => {
-                        failures += 1;
-                        self.say(&failure);
-                        thread::sleep(RETRY);
-                    }
-                    Err(failure) => {
-                        self.say(&failure);
-                        return Err(Reported::After(failure));
-                    }
+                    Answer::Tail(next) => Ok(Some(next)),
+                    _ => Err(unexpected()),
                 }
-            };
+            })?;
         }
     }
 
@@ -1101,10 +1430,77 @@ struct Showing<'a> {
     is_whole: bool,
 }
 
+/// What `diff` was asked for.
+struct Diffing<'a> {
+    target: &'a str,
+    after: Option<BlockAt>,
+    last: Option<Last>,
+    to: Option<BlockAt>,
+    only_writes: bool,
+    abis: &'a [PathBuf],
+    layouts: &'a [PathBuf],
+}
+
+/// What `tail` was asked for.
+struct Tailing<'a> {
+    contracts: &'a [String],
+    blocks: BlocksAsked,
+    only_writes: bool,
+    only: Option<Class>,
+    follow: bool,
+    abis: &'a [PathBuf],
+    layouts: &'a [PathBuf],
+}
+
+/// How far a question has to be proven.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// Not at all: a node answers it.
+    None,
+    /// Where there is a proof. A node answers it where there is none.
+    First,
+    /// There is no other answer.
+    Only,
+}
+
+/// What became of a question on the proven path.
+enum Proven {
+    /// Nobody asked for proof.
+    NotAsked,
+    /// It is answered there.
+    Answered,
+    /// There is no proof, and this says why.
+    Without(String),
+}
+
+impl Proven {
+    /// What the told answer has to say of it. None when it is answered.
+    fn note(self) -> Option<Option<String>> {
+        match self {
+            Self::NotAsked => Some(None),
+            Self::Without(why) => Some(Some(why)),
+            Self::Answered => None,
+        }
+    }
+}
+
+/// The number of blocks to read with proof.
+fn count(last: Option<Last>) -> Result<Option<u64>, Failure> {
+    match last {
+        None => Ok(None),
+        Some(Last::Blocks(count)) => Ok(Some(count)),
+        Some(Last::Seconds(_)) => Err(Failure::usage(
+            "--last takes a number of blocks where writes are proven, and not a time".into(),
+        )),
+    }
+}
+
 /// An answer that a node gave.
 struct Told {
     answer: ethm_query::Answer,
     is_recorded: bool,
+    /// What the other path says was written meanwhile.
+    writes: Option<Writes>,
 }
 
 impl Told {

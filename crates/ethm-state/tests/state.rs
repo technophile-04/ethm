@@ -130,6 +130,8 @@ enum Lie {
     ProofWithoutSlots,
     CodeByte,
     BlockOfAnother,
+    /// The receipts of the upgrade, and the block before it is not there.
+    NoReceiptsAfterAHole,
 }
 
 struct Liar {
@@ -188,6 +190,14 @@ impl StateBackend for Liar {
             }
             Lie::NoTransactions => block.transactions = b"[]".into(),
             Lie::NoReceipts => block.receipts = b"[]".into(),
+            Lie::NoReceiptsAfterAHole => {
+                let header = FullHeader::decode(&mut block.header_rlp.as_ref()).unwrap();
+                match header.number {
+                    4_317_228 => return Err(BackendError::NotFound("that block".into())),
+                    4_317_229 => block.receipts = b"[]".into(),
+                    _ => {}
+                }
+            }
             _ => {}
         }
         Ok(block)
@@ -306,6 +316,58 @@ fn a_wrong_change_list_alone_is_refused() {
         };
         assert_eq!(*block, hash);
         assert!(!error.is_missing(), "{error}");
+    }
+}
+
+/// What was emitted is read without the Change List, and the header has the
+/// hash of the receipts and of the transactions too.
+#[test]
+fn receipts_that_a_header_does_not_commit_to_are_refused() {
+    let honest = recording("hoodi-upgrade");
+    let emitted = |lie| {
+        let liar = Arc::new(Liar {
+            honest: honest.clone(),
+            lie,
+        });
+        let state = state(Chain::Hoodi, liar, &honest);
+        let upgrade = state.find(BlockId::Number(4_317_229)).unwrap();
+        state.emitted(&[upgrade])
+    };
+    // One that lies only about the Change List says what was emitted.
+    let blocks = emitted(Lie::ChangedValue).unwrap();
+    let (hash, receipt) = blocks[0].each().nth(41).unwrap();
+    assert_eq!(hash, UPGRADE);
+    assert!(receipt.logs.iter().any(|it| it.address == PROXY));
+    for lie in [Lie::NoReceipts, Lie::NoTransactions] {
+        let error = emitted(lie).map(|_| ()).unwrap_err();
+        assert!(
+            matches!(error, StateError::Block { .. }),
+            "{lie:?}: {error}"
+        );
+        assert!(!error.is_missing(), "{lie:?}: {error}");
+    }
+}
+
+/// Of some blocks that are read together, one that is not there says nothing of
+/// one that does not hold.
+#[test]
+fn a_failed_check_comes_before_a_missing_block() {
+    let honest = recording("hoodi-upgrade");
+    let liar = Arc::new(Liar {
+        honest: honest.clone(),
+        lie: Lie::NoReceiptsAfterAHole,
+    });
+    let state = state(Chain::Hoodi, liar, &honest);
+    let last = state.find(BlockId::Number(4_317_230)).unwrap();
+    let headers = state.range(4_317_227, &last).unwrap();
+    let missing = state.emitted(&headers[..2]).map(|_| ()).unwrap_err();
+    assert!(missing.is_missing(), "{missing}");
+    for error in [
+        state.emitted(&headers).map(|_| ()).unwrap_err(),
+        state.blocks(&headers).unwrap_err(),
+    ] {
+        assert!(!error.is_missing(), "{error}");
+        assert!(matches!(error, StateError::Block { .. }), "{error}");
     }
 }
 
@@ -1085,9 +1147,57 @@ impl TrustedHead for Says {
         self.0.lock().unwrap().clone()
     }
 
+    fn at_hand(&self) -> Option<Anchor> {
+        None
+    }
+
     fn trust(&self) -> HeadTrust {
         HeadTrust::Unchecked
     }
+}
+
+/// Has this at hand, and nobody may ask it for more.
+struct Holds(Option<Anchor>);
+
+impl TrustedHead for Holds {
+    fn anchor(&self) -> Result<Option<Anchor>, TrustError> {
+        panic!("it was asked for a head")
+    }
+
+    fn at_hand(&self) -> Option<Anchor> {
+        self.0
+    }
+
+    fn trust(&self) -> HeadTrust {
+        HeadTrust::Recorded
+    }
+}
+
+/// Who does not wait for a trusted head uses the one that is there. It can be
+/// some blocks behind the block that is asked about, and then nothing vouches
+/// for that one.
+#[test]
+fn only_a_head_that_is_at_hand_is_used_beside_an_answer() {
+    let chain = recording("hoodi-upgrade");
+    let (latest, finalized) = chain.heads().unwrap();
+    let with = |held| {
+        let state = over(Chain::Hoodi, chain.clone(), &chain, Arc::new(Holds(held)));
+        state.at_hand()
+    };
+    let trusts = |state: &State, hash| {
+        let header = state.header(hash).unwrap();
+        let lists = state.lists(std::slice::from_ref(&header)).unwrap();
+        assert_eq!(lists[0].trusted, state.is_trusted(&header).unwrap());
+        lists[0].trusted
+    };
+    let held = with(Some(Anchor { latest, finalized }));
+    assert!(trusts(&held, latest) && trusts(&held, finalized));
+    let behind = with(Some(Anchor {
+        latest: finalized,
+        finalized,
+    }));
+    assert!(trusts(&behind, finalized) && !trusts(&behind, latest));
+    assert!(!trusts(&with(None), latest));
 }
 
 /// Nobody to ask is one thing. Something forged is another, and an answer

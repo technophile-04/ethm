@@ -16,7 +16,9 @@ use serde::Deserialize;
 use serde_json::{json, value::RawValue};
 
 use crate::{
-    backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want},
+    backend::{
+        BackendError, BlockId, Capabilities, ServedBlock, ServedReceipts, StateBackend, Want,
+    },
     chain::Chain,
 };
 
@@ -82,11 +84,29 @@ fn call_for(want: &Want) -> Call {
     }
 }
 
-fn header_rlp(node: &Node, block: &[u8]) -> Result<Bytes, EndpointError> {
-    wire::header_rlp(block).map(Bytes::from).map_err(|error| {
+/// The header in a block object. A node says which hash it has, and a header
+/// that has another one is not the block that the node has: when that was asked
+/// for by its number, nothing else would tell.
+fn header_rlp(node: &Node, block: &[u8]) -> Result<Bytes, BackendError> {
+    #[derive(Deserialize)]
+    struct Named {
+        #[serde(default)]
+        hash: Option<B256>,
+    }
+    let odd = |error: &dyn std::fmt::Display| {
         node.endpoint()
             .failed(format!("a header that is not one: {error}"))
-    })
+    };
+    let rlp = wire::header_rlp(block).map_err(|error| odd(&error))?;
+    let named: Named = serde_json::from_slice(block).map_err(|error| odd(&error))?;
+    let hash = keccak256(&rlp);
+    match named.hash.filter(|named| *named != hash) {
+        Some(named) => Err(BackendError::Contradiction {
+            endpoint: node.endpoint().name().into(),
+            problem: format!("the header of block {named} hashes to {hash}"),
+        }),
+        None => Ok(rlp.into()),
+    }
 }
 
 fn hex(node: &Node, value: &RawValue, what: &str) -> Result<Bytes, EndpointError> {
@@ -98,10 +118,10 @@ fn hex(node: &Node, value: &RawValue, what: &str) -> Result<Bytes, EndpointError
 }
 
 /// The bytes a reader wants, from the answer that has them.
-fn wanted(node: &Node, want: &Want, answer: Json) -> Result<Bytes, EndpointError> {
+fn wanted(node: &Node, want: &Want, answer: Json) -> Result<Bytes, BackendError> {
     match want {
         Want::Header(_) => header_rlp(node, answer.get().as_bytes()),
-        Want::Code { .. } => hex(node, &answer, "code"),
+        Want::Code { .. } => Ok(hex(node, &answer, "code")?),
         Want::ChangeList(_) | Want::Proof { .. } => Ok(bytes(answer).into()),
     }
 }
@@ -213,6 +233,18 @@ impl StateBackend for VerifiedRpc {
         })
     }
 
+    fn receipts(&self, hash: B256) -> Result<ServedReceipts, BackendError> {
+        let calls = vec![block_call(BlockId::Hash(hash), true), receipts_call(hash)];
+        let answers = self.ask(calls, None);
+        let [block, receipts] = <[_; 2]>::try_from(answers).expect("each call has an answer");
+        let body: Body = serde_json::from_str(block?.get())
+            .map_err(|_| self.rpc.endpoint().failed("a block without transactions"))?;
+        Ok(ServedReceipts {
+            transactions: bytes(body.transactions),
+            receipts: bytes(receipts?),
+        })
+    }
+
     fn change_list(&self, hash: B256) -> Result<Vec<u8>, BackendError> {
         self.one(Want::ChangeList(hash)).map(Vec::from)
     }
@@ -277,7 +309,7 @@ impl StateBackend for VerifiedRpc {
         let answers = self.ask(wants.iter().map(call_for).collect(), patience);
         let answers = wants.iter().zip(answers);
         answers
-            .map(|(want, answer)| Ok(wanted(&self.rpc, want, answer?)?))
+            .map(|(want, answer)| wanted(&self.rpc, want, answer?))
             .collect()
     }
 }

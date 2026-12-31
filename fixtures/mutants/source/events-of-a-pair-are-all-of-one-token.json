@@ -1,0 +1,9 @@
+{
+  "about": "The tokens that a pair names are not held to its blocks once it said something of itself.",
+  "file": "crates/ethm-query/src/spans.rs",
+  "find": "rule.sources().map(move |source| (contract, pool, source))",
+  "replace": "rule.sources().map(move |_| (contract, pool, Source::Own))",
+  "package": "ethm-query",
+  "test": "logs",
+  "caught_by": "a_pair_that_is_a_token_too_is_held_to_the_tokens_it_names"
+}

@@ -4,9 +4,9 @@
 
 pub(crate) mod node;
 
-use std::{fs, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
-use ethm_providers::{ReplayRpc, Rpc};
+use ethm_providers::{Recording, ReplayRpc, Rpc};
 use ethm_query::Engine;
 
 /// The recording, and an engine that knows nothing but what it asks of it.
@@ -16,9 +16,10 @@ pub(crate) fn engine(name: &str) -> (Engine, Arc<ReplayRpc>) {
 
 /// The same, over a recording whose text was changed.
 pub(crate) fn changed(name: &str, change: impl FnOnce(&str) -> String) -> (Engine, Arc<ReplayRpc>) {
-    let file = format!("../../fixtures/rpc/{name}.json");
+    let file = format!("../../fixtures/rpc/{name}.json.gz");
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
-    let text = change(&fs::read_to_string(file).unwrap());
+    let text = serde_json::to_string(&Recording::open(&file).unwrap()).unwrap();
+    let text = change(&text);
     let replay = Arc::new(ReplayRpc::new(serde_json::from_str(&text).unwrap()));
     let chain_id = replay.recording().chain_id;
     let rpc = Rpc::new(replay.clone(), None);

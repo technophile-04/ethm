@@ -11,8 +11,8 @@ use ethm_providers::{
     AbiLookup, BlockRef, ChainId, EnsUniversal, Labels, NameProvider, Rpc, Sourcify, Web,
 };
 use ethm_query::{
-    Answer, Asked, CallText, Calls, Engine, Function, Handles, NoHandles, OutputSelector,
-    QueryError, Sources, Target,
+    Answer, Asked, BlockAt, BlocksAsked, CallText, Calls, DiffAsked, Engine, Function, Handles,
+    Last, LogsAsked, LogsForm, NoHandles, OutputSelector, QueryError, Sources, TailAsked, Target,
 };
 
 /// Uniswap v4, whose source matches all but its metadata.
@@ -56,7 +56,7 @@ pub(crate) fn engine(rpc: Rpc, web: Arc<dyn Web>, chain_id: u64) -> Engine {
 /// Asks at the newest block, which a recording has only one of.
 pub(crate) fn newest<'a>(handles: &'a dyn Handles) -> Asked<'a> {
     Asked {
-        at: BlockRef::Latest,
+        at: BlockRef::Latest.into(),
         handles,
         until: None,
     }
@@ -98,7 +98,7 @@ pub(crate) fn ask(engine: &Engine, calls: &Calls) -> Result<Answer, QueryError> 
 pub(crate) const SHOWN: [&str; 5] = [
     POOL_MANAGER,
     "USDC",
-    "shivbhonde.eth",
+    "vitalik.eth",
     "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
     "0x1acce0fAAAa064bCe5E460B7d4E844FdF9f5417f",
 ];
@@ -132,7 +132,7 @@ pub(crate) fn calls() -> Vec<Calls> {
         call("UniswapV4StateView", "getSlot0", &[V4_POOL]),
         call("USDC", "balanceOf(address)(uint256)", &["PoolManager"]),
         call("USDC", "decimals()(uint8)", &[]),
-        call("WETH", "allowance", &["shivbhonde.eth", "Permit2"]),
+        call("WETH", "allowance", &["vitalik.eth", "Permit2"]),
         by_somebody(),
     ]
 }
@@ -140,3 +140,126 @@ pub(crate) fn calls() -> Vec<Calls> {
 /// The first four bytes of the topic of `Swap` in Uniswap v3.
 pub(crate) const V3_SWAP: B256 =
     alloy_primitives::b256!("c42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67");
+
+/// A question about what happened in some blocks.
+#[derive(Clone, Debug)]
+pub(crate) enum About {
+    Logs(LogsAsked),
+    Tail(TailAsked),
+    Diff(DiffAsked),
+}
+
+/// Asks what happened, up to the newest block.
+pub(crate) fn happened(engine: &Engine, about: &About) -> Result<Answer, QueryError> {
+    let asked = newest(&NoHandles);
+    match about {
+        About::Logs(it) => engine.logs(it, None, &asked),
+        About::Tail(it) => engine.tail(it, &asked),
+        About::Diff(it) => engine.diff(it, &asked),
+    }
+}
+
+pub(crate) fn last(count: u64) -> BlocksAsked {
+    BlocksAsked {
+        last: Some(Last::Blocks(count)),
+        ..BlocksAsked::default()
+    }
+}
+
+/// The logs of the last blocks, of which so many are shown.
+pub(crate) fn logs(what: &[&str], blocks: u64, form: LogsForm, most: usize) -> LogsAsked {
+    LogsAsked {
+        what: what.iter().map(|it| (*it).to_owned()).collect(),
+        blocks: last(blocks),
+        form,
+        most: Some(most),
+        ..LogsAsked::default()
+    }
+}
+
+pub(crate) fn by(fields: &[&str]) -> LogsForm {
+    LogsForm::Groups(fields.iter().map(|it| (*it).to_owned()).collect())
+}
+
+pub(crate) fn tail(targets: &[&str], blocks: u64) -> About {
+    About::Tail(TailAsked {
+        targets: targets.iter().map(|it| (*it).to_owned()).collect(),
+        blocks: last(blocks),
+        since: None,
+    })
+}
+
+pub(crate) fn diff(target: &str, blocks: u64) -> About {
+    About::Diff(DiffAsked {
+        target: target.into(),
+        last: Some(Last::Blocks(blocks)),
+        ..DiffAsked::default()
+    })
+}
+
+/// How many blocks the questions about USDC look at.
+pub(crate) const FEW: u64 = 5;
+
+/// What was emitted on mainnet: every form of `logs`, and what it can pick by.
+pub(crate) fn logs_on_mainnet() -> Vec<About> {
+    let transfers = ["USDC", "Transfer"];
+    let of = |form, most| logs(&transfers, FEW, form, most);
+    [
+        of(LogsForm::Net, 5),
+        of(LogsForm::Events, 10),
+        of(LogsForm::Events, 3),
+        of(by(&["tx"]), 3),
+        LogsAsked {
+            by: Some("value".into()),
+            ..of(by(&["to"]), 3)
+        },
+        LogsAsked {
+            by: Some("value".into()),
+            ..of(LogsForm::Events, 3)
+        },
+        LogsAsked {
+            fields: vec![("to".into(), "PoolManager".into())],
+            ..of(LogsForm::Events, 3)
+        },
+        LogsAsked {
+            involving: Some("PoolManager".into()),
+            ..logs(&["USDC", "WETH"], FEW, LogsForm::Net, 5)
+        },
+        // The same blocks by where they start.
+        LogsAsked {
+            blocks: BlocksAsked {
+                from: Some(BlockAt::Back(FEW - 1)),
+                ..BlocksAsked::default()
+            },
+            ..of(LogsForm::Net, 5)
+        },
+        logs(&["USDC"], FEW, LogsForm::Events, 10),
+        logs(&["PoolManager", "Swap"], 10, by(&["id"]), 5),
+    ]
+    .map(About::Logs)
+    .into()
+}
+
+/// What happened around contracts of mainnet, and what they say since.
+pub(crate) fn changes_on_mainnet() -> Vec<About> {
+    vec![
+        tail(&[V3_POOL], 4),
+        tail(&["PoolManager"], 2),
+        diff("USDC", 10),
+        diff(V3_POOL, 10),
+    ]
+}
+
+/// On a chain whose headers commit to no Change List.
+pub(crate) fn on_base() -> Vec<About> {
+    vec![
+        About::Logs(logs(&["USDC", "Transfer"], 3, LogsForm::Net, 5)),
+        tail(&["USDC"], 2),
+        diff("USDC", 10),
+    ]
+}
+
+/// On a chain that serves Change Lists.
+pub(crate) fn on_hoodi() -> Vec<About> {
+    vec![tail(&[], 5), tail(&["BeaconDeposit"], 5)]
+}

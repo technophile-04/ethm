@@ -1,0 +1,9 @@
+$ ethm tail USDC --last 2
+base USDC 0x8335…2913 @c1 · blocks 77,707,778..77,707,779 · rpc · 4byte
+block 77,707,778  9 Transfer · 3 calls: 3 transfer
+  @tx9  Transfer from 0xdd71…e4d3 @c12, to 0xa742…b9c3 @c13, value 80.14042 "USDC" @e1 · from 0xdd71…e4d3
+  … 6 more
+block 77,707,779  11 Transfer · 4 calls: 4 transfer
+  @tx10  Transfer from 0x53e4…de07 @c14, to 0x4e5b…8c55 @c15, value 5.2 "USDC" @e2 · from 0x53e4…de07
+  … 10 more
+next     ethm show @tx9

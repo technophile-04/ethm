@@ -100,8 +100,7 @@ pub(crate) const IMPLEMENTATION: B256 =
     b256!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
 
 /// Names, and the addresses they are known to have.
-pub(crate) const NAMES: [(&str, Option<Address>); 6] = [
-    ("shivbhonde.eth", None),
+pub(crate) const NAMES: [(&str, Option<Address>); 5] = [
     ("vitalik.eth", Some(VITALIK)),
     // The test of ENS for a client that uses the Universal Resolver. One that
     // does not gets 0x1111….

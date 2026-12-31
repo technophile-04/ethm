@@ -1,0 +1,9 @@
+{
+  "about": "Of two logs that differ in one place the first one is taken.",
+  "file": "crates/ethm-providers/src/ordered.rs",
+  "find": "if *known.get() != log =>",
+  "replace": "if *known.get() != log && false =>",
+  "package": "ethm-providers",
+  "test": "history",
+  "caught_by": "logs_that_contradict_each_other_are_no_answer_wherever_they_come_from"
+}

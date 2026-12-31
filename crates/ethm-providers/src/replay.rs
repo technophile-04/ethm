@@ -2,10 +2,12 @@
 
 use std::{
     fs,
+    io::{self, Read},
     path::Path,
     sync::{Mutex, PoisonError},
 };
 
+use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use serde_json::{
     Value,
@@ -18,6 +20,9 @@ use crate::{
     hosts,
     web::{Fetch, Web},
 };
+
+/// What a gzip file starts with.
+const GZIP: [u8; 2] = [0x1f, 0x8b];
 
 /// A recorded exchange. `cargo xtask record-rpc` writes it, and nobody writes
 /// one by hand: that would be a node that may not exist.
@@ -38,6 +43,40 @@ pub struct Recording {
     /// What was fetched beside the node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fetched: Vec<Fetched>,
+}
+
+impl Recording {
+    /// Reads a file that [`Recording::packed`] wrote, or the same as plain
+    /// JSON.
+    pub fn open(file: &Path) -> Result<Self, RecordingError> {
+        let failed = |problem: String| RecordingError {
+            file: file.display().to_string(),
+            problem,
+        };
+        if file.is_dir() {
+            return Err(failed(
+                "it is a recorded chain, and only what is proven is read from one".into(),
+            ));
+        }
+        let mut bytes = fs::read(file).map_err(|error| failed(error.to_string()))?;
+        if bytes.starts_with(&GZIP) {
+            let mut json = Vec::new();
+            let mut packed = MultiGzDecoder::new(&*bytes);
+            packed
+                .read_to_end(&mut json)
+                .map_err(|error| failed(error.to_string()))?;
+            bytes = json;
+        }
+        serde_json::from_slice(&bytes).map_err(|error| failed(error.to_string()))
+    }
+
+    /// The bytes of its file. They have no time in them, so that the same
+    /// recording is the same file.
+    pub fn packed(&self) -> io::Result<Vec<u8>> {
+        let mut packed = GzEncoder::new(Vec::new(), Compression::best());
+        serde_json::to_writer(&mut packed, self)?;
+        packed.finish()
+    }
 }
 
 /// One question to a node, and its answer. With neither a result nor an error
@@ -98,19 +137,7 @@ impl ReplayRpc {
 
     /// Answers from a file.
     pub fn open(file: &Path) -> Result<Self, RecordingError> {
-        let failed = |problem: String| RecordingError {
-            file: file.display().to_string(),
-            problem,
-        };
-        if file.is_dir() {
-            return Err(failed(
-                "it is a recorded chain, and only what is proven is read from one".into(),
-            ));
-        }
-        let bytes = fs::read(file).map_err(|error| failed(error.to_string()))?;
-        let recording =
-            serde_json::from_slice(&bytes).map_err(|error| failed(error.to_string()))?;
-        Ok(Self::new(recording))
+        Recording::open(file).map(Self::new)
     }
 
     /// The recording.

@@ -1,0 +1,9 @@
+{
+  "about": "A handle of an event names what its transaction emitted in another block, after it was mined again.",
+  "file": "crates/ethm-query/src/show/transaction.rs",
+  "find": "sent.receipt.filter(|it| it.block_hash == block)",
+  "replace": "sent.receipt.filter(|_| !block.is_zero())",
+  "package": "ethm-query",
+  "test": "logs",
+  "caught_by": "an_event_is_looked_at_by_its_handle"
+}

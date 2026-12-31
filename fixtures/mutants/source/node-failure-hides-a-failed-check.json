@@ -1,0 +1,9 @@
+{
+  "about": "A check that failed is not said when the node beside it did not answer.",
+  "file": "crates/ethm-query/src/engine.rs",
+  "find": "Err(error) if error.is_failed_check() => Err(error),",
+  "replace": "Err(error) if error.is_failed_check() && settled.is_ok() => Err(error),",
+  "package": "ethm-query",
+  "test": "proven",
+  "caught_by": "a_failed_check_is_said_before_what_a_node_does_not_have"
+}

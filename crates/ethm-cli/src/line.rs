@@ -90,6 +90,8 @@ enum Span {
         link: Option<String>,
     },
     Handle(Thing),
+    /// The same, where each line needs it to be read alone.
+    EachHandle(Thing),
     /// The same handle again, in a command to run next.
     Again(Thing),
 }
@@ -131,6 +133,12 @@ impl Line {
         self
     }
 
+    /// The same, printed even when a line before it has that handle.
+    pub(crate) fn handle_again(mut self, thing: Thing) -> Self {
+        self.0.push(Span::EachHandle(thing));
+        self
+    }
+
     /// The handle of something that has one in another line, as an argument.
     pub(crate) fn again(mut self, thing: Thing) -> Self {
         self.0.push(Span::Again(thing));
@@ -169,7 +177,7 @@ impl Line {
             .iter()
             .map(|span| match span {
                 Span::Text { text, .. } => text.chars().count(),
-                Span::Handle(_) | Span::Again(_) => HANDLE,
+                Span::Handle(_) | Span::EachHandle(_) | Span::Again(_) => HANDLE,
             })
             .sum()
     }
@@ -193,7 +201,7 @@ impl Line {
                     }
                     room -= count;
                 }
-                Span::Handle(_) | Span::Again(_) if room < HANDLE => break,
+                Span::Handle(_) | Span::EachHandle(_) | Span::Again(_) if room < HANDLE => break,
                 handle => {
                     kept.0.push(handle);
                     room -= HANDLE;
@@ -285,7 +293,7 @@ pub(crate) fn things(lines: &[Line]) -> Vec<Thing> {
     let mut things: Vec<Thing> = Vec::new();
     for line in lines {
         for span in &line.0 {
-            if let Span::Handle(thing) = span
+            if let Span::Handle(thing) | Span::EachHandle(thing) = span
                 && !things.contains(thing)
             {
                 things.push(thing.clone());
@@ -320,7 +328,7 @@ fn link(url: &str) -> Option<&str> {
 pub(crate) fn argument(line: &Line, things: &[Thing], handles: &[String]) -> String {
     let piece = |span: &Span| match span {
         Span::Text { text, .. } => safe(text),
-        Span::Handle(thing) | Span::Again(thing) => {
+        Span::Handle(thing) | Span::EachHandle(thing) | Span::Again(thing) => {
             let at = things.iter().position(|known| known == thing);
             at.and_then(|at| handles.get(at))
                 .cloned()
@@ -364,12 +372,13 @@ pub(crate) fn write(lines: &[Line], handles: &[String], decorate: bool) -> Strin
                         out += &safe(handle);
                     }
                 }
-                Span::Handle(thing) => {
+                Span::Handle(thing) | Span::EachHandle(thing) => {
                     let position = things.iter().position(|known| known == thing);
                     // At the start of a line it is what the line is called by.
+                    let is_each = at == 0 || matches!(span, Span::EachHandle(_));
                     let leads = at == 0;
                     if let Some(position) = position
-                        && (!std::mem::replace(&mut given[position], true) || leads)
+                        && (!std::mem::replace(&mut given[position], true) || is_each)
                         && let Some(handle) = handles.get(position)
                     {
                         let handle = safe(handle);

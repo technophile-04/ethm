@@ -54,7 +54,7 @@ pub(crate) struct Args {
 type Questions = fn(&Asked) -> Result;
 
 /// Each recording: its name, its chain and its questions.
-const RECORDINGS: [(&str, &str, Questions); 10] = [
+const RECORDINGS: [(&str, &str, Questions); 15] = [
     ("mainnet-calls", "mainnet", calls),
     ("mainnet-state", "mainnet", state),
     ("mainnet-names", "mainnet", names),
@@ -65,6 +65,19 @@ const RECORDINGS: [(&str, &str, Questions); 10] = [
     ("mainnet-commands", "mainnet", commands_of_all_kinds),
     ("hoodi-show", "hoodi", newest_block),
     ("base-show", "base", newest_block),
+    ("mainnet-pruned", "mainnet", busy_wallet),
+    ("mainnet-logs", "mainnet", |it| {
+        happened(it, &commands::logs_on_mainnet())
+    }),
+    ("mainnet-changes", "mainnet", |it| {
+        happened(it, &commands::changes_on_mainnet())
+    }),
+    ("base-changes", "base", |it| {
+        happened(it, &commands::on_base())
+    }),
+    ("hoodi-changes", "hoodi", |it| {
+        happened(it, &commands::on_hoodi())
+    }),
 ];
 
 pub(crate) fn run(args: &Args) -> Result {
@@ -118,7 +131,7 @@ fn record(args: &Args, name: &str, chain: &str, questions: Questions) -> Result 
         exchanges: kept.exchanges.clone(),
         fetched: kept.fetched.clone(),
     };
-    let bytes = serde_json::to_vec(&recording)?;
+    let bytes = recording.packed()?;
     println!(
         "  {} at block {}: {} questions, {:.1} KB from {}",
         profile.name,
@@ -130,7 +143,7 @@ fn record(args: &Args, name: &str, chain: &str, questions: Questions) -> Result 
     if !args.check {
         let directory = root().join("fixtures/rpc");
         fs::create_dir_all(&directory)?;
-        fs::write(directory.join(format!("{name}.json")), bytes)?;
+        fs::write(directory.join(format!("{name}.json.gz")), bytes)?;
     }
     Ok(())
 }
@@ -436,6 +449,38 @@ fn newest_block(asked: &Asked) -> Result {
     let engine = asked.engine(chain_id);
     asked.timed("show latest", || commands::show(&engine, "latest"))?;
     asked.timed("show finalized", || commands::show(&engine, "finalized"))?;
+    Ok(())
+}
+
+/// A wallet whose older transactions this node cannot find.
+fn busy_wallet(asked: &Asked) -> Result {
+    let target = commands::SHOWN[3];
+    let answer = asked.timed(&format!("show {target}"), || {
+        patiently(|| commands::show(&asked.engine(1), target))
+    })?;
+    let ethm_query::Data::Wallet(card) = answer.data else {
+        return Err("it is a wallet".into());
+    };
+    let older = card.activity.and_then(|it| it.older);
+    match older == Some(ethm_query::Older::NotKept) {
+        true => Ok(()),
+        false => Err("ask a node that keeps the state of the last blocks only".into()),
+    }
+}
+
+/// What happened in the last blocks, asked twice as the other commands are.
+fn happened(asked: &Asked, questions: &[commands::About]) -> Result {
+    let chain_id = asked.rpc.chain_id()?;
+    asked.recorder.forget();
+    let engine = asked.engine(chain_id);
+    for about in questions {
+        let alone = asked.engine(chain_id);
+        for (time, engine) in [("cold", &alone), ("warm", &alone), ("after all", &engine)] {
+            asked.timed(&format!("{about:?}, {time}"), || {
+                patiently(|| commands::happened(engine, about))
+            })?;
+        }
+    }
     Ok(())
 }
 

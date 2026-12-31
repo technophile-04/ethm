@@ -2,7 +2,13 @@
 
 `ethm` made proof the only way to read anything. A question about a balance or a quote then waited for proofs that public nodes serve slowly or not at all, and people asked another tool. So there are two paths. By default an answer is **told**: a node or another **Provider** said it, nothing checked it, and the answer says so. With `--verify` it is **proven**: `ethm_core::verify` checked every byte against a trusted header, as before.
 
-`show` and `call` are told. `ethm-query` answers them from what `ethm-providers` was told. `inspect`, `tail`, `diff`, `why` and `source` are on the proven path, and so is `show` with `--writes` or `--check-slot`, which ask for what only a proof can say. A call is not proven by `--verify` yet: the answer stays `rpc`, one line says so, and `why` runs the same function on checked state.
+`show`, `call`, `logs`, `tail` and `diff` are told. `ethm-query` answers them from what `ethm-providers` was told. `inspect`, `why` and `source` are on the proven path, and so are `show`, `tail` and `diff` with `--writes`, and `show` with `--check-slot`, which ask for what only a proof can say. A call is not proven by `--verify` yet: the answer stays `rpc`, one line says so, and `why` runs the same function on checked state.
+
+`logs --verify` and `inspect` of an event are the two questions of `ethm-query` that read checked state. `State` holds every receipt of the blocks to the header, which also shows that no log was left out, and `ethm-query` picks and adds up the logs as it does with told ones. The answer is `proven` when a source of trust vouches for each of those headers. The names of events and the decimals of a token are still told, and the badge has its second word for the names. Which blocks a proven answer is about is read from checked headers too, since a node that says another time of a block would make the range shorter and nothing would show it.
+
+`inspect` of an event asks for the proof first, by the hash of the block that its **Handle** was given for. Only a chain with no proofs falls back to the node's word, and with `--strict` nothing does.
+
+A default `tail` or `diff` can have the count of the storage writes beside what it was told, where a node serves Change Lists. It never waits for that: a head that is trusted already makes it `proven`, and nobody is asked for one.
 
 **Types keep the two apart.** Told data is made in `ethm-providers`, which links no kernel crate: not `ethm-core`, not `ethm-eip8317` and not `ethm-registry`. It cannot name a checked input, so no mistake in it can make one. `cargo xtask guardrails` fails on such a dependency, also through another crate or behind a feature that is off, although those crates are below it. The proven path uses the same transport, and what comes back is only bytes to it until `State` had them checked. Told data is cached in another directory than proven data.
 

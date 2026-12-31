@@ -16,6 +16,7 @@ use std::{
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::ValueGrade;
 use ethm_providers::ChainId;
+use ethm_query::NamedView;
 use ethm_state::{StatePoint, write_private};
 use ethm_views::{Outcome, ReadSet, ViewEval};
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,18 @@ pub(crate) fn key(chain: ChainId, thing: &Thing) -> B256 {
     match thing {
         Thing::Account(account) => account.into_word(),
         Thing::Transaction(hash) => *hash,
+        Thing::Event {
+            block,
+            transaction,
+            index,
+        } => alloy_primitives::keccak256(
+            [
+                block.as_slice(),
+                transaction.as_slice(),
+                &index.to_be_bytes(),
+            ]
+            .concat(),
+        ),
         Thing::View(view) => view.call.spec.id(chain.0),
         Thing::Write(fact) => alloy_primitives::keccak256(
             [
@@ -208,6 +221,9 @@ pub(crate) struct Session {
     /// A file from before there were Views has none.
     #[serde(default, rename = "view_handles")]
     views: Table,
+    /// A file from before events had handles has none.
+    #[serde(default, rename = "event_handles")]
+    events: Table,
     #[serde(flatten)]
     places: Places,
     #[serde(skip)]
@@ -267,6 +283,7 @@ impl Session {
             &mut session.transactions,
             &mut session.writes,
             &mut session.views,
+            &mut session.events,
         ] {
             table.index();
         }
@@ -332,6 +349,7 @@ impl Session {
             &self.transactions,
             &self.writes,
             &self.views,
+            &self.events,
         ]
         .iter()
         .map(|table| table.held.len())
@@ -352,6 +370,7 @@ impl Session {
                 }
                 Thing::Write(_) => format!("@w{}", self.writes.give(chain, thing, now)),
                 Thing::View(_) => format!("@v{}", self.views.give(chain, thing, now)),
+                Thing::Event { .. } => format!("@e{}", self.events.give(chain, thing, now)),
             })
             .collect()
     }
@@ -361,7 +380,7 @@ impl Session {
     pub(crate) fn resolve(&mut self, handle: &str, chain: ChainId) -> Result<Thing, Failed> {
         let unknown = || {
             usage(format!(
-                "no handle {handle} in this session: show, call, tail, diff and why print the ones there are"
+                "no handle {handle} in this session: show, call, logs, tail, diff and why print the ones there are"
             ))
         };
         let name = handle.strip_prefix('@').ok_or_else(unknown)?;
@@ -373,6 +392,7 @@ impl Session {
             "tx" => &mut self.transactions,
             "w" => &mut self.writes,
             "v" => &mut self.views,
+            "e" => &mut self.events,
             _ => return Err(unknown()),
         };
         if number == 0 || number > table.last {
@@ -405,6 +425,21 @@ impl Session {
         on_chain
             .filter_map(|held| match held.thing {
                 Thing::Account(account) => Some(account),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The Views on a chain that have a handle, the one that was used last
+    /// first.
+    pub(crate) fn views(&self, chain: ChainId) -> Vec<NamedView> {
+        let held = self.views.held.values();
+        let mut on_chain: Vec<&Held> = held.filter(|held| held.chain == chain).collect();
+        on_chain.sort_by_key(|held| std::cmp::Reverse(held.used));
+        on_chain
+            .into_iter()
+            .filter_map(|held| match &held.thing {
+                Thing::View(view) => Some((**view).clone()),
                 _ => None,
             })
             .collect()

@@ -24,7 +24,7 @@ pub enum BlockRef {
 
 /// One block that everything a command asks is asked at. It always has a
 /// hash, so no two questions can be about two blocks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Pinned {
     /// Its number.
     pub number: u64,
@@ -88,6 +88,9 @@ pub struct Block {
     /// The price of gas that is burned.
     #[serde(default)]
     pub base_fee_per_gas: Option<U256>,
+    /// The hash of its Change List, on a chain that commits to one.
+    #[serde(default)]
+    pub block_access_list_hash: Option<B256>,
     /// Its transactions in order.
     pub transactions: Vec<Transaction>,
 }
@@ -163,10 +166,22 @@ impl Receipt {
     /// block, and one that reverted has none.
     pub(crate) fn has_its_own_logs(&self) -> bool {
         let is_its = |log: &Log| {
-            log.transaction_hash == self.transaction_hash && log.block_hash == self.block_hash
+            log.transaction_hash == self.transaction_hash
+                && log.block_hash == self.block_hash
+                && log.block_number == self.block_number
+                && !log.removed
         };
         self.logs.iter().all(is_its) && (self.logs.is_empty() || self.succeeded() != Some(false))
     }
+}
+
+/// A transaction that is in a block, with what came of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mined {
+    /// The transaction.
+    pub transaction: Transaction,
+    /// What came of it.
+    pub receipt: Receipt,
 }
 
 /// One log.
@@ -189,6 +204,15 @@ pub struct Log {
     pub transaction_index: U64,
     /// Its own place in the block.
     pub log_index: U64,
+    /// Whether its block is no longer on the chain. A node says so of one that
+    /// it gave before, and it is no part of any answer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub removed: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde gives a reference
+fn is_false(it: &bool) -> bool {
+    !it
 }
 
 fn quantity<'de, D: Deserializer<'de>>(from: D) -> Result<u64, D::Error> {

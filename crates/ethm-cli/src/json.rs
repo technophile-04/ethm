@@ -105,6 +105,15 @@ pub(crate) fn with_refs(
             Thing::Transaction(hash) => json!(hash),
             Thing::Write(fact) => json!(fact.id()),
             Thing::View(view) => json!(view.call.spec.id(chain.0)),
+            Thing::Event {
+                block,
+                transaction,
+                index,
+            } => json!({
+                "block": block,
+                "tx": transaction,
+                "log": index.to_string(),
+            }),
         };
     }
     answer

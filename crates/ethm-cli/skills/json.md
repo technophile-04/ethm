@@ -1,33 +1,36 @@
 # JSON, exit codes and events
 
-`--json` prints one object. It is never cut, whatever `--max-chars` says. `show` and `call` have the first of these forms, and what is proven has the second. In both:
+`--json` prints one object. It is never cut, whatever `--max-chars` says. What a node says has the first of these forms, and what is proven has the second. In both:
 
 - `ok` is false when there is an `error` with a `code`, a `message` and a `hint`. A failed `--strict` keeps `data` beside the error. A failed check (exit 4) has no `data`.
 - Decoded integers are decimal strings. Addresses, hashes, slots and raw words are `0x` hex.
 - Text that came from the chain has `"untrusted": true` beside it, and is cut at 64 characters. Where it was cut, `bytes` has all of a string.
 - `refs` holds the handles. In a block with more than 200 writes only the first 200 get one.
 
-## What a node says: `show` and `call`
+## What a node says: `show`, `call`, `logs`, `tail` and `diff`
 
 - `chain` (an `id` over 2^53 - 1 is a string), `at` (block, hash, time, whether it is final) and `verb` say what was asked, and `trust` what stands behind it: `values` is `rpc`, `names` is the weakest source of a name or null, and `notes` say what the answer goes without.
-- `data.kind` is `contract`, `wallet`, `block`, `transaction` or `calls`.
+- `data.kind` is `contract`, `wallet`, `block`, `transaction`, `event`, `calls`, `logs`, `tail` or `diff`.
+- `count` in `logs` is of all that were found, whatever `--top` shows. They are in `events`, in `groups`, or in `net`, by token with `gained` and `lost`. `blocks` has the ones that were read, and `asked_from` where you wanted to start when that was too much.
+- `blocks` in `tail` leaves out those in which nothing happened, and `range` has all that were read. `is_reorg` says that blocks you saw were undone.
+- `changed` in `diff` has each function that returns something else, and `is_compared` is false when the node no longer has the old state. `writes` in both is what the Change Lists say, or null when nobody served them: `blocks` with the count of each in `tail`, and `writes`, `places` and the `named` ones in `diff`. `is_proven` says whether a trusted head commits to them.
 - An amount is `{"raw", "decimals", "scaled", "token", "symbol", "untrusted": true}`. It is there only where a rule or `--unit` says of which token a number is, and the number itself is beside it in `value`. `token` is null for the coin of the chain, and `symbol` for one that nobody described.
 - `ended` of a call is `returned`, `reverted` or `no_answer`. A revert is an answer.
 - `next` has commands that go on from here, and `left_out` what was cut, or null.
 
 ## What is proven
 
-The other commands print this form, and so does `show` with `--writes` or `--check-slot`, or where `--verify` could prove it. A later version prints it in the first form too.
+`inspect`, `why` and `source` print this form, and so do `show`, `tail` and `diff` with `--writes` or where `--verify` could prove it. `logs --verify` and `inspect` of an event keep the first one. A later version prints all of it in the first form.
 
 - `grades` lists what is proven about a write or a value: `value` is `chain` or `unverified`, and `name` holds any of `build`, `getter` and `tested`.
 - `checks` holds each standard event against its writes, and `check_counts` has how many ended which way.
 - `trust.problem` is there when no newer head could be trusted, and says why.
 - With `--delta`, `since` is where your last look was: `block` is null on the first one, and `reorged` says that its block was undone.
-- `transactions` of a block in `tail` is null when the block did nothing to the contracts you named.
+- `transactions` of a block in `tail --writes` is null when the block did nothing to the contracts you named.
 
 ```console
 $ ethm inspect @w900 --json
-{"error":{"code":"usage","hint":"ethm <command> --help","message":"no handle @w900 in this session: show, call, tail, diff and why print the ones there are"},"ok":false}
+{"error":{"code":"usage","hint":"ethm <command> --help","message":"no handle @w900 in this session: show, call, logs, tail, diff and why print the ones there are"},"ok":false}
 ```
 
 ## Views
@@ -48,7 +51,7 @@ $ ethm inspect @w900 --json
 
 ## Following the chain
 
-`ethm tail --follow --json` prints one object per line, each with a `type`, and flushes after every block. It ends without an error when the reader closes the pipe.
+`ethm tail --follow --json` prints one object per line and flushes after each. It ends without an error when the reader closes the pipe. Each object is an answer as above, about the blocks that came since the one before. With `--writes` each has a `type` instead:
 
 | `type` | When |
 | --- | --- |

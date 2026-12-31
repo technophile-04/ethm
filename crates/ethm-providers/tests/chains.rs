@@ -145,7 +145,7 @@ fn a_chain_is_written_by_its_name() {
 /// A recording is chosen like a node, and says which chain it is of.
 #[test]
 fn a_recording_answers_for_a_node() {
-    let file = common::fixtures().join("rpc/local-calls.json");
+    let file = common::fixtures().join("rpc/local-calls.json.gz");
     let url = format!("fixture:{}", file.display());
     let choice = NodeChoice::new(None, Some(&url), none).unwrap();
     assert!(choice.recording().unwrap().is_some());

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, U256};
-use ethm_providers::{Block, BlockRef, Head, Receipt};
+use ethm_providers::{Block, BlockRef, Head, Receipt, WholeBlock};
 
 use crate::{
     answer::{Answer, BlockCard, BlockOutcome, Data, Sent},
@@ -21,35 +21,42 @@ impl Command<'_> {
     /// this block, so that takes one more.
     pub(super) fn block(mut self) -> Result<Answer, QueryError> {
         let whole = self.rpc.whole_block(self.at)?;
-        let block = whole.block;
+        let block = &whole.block;
         self.head = Some(Head {
             number: block.number,
             hash: block.hash,
             parent_hash: block.parent_hash,
             timestamp: block.timestamp,
+            has_change_list: block.block_access_list_hash.is_some(),
         });
         self.is_final = whole.is_final;
         self.at = BlockRef::Hash(block.hash);
 
-        let outcome = match whole.receipts {
-            Ok(receipts) => Some(self.outcome(&block, &receipts)),
+        let card = self.block_card(&whole);
+        let busiest = card.outcome.iter().flat_map(|it| &it.busiest);
+        let names = busiest.map(|(party, _)| NameWord::of_party(party));
+        let names = names.collect();
+        Ok(self.finish(Data::Block(Box::new(card)), names))
+    }
+
+    /// What the header and the receipts of a block say.
+    pub(crate) fn block_card(&mut self, whole: &WholeBlock) -> BlockCard {
+        let block = &whole.block;
+        let outcome = match &whole.receipts {
+            Ok(receipts) => Some(self.outcome(block, receipts)),
             Err(failure) => {
                 self.note(&format!("what came of it is missing: {failure}"));
                 None
             }
         };
-        let busiest = outcome.iter().flat_map(|it| &it.busiest);
-        let names = busiest.map(|(party, _)| NameWord::of_party(party));
-        let names = names.collect();
-        let card = BlockCard {
+        BlockCard {
             parent: block.parent_hash,
             transactions: block.transactions.len(),
             gas_used: block.gas_used,
             gas_limit: block.gas_limit,
             base_fee: block.base_fee_per_gas,
             outcome,
-        };
-        Ok(self.finish(Data::Block(Box::new(card)), names))
+        }
     }
 
     fn outcome(&mut self, block: &Block, receipts: &[Receipt]) -> BlockOutcome {

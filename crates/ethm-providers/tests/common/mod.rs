@@ -16,7 +16,7 @@ pub(crate) fn fixtures() -> PathBuf {
 
 /// A recording, and the block its questions are about.
 pub(crate) fn replay(name: &str) -> (Arc<ReplayRpc>, Pinned) {
-    let file = fixtures().join(format!("rpc/{name}.json"));
+    let file = fixtures().join(format!("rpc/{name}.json.gz"));
     let replay = ReplayRpc::open(&file).unwrap();
     let recording = replay.recording();
     let at = Pinned {

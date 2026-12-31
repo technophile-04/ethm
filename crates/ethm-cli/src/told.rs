@@ -9,8 +9,10 @@
 mod card;
 mod json;
 
-use alloy_primitives::{Address, U256};
-use ethm_daemon::Thing;
+use alloy_primitives::{Address, U256, U512};
+use ethm_core::{Class, Fact};
+use ethm_daemon::{BlockLine, Standing, Thing};
+use ethm_eip8317::Root;
 use ethm_providers::{ChainId, NameOrigin};
 use ethm_query::{Amount, Answer, Data, Money, Party, Price, Reading, Returned, Shown, Token};
 use ethm_views::Value;
@@ -65,9 +67,82 @@ pub(crate) fn unanswered(answer: &Answer) -> Option<Failure> {
     ))
 }
 
+/// What an answer has beside what a node said.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Extra<'a> {
+    /// How many seconds ago its block was, when that means something.
+    pub(crate) ago: Option<u64>,
+    /// What was written in its blocks.
+    pub(crate) writes: Option<&'a Writes>,
+}
+
+/// What contracts wrote in some blocks, by the Change Lists of those.
+#[derive(Clone, Debug)]
+pub(crate) struct Writes {
+    pub(crate) found: Written,
+    /// Whether a trusted header commits to every one of the lists.
+    pub(crate) is_proven: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Written {
+    /// How many writes there are in each block that has some, oldest first.
+    Counts(Vec<(u64, u64)>),
+    /// What is another value now than before the blocks.
+    Moved {
+        /// How many writes there are.
+        writes: u64,
+        /// How many places hold another value.
+        places: usize,
+        /// The last write of each place that has a name.
+        named: Vec<Fact>,
+    },
+}
+
+/// Whether a place has a name that is more than somebody's claim: a proven one,
+/// or the one of a slot that ERC-1967 defines.
+fn has_name(fact: &Fact) -> bool {
+    let path = fact.storage().and_then(|it| it.path.as_ref());
+    let is_standard = path.is_some_and(|it| matches!(it.root(), Root::Erc1967(_)));
+    is_standard || fact.class() == Some(Class::Named)
+}
+
+impl Writes {
+    /// None when not every block was read, or something in them is wrong. The
+    /// command for writes alone says what.
+    pub(crate) fn of(answer: ethm_daemon::Answer) -> Option<Self> {
+        let is_checked = |it: &BlockLine| it.standing == Standing::Checked;
+        match answer {
+            ethm_daemon::Answer::Tail(tail) if tail.skipped.is_none() => {
+                let blocks = tail.blocks.iter();
+                let counts = blocks.map(|it| (it.block.number, it.coverage.writes));
+                Some(Self {
+                    is_proven: tail.blocks.iter().all(|it| is_checked(&it.block)),
+                    found: Written::Counts(counts.filter(|it| it.1 > 0).collect()),
+                })
+            }
+            ethm_daemon::Answer::Diff(range) if range.contradictions.is_empty() => {
+                let mut places = range.facts;
+                places.retain(|it| it.storage().is_some());
+                let count = places.len();
+                places.retain(has_name);
+                Some(Self {
+                    is_proven: is_checked(&range.after) && is_checked(&range.to),
+                    found: Written::Moved {
+                        writes: range.writes,
+                        places: count,
+                        named: places,
+                    },
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What gets a handle in the object of an answer: what does on its whole card.
-pub(crate) fn things(answer: &Answer) -> Vec<Thing> {
-    line::things(&card(answer, None, None))
+pub(crate) fn things(answer: &Answer, extra: Extra<'_>) -> Vec<Thing> {
+    line::things(&card(answer, extra, None))
 }
 
 /// The chain's own coin. On a chain that nobody described it can be any.
@@ -77,7 +152,7 @@ fn coin(chain: ChainId) -> &'static str {
 
 /// An amount to read. Digits are left off and never rounded, so it does not
 /// say more than there is.
-fn amount(raw: U256, decimals: u8) -> String {
+fn amount(raw: U512, decimals: u8) -> String {
     let whole = scaled(raw, decimals);
     let Some((units, part)) = whole.split_once('.') else {
         return whole;
@@ -103,7 +178,7 @@ fn symbol(chain: ChainId, token: &Token) -> String {
 }
 
 fn native(chain: ChainId, wei: U256) -> String {
-    format!("{} {}", amount(wei, 18), coin(chain))
+    format!("{} {}", amount(U512::from(wei), 18), coin(chain))
 }
 
 fn of_token(chain: ChainId, it: &Amount) -> String {
@@ -260,7 +335,7 @@ mod tests {
     /// Digits are cut and never rounded: nobody has more than it says.
     #[test]
     fn an_amount_is_cut_and_never_says_more() {
-        let of = |raw: u128, decimals| amount(U256::from(raw), decimals);
+        let of = |raw: u128, decimals| amount(U512::from(raw), decimals);
         assert_eq!(of(1_284_199_999_999_999_999, 18), "1.284199");
         assert_eq!(of(81_234_567_890_123, 18), "0.0000812345");
         assert_eq!(of(2_310_550_000, 6), "2,310.55");

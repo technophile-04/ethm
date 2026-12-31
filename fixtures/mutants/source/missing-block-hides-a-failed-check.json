@@ -1,0 +1,9 @@
+{
+  "about": "Of blocks that were read together the first error is reported, so one that is only missing hides one whose check failed.",
+  "file": "crates/ethm-state/src/state.rs",
+  "find": "failed_first(results)?.into_iter().collect()",
+  "replace": "results.into_iter().collect()",
+  "package": "ethm-state",
+  "test": "state",
+  "caught_by": "a_failed_check_comes_before_a_missing_block"
+}

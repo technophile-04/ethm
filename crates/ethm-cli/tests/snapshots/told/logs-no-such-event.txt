@@ -1,0 +1,3 @@
+$ ethm logs USDC Nothing --last 5
+error: `Nothing` is no label and no event here. The events are Approval, AuthorizationCanceled, AuthorizationUsed, Blacklisted, BlacklisterChanged, Burn, MasterMinterChanged, Mint, MinterConfigured, MinterRemoved, OwnershipTransferred, Pause, PauserChanged, RescuerChanged, Transfer, UnBlacklisted, Unpause
+hint: ethm <command> --help

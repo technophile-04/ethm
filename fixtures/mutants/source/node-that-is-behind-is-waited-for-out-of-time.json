@@ -1,0 +1,9 @@
+{
+  "about": "A node that does not have the newest block is waited for though there is no time to ask it again.",
+  "file": "crates/ethm-providers/src/rpc.rs",
+  "find": "|| is_over_in(A_MOMENT, self.last_start)",
+  "replace": "|| false",
+  "package": "ethm-providers",
+  "test": "history",
+  "caught_by": "nothing_is_asked_again_out_of_time"
+}

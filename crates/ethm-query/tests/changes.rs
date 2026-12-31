@@ -18,7 +18,7 @@ use alloy_primitives::{Address, B256, U256, address, keccak256};
 use common::node::{Chain, Contract, Sources as Names, hash_of};
 use ethm_providers::{
     AbiLookup, AbiProvider, BlockRef, ChainId, ChainRpc, Code, Described, Labels, NameOrigin,
-    ProviderError, Rpc, RpcCall,
+    Pinned, ProviderError, Rpc, RpcCall,
 };
 use ethm_query::{
     Answer, Asked, BlockCard, CallText, Called, Calls, Data, Engine, HandleError, Handles, Meant,
@@ -83,7 +83,7 @@ fn over(chain: &Arc<Chain>, names: Vec<Box<dyn ethm_providers::AbiProvider>>) ->
 
 fn asked_at(at: BlockRef) -> Asked<'static> {
     Asked {
-        at,
+        at: at.into(),
         handles: &NoHandles,
         until: None,
     }
@@ -423,7 +423,7 @@ fn an_old_transaction_has_no_name_that_came_later() {
 }
 
 fn block(engine: &Engine) -> (BlockCard, Vec<String>) {
-    let target = Target::Block(BlockRef::Hash(hash_of(0)));
+    let target = Target::Block(BlockRef::Hash(hash_of(0)).into());
     let answer = engine.show(&target, &asked_at(BlockRef::Latest)).unwrap();
     match answer.data {
         Data::Block(card) => (*card, answer.trust.notes),
@@ -596,6 +596,14 @@ impl Handles for Saved {
 
     fn accounts(&self) -> Vec<Address> {
         Vec::new()
+    }
+
+    fn views(&self) -> Vec<NamedView> {
+        Vec::new()
+    }
+
+    fn place(&self, _: &[Address]) -> Option<Pinned> {
+        None
     }
 }
 

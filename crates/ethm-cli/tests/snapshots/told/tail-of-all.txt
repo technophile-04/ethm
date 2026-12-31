@@ -1,0 +1,8 @@
+$ ethm tail --last 5
+hoodi every contract · blocks 4,325,603..4,325,607 (48 s) · rpc
+block 4,325,603  12 txs · 0.000000005 ETH sent · busiest 0xffff…fffe @c1 5, 0x37de…60e6 @c2 2
+block 4,325,604  51 txs · 0.042 ETH sent · busiest 0x12a4…9232 @c3 40, 0xffff…fffe 2
+block 4,325,605  52 txs · 0.042 ETH sent · busiest 0x12a4…9232 38, 0xffff…fffe 1
+block 4,325,606  15 txs · 0.05 ETH sent · busiest 0x017e…d694 @c4 3, 0x22a1…df1c @c5 3
+block 4,325,607  54 txs · 0.000000005 ETH sent · busiest 0x12a4…9232 39, 0xffff…fffe 5
+next     ethm show @c3

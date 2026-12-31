@@ -64,8 +64,30 @@ pub trait TrustedHead: Send + Sync {
     /// vouches for any.
     fn anchor(&self) -> Result<Option<Anchor>, TrustError>;
 
+    /// The blocks vouched for as far as that is known already. Nobody is asked
+    /// and nothing is waited for.
+    fn at_hand(&self) -> Option<Anchor>;
+
     /// How the answers of [`anchor`](Self::anchor) come to be trusted.
     fn trust(&self) -> HeadTrust;
+}
+
+/// What another source has at hand. While it has nothing, nothing is trusted,
+/// and that is no failure.
+pub(crate) struct AtHand(pub(crate) Arc<dyn TrustedHead>);
+
+impl TrustedHead for AtHand {
+    fn anchor(&self) -> Result<Option<Anchor>, TrustError> {
+        Ok(self.0.at_hand())
+    }
+
+    fn at_hand(&self) -> Option<Anchor> {
+        self.0.at_hand()
+    }
+
+    fn trust(&self) -> HeadTrust {
+        self.0.trust()
+    }
 }
 
 /// Trust in nothing. Headers come from the node that serves everything else,
@@ -76,6 +98,10 @@ pub struct RpcUntrusted;
 impl TrustedHead for RpcUntrusted {
     fn anchor(&self) -> Result<Option<Anchor>, TrustError> {
         Ok(None)
+    }
+
+    fn at_hand(&self) -> Option<Anchor> {
+        None
     }
 
     fn trust(&self) -> HeadTrust {
@@ -91,6 +117,10 @@ impl TrustedHead for RecordedHead {
     fn anchor(&self) -> Result<Option<Anchor>, TrustError> {
         let (latest, finalized) = self.0.heads()?;
         Ok(Some(Anchor { latest, finalized }))
+    }
+
+    fn at_hand(&self) -> Option<Anchor> {
+        self.anchor().ok().flatten()
     }
 
     fn trust(&self) -> HeadTrust {

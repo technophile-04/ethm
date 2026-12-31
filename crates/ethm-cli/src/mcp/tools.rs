@@ -77,7 +77,8 @@ const NETWORK: Arg = option("network", Kind::OneOf(&["mainnet", "sepolia", "hood
 /// For what a node tells of any chain.
 const CHAIN: Arg = option("network", Kind::Text, "mainnet, base or a chain id");
 const SESSION: Arg = option("session", Kind::Text, "");
-const BLOCK: Arg = option("block", Kind::Text, "number, hash, latest or finalized");
+const BLOCK: Arg = option("block", Kind::Text, "number, hash or latest-10");
+const LAST: Arg = option("last", Kind::Text, "blocks or 10m");
 const ALL: Arg = option("all", Kind::Switch, "");
 const DELTA: Arg = option("delta", Kind::Switch, "only what is new");
 const STRICT: Arg = option(
@@ -94,15 +95,12 @@ struct Tool {
     args: &'static [Arg],
     /// How many of the first arguments have to be there.
     needs: usize,
-    /// What every answer has in `data`. One of `show` depends on what the
-    /// target is.
-    data: &'static [&'static str],
 }
 
-const CORE: [Tool; 7] = [
+const CORE: [Tool; 8] = [
     Tool {
         command: "show",
-        title: "Show an address, transaction or block",
+        title: "Show",
         about: "What is this? As a node tells it; with writes, the proven writes of a transaction or block.",
         args: &[
             placed(
@@ -119,11 +117,10 @@ const CORE: [Tool; 7] = [
             ALL,
         ],
         needs: 1,
-        data: &[],
     },
     Tool {
         command: "call",
-        title: "Call a read function",
+        title: "Call",
         about: "Decoded outputs, or why it reverted.",
         args: &[
             placed("target", Kind::Text, "contract, label or @v1"),
@@ -138,29 +135,52 @@ const CORE: [Tool; 7] = [
             ALL,
         ],
         needs: 1,
-        data: &["calls"],
+    },
+    Tool {
+        command: "logs",
+        title: "Events",
+        about: "What did contracts emit?",
+        args: &[
+            placed("what", Kind::Texts, "contracts, then an event"),
+            LAST,
+            option("from", Kind::Text, "block or -50"),
+            option("to", Kind::Text, ""),
+            option("where", Kind::Texts, "FIELD=VALUE"),
+            option("involving", Kind::Text, "account"),
+            option("group", Kind::Texts, "fields or contract"),
+            option("net", Kind::Switch, "flows by account"),
+            option("tx", Kind::Switch, ""),
+            option("top", Kind::Count, ""),
+            option("by", Kind::Text, "field or count"),
+            CHAIN,
+            SESSION,
+            BLOCK,
+            STRICT,
+            ALL,
+        ],
+        needs: 0,
     },
     Tool {
         command: "diff",
-        title: "Diff a contract",
-        about: "What changed in a contract between two blocks? Give range or last.",
+        title: "Diff",
+        about: "What changed in a contract between two blocks? With writes, proven storage writes.",
         args: &[
             placed("target", Kind::Text, "contract or @handle"),
             placed("range", Kind::Text, "AFTER..TO"),
-            option("last", Kind::Count, "last N blocks"),
+            LAST,
+            option("writes", Kind::Switch, ""),
             DELTA,
-            NETWORK,
+            CHAIN,
             SESSION,
             STRICT,
             ALL,
         ],
         needs: 1,
-        data: &["account", "after", "to", "facts"],
     },
     Tool {
         command: "why",
-        title: "Explain a value",
-        about: "Runs a view function locally and lists the writes that moved its answer; with a write's handle, the transaction behind it.",
+        title: "Why",
+        about: "The writes that moved what a view returns; with a write's handle, the transaction behind it.",
         args: &[
             placed("target", Kind::Text, "contract, @v1 or @w1"),
             placed("function", Kind::Text, "name, or name(types)(returns)"),
@@ -172,12 +192,11 @@ const CORE: [Tool; 7] = [
             ALL,
         ],
         needs: 1,
-        data: &["block"],
     },
     Tool {
         command: "inspect",
-        title: "Inspect proven evidence",
-        about: "The proven values of a contract, or all behind a handle: whole hashes and proofs.",
+        title: "Inspect",
+        about: "The proven values of a contract, or all behind a handle, with proofs.",
         args: &[
             placed("target", Kind::Text, "contract, tx hash or @handle"),
             DELTA,
@@ -188,11 +207,10 @@ const CORE: [Tool; 7] = [
             ALL,
         ],
         needs: 1,
-        data: &["block"],
     },
     Tool {
         command: "source",
-        title: "Read verified source",
+        title: "Source",
         about: "Verified files of the code a contract runs, or a part.",
         args: &[
             placed("contract", Kind::Text, "contract or @handle"),
@@ -207,24 +225,24 @@ const CORE: [Tool; 7] = [
             ALL,
         ],
         needs: 1,
-        data: &["block", "code", "untrusted"],
     },
     Tool {
         command: "tail",
-        title: "Tail new writes",
-        about: "What happened since this session's last tail?",
+        title: "Tail",
+        about: "What happened since this session's last tail? With writes, proven storage writes.",
         args: &[
-            placed("contracts", Kind::Texts, "all writes if empty"),
-            option("from", Kind::Count, "first block"),
+            placed("contracts", Kind::Texts, "all if empty"),
+            LAST,
+            option("from", Kind::Text, "block"),
+            option("writes", Kind::Switch, ""),
             option("only", Kind::OneOf(&["named", "located", "dark"]), ""),
-            NETWORK,
+            CHAIN,
             SESSION,
             BLOCK,
             STRICT,
             ALL,
         ],
         needs: 0,
-        data: &["head", "blocks"],
     },
 ];
 
@@ -247,9 +265,11 @@ impl Arg {
         let mut schema = match self.kind {
             Kind::Text => json!({ "type": "string" }),
             Kind::Texts => json!({ "type": "array", "items": { "type": "string" } }),
-            Kind::Count => json!({ "type": "integer", "minimum": 0 }),
+            // One below zero is refused by the call.
+            Kind::Count => json!({ "type": "integer" }),
             Kind::Switch => json!({ "type": "boolean" }),
-            Kind::OneOf(words) => json!({ "type": "string", "enum": words }),
+            // The words say that it is a string.
+            Kind::OneOf(words) => json!({ "enum": words }),
         };
         if !self.about.is_empty() {
             schema["description"] = json!(self.about);
@@ -307,6 +327,10 @@ impl Tool {
         format!("ethm_{}", self.command)
     }
 
+    /// The tool for a list. It has no schema of its answer, and that is meant:
+    /// a host puts the list before its model, 18 tokens for each tool would
+    /// take the room of what the arguments are, and the skill says what is in
+    /// every answer.
     fn definition(&self) -> Value {
         let required = |names: &[&str]| json!(names);
         let args: Map<String, Value> = self
@@ -323,20 +347,11 @@ impl Tool {
         if !needed.is_empty() {
             input["required"] = required(&needed);
         }
-        let mut data = json!({});
-        if !self.data.is_empty() {
-            data["required"] = required(self.data);
-        }
         json!({
             "name": self.name(),
             "title": self.title,
             "description": self.about,
             "inputSchema": input,
-            "outputSchema": {
-                "type": "object",
-                "properties": { "data": data },
-                "required": ["trust", "data", "refs"],
-            },
             "annotations": annotations(true),
         })
     }

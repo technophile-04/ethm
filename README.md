@@ -2,7 +2,7 @@
 
 Reads live Ethereum state with names and units, and proves it when you ask.
 
-`ethm` is a working codename. The project is early. It says what an account, a transaction or a block is, calls contracts, and says what they emitted and what changed in them, on mainnet, Base, Arbitrum, Optimism, a local node or any chain with a node of its own. On mainnet, Sepolia and Hoodi it also proves what it prints: it follows the chain, names each storage write and runs a contract's own read functions on checked state. `ethm-registry` makes the shared layouts and keeps the blocks.
+`ethm` is a working codename. The project is early. It says what an account, a transaction or a block is, calls contracts, tries a transaction before you sign it, and says what contracts emitted and what changed in them, on mainnet, Base, Arbitrum, Optimism, a local node or any chain with a node of its own. On mainnet, Sepolia and Hoodi it also proves what it prints: it follows the chain, names each storage write and runs a contract's own read functions on checked state. `ethm-registry` makes the shared layouts and keeps the blocks.
 
 ## Ask what a node says
 
@@ -58,7 +58,7 @@ mainnet 3 calls at block 26,750,029 · rpc · partial abi · 2 round trips
 next     ethm why @v2 · ethm call @v2
 ```
 
-**What did it emit?** `logs` takes contracts and an event. It finds the logs of the last 50 blocks, of `--last 1h`, or of one with `--block <number>`, and `--net` says what they come to for each account. `--where to=PoolManager` and `--involving <account>` pick some of them, and `--group`, `--by` and `--top` put them in order. An amount has a unit only when its token said the same decimals in each of the blocks: a node with recent state alone cannot tell of older ones, so there it is a whole number and a note says so. The next three run on `export ETHM_RPC_MAINNET=fixture:fixtures/rpc/mainnet-logs.json.gz`:
+**What did it emit?** `logs` takes contracts and an event. It finds the logs of the last 50 blocks, of `--last 1h` or `--last 7d`, or of one with `--block <number>`, and `--net` says what they come to for each account. `--where to=PoolManager` and `--involving <account>` pick some of them, and `--group`, `--by` and `--top` put them in order. An amount has a unit only when its token said the same decimals in each of the blocks: a node with recent state alone cannot tell of older ones, so there it is a whole number and a note says so. The next three run on `export ETHM_RPC_MAINNET=fixture:fixtures/rpc/mainnet-logs.json.gz`:
 
 ```console
 $ ethm logs USDC Transfer --last 5 --net --top 2
@@ -88,6 +88,8 @@ next     ethm inspect @e1 · ethm show @tx4
 … not shown: 11 events · add --all to list them
 ```
 
+An event with `--involving` or `--where` needs no contract: `ethm logs Transfer --involving vitalik.eth` asks the node for that topic in all of them. Some public nodes refuse such a question, and the answer says so.
+
 `logs --verify` reads the receipts of up to 64 blocks and holds them to the headers, so it also proves that no log was left out.
 
 **What happened, and what changed?** `tail` says for each block what the contracts emitted, who called them and what moved, and the next `tail` starts where this one ended. `diff` compares the code and what the contract's functions return at two blocks. Both know a View that you asked for before. Where a chain has Change Lists, `tail` counts the storage writes of each block and `diff` names those it can, beside the rest. These run on `export ETHM_RPC_MAINNET=fixture:fixtures/rpc/mainnet-changes.json.gz`:
@@ -108,6 +110,78 @@ events   863 Transfer @e3 · 94 Approval @e4 · 18 Mint @e5 · 4 AuthorizationUs
 reads    1 of 17 functions changed
   totalSupply()  46,976,303,564.418015 → 46,973,640,518.752111 "USDC"
 next     ethm inspect @e3
+```
+
+**What would this transaction do?** `sim` tries it on the newest block and never signs or sends it. The node says what moves, what may be taken from whom and what is emitted. The same transaction runs here too, which adds the storage writes, and the two are compared: a line that starts with `!!` says where they differ. These run on `export ETHM_RPC_MAINNET=fixture:fixtures/rpc/mainnet-sim.json.gz`:
+
+```console
+$ ethm sim 0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45 'exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))' '(0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2,0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48,500,0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045,100000000000000000,1,0)' --value 0.1ether --from 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045
+mainnet simulation @s1 on block 26,752,639 · would succeed · simulated on rpc state · partial abi
+call     SwapRouter02 0x68b3…fc45 @c1 exactInputSingle(params (tokenIn 0xc02a…6cc2, tokenOut 0xa0b8…eb48, fee 500, recipient 0xd8da…6045, amountIn 100,000,000,000,000,000, amountOutMinimum 1, sqrtPriceLimitX96 0)) · sends 0.1 ETH
+from     0xd8da…6045 @c2
+returns  amountOut 158,529,842
+moves    0xd8da…6045  -0.1 ETH  +158.529842 "USDC"
+         UniswapV3Pool 0x88e6…5640 @c3  -158.529842 "USDC"  +0.1 "WETH"
+         WETH 0xc02a…6cc2 @c4  +0.1 ETH
+approval none changed
+events   2 Transfer · 1 Deposit · 1 Swap
+state    6 writes in 3 contracts · 1 named · 5 unnamed · --writes lists them
+gas      119,827 · about 0.00000820998 ETH
+checked  the node's run and the run here agree
+next     ethm inspect @s1 · ethm show @c1
+$ ethm sim 0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D setApprovalForAll 0x1E0049783F008A0085193E00003D00cd54003c71 true --from 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 --writes
+mainnet simulation @s2 on block 26,752,639 · would succeed · simulated on rpc state · partial abi
+call     BoredApeYachtClub 0xbc4c…f13d @c5 setApprovalForAll(operator 0x1e00…3c71 @c6, approved true)
+from     0xd8da…6045 @c2
+moves    nothing
+approval 0x1e00…3c71 may take every item of BoredApeYachtClub 0xbc4c…f13d from 0xd8da…6045
+events   1 ApprovalForAll
+state    1 write in 1 contract · 0 named · 1 unnamed
+gas      46,196 · about 0.00000316513 ETH
+checked  the node's run and the run here agree
+  BoredApeYachtClub 0xbc4c…f13d
+    _operatorApprovals[0xd8da…6045][0x1e00…3c71]?  false → true
+next     ethm inspect @s2 · ethm show @c5
+```
+
+`--to` with `--data` takes raw calldata, `--tx` a signed transaction, and `--bundle [file]` several in order, each on what those before it left. `--override` assumes something else: `balance:<address>=10ether`, `slot:<address>:<slot>=<value>`, `code:<address>=<hex or file>`, or what a getter returns, as in `'USDC.balanceOf(<address>)=1000e6'`. On a chain with other rules than Ethereum's, such as Base, only the node runs it and there are no storage writes.
+
+**Why did it revert, and why did that move?** `show` runs a transaction that reverted again on the state before its block, and `why` has the calls down to the one that failed. `why` with a function has the blocks that moved what it returns:
+
+```console
+$ ethm show 0x0462b41819be42c0e865882fde4839ce27b682f7787aba673cf55af4f1dbff26
+mainnet tx 0x0462…ff26 @tx1 · block 26,752,608 index 185 · reverted · rpc · not final
+from     0x07ae…0e67 @c7 → Ethereum_SpokePool 0x5c7b…35c5 @c8
+call     fillRelay(…) with 3 arguments
+reverted RelayFilled() · replayed on the state before its block
+paid     0.00000358372 ETH · gas 43,008 of 112,962
+next     ethm why @tx1 · ethm inspect @tx1
+$ ethm why @tx1
+mainnet tx 0x0462…ff26 @tx1 · block 26,752,608 index 185 · reverted · rpc · not final
+reverted RelayFilled() · replayed on the state before its block
+path     Ethereum_SpokePool 0x5c7b…35c5 @c8 fillRelay(…) with 3 arguments
+         → delegatecall Ethereum_SpokePool 0x5c7b…35c5 by the code of Ethereum_SpokePool 0x456a…8e84 @c9 fillRelay(…) with 3 arguments · reverted RelayFilled()
+next     ethm show @tx1 · ethm show @c8
+$ ethm why 0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640 slot0 --last 5
+mainnet UniswapV3Pool 0x88e6…5640 @c3 slot0() @v1 · blocks 26,752,635..26,752,639 (48 s) · rpc · partial abi
+moved    sqrtPriceX96 1,586.057373 → 1,586.095792 "USDC" per "WETH" · in 2 of 5 blocks
+  block 26,752,637  sqrtPriceX96 1,586.057385 → 1,586.095792 "USDC" per "WETH" · 1 Swap · @tx2
+  block 26,752,636  sqrtPriceX96 1,586.057373 → 1,586.057385 "USDC" per "WETH" · 1 Swap · @tx3
+next     ethm show @tx2 · ethm call @v1
+the events are beside the move: which step of a block did it only Change Lists say, and this chain has none yet
+```
+
+**Can that be proven?** With `--verify` a call runs here on state that was checked against a signed header. The node only says which places to prove first ([ADR 0018](docs/adr/0018-access-hint-chooses-what-to-prove-first.md)), so a quote that reads 269 slots takes three round trips. A recording has no signed header, so this one is trusted because you chose it: `export ETHM_RPC_MAINNET=fixture:fixtures/rpc/mainnet-verify.json.gz`.
+
+```console
+$ ethm call UniswapV3QuoterV2 quoteExactInputSingle '(WETH,USDC,1000ether,500,0)' --verify
+mainnet UniswapV3QuoterV2 0x61ff…b21e @c1 at block 26,752,668 · proven · partial abi
+quoteExactInputSingle(params (tokenIn 0xc02a…6cc2, tokenOut 0xa0b8…eb48, amountIn 1,000,000,000,000,000,000,000, fee 500, sqrtPriceLimitX96 0)) @v1
+  amountOut                1,506,686,085,786
+  sqrtPriceX96After        2,128,813,208,498,383,841,489,545,650,961,428
+  initializedTicksCrossed  123
+  gasEstimate              3,148,526
+next     ethm why @v1 · ethm call @v1
 ```
 
 About every answer:
@@ -172,8 +246,8 @@ recent  last 4 blocks: 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
 values
   _initialized  1  chain build
   _initializing  false  chain build
-  _owner  0x3734…bf83  chain build
-  _pendingOwner  0x0000…0000  chain build
+  _owner  0x3734cDa0435FDE5FA43bFEf1BAc773bD7046BF83  chain build
+  _pendingOwner  0x0000000000000000000000000000000000000000  chain build
   __reentry  0  chain build
   __paused  1  chain build
 ```
@@ -238,7 +312,7 @@ its code    0x9aea893d2a63b11d916cc7105610071d54d78aa1bf6fc8a0c1837f685f292828
 evidence    build: source from sourcify, exact match for code 0x9aea893d2a63b11d916cc7105610071d54d78aa1bf6fc8a0c1837f685f292828
 ```
 
-**Why did it move?** `why` runs one of the contract's own functions here, on checked state, and records everything it reads. When the answer moves, the writes that moved it are known. A write leads on to the transaction behind it:
+**Which write moved it?** On this chain, and with `--verify`, `why` runs one of the contract's own functions here, on checked state, and records everything it reads. When the answer moves, the writes that moved it are known. A write leads on to the transaction behind it:
 
 ```console
 $ ethm why 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d impl --block 4317229
@@ -290,10 +364,11 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | --- | --- |
 | `ethm show <target>` | What is this? An address, an ENS name, a label, a transaction, a block or a handle. `--writes` has the proven writes of a block or a transaction |
 | `ethm call <contract> <function> [args...]` | What does this function return? `--batch [file]`, `--from`, `--unit` |
+| `ethm sim <contract> <function> [args...]` | What would this transaction do? `--from`, `--value`, `--data`, `--tx`, `--bundle`, `--override`, `--writes`, `--verify` |
 | `ethm logs [<contract>...] [<event>]` | What did they emit? `--last`, `--block`, `--where`, `--involving`, `--net`, `--group`, `--tx`, `--verify` |
 | `ethm tail [<contract>...]` | What happened since my last look? `--follow` keeps printing, `--writes` has the proven writes |
 | `ethm diff <contract> [<after>..<to>]` | What is different between two blocks? `--last`, and `--writes` for the proven writes |
-| `ethm why <contract> <function> [args...]` | What does the contract itself say, and what moved that? Also takes a View or a write by its handle |
+| `ethm why <contract> <function> [args...]` | What moved that? Also takes a View or a write by its handle, and a transaction that reverted |
 | `ethm inspect <contract or handle>` | What does it hold, and what proves this line? |
 | `ethm source <contract>` | What code runs here? `--file`, `--abi`, `--layout` |
 | `ethm skills` | The manual, by topic. `ethm skills get core` is what an agent should read first |
@@ -327,7 +402,7 @@ An agent with a shell needs nothing more than `ethm skills get core`. For one th
 { "mcpServers": { "ethm": { "command": "ethm", "args": ["mcp", "--network", "hoodi"] } } }
 ```
 
-There are eight tools: `ethm_show`, `ethm_call`, `ethm_logs`, `ethm_tail`, `ethm_diff`, `ethm_why`, `ethm_inspect` and `ethm_source`. `--tools all` adds several calls in one, the state of the daemon and the skills. A tool gives the text its command prints, inside the same cap, and the object of `--json` beside it. It shares sessions and handles with the terminal, and an answer that fails a check or a `--strict` policy comes back as an error. A call can choose its network, session and block. The node, the light client and the policy are for whoever starts the server. `ethm skills get mcp` has examples.
+There are nine tools: `ethm_show`, `ethm_call`, `ethm_sim`, `ethm_logs`, `ethm_tail`, `ethm_diff`, `ethm_why`, `ethm_inspect` and `ethm_source`. `--tools all` adds several calls in one, the state of the daemon and the skills. A tool gives the text its command prints, inside the same cap, and the object of `--json` beside it. It shares sessions and handles with the terminal, and an answer that fails a check or a `--strict` policy comes back as an error. A call can choose its network, session and block. The node, the light client and the policy are for whoever starts the server. `ethm skills get mcp` has examples.
 
 ## Use it in a wallet
 

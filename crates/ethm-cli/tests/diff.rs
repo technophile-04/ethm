@@ -650,7 +650,7 @@ fn a_layout_with_a_shifted_offset_is_contradicted_and_loses_its_grade() {
     let truth = diff(&[SEPOLIA, "--layout", BONDING_CURVE, "--all"]);
     assert_eq!(truth.code, 0);
     assert!(truth.stdout.contains(
-        "_state[0x2b14…eb8b].preGraduationReferenceBlock  → 12,443,005  chain hash build"
+        "_state[0x2b144D636a57A760d6217f84549E87D69f81Eb8b].preGraduationReferenceBlock  → 12,443,005  chain hash build"
     ));
 
     let mutant = diff(&[SEPOLIA, "--layout", SHIFTED, "--all"]);
@@ -681,11 +681,15 @@ fn a_layout_with_a_shifted_offset_is_contradicted_and_loses_its_grade() {
         assert!(!mutant.stdout.contains(member), "{member} is still printed");
     }
     // The address the true layout reads from the slot is gone with its name.
-    assert!(!mutant.stdout.contains("0x309a…466b"));
+    assert!(
+        !mutant
+            .stdout
+            .contains("0x309a47B69E53C4ae9c36fB4ea52E7008c2A2466b")
+    );
     // Each of those writes falls back to its place and its raw value.
     for line in [
-        "  tx 48  slot 1[0x2b14…eb8b]+2  → 0x0000…466b  chain hash",
-        "  tx 48  slot 1[0x2b14…eb8b]+5  → 945,970,006,637,901,276,826,293,401  chain hash",
+        "  tx 48  slot 1[0x2b144D636a57A760d6217f84549E87D69f81Eb8b]+2  → 0x000000000000000000bddd7d309a47b69e53c4ae9c36fb4ea52e7008c2a2466b  chain hash",
+        "  tx 48  slot 1[0x2b144D636a57A760d6217f84549E87D69f81Eb8b]+5  → 945,970,006,637,901,276,826,293,401  chain hash",
     ] {
         assert!(
             mutant.stdout.lines().any(|printed| printed == line),
@@ -704,7 +708,7 @@ fn a_layout_with_a_shifted_offset_is_contradicted_and_loses_its_grade() {
     assert!(
         mutant
             .stdout
-            .contains("_creatorFeeAccrued[0x2b14…eb8b]  → 10,368,944  chain hash build")
+            .contains("_creatorFeeAccrued[0x2b144D636a57A760d6217f84549E87D69f81Eb8b]  → 10,368,944  chain hash build")
     );
     // And the counts say what happened: the writes moved from named to
     // located, none went missing.

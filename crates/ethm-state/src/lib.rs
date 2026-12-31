@@ -8,7 +8,9 @@
 //! A backend hands over raw bytes and nothing it says is trusted. [`State`]
 //! is the only reader of a backend, and every byte it returns went through
 //! [`ethm_core::verify`] first. The one exception is an ENS name, which only
-//! a node can resolve here, and [`State::resolve_name`] says so.
+//! a node can resolve here, and [`State::resolve_name`] says so. What a
+//! backend expects a run to read is no exception: it only says what to ask for
+//! first (ADR 0018).
 //!
 //! A block comes in two tiers: [`Listed`], its header and what it changed, and
 //! [`Block`], all of it. A reader takes the first until it needs the second,
@@ -39,7 +41,8 @@ mod store;
 mod trust;
 
 pub use backend::{
-    BackendError, BlockId, Capabilities, ServedBlock, ServedReceipts, StateBackend, Want,
+    BackendError, BlockId, Capabilities, Expected, Places, ServedBlock, ServedReceipts,
+    StateBackend, Want,
 };
 pub use beacon::BeaconLightClient;
 pub use chain::{Chain, ChainConfig, UnknownChain};
@@ -55,7 +58,9 @@ pub use journal::{Advance, Field, Journal};
 pub use reader::StateReader;
 pub use recorded::{HeaderFrom, RecordedBlock, RecordedError};
 pub use rpc::VerifiedRpc;
-pub use source::{Fetched, Source, SourceMatch, SourceRepo, Sourcify};
+pub use source::{Fetched, Source, SourceMatch, SourceRepo, Sourcify, SourcifyOver};
 pub use state::{Block, Emitted, HeadView, Listed, ProofBudget, State, StateError, StatePoint};
 pub use store::Store;
-pub use trust::{Anchor, HeadTrust, RecordedHead, RpcUntrusted, TrustError, TrustedHead};
+pub use trust::{
+    Anchor, ChosenBlock, HeadTrust, RecordedHead, RpcUntrusted, TrustError, TrustedHead,
+};

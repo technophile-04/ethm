@@ -1,0 +1,9 @@
+$ ethm sim 0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45 exactInputSingle((address,address,uint24,address,uint256,uint256,uint160)) (0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2,0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48,500,0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045,100000000000000000,99999999999999,0) --value 0.1ether --from 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045
+mainnet simulation @s2 on block 26,752,639 · would revert · simulated on rpc state · partial abi
+call     SwapRouter02 0x68b3…fc45 @c1 exactInputSingle(params (tokenIn 0xc02a…6cc2, tokenOut 0xa0b8…eb48, fee 500, recipient 0xd8da…6045, amountIn 100,000,000,000,000,000, amountOutMinimum 99,999,999,999,999, sqrtPriceLimitX96 0)) · sends 0.1 ETH
+from     0xd8da…6045 @c2
+reverts  "Too little received"
+state    no writes
+gas      139,812 · about 0.00000957926 ETH
+checked  the node's run and the run here agree
+next     ethm inspect @s2 · ethm show @c1

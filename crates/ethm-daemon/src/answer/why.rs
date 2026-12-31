@@ -9,6 +9,7 @@ use alloy_primitives::{Address, B256};
 use ethm_core::{Fact, Header, ValueGrade, Verdict};
 use ethm_eip8317::Contradiction;
 use ethm_providers::in_parallel;
+use ethm_query::ResolvedName;
 use ethm_state::{BlockId, CodeIdentity, StatePoint};
 use ethm_views::{
     BlockEnv, CallError, Cause, JsonAbi, ReadSet, StateMutability, Value, ViewCall, ViewDelta,
@@ -71,6 +72,17 @@ fn cursor(header: &Header) -> Cursor {
     }
 }
 
+/// What a word in the place of an address names.
+fn named(word: &str) -> std::result::Result<Target, String> {
+    Ok(match ethm_query::Target::read(word)? {
+        ethm_query::Target::Account(account) => Target::Account(account),
+        ethm_query::Target::Handle(handle) => Target::Handle(handle),
+        ethm_query::Target::Label(name) => Target::Label(name),
+        ethm_query::Target::Ens(name) => Target::Name(name),
+        _ => return Err(format!("{word} is no account")),
+    })
+}
+
 /// The answer, or `None` when it takes something the node does not serve.
 fn served<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
@@ -88,17 +100,30 @@ impl Reader<'_> {
                 signature,
                 args,
             } => {
-                let (target, _) = self.account(contract)?;
-                let call = self.call(target, signature, args)?;
+                let (target, name) = self.account(contract)?;
+                let of_target = name.map(|name| ResolvedName {
+                    name,
+                    address: target,
+                });
+                let mut resolved: Vec<ResolvedName> = of_target.into_iter().collect();
+                let call = self.call(target, signature, args, &mut resolved)?;
                 let resumes = self.read.delta == Baseline::Since;
-                Ok(Answer::Viewed(Box::new(self.viewed(call, resumes)?)))
+                let viewed = Viewed {
+                    resolved,
+                    ..self.viewed(call, resumes)?
+                };
+                Ok(Answer::Viewed(Box::new(viewed)))
             }
             Why::Handle(handle) => match self.subject(&Target::Handle(handle.clone()))? {
                 // A handle is of a View that was seen, so what happened since
                 // is what there is to say.
-                Subject::View(call) => {
+                Subject::View(view) => {
                     let resumes = self.read.delta != Baseline::Reset;
-                    Ok(Answer::Viewed(Box::new(self.viewed(*call, resumes)?)))
+                    let viewed = Viewed {
+                        resolved: view.resolved,
+                        ..self.viewed(view.call, resumes)?
+                    };
+                    Ok(Answer::Viewed(Box::new(viewed)))
                 }
                 Subject::Write(fact) => Ok(Answer::Written(Box::new(self.written(*fact)?))),
                 Subject::Account(..) => Err(usage(format!(
@@ -118,7 +143,15 @@ impl Reader<'_> {
         Ok(source.and_then(|source| serde_json::from_value(source.abi.clone()).ok()))
     }
 
-    fn call(&self, target: Address, signature: &str, args: &[String]) -> Result<ViewCall> {
+    /// The View that is meant. The ENS names among its arguments go into
+    /// `resolved`.
+    fn call(
+        &self,
+        target: Address,
+        signature: &str,
+        args: &[String],
+        resolved: &mut Vec<ResolvedName>,
+    ) -> Result<ViewCall> {
         let header = self.asked()?;
         let at = StatePoint::end(header.hash());
         let identity = self.layouts.identity(target, at)?;
@@ -128,21 +161,27 @@ impl Reader<'_> {
                 header.number()
             )));
         }
-        let args = args
-            .iter()
-            .map(|arg| {
-                if !arg.starts_with('@') {
-                    return Ok(arg.clone());
-                }
-                match self.session().resolve(arg, self.read.chain.into())? {
-                    Thing::Account(account) => Ok(account.to_string()),
-                    _ => Err(usage(format!("{arg} is no address, so it is no argument"))),
-                }
-            })
-            .collect::<Result<Vec<String>>>()?;
         let abi = self.abi(&identity)?;
         let function = function(signature, args.len(), abi.as_ref())?;
-        Ok(ViewCall::new(target, function, &args)?)
+        // A name that could not be looked up for lack of an answer is no wrong
+        // argument, and is said as what it is.
+        let mut stopped = None;
+        let mut names = |name: &str| {
+            let (address, name) = self.account(&named(name)?).map_err(|failed| {
+                let words = failed.message.clone();
+                stopped = Some(failed);
+                words
+            })?;
+            let found = name.map(|name| ResolvedName { name, address });
+            let is_new = |it: &ResolvedName| !resolved.contains(it);
+            resolved.extend(found.filter(is_new));
+            Ok(address)
+        };
+        let view = ViewCall::with_names(target, function, args, &mut names);
+        match stopped {
+            Some(failed) => Err(failed),
+            None => Ok(view?),
+        }
     }
 
     // --- A View ---
@@ -226,6 +265,7 @@ impl Reader<'_> {
             names: self.names(&accounts, end)?,
             contradictions: naming.wrong.into_inner(),
             source_problem: self.problem(),
+            resolved: Vec::new(),
             call,
         })
     }

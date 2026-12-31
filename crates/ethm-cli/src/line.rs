@@ -11,7 +11,7 @@ use clap::ValueEnum;
 use ethm_daemon::Thing;
 use ethm_providers::ChainId;
 
-use crate::words;
+use crate::{text, words};
 
 /// The room a handle is given before its number is known: a space and up to
 /// six characters. The daemon gives a number only to what was printed.
@@ -86,6 +86,8 @@ impl Style {
 enum Span {
     Text {
         text: String,
+        /// What stands there where there is room for all of it.
+        whole: Option<String>,
         style: Style,
         link: Option<String>,
     },
@@ -112,19 +114,52 @@ impl Line {
     pub(crate) fn styled(mut self, style: Style, text: impl Into<String>) -> Self {
         self.0.push(Span::Text {
             text: text.into(),
+            whole: None,
             style,
             link: None,
         });
         self
     }
 
-    fn linked(mut self, text: String, url: String) -> Self {
+    /// Text that is longer in a card that is printed whole, such as a hash.
+    pub(crate) fn either(self, text: impl Into<String>, whole: impl Into<String>) -> Self {
+        self.linked(text.into(), whole.into(), None)
+    }
+
+    fn linked(mut self, text: String, whole: String, link: Option<String>) -> Self {
         self.0.push(Span::Text {
             text,
+            whole: Some(whole),
             style: Style::Plain,
-            link: Some(url),
+            link,
         });
         self
+    }
+
+    /// A hash by its ends.
+    pub(crate) fn hash(self, hash: B256) -> Self {
+        self.either(text::short(hash), hash.to_string())
+    }
+
+    /// The same line with nothing cut to its ends.
+    fn in_full(mut self) -> Self {
+        for span in &mut self.0 {
+            if let Span::Text { text, whole, .. } = span
+                && let Some(whole) = whole.take()
+            {
+                *text = whole;
+            }
+        }
+        self
+    }
+
+    /// Its text without handles.
+    pub(crate) fn plain(&self) -> String {
+        let piece = |span: &Span| match span {
+            Span::Text { text, .. } => Some(text.clone()),
+            Span::Handle(_) | Span::EachHandle(_) | Span::Again(_) => None,
+        };
+        self.0.iter().filter_map(piece).collect()
     }
 
     /// The handle of the piece before it.
@@ -146,11 +181,12 @@ impl Line {
     }
 
     pub(crate) fn account(self, chain: impl Into<ChainId>, account: Address, handle: bool) -> Self {
-        let text = words::address(account);
-        let line = match explorer(chain.into()) {
-            Some(site) => self.linked(text, format!("{site}/address/{account:#x}")),
-            None => self.text(text),
-        };
+        let site = explorer(chain.into());
+        let line = self.linked(
+            words::address(account),
+            account.to_string(),
+            site.map(|site| format!("{site}/address/{account:#x}")),
+        );
         if handle {
             line.handle(Thing::Account(account))
         } else {
@@ -159,10 +195,21 @@ impl Line {
     }
 
     pub(crate) fn transaction(self, chain: impl Into<ChainId>, text: String, hash: B256) -> Self {
-        let line = match explorer(chain.into()) {
-            Some(site) => self.linked(text, format!("{site}/tx/{hash:#x}")),
-            None => self.text(text),
-        };
+        let site = explorer(chain.into());
+        let link = site.map(|site| format!("{site}/tx/{hash:#x}"));
+        let line = self.linked(text.clone(), text, link);
+        line.handle(Thing::Transaction(hash))
+    }
+
+    /// A transaction by the ends of its hash.
+    pub(crate) fn tx(self, chain: impl Into<ChainId>, hash: B256) -> Self {
+        let site = explorer(chain.into());
+        let link = site.map(|site| format!("{site}/tx/{hash:#x}"));
+        let line = self.linked(
+            format!("tx {}", text::short(hash)),
+            format!("tx {hash}"),
+            link,
+        );
         line.handle(Thing::Transaction(hash))
     }
 
@@ -192,10 +239,18 @@ impl Line {
         let mut kept = Self::new();
         for span in self.0 {
             match span {
-                Span::Text { text, style, link } => {
+                Span::Text {
+                    text, style, link, ..
+                } => {
                     let count = text.chars().count();
                     let text = text.chars().take(room).collect();
-                    kept.0.push(Span::Text { text, style, link });
+                    let whole = None;
+                    kept.0.push(Span::Text {
+                        text,
+                        whole,
+                        style,
+                        link,
+                    });
                     if count > room {
                         break;
                     }
@@ -287,6 +342,11 @@ impl Page {
     }
 }
 
+/// The same lines with nothing cut to its ends, for who asks for all of them:
+/// they want to copy what is named.
+pub(crate) fn in_full(lines: Vec<Line>) -> Vec<Line> {
+    lines.into_iter().map(Line::in_full).collect()
+}
 /// The things whose handles these lines print, each once, in the order they
 /// come.
 pub(crate) fn things(lines: &[Line]) -> Vec<Thing> {
@@ -351,6 +411,7 @@ pub(crate) fn write(lines: &[Line], handles: &[String], decorate: bool) -> Strin
                     text,
                     style,
                     link: url,
+                    ..
                 } => {
                     let text = safe(text);
                     let url = url.as_deref().and_then(link).filter(|_| decorate);
@@ -475,7 +536,7 @@ mod tests {
         }
         assert!(link(&long[..MAX_LINK]).is_some());
         // A link that is refused leaves its text.
-        let line = Line::new().linked("text".into(), "\u{1b}\\".into());
+        let line = Line::new().linked("text".into(), "text".into(), Some("\u{1b}\\".into()));
         assert_eq!(write(&[line], &[], true), "text\n");
     }
 

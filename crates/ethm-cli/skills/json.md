@@ -7,20 +7,22 @@
 - Text that came from the chain has `"untrusted": true` beside it, and is cut at 64 characters. Where it was cut, `bytes` has all of a string.
 - `refs` holds the handles. In a block with more than 200 writes only the first 200 get one.
 
-## What a node says: `show`, `call`, `logs`, `tail` and `diff`
+## What a node says: `show`, `call`, `sim`, `logs`, `tail`, `diff` and `why`
 
-- `chain` (an `id` over 2^53 - 1 is a string), `at` (block, hash, time, whether it is final) and `verb` say what was asked, and `trust` what stands behind it: `values` is `rpc`, `names` is the weakest source of a name or null, and `notes` say what the answer goes without.
-- `data.kind` is `contract`, `wallet`, `block`, `transaction`, `event`, `calls`, `logs`, `tail` or `diff`.
+- `chain` (an `id` over 2^53 - 1 is a string), `at` (block, hash, time, whether it is final) and `verb` say what was asked, and `trust` what stands behind it: `values` is `rpc`, `proven` or `simulated`, `basis` is the word for the state that a simulation ran on, `names` is the weakest source of a name or null, and `notes` say what the answer goes without.
+- `data.kind` is `contract`, `wallet`, `block`, `transaction`, `event`, `calls`, `logs`, `tail`, `diff`, `simulation` or `why`.
 - `count` in `logs` is of all that were found, whatever `--top` shows. They are in `events`, in `groups`, or in `net`, by token with `gained` and `lost`. `blocks` has the ones that were read, and `asked_from` where you wanted to start when that was too much.
 - `blocks` in `tail` leaves out those in which nothing happened, and `range` has all that were read. `is_reorg` says that blocks you saw were undone.
 - `changed` in `diff` has each function that returns something else, and `is_compared` is false when the node no longer has the old state. `writes` in both is what the Change Lists say, or null when nobody served them: `blocks` with the count of each in `tail`, and `writes`, `places` and the `named` ones in `diff`. `is_proven` says whether a trusted head commits to them.
 - An amount is `{"raw", "decimals", "scaled", "token", "symbol", "untrusted": true}`. It is there only where a rule or `--unit` says of which token a number is, and the number itself is beside it in `value`. `token` is null for the coin of the chain, and `symbol` for one that nobody described.
+- `sim` has `transactions`, each with how it `ended`, its `outputs`, `events` and, when it reverted, the `path` of calls down to that. `moved` has what each account gains and loses, and `approvals` who may take what of whom. `writes` is null when only the node ran it, and else has the class of each. `compared.result` is `agree`, `differ` with the `differences`, `only_node` or `only_here` with a `reason`. `stopped` says why one cannot be sent, with what its sender `has` and `needs`.
+- `why` has the `moves` of a View by block, and in `gaps` the blocks that the node did not answer for. For a transaction it prints the `transaction` with a `replay`.
 - `ended` of a call is `returned`, `reverted` or `no_answer`. A revert is an answer.
 - `next` has commands that go on from here, and `left_out` what was cut, or null.
 
 ## What is proven
 
-`inspect`, `why` and `source` print this form, and so do `show`, `tail` and `diff` with `--writes` or where `--verify` could prove it. `logs --verify` and `inspect` of an event keep the first one. A later version prints all of it in the first form.
+`inspect` and `source` print this form, and so do `show`, `tail` and `diff` with `--writes`, and `why` of a write or on a chain with Change Lists. `call`, `sim` and `logs` keep the first one when they are proven, and so does `inspect` of an event. A later version prints all of it in the first form.
 
 - `grades` lists what is proven about a write or a value: `value` is `chain` or `unverified`, and `name` holds any of `build`, `getter` and `tested`.
 - `checks` holds each standard event against its writes, and `check_counts` has how many ended which way.
@@ -30,12 +32,12 @@
 
 ```console
 $ ethm inspect @w900 --json
-{"error":{"code":"usage","hint":"ethm <command> --help","message":"no handle @w900 in this session: show, call, logs, tail, diff and why print the ones there are"},"ok":false}
+{"error":{"code":"usage","hint":"ethm <command> --help","message":"no handle @w900 in this session: show, call, sim, logs, tail, diff and why print the ones there are"},"ok":false}
 ```
 
 ## Views
 
-`why` for a View has its value in `answer`, all it read in `reads`, and in `moves` each block that moved it. A step of a move has a `cause`: `writes`, with the `idx`, the `transaction` and the `fact_ids` of its `facts`; `clock`; or `fork`, when the rules of the EVM changed. `idx` is the block access index: 0 is before the first transaction, and transaction `n` is `n + 1`. A move whose `steps` is null did happen, and nothing says why.
+`why` for a View has its value in `answer`, all it read in `reads`, and in `moves` each block that moved it. `ens` has the names whose address only a node gave. A step of a move has a `cause`: `writes`, with the `idx`, the `transaction` and the `fact_ids` of its `facts`; `clock`; or `fork`, when the rules of the EVM changed. `idx` is the block access index: 0 is before the first transaction, and transaction `n` is `n + 1`. A move whose `steps` is null did happen, and nothing says why.
 
 ## Exit codes
 

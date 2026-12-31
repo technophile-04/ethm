@@ -483,7 +483,8 @@ fn what_is_read_ahead_is_asked_for_in_proofs_a_node_gives() {
     let state = state(Chain::Hoodi, asked.clone(), &chain);
     let places = (0..201).map(|slot| (PROXY, U256::from(slot))).collect();
     let reader = state.at(end(&state, 4_317_230)).unwrap();
-    reader.fetch_ahead(&places, &BTreeSet::from([FIRST]));
+    let read = reader.fetch_ahead(&places, &BTreeSet::from([FIRST]));
+    read.unwrap();
     let mut sizes = asked.slots.lock().unwrap().clone();
     sizes.sort_unstable();
     assert_eq!(sizes, [0, 1, 100, 100]);

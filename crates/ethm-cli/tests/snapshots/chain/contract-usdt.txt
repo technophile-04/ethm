@@ -10,9 +10,9 @@ token   calls itself "USDT" · 6 decimals  view chain
 recent  last 1 block: 41 writes · named 41 (100%) located 0 (0%) dark 0 (0%)
 balance 0.000000000000000042 ETH
 values
-  owner  0xc6cd…a828  chain getter
+  owner  0xC6CDE7C39eB2f0F0095F41570af89eFC2C1Ea828  chain getter
   totalSupply  80,277,818,764.390603 at 6 decimals  chain getter
   basisPointsRate  0  chain getter
   maximumFee  0  chain getter
   decimals  6  chain getter
-  upgradedAddress  0x0000…0000  chain getter
+  upgradedAddress  0x0000000000000000000000000000000000000000  chain getter

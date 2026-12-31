@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, U256};
-use ethm_providers::{Block, BlockRef, Head, Receipt, WholeBlock};
+use ethm_providers::{Block, BlockRef, Receipt, WholeBlock};
 
 use crate::{
     answer::{Answer, BlockCard, BlockOutcome, Data, Sent},
@@ -22,13 +22,7 @@ impl Command<'_> {
     pub(super) fn block(mut self) -> Result<Answer, QueryError> {
         let whole = self.rpc.whole_block(self.at)?;
         let block = &whole.block;
-        self.head = Some(Head {
-            number: block.number,
-            hash: block.hash,
-            parent_hash: block.parent_hash,
-            timestamp: block.timestamp,
-            has_change_list: block.block_access_list_hash.is_some(),
-        });
+        self.head = Some(block.head());
         self.is_final = whole.is_final;
         self.at = BlockRef::Hash(block.hash);
 

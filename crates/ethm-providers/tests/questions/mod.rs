@@ -67,6 +67,15 @@ pub(crate) fn as_somebody() -> Vec<ContractCall> {
     calls
 }
 
+/// The decimals of a proxy, asked by nobody.
+pub(crate) fn decimals() -> Unsent {
+    Unsent {
+        to: Some(USDC),
+        data: DECIMALS,
+        ..Unsent::default()
+    }
+}
+
 /// Wrapping one wei, then a transfer that has no arguments.
 pub(crate) fn transactions() -> Vec<Unsent> {
     let transaction = |to, value, data| Unsent {
@@ -74,6 +83,7 @@ pub(crate) fn transactions() -> Vec<Unsent> {
         to: Some(to),
         value,
         data,
+        ..Unsent::default()
     };
     vec![
         transaction(WETH, U256::ONE, bytes!("d0e30db0")),

@@ -11,7 +11,7 @@ recent  last 4 blocks: 1 write · named 1 (100%) located 0 (0%) dark 0 (0%)
 values
   _initialized  255  chain build
   _initializing  false  chain build
-  _owner  0x0000…0000  chain build
-  _pendingOwner  0x0000…0000  chain build
+  _owner  0x0000000000000000000000000000000000000000  chain build
+  _pendingOwner  0x0000000000000000000000000000000000000000  chain build
   __reentry  0  chain build
   __paused  0  chain build

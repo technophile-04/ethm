@@ -8,7 +8,7 @@
 { "mcpServers": { "ethm": { "command": "ethm", "args": ["mcp", "--network", "hoodi"] } } }
 ```
 
-The options of the server hold for every call: `--rpc`, `--beacon`, `--checkpoint`, `--registry`, `--strict`, `--max-chars` and the others. A call can choose its `network`, `session` and `block`. It can never name a node or a registry, read a file, or take back a policy of the server.
+The options of the server hold for every call: `--rpc`, `--beacon`, `--strict`, `--max-chars` and the others. A call can choose its `network`, `session` and `block`. It can never name a node or a registry, read a file, or take back a policy of the server.
 
 Versions 2026-07-28 (each request stands alone), 2025-11-25, 2025-06-18 and 2024-11-05 (with `initialize`) are served.
 
@@ -18,14 +18,15 @@ Versions 2026-07-28 (each request stands alone), 2025-11-25, 2025-06-18 and 2024
 | --- | --- | --- |
 | `ethm_show` | `show` | `target`, `writes`, `check_slot`, `block` |
 | `ethm_call` | `call` | `target`, `function`, `args`, `from`, `unit`, `block` |
+| `ethm_sim` | `sim` | `target`, `function`, `args`, or `to` with `data`; no `bundle`; `from`, `value`, `override`, `writes`, `block` |
 | `ethm_logs` | `logs` | `what`, `from`, `to`, `last` or `block`, `where`, `involving`, `net`, `group` or `tx`, `top`, `by` |
 | `ethm_tail` | `tail` | `contracts`, `from` or `last`, `writes`, `only`, `block` |
 | `ethm_diff` | `diff` | `target`, `range` or `last`, `writes`, `delta` |
-| `ethm_why` | `why` | `target`, `function`, `args`, `block` |
+| `ethm_why` | `why` | `target`, `function`, `args`, `last`, `block` |
 | `ethm_inspect` | `inspect` | `target`, `delta`, `block` |
 | `ethm_source` | `source` | `contract`, `file` with `lines`, `abi`, `layout`, `block` |
 
-The first five say what a node says, on any chain. The others, and `writes`, prove what they print, on mainnet, Sepolia and Hoodi.
+The first six say what a node says, on any chain, and so does `ethm_why` where a chain has no Change Lists. The others, and `writes`, prove it, on mainnet, Sepolia and Hoodi.
 
 `--tools all` adds `ethm_batch`, `ethm_status` (the daemon) and `ethm_skill` (these pages). The pages are resources too, as `ethm://skills/core`. Large numbers are strings: `"args": ["1000000000000000000000"]`.
 
@@ -46,13 +47,13 @@ calls  0xd5cb…fe1d EtnaSignalService upgradeTo(newImplementation 0x33be…ac66
 logs   log 0 Upgraded matched
 ```
 
-`ethm_tail` looks once. Call again for what is new. Give each agent its own `session`. `"session": "new"` makes one that nobody has used, on each call again. Its name comes after the answer, as `session new-…`, and in `structuredContent.session`: pass that name to go on in it.
+`ethm_tail` looks once: call it again. Give each agent its own `session`. `"session": "new"` makes one that nobody has used, on each call again. Its name comes after the answer, as `session new-…`: pass it to go on.
 
 ## What comes back
 
 - `content` is the text.
-- `structuredContent` is the object of `--json`, for a program, with the handles in `refs`. It has at most four times the characters of a capped text. A longer one says so in `truncated` or `left_out`: the ends of long lists go, and beside a list is how many are gone, as in `facts_left_out`. A long `tail` with `writes` sums up blocks in `folded`. `coverage` and `check_counts` are always of everything. `"all": true` gives both forms whole. Characters that do not show are spelled out.
-- `isError` is true when there is no answer, or one you should not use. There is no `structuredContent` then, and the last line has the exit code of the command: 2 the question is wrong, 3 `strict` failed, 4 a check failed, 5 not available, 6 the handle is gone.
+- `structuredContent` is the object of `--json`, for a program, with the handles in `refs`. It has at most four times the characters of a capped text. A longer one says so in `truncated` or `left_out`: the ends of long lists go, and beside a list is how many are gone, as in `facts_left_out`. A long `tail` with `writes` sums up blocks in `folded`. `"all": true` gives both forms whole. Characters that do not show are spelled out.
+- `isError` is true when there is no answer, or a bad one. There is no `structuredContent` then, and the last line has the exit code of the command: 2 the question is wrong, 3 `strict` failed, 4 a check failed, 5 not available, 6 the handle is gone.
 
 A policy that fails still shows what it is about:
 
@@ -72,7 +73,7 @@ hint: the answer is complete; drop --strict to accept it
 exit: 3 strict
 ```
 
-After exit 3 the answer is whole and you decide. After exit 4 do not use the value. More: `ethm://skills/json`.
+After exit 3 you decide. After exit 4 do not use the value. More: `ethm://skills/json`.
 
 ## Several in one call
 

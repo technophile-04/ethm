@@ -24,7 +24,9 @@ use ethm_providers::in_parallel;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want},
+    backend::{
+        BackendError, BlockId, Capabilities, Expected, Places, ServedBlock, StateBackend, Want,
+    },
     chain::Chain,
     identity::{self, CodeIdentity, Delegate, DelegationRules, ProxyPattern, Target},
     journal::Field,
@@ -630,15 +632,57 @@ impl State {
         present(found.swap_remove(0)).map(drop)
     }
 
-    /// Asks for all of these places in one go. A problem comes back when one
-    /// of them is read.
-    pub(crate) fn fetch_ahead(&self, places: BTreeMap<Address, Vec<U256>>, at: StatePoint) {
-        if let Ok(at) = self.state_before(at) {
-            let proofs = places
-                .iter()
-                .flat_map(|(account, slots)| proofs(*account, slots, at));
-            self.gather(&proofs.collect::<Vec<_>>());
-        }
+    /// Asks for all of these places in one go. What is only missing is found
+    /// out when it is read, and what was served and refused is an error here:
+    /// by the time it is read, the same node can say that it has none.
+    pub(crate) fn fetch_ahead(
+        &self,
+        places: BTreeMap<Address, Vec<U256>>,
+        at: StatePoint,
+    ) -> Result<()> {
+        let Some(at) = unless(self.state_before(at), StateError::is_missing)? else {
+            return Ok(());
+        };
+        let proofs = places
+            .iter()
+            .flat_map(|(account, slots)| proofs(*account, slots, at));
+        unrefused(self.gather(&proofs.collect::<Vec<_>>()))
+    }
+
+    /// The same with the code of each account.
+    pub(crate) fn fetch_with_code(&self, places: &Places, at: StatePoint) -> Result<()> {
+        let Some(at) = unless(self.state_before(at), StateError::is_missing)? else {
+            return Ok(());
+        };
+        let wants = places.iter().flat_map(|(account, slots)| {
+            let holder = *account;
+            let slots: Vec<U256> = slots.iter().copied().collect();
+            let proofs: Vec<Want> = proofs(holder, &slots, at).collect();
+            proofs.into_iter().chain([Want::Code { holder, at }])
+        });
+        unrefused(self.gather(&wants.collect::<Vec<_>>()))
+    }
+
+    /// What the backend expects these runs to read, when their state is that
+    /// at the end of a block.
+    pub(crate) fn access_hint(&self, runs: &[Expected], at: StatePoint) -> Vec<Option<Places>> {
+        self.backend.access_hint(runs, at.block)
+    }
+
+    /// Whether an account with its code, or a slot of it, is here already.
+    pub(crate) fn has(&self, account: Address, slot: Option<U256>, at: StatePoint) -> bool {
+        let Ok(at) = self.state_before(at) else {
+            return false;
+        };
+        let holder = account;
+        let slots: Vec<U256> = slot.into_iter().collect();
+        let has_code = slot.is_some() || self.recalls(&Want::Code { holder, at });
+        has_code && self.recalls(&Want::Proof { account, slots, at })
+    }
+
+    /// Whether what is not here yet takes a round trip.
+    pub(crate) fn is_far(&self) -> bool {
+        self.is_live()
     }
 
     /// Asks for the headers from block number `first` to right before `last`
@@ -2166,6 +2210,12 @@ fn all<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
 /// backend and a failed check are still errors.
 fn present<T>(read: Result<T>) -> Result<Option<T>> {
     unless(read, is_absent)
+}
+
+/// An error when one of these was served and did not pass its check.
+fn unrefused(read: Vec<Result<()>>) -> Result<()> {
+    let mut read = read.into_iter();
+    read.try_for_each(|it| unless(it, StateError::is_missing).map(drop))
 }
 
 /// An answer, or `None` when its error `can_miss`.

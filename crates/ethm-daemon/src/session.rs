@@ -28,6 +28,9 @@ const MAX_HANDLES: usize = 10_000;
 /// The most things of one kind a session remembers to have looked at. The
 /// one whose block is oldest goes first, and then counts as never seen.
 const MAX_PLACES: usize = 1_000;
+/// The most simulations. One has all that its transactions are called with, and
+/// a session is written whole each time.
+const MAX_SIMULATIONS: usize = 100;
 
 /// What a handle names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +73,10 @@ pub(crate) fn key(chain: ChainId, thing: &Thing) -> B256 {
             .concat(),
         ),
         Thing::View(view) => view.call.spec.id(chain.0),
+        Thing::Simulation(spec) => {
+            let whole = serde_json::to_vec(spec).expect("it has no map with other keys than text");
+            alloy_primitives::keccak256(whole)
+        }
         Thing::Write(fact) => alloy_primitives::keccak256(
             [
                 fact.at.block_hash.as_slice(),
@@ -86,6 +93,14 @@ pub(crate) fn key(chain: ChainId, thing: &Thing) -> B256 {
     }
 }
 
+/// How many handles of its kind there are at most.
+fn most(thing: &Thing) -> usize {
+    match thing {
+        Thing::Simulation(_) => MAX_SIMULATIONS,
+        _ => MAX_HANDLES,
+    }
+}
+
 impl Table {
     fn index(&mut self) {
         self.numbers = self
@@ -96,6 +111,7 @@ impl Table {
     }
 
     fn give(&mut self, chain: ChainId, thing: Thing, now: u64) -> u32 {
+        let most = most(&thing);
         let key = (chain, key(chain, &thing));
         let mut held = Held {
             chain,
@@ -109,6 +125,13 @@ impl Table {
             if let Thing::View(view) = &mut held.thing
                 && let Some(Thing::View(known)) = self.held.get(number).map(|held| &held.thing)
             {
+                // Nor does the same address in place of a name say that the
+                // handle never had it from a node.
+                for it in &known.resolved {
+                    if !view.resolved.contains(it) {
+                        view.resolved.push(it.clone());
+                    }
+                }
                 let outputs = &mut view.call.function.outputs;
                 if outputs.is_empty() {
                     outputs.clone_from(&known.call.function.outputs);
@@ -123,7 +146,7 @@ impl Table {
         self.last += 1;
         self.held.insert(self.last, held);
         self.numbers.insert(key, self.last);
-        if self.held.len() > MAX_HANDLES
+        if self.held.len() > most
             && let Some(oldest) = self
                 .held
                 .iter()
@@ -224,6 +247,10 @@ pub(crate) struct Session {
     /// A file from before events had handles has none.
     #[serde(default, rename = "event_handles")]
     events: Table,
+    /// None in a file that an earlier version wrote. That one drops what it
+    /// does not know, so there may have been some: see [`Session::open`].
+    #[serde(default, rename = "simulation_handles")]
+    simulations: Option<Table>,
     #[serde(flatten)]
     places: Places,
     #[serde(skip)]
@@ -273,11 +300,25 @@ impl Session {
         };
         let bytes = match fs::read(file) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    simulations: Some(Table::default()),
+                    ..Self::default()
+                });
+            }
             Err(error) => return Err(unreadable(error.to_string())),
         };
         let mut session: Self =
             serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+        // The clock is at least the last number that a simulation has, and
+        // every version keeps it. So the numbers go on from there, and an old
+        // handle never names a new simulation.
+        let last = session.clock.try_into().unwrap_or(u32::MAX);
+        let simulations = session.simulations.get_or_insert_with(|| Table {
+            last,
+            ..Table::default()
+        });
+        simulations.index();
         for table in [
             &mut session.accounts,
             &mut session.transactions,
@@ -351,7 +392,8 @@ impl Session {
             &self.views,
             &self.events,
         ]
-        .iter()
+        .into_iter()
+        .chain(&self.simulations)
         .map(|table| table.held.len())
         .sum()
     }
@@ -370,6 +412,12 @@ impl Session {
                 }
                 Thing::Write(_) => format!("@w{}", self.writes.give(chain, thing, now)),
                 Thing::View(_) => format!("@v{}", self.views.give(chain, thing, now)),
+                Thing::Simulation(_) => {
+                    let simulations = self.simulations.get_or_insert_default();
+                    let number = simulations.give(chain, thing, now);
+                    self.clock = self.clock.max(number.into());
+                    format!("@s{number}")
+                }
                 Thing::Event { .. } => format!("@e{}", self.events.give(chain, thing, now)),
             })
             .collect()
@@ -380,7 +428,7 @@ impl Session {
     pub(crate) fn resolve(&mut self, handle: &str, chain: ChainId) -> Result<Thing, Failed> {
         let unknown = || {
             usage(format!(
-                "no handle {handle} in this session: show, call, logs, tail, diff and why print the ones there are"
+                "no handle {handle} in this session: show, call, sim, logs, tail, diff and why print the ones there are"
             ))
         };
         let name = handle.strip_prefix('@').ok_or_else(unknown)?;
@@ -393,6 +441,7 @@ impl Session {
             "w" => &mut self.writes,
             "v" => &mut self.views,
             "e" => &mut self.events,
+            "s" => self.simulations.get_or_insert_default(),
             _ => return Err(unknown()),
         };
         if number == 0 || number > table.last {
@@ -402,7 +451,12 @@ impl Session {
             return Err(Failed {
                 kind: FailedKind::RefExpired,
                 message: format!(
-                    "{handle} was not used for so long that it expired: a session keeps {MAX_HANDLES} of a kind"
+                    "{handle} was not used for so long that it expired: a session keeps {} of a kind",
+                    if kind == "s" {
+                        MAX_SIMULATIONS
+                    } else {
+                        MAX_HANDLES
+                    }
                 ),
             });
         };
@@ -552,6 +606,30 @@ mod tests {
         assert_eq!(mint(&other), other);
     }
 
+    /// What a node said of a name does not become proven by way of a handle.
+    #[test]
+    fn a_view_keeps_the_names_that_it_came_from() {
+        let function = ethm_views::function("supply()", 0, None).unwrap();
+        let call = ethm_views::ViewCall::new(Address::ZERO, function, &[]).unwrap();
+        let plain = Thing::View(Box::new(call.clone().into()));
+        let named = Thing::View(Box::new(NamedView {
+            resolved: vec![ethm_query::ResolvedName {
+                name: "alice.eth".into(),
+                address: Address::ZERO,
+            }],
+            ..call.into()
+        }));
+        let mut session = Session::default();
+        for thing in [&plain, &named, &plain] {
+            assert_eq!(session.mint(HOODI, vec![thing.clone()]), ["@v1"]);
+        }
+        assert_eq!(session.resolve("@v1", HOODI).unwrap(), named);
+        // A file from before that has none, and opens.
+        let old = serde_json::to_string(&plain).unwrap();
+        assert!(!old.contains("resolved"), "{old}");
+        assert_eq!(serde_json::from_str::<Thing>(&old).unwrap(), plain);
+    }
+
     #[test]
     fn a_session_name_is_only_ever_a_file_name() {
         for good in ["default", "a", "agent-1.two_3"] {
@@ -600,6 +678,52 @@ mod tests {
         let file = serde_json::to_value(&session).unwrap();
         assert_eq!(file["accounts"]["held"]["1"]["network"], "hoodi");
         assert!(file["accounts"]["held"]["1"].get("chain").is_none());
+    }
+
+    fn simulation(amount: u64) -> Thing {
+        let spec = serde_json::json!({
+            "at": { "number": 1, "hash": B256::ZERO },
+            "transactions": [{
+                "from": Address::ZERO,
+                "to": Address::ZERO,
+                "value": U256::from(amount),
+                "data": "0x",
+                "gas": null,
+            }],
+            "balances": [],
+            "codes": [],
+            "slots": [],
+        });
+        let spec: ethm_query::SimSpec = serde_json::from_value(spec).unwrap();
+        Thing::Simulation(Box::new(spec))
+    }
+
+    /// A daemon from before there were simulations writes the file without
+    /// them. `@s1` must not come to mean the next one after that.
+    #[test]
+    fn a_simulation_keeps_its_number_through_an_earlier_version() {
+        let dir = scratch("earlier");
+        let file = dir.join("default.json");
+        let mut session = Session::open(&file).unwrap();
+        session.mint(HOODI, vec![account(1)]);
+        assert_eq!(session.mint(HOODI, vec![simulation(1)]), ["@s1"]);
+        let more = (2..6).map(simulation).collect();
+        assert_eq!(session.mint(HOODI, more).pop().unwrap(), "@s5");
+        session.save(&file).unwrap();
+        let mut same = Session::open(&file).unwrap();
+        assert_eq!(same.mint(HOODI, vec![simulation(1)]), ["@s1"]);
+
+        let text = fs::read(&file).unwrap();
+        let mut whole: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        whole.as_object_mut().unwrap().remove("simulation_handles");
+        fs::write(&file, whole.to_string()).unwrap();
+        let mut after = Session::open(&file).unwrap();
+        let gone = after.resolve("@s1", HOODI).unwrap_err();
+        assert_eq!(gone.kind, FailedKind::RefExpired);
+        let new = after.mint(HOODI, vec![simulation(9)]).pop().unwrap();
+        let number: u32 = new.strip_prefix("@s").unwrap().parse().unwrap();
+        assert!(number > 5, "{new}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -223,6 +223,8 @@ struct Tally {
     unchecked: Option<(u64, Standing)>,
     /// What the answer shows wrong about layouts.
     wrong: Vec<String>,
+    /// The first ENS name that the question took an address from.
+    resolved: Option<String>,
 }
 
 impl Tally {
@@ -251,7 +253,7 @@ impl Tally {
     fn contradictions<'a>(&mut self, span: Span, all: impl IntoIterator<Item = &'a Contradiction>) {
         let lines = all
             .into_iter()
-            .map(|found| text::contradiction(span, found));
+            .map(|found| text::contradiction(span, found, words::Room::Ends));
         self.wrong.extend(lines);
     }
 
@@ -275,18 +277,26 @@ impl Tally {
                     dark + located
                 )
             }),
-            Strict::Unverified => self.unchecked.map(|(block, standing)| {
-                let what = match self.unverified {
-                    0 => format!("block {block} is not verified"),
-                    1 => "1 value in scope is not verified".into(),
-                    values => format!("{values} values in scope are not verified"),
-                };
-                let why = match standing {
-                    Standing::UntrustedHeader => "nothing vouches for the header",
-                    _ => "the header commits to no Change List",
-                };
-                format!("{what}: {why}")
-            }),
+            Strict::Unverified => self.unchecked.map_or_else(
+                || {
+                    let name = self.resolved?;
+                    Some(format!(
+                        "the address of {name} is what a node said, and nothing verified it"
+                    ))
+                },
+                |(block, standing)| {
+                    let what = match self.unverified {
+                        0 => format!("block {block} is not verified"),
+                        1 => "1 value in scope is not verified".into(),
+                        values => format!("{values} values in scope are not verified"),
+                    };
+                    let why = match standing {
+                        Standing::UntrustedHeader => "nothing vouches for the header",
+                        _ => "the header commits to no Change List",
+                    };
+                    Some(format!("{what}: {why}"))
+                },
+            ),
         };
         refused.map(Failure::strict)
     }
@@ -359,7 +369,11 @@ pub(crate) fn inspect_refusal(found: &Inspected, policy: Option<Strict>) -> Opti
 
 /// The same for a View: its value, and the writes that moved it.
 pub(crate) fn viewed_refusal(viewed: &Viewed, policy: Option<Strict>) -> Option<Failure> {
-    let mut tally = Tally::default();
+    let name = viewed.resolved.first();
+    let mut tally = Tally {
+        resolved: name.map(|it| words::label_of_name(&it.name)),
+        ..Tally::default()
+    };
     if viewed.checked {
         tally.state(viewed.block, 1);
     } else {

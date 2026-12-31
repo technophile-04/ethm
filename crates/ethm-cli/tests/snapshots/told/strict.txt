@@ -1,5 +1,5 @@
 $ ethm call 0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640 slot0 --strict
-mainnet UniswapV3Pool 0x88e6…5640 @c24 at block 26,750,029 · rpc · partial abi
+mainnet UniswapV3Pool 0x88e6…5640 @c22 at block 26,750,029 · rpc · partial abi
 slot0() @v1
   sqrtPriceX96                1,956,148,652,449,202,192,224,978,545,253,898 = 1,640.421519 "USDC" per "WETH"
   tick                        202,293
@@ -8,7 +8,7 @@ slot0() @v1
   observationCardinalityNext  724
   feeProtocol                 68
   unlocked                    true
-note     not proven: `ethm why` runs a call on proven state
+note     not proven: https://rpc.mevblocker.io: the recording has no answer to eth_getProof ["0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640",[],{"blockHash":"0x73b44bc64b25
 next     ethm why @v1 · ethm call @v1
 error: the values are rpc: a node said so, and no trusted header was held against it
 hint: the answer is complete; drop --strict to accept it

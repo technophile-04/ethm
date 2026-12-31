@@ -1,0 +1,5 @@
+$ ethm sim --to USDC --value 5ether --from 0x00000000000000000000000000000000deadbeef
+mainnet simulation @s6 on block 26,752,639 · cannot be sent · simulated on rpc state
+stops    0x0000…beef @c8 has 0.000002 ETH and this sends 5 ETH · --override balance:<address>=<amount> tries it with more
+checked  the node did not run it either: https://ethereum-rpc.publicnode.com refused eth_simulateV1: insufficient funds for gas * price + value: have 2000005329574 want 5000000000000000000
+next     ethm inspect @s6

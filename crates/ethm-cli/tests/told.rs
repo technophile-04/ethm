@@ -21,6 +21,11 @@ const HOODI_BLOCK: (&str, &str) = ("hoodi", "fixtures/rpc/hoodi-show.json.gz");
 
 const LOGS: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-logs.json.gz");
 const CHANGES: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-changes.json.gz");
+const SIM: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-sim.json.gz");
+const SIM_ON_BASE: (&str, &str) = ("base", "fixtures/rpc/base-sim.json.gz");
+const TOPIC: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-topic.json.gz");
+/// With the proofs of what was asked, and trusted because we chose it.
+const PROOFS: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-verify.json.gz");
 const PRUNED: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-pruned.json.gz");
 const ON_BASE: (&str, &str) = ("base", "fixtures/rpc/base-changes.json.gz");
 const ON_HOODI: (&str, &str) = ("hoodi", "fixtures/rpc/hoodi-changes.json.gz");
@@ -32,10 +37,15 @@ const V3_POOL: &str = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640";
 const V2_PAIR: &str = "0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc";
 const V4_POOL: &str = "0x21c67e77068de97969ba93d4aab21826d33ca12bb9f565d8496e8fda8a82ca27";
 const SWAP: &str = "0xbc92464e9ee7bbbb60a60f02212681e045810eeb7f3b88397d082379bca2838f";
-const REVERTED: &str = "0x7e6f4a68858fda8f00e712caae57bf5a9960798e9d92e38feadf9894df0b81db";
+const FAILED: &str = "0x0462b41819be42c0e865882fde4839ce27b682f7787aba673cf55af4f1dbff26";
+const ROUTER: &str = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45";
+const EXACT_INPUT: &str =
+    "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))";
+const A_TENTH: &str = "(0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2,0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48,500,0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045,100000000000000000,1,0)";
 const NOBODY: &str = "0x00000000000000000000000000000000deadbeef";
 const QUOTES: &str = "fixtures/calls/quotes.txt";
 const ENDINGS: &str = "fixtures/calls/endings.txt";
+const BUNDLE: &str = "fixtures/calls/bundle.txt";
 
 type Asked = (
     &'static str,
@@ -59,7 +69,6 @@ const SNAPSHOTS: &[Asked] = &[
         0,
     ),
     ("transaction", MAINNET, &["show", SWAP], 0),
-    ("transaction-reverted", MAINNET, &["show", REVERTED], 0),
     ("price-v3", MAINNET, &["call", V3_POOL, "slot0"], 0),
     ("again", MAINNET, &["call", "@v1"], 0),
     (
@@ -234,6 +243,144 @@ const SNAPSHOTS: &[Asked] = &[
     ),
     ("tail-of-base", ON_BASE, &["tail", "USDC", "--last", "2"], 0),
     ("diff-of-base", ON_BASE, &["diff", "USDC"], 0),
+    (
+        "sim",
+        SIM,
+        &[
+            "sim",
+            ROUTER,
+            EXACT_INPUT,
+            A_TENTH,
+            "--value",
+            "0.1ether",
+            "--from",
+            DELEGATED,
+        ],
+        0,
+    ),
+    (
+        "sim-reverts",
+        SIM,
+        &[
+            "sim",
+            ROUTER,
+            EXACT_INPUT,
+            "(0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2,0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48,500,0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045,100000000000000000,99999999999999,0)",
+            "--value",
+            "0.1ether",
+            "--from",
+            DELEGATED,
+        ],
+        0,
+    ),
+    (
+        "sim-approval",
+        SIM,
+        &[
+            "sim",
+            "0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D",
+            "setApprovalForAll",
+            "0x1E0049783F008A0085193E00003D00cd54003c71",
+            "true",
+            "--from",
+            DELEGATED,
+            "--writes",
+        ],
+        0,
+    ),
+    (
+        "sim-bundle",
+        SIM,
+        &["sim", "--bundle", BUNDLE, "--from", DELEGATED],
+        0,
+    ),
+    (
+        "sim-override",
+        SIM,
+        &[
+            "sim",
+            "USDC",
+            "transfer",
+            DELEGATED,
+            "1000e6",
+            "--from",
+            NOBODY,
+            "--override",
+            "USDC.balanceOf(0x00000000000000000000000000000000deadbeef)=1000e6",
+        ],
+        0,
+    ),
+    (
+        "sim-not-enough",
+        SIM,
+        &["sim", "--to", "USDC", "--value", "5ether", "--from", NOBODY],
+        0,
+    ),
+    (
+        "sim-nobody-sends",
+        SIM,
+        &["sim", "USDC", "transfer", NOBODY, "1"],
+        2,
+    ),
+    ("transaction-reverted", SIM, &["show", FAILED], 0),
+    ("why-reverted", SIM, &["why", FAILED], 0),
+    (
+        "why-told",
+        SIM,
+        &["why", V3_POOL, "slot0", "--last", "5"],
+        0,
+    ),
+    (
+        "sim-on-base",
+        SIM_ON_BASE,
+        &[
+            "sim", "USDC", "approve", "Permit2", "100e6", "--from", DELEGATED,
+        ],
+        0,
+    ),
+    (
+        "logs-topic",
+        TOPIC,
+        &[
+            "logs",
+            "Transfer",
+            "--involving",
+            V2_PAIR,
+            "--last",
+            "20",
+            "--top",
+            "10",
+        ],
+        0,
+    ),
+    (
+        "call-proven",
+        PROOFS,
+        &[
+            "call",
+            "UniswapV3QuoterV2",
+            "quoteExactInputSingle",
+            "(WETH,USDC,1000ether,500,0)",
+            "--strict",
+        ],
+        0,
+    ),
+    (
+        "sim-proven",
+        PROOFS,
+        &[
+            "sim",
+            ROUTER,
+            EXACT_INPUT,
+            A_TENTH,
+            "--value",
+            "0.1ether",
+            "--from",
+            DELEGATED,
+            "--strict",
+        ],
+        0,
+    ),
     ("tail-of-all", ON_HOODI, &["tail", "--last", "5"], 0),
     (
         "tail-with-writes",
@@ -284,6 +431,27 @@ fn the_text_is_what_the_stored_snapshots_say() {
     assert!(tokens.iter().all(|it| *it <= 400), "{tokens:?}");
 }
 
+/// Who asks for all of it can copy each address and hash that it names.
+#[test]
+fn a_whole_card_has_whole_addresses_and_hashes() {
+    let word = |text: &str| text.starts_with("0x") && text.contains('…');
+    for ((name, _, _, code), ran) in run_all(&["--all"]) {
+        assert_eq!(ran.code, *code, "{name}: {}", ran.shown());
+        let cut = ran
+            .stdout
+            .split(|it: char| !it.is_alphanumeric() && it != '…');
+        // Bytes of any other length are cut, and those of an account or a
+        // transaction that stands by itself are not.
+        let cut: Vec<&str> = cut.filter(|it| word(it)).collect();
+        let is_data = |line: &str| line.starts_with("call ") || line.contains(" bytes)");
+        let lines = ran.stdout.lines();
+        let bad: Vec<&str> = lines
+            .filter(|line| cut.iter().any(|it| line.contains(it)) && !is_data(line))
+            .collect();
+        assert_eq!(bad, Vec::<&str>::new(), "{name}");
+    }
+}
+
 /// A program finds the same members in every answer.
 #[test]
 fn every_answer_has_one_envelope() {
@@ -302,7 +470,17 @@ fn every_answer_has_one_envelope() {
             continue;
         }
         assert_eq!(answer["chain"]["name"], recording.0, "{name}");
-        assert_eq!(answer["trust"]["values"], "rpc", "{name}");
+        let word = if recording == &PROOFS {
+            "proven"
+        } else {
+            "rpc"
+        };
+        let (values, basis) = match answer["verb"] == "sim" {
+            true => (json!("simulated"), json!(word)),
+            false => (json!(word), Value::Null),
+        };
+        assert_eq!(answer["trust"]["values"], values, "{name}");
+        assert_eq!(answer["trust"]["basis"], basis, "{name}");
         for member in ["at", "verb", "refs", "next", "left_out"] {
             assert!(answer.get(member).is_some(), "{name} has no {member}");
         }
@@ -431,6 +609,297 @@ fn a_batch_is_read_from_stdin_and_is_one_round_trip() {
     let amount = &answer["data"]["calls"][0]["outputs"][0]["amount"];
     assert_eq!(amount["raw"], "16391617176");
     assert_eq!(amount["scaled"], "16391.617176");
+}
+
+/// A bundle by stdin says what the same lines in a file do.
+#[test]
+fn a_bundle_is_read_from_stdin() {
+    let user = User::on(SIM);
+    let line = ["sim", "--bundle", BUNDLE, "--from", DELEGATED, "--json"];
+    let of_file = user.run(&line).json();
+    let mut child = user
+        .command(&["sim", "--bundle", "--from", DELEGATED, "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = fs::read(root().join(BUNDLE)).unwrap();
+    child.stdin.take().unwrap().write_all(&lines).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let of_stdin: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(of_file["data"]["transactions"].as_array().unwrap().len() > 1);
+    assert_eq!(of_stdin["data"], of_file["data"]);
+}
+
+/// A user of a node whose answers are what `with` makes of the recorded ones.
+fn on_a_node_that_answers(
+    (chain, recording): (&'static str, &'static str),
+    with: impl Fn(&mut Value),
+) -> User {
+    let mut user = User::on((chain, recording));
+    let kept = Recording::open(&root().join(recording)).unwrap();
+    let mut all = serde_json::to_value(kept).unwrap();
+    all["exchanges"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .for_each(with);
+    let changed = user.home.join("node.json");
+    fs::write(&changed, all.to_string()).unwrap();
+    user.rpc = format!("fixture:{}", changed.display());
+    user
+}
+
+/// A user of a node that says of its own run what `with` makes of it.
+fn on_a_node_that_says(recording: (&'static str, &'static str), with: impl Fn(&mut Value)) -> User {
+    on_a_node_that_answers(recording, |it| {
+        if it["method"] == "eth_simulateV1"
+            && let Some(first) = it.pointer_mut("/result/0/calls/0")
+        {
+            with(first);
+        }
+    })
+}
+
+/// The swap of a tenth of an ETH.
+const SIM_SWAP: [&str; 8] = [
+    "sim",
+    ROUTER,
+    EXACT_INPUT,
+    A_TENTH,
+    "--value",
+    "0.1ether",
+    "--from",
+    DELEGATED,
+];
+
+/// The node serves wrong proofs of many slots, and has nothing when it is
+/// asked for one of them again. What it says without a proof is no way out.
+#[test]
+fn a_wrong_proof_that_was_asked_for_ahead_ends_every_command() {
+    let wrong = || {
+        on_a_node_that_answers(PROOFS, |it| {
+            if it["method"] != "eth_getProof" {
+                return;
+            }
+            match it["params"][1].as_array().unwrap().len() {
+                0 => {}
+                1 => {
+                    it["result"] = Value::Null;
+                    it["error"] = json!({ "refused": { "code": -32000,
+                        "message": "missing trie node", "data": null, "status": null } });
+                }
+                _ => {
+                    let node = &mut it["result"]["accountProof"][1];
+                    let bytes = node.as_str().unwrap();
+                    let end = if bytes.ends_with('0') { "1" } else { "0" };
+                    *node = format!("{}{end}", &bytes[..bytes.len() - 1]).into();
+                }
+            }
+        })
+    };
+    let quote = [
+        "call",
+        "UniswapV3QuoterV2",
+        "quoteExactInputSingle",
+        "(WETH,USDC,1000ether,500,0)",
+    ];
+    for line in [&quote[..], &SIM_SWAP[..]] {
+        for policy in ["--verify", "--strict"] {
+            let ran = wrong().run(&[line, &[policy]].concat());
+            assert_eq!(ran.code, 4, "{}", ran.shown());
+            assert_eq!(ran.stdout, "", "{policy}");
+        }
+    }
+}
+
+/// The least that a card can hold says that a run differs, and what nobody
+/// can name is counted before what is only good to know.
+#[test]
+fn a_small_card_leaves_out_what_is_harmless_first() {
+    let seven = |first: &mut Value| first["returnData"] = json!(format!("0x{:064x}", 7));
+    for (recording, policy) in [(SIM, None), (PROOFS, Some("--verify"))] {
+        let user = on_a_node_that_says(recording, seven);
+        let line: Vec<&str> = SIM_SWAP.into_iter().chain(policy).collect();
+        for cap in ["1000", "600", "400"] {
+            let card = user.text(&[&line[..], &["--max-chars", cap]].concat());
+            assert!(card.contains("\n!!"), "{cap}: {card}");
+            assert!(card.contains(" unnamed"), "{cap}: {card}");
+        }
+        for cap in ["200", "100", "65"] {
+            let card = user.text(&[&line[..], &["--max-chars", cap]].concat());
+            assert!(card.contains("!!"), "{cap}: {card}");
+            assert!(
+                card.contains("!! two runs of it differ · 5 unnamed"),
+                "{cap}: {card}"
+            );
+            assert!(
+                card.chars().count() <= cap.parse().unwrap(),
+                "{cap}: {card}"
+            );
+        }
+    }
+}
+
+/// A handle is asked about on the best state there is, as its card was.
+#[test]
+fn a_simulation_is_looked_at_again_on_proven_state() {
+    let user = User::on(PROOFS);
+    user.text(&[&SIM_SWAP[..], &["--verify"]].concat());
+    for more in [&[][..], &["--strict"]] {
+        let whole = user.text(&[&["inspect", "@s1"], more].concat());
+        assert!(whole.contains("simulated on proven state"), "{whole}");
+        assert!(whole.contains(ROUTER) && !whole.contains('…'), "{whole}");
+    }
+}
+
+/// Why should anybody believe a card? Each write has its class, the slot and
+/// the steps to it, and the block, the node and the names say where they are
+/// from.
+#[test]
+fn what_is_behind_a_simulation_is_on_its_own_card() {
+    for (recording, policy) in [(SIM, None), (PROOFS, Some("--verify"))] {
+        let user = User::on(recording);
+        let line: Vec<&str> = SIM_SWAP.into_iter().chain(policy).collect();
+        let card = user.text(&line);
+        let whole = user.text(&["inspect", "@s1"]);
+        let has = |text: &str| assert!(whole.contains(text), "{text}: {whole}");
+        let state = whole.lines().find(|it| it.starts_with("state ")).unwrap();
+        let count = |class: &str| -> usize {
+            let mut parts = state.split(" · ");
+            let part = parts.find_map(|it| it.strip_suffix(class)).unwrap();
+            part.trim().parse().unwrap()
+        };
+        let writes = whole.lines().filter(|it| it.starts_with("      slot  "));
+        let writes: Vec<&str> = writes.collect();
+        let classes = [" named", " located", " dark"].map(count);
+        assert_eq!(classes.iter().sum::<usize>(), writes.len(), "{whole}");
+        assert!(classes[2] > 0, "{whole}");
+        let is_whole = |it: &&str| it.split("0x").nth(1).is_some_and(|it| it.len() == 64);
+        assert!(writes.iter().all(is_whole), "{whole}");
+        // A write is a line with its class, and the hashes that lead to it.
+        has("  located · hash\n");
+        has("  dark\n");
+        has("      keccak256   0x");
+        has("that is the slot written, so the place is proven");
+        // Where it is from.
+        let at = user.run(&["inspect", "@s1", "--json"]).json();
+        has(&format!("block    {}", at["at"]["hash"].as_str().unwrap()));
+        has(&format!(
+            "node     {}",
+            at["trust"]["node"].as_str().unwrap()
+        ));
+        has("names    from a label: ");
+        has("SwapRouter02");
+        // None of it is on the card itself.
+        for only in [" located", " dark", "node     ", "names    "] {
+            assert!(!card.contains(only), "{only}: {card}");
+        }
+    }
+}
+
+/// 0.1 ETH by the node's EVM, as the run here has it, and 1 wei by its trace.
+#[test]
+fn a_node_that_says_two_things_of_eth_is_not_believed() {
+    let user = on_a_node_that_says(PROOFS, |first| {
+        let logs = first["logs"].as_array_mut().unwrap();
+        let mut other = logs[0].clone();
+        other["address"] = json!("0xfffffffffffffffffffffffffffffffffffffffe");
+        logs[0]["data"] = json!(format!("0x{:064x}", 1));
+        logs.insert(0, other);
+    });
+    let ran = user.run(&[&SIM_SWAP[..], &["--strict"]].concat());
+    assert_eq!(ran.code, 3, "{}", ran.shown());
+    let loud = ran.stdout.lines().filter(|it| it.starts_with("!!"));
+    assert!(loud.count() > 0, "{}", ran.shown());
+}
+
+/// One of the two is wrong, and nobody knows which. So the answer has both,
+/// and does not pass `--strict`, even on proven state.
+#[test]
+fn a_difference_between_two_runs_is_loud() {
+    let seven = |first: &mut Value| first["returnData"] = json!(format!("0x{:064x}", 7));
+    let line = [
+        "sim",
+        ROUTER,
+        EXACT_INPUT,
+        A_TENTH,
+        "--value",
+        "0.1ether",
+        "--from",
+        DELEGATED,
+    ];
+    let user = on_a_node_that_says(SIM, seven);
+    let text = user.text(&line);
+    let loud: Vec<&str> = text.lines().filter(|it| it.starts_with("!!")).collect();
+    assert_eq!(loud.len(), 1, "{text}");
+    assert!(loud[0].contains("the bytes it ends with"), "{text}");
+    assert!(!text.contains("agree"), "{text}");
+    let answer = user.run(&[&line[..], &["--json"]].concat()).json();
+    let compared = &answer["data"]["compared"];
+    assert_eq!(compared["result"], "differ", "{answer}");
+    assert_eq!(compared["differences"].as_array().unwrap().len(), 1);
+
+    let user = on_a_node_that_says(PROOFS, seven);
+    let ran = user.run(&[&line[..], &["--strict"]].concat());
+    assert_eq!(ran.code, 3, "{}", ran.shown());
+    assert!(
+        ran.stdout.contains("simulated on proven state"),
+        "{}",
+        ran.shown()
+    );
+    assert!(ran.stdout.contains("\n!!"), "{}", ran.shown());
+}
+
+/// `--strict=unnamed` is for somebody who signs only what they can read.
+#[test]
+fn a_policy_can_ask_that_every_write_has_a_name() {
+    let user = User::on(PROOFS);
+    let line = [
+        "sim",
+        ROUTER,
+        EXACT_INPUT,
+        A_TENTH,
+        "--value",
+        "0.1ether",
+        "--from",
+        DELEGATED,
+        "--strict=unnamed",
+    ];
+    let ran = user.run(&line);
+    assert_eq!(ran.code, 3, "{}", ran.shown());
+    assert!(ran.stderr.contains("5 writes"), "{}", ran.shown());
+}
+
+/// A handle of a simulation has all of it, and belongs to its session.
+#[test]
+fn a_simulation_can_be_looked_at_again() {
+    let user = User::on(SIM);
+    let line = [
+        "sim",
+        ROUTER,
+        EXACT_INPUT,
+        A_TENTH,
+        "--value",
+        "0.1ether",
+        "--from",
+        DELEGATED,
+    ];
+    let card = user.text(&line);
+    assert!(card.contains("simulation @s1"), "{card}");
+    let whole = user.text(&["inspect", "@s1"]);
+    assert!(whole.contains("amountOut"), "{whole}");
+    // A price of 34 digits with all of them.
+    assert!(whole.contains("sqrtPriceX96?  1,989,"), "{whole}");
+    assert!(whole.contains(ROUTER), "{whole}");
+    assert!(!whole.contains("not shown"), "{whole}");
+    assert!(whole.lines().count() > card.lines().count(), "{whole}");
+    // A daemon that starts again still knows it.
+    user.text(&["daemon", "stop"]);
+    assert_eq!(user.text(&["inspect", "@s1"]), whole);
+    let other = user.run(&["inspect", "@s1", "--session", "two"]);
+    assert_eq!(other.code, 2, "{}", other.shown());
 }
 
 /// Two sessions share what is known of a contract, and no handle.

@@ -5,19 +5,21 @@
 //! check.
 
 use std::{
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 use alloy_primitives::{Address, B256, Bytes, U256, hex, keccak256};
 use ethm_core::wire;
-use ethm_providers::{Call, EndpointError, Node};
+use ethm_providers::{Call, ChainRpc, EndpointError, Node};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
 
 use crate::{
     backend::{
-        BackendError, BlockId, Capabilities, ServedBlock, ServedReceipts, StateBackend, Want,
+        BackendError, BlockId, Capabilities, Expected, Places, ServedBlock, ServedReceipts,
+        StateBackend, Want,
     },
     chain::Chain,
 };
@@ -154,6 +156,16 @@ impl VerifiedRpc {
             } else {
                 OLD_BY_CHOICE
             },
+        }
+    }
+
+    /// The same behind the seam of the told path, for a recording of what a
+    /// node said. All of it is checked as it is when a node says it now.
+    pub fn over(rpc: Arc<dyn ChainRpc>) -> Self {
+        Self {
+            rpc: Node::over(rpc),
+            change_lists: None,
+            patience: OLD_BY_CHOICE,
         }
     }
 
@@ -295,6 +307,43 @@ impl StateBackend for VerifiedRpc {
             }
             thread::sleep(left.min(POLL));
         }
+    }
+
+    fn access_hint(&self, runs: &[Expected], at: B256) -> Vec<Option<Places>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Listed {
+            access_list: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Entry {
+            address: Address,
+            storage_keys: Vec<U256>,
+        }
+        let call = |run: &Expected| {
+            let mut of = json!({ "from": run.from, "to": run.to, "data": run.data });
+            if !run.value.is_zero() {
+                of["value"] = json!(run.value);
+            }
+            let params = json!([of, { "blockHash": at }]);
+            Call::new("eth_createAccessList", params, "that access list")
+        };
+        let read = |said: Json| {
+            let listed: Listed = serde_json::from_str(said.get()).ok()?;
+            let mut places = Places::new();
+            for Entry {
+                address,
+                storage_keys,
+            } in listed.access_list
+            {
+                places.entry(address).or_default().extend(storage_keys);
+            }
+            Some(places)
+        };
+        let calls: Vec<Call> = runs.iter().map(call).collect();
+        let said = self.rpc.ask(&calls, None).into_iter();
+        said.map(|said| said.ok().and_then(read)).collect()
     }
 
     fn patience(&self) -> Option<Duration> {

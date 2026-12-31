@@ -14,15 +14,19 @@ use ethm_core::{Class, Fact};
 use ethm_daemon::{BlockLine, Standing, Thing};
 use ethm_eip8317::Root;
 use ethm_providers::{ChainId, NameOrigin};
-use ethm_query::{Amount, Answer, Data, Money, Party, Price, Reading, Returned, Shown, Token};
-use ethm_views::Value;
+use ethm_query::{
+    Amount, Answer, Compared, Data, Money, Party, Price, Reading, Returned, Shown, SimulationCard,
+    Token,
+};
+use ethm_views::{Output, Value};
 
 use crate::{
     failure::Failure,
     line::{self, Line},
-    text::scaled,
+    scope::Strict,
+    text::{plural, scaled},
     why,
-    words::{self, grouped, label, quoted},
+    words::{self, Room, WHOLE_BYTES, grouped, label, quoted},
 };
 
 pub(crate) use card::{card, next};
@@ -33,13 +37,45 @@ pub(crate) use json::answer as object;
 const PLACES: usize = 6;
 
 /// What `--strict` says of an answer that a node gave.
-pub(crate) fn refusal(answer: &Answer) -> Option<Failure> {
+pub(crate) fn refusal(answer: &Answer, policy: Strict) -> Option<Failure> {
+    if let Data::Simulation(it) = &answer.data {
+        return refusal_of_run(answer, it, policy);
+    }
     let word = answer.trust.values.word();
     (!answer.trust.is_strict()).then(|| {
         Failure::strict(format!(
             "the values are {word}: a node said so, and no trusted header was held against it"
         ))
     })
+}
+
+/// The same of a simulation. It passes when what it started from is proven, no
+/// other run says something else, and its writes pass the policy.
+fn refusal_of_run(answer: &Answer, it: &SimulationCard, policy: Strict) -> Option<Failure> {
+    if let Compared::Differ(all) = &it.compared {
+        let what: Vec<&str> = all.iter().map(|it| it.about.words()).collect();
+        return Some(Failure::strict(format!(
+            "the node's run and the run here differ: {}",
+            what.join(", ")
+        )));
+    }
+    if !answer.trust.is_strict() {
+        return Some(Failure::strict(
+            "what it started from is told: a node said so, and no trusted header was held against it".into(),
+        ));
+    }
+    let Some(writes) = &it.writes else {
+        return Some(Failure::strict("what it writes is not known".into()));
+    };
+    let of = |is_wrong: fn(Option<Class>) -> bool| {
+        writes.iter().filter(|it| is_wrong(it.class())).count() as u64
+    };
+    let (count, what) = match policy {
+        Strict::Unverified => return None,
+        Strict::Unnamed => (of(|it| it != Some(Class::Named)), "without a proven name"),
+        Strict::Dark => (of(|it| it == Some(Class::Dark)), "that nothing places"),
+    };
+    (count > 0).then(|| Failure::strict(format!("{} {what}", plural(count, "write"))))
 }
 
 /// The exit code's failure of a batch in which some calls have no answer. A
@@ -74,6 +110,11 @@ pub(crate) struct Extra<'a> {
     pub(crate) ago: Option<u64>,
     /// What was written in its blocks.
     pub(crate) writes: Option<&'a Writes>,
+    /// Whether each write of a simulation is listed.
+    pub(crate) lists_writes: bool,
+    /// Whether it was asked what is behind a simulation: the class and the
+    /// place of each write, and where all of it is from.
+    pub(crate) is_inspect: bool,
 }
 
 /// What contracts wrote in some blocks, by the Change Lists of those.
@@ -169,39 +210,50 @@ fn amount(raw: U512, decimals: u8) -> String {
     }
 }
 
-fn symbol(chain: ChainId, token: &Token) -> String {
+fn symbol(chain: ChainId, token: &Token) -> Line {
     match (token.is_native(), token.symbol.as_str()) {
         (true, _) => coin(chain).into(),
-        (_, "") => words::address(token.address),
-        (_, symbol) => quoted(symbol),
+        (_, "") => ends(token.address),
+        (_, symbol) => quoted(symbol).into(),
     }
+}
+
+/// An address that has no handle.
+fn ends(account: Address) -> Line {
+    Line::new().either(words::address(account), account.to_string())
 }
 
 fn native(chain: ChainId, wei: U256) -> String {
     format!("{} {}", amount(U512::from(wei), 18), coin(chain))
 }
 
-fn of_token(chain: ChainId, it: &Amount) -> String {
+/// An amount without what it is of.
+fn count(it: &Amount) -> String {
     let sign = if it.negative { "-" } else { "" };
-    format!(
-        "{sign}{} {}",
-        amount(it.raw, it.token.decimals),
-        symbol(chain, &it.token)
-    )
+    format!("{sign}{}", amount(it.raw, it.token.decimals))
 }
 
-fn price(chain: ChainId, it: &Price) -> String {
+fn of_token(chain: ChainId, it: &Amount) -> Line {
+    Line::from(count(it) + " ").then(symbol(chain, &it.token))
+}
+
+/// A price without what it is of.
+fn rate(it: &Price) -> String {
     let (units, part) = it.value.split_once('.').unwrap_or((&it.value, ""));
-    let part = &part[..part.len().min(PLACES)];
-    let value = match part {
+    match &part[..part.len().min(PLACES)] {
         "" => grouped(units),
         part => format!("{}.{part}", grouped(units)),
-    };
-    format!(
-        "{value} {} per {}",
-        symbol(chain, &it.of),
-        symbol(chain, &it.per)
-    )
+    }
+}
+
+/// What a price is of.
+fn pair(chain: ChainId, it: &Price) -> Line {
+    let line = symbol(chain, &it.of).text(" per ");
+    line.then(symbol(chain, &it.per))
+}
+
+fn price(chain: ChainId, it: &Price) -> Line {
+    Line::from(rate(it) + " ").then(pair(chain, it))
 }
 
 /// A name by whom it comes from: what a database gives is quoted, since
@@ -232,7 +284,7 @@ fn money(chain: ChainId, line: Line, it: &Money, signs: bool) -> Line {
     match it {
         Money::Amount(it) => {
             let plus = if it.negative { "" } else { sign(false) };
-            line.text(format!("{plus}{}", of_token(chain, it)))
+            line.text(plus).then(of_token(chain, it))
         }
         Money::Raw {
             token,
@@ -254,24 +306,13 @@ fn money(chain: ChainId, line: Line, it: &Money, signs: bool) -> Line {
     }
 }
 
-/// How much of a value is printed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Room {
-    /// Its ends, for a line that has other things in it.
-    Ends,
-    /// All of it, unless it is long.
-    Whole,
-}
-
-/// The longest bytes that are printed whole.
-const WHOLE_BYTES: usize = 32;
-
 fn value(chain: ChainId, line: Line, it: &Shown, room: Room) -> Line {
     match (&it.reading, &it.value) {
-        (Some(Reading::Amount(amount)), _) => line.text(of_token(chain, amount)),
-        (Some(Reading::Price(of)), raw) => {
-            line.text(format!("{} = {}", plain(raw, room), price(chain, of)))
-        }
+        (Some(Reading::Amount(amount)), _) => line.then(of_token(chain, amount)),
+        (Some(Reading::Price(of)), raw) => line
+            .then(plain(raw, room))
+            .text(" = ")
+            .then(price(chain, of)),
         (reading, Value::Address(account)) => {
             let line = match reading {
                 Some(Reading::Label(name)) => line.text(format!("{} ", label(name))),
@@ -279,7 +320,7 @@ fn value(chain: ChainId, line: Line, it: &Shown, room: Room) -> Line {
             };
             address(chain, line, *account, room)
         }
-        (_, value) => line.text(plain(value, room)),
+        (_, value) => line.then(plain(value, room)),
     }
 }
 
@@ -294,23 +335,52 @@ fn address(chain: ChainId, line: Line, account: Address, room: Room) -> Line {
     }
 }
 
-fn plain(value: &Value, room: Room) -> String {
+fn plain(value: &Value, room: Room) -> Line {
     match value {
-        Value::Uint(number) if room == Room::Whole => grouped(&number.to_string()),
+        Value::Uint(number) if room == Room::Whole => grouped(&number.to_string()).into(),
+        Value::Address(account) => ends(*account),
         Value::Bytes(bytes) if bytes.len() > WHOLE_BYTES => {
-            format!("{} ({} bytes)", words::raw(bytes), bytes.len())
+            format!("{} ({} bytes)", words::raw(bytes), bytes.len()).into()
         }
-        Value::Bytes(bytes) if room == Room::Whole => bytes.to_string(),
-        Value::Tuple(fields) => {
-            let field = |it: &ethm_views::Output| match it.name.as_str() {
-                "" => plain(&it.value, room),
-                name => format!("{} {}", label(name), plain(&it.value, room)),
+        Value::Bytes(bytes) if room == Room::Whole => bytes.to_string().into(),
+        Value::Bytes(bytes) if !bytes.is_empty() => {
+            Line::new().either(words::raw(bytes), bytes.to_string())
+        }
+        Value::List(all) => {
+            let shown = all.iter().take(why::IN_LINE);
+            // How long each of several is would hide what they are.
+            let one = |it: &Value| match it {
+                Value::Bytes(bytes) if bytes.len() > WHOLE_BYTES => {
+                    why::value(it, Room::Ends).into()
+                }
+                it => plain(it, room),
             };
-            let fields: Vec<String> = fields.iter().map(field).collect();
-            format!("({})", fields.join(", "))
+            let mut shown: Vec<Line> = shown.map(one).collect();
+            if all.len() > why::IN_LINE {
+                shown.push(format!("… {} in all", all.len()).into());
+            }
+            Line::from("[").then(joined(shown, ", ")).text("]")
         }
-        value => why::value(value),
+        Value::Tuple(fields) => {
+            let fields = fields.iter().map(|it| output(it, room)).collect();
+            Line::from("(").then(joined(fields, ", ")).text(")")
+        }
+        value => why::value(value, room).into(),
     }
+}
+
+/// A value with the name an ABI gives it.
+fn output(it: &Output, room: Room) -> Line {
+    match it.name.as_str() {
+        "" => plain(&it.value, room),
+        name => Line::from(label(name) + " ").then(plain(&it.value, room)),
+    }
+}
+
+fn joined(all: Vec<Line>, between: &str) -> Line {
+    let all = all.into_iter();
+    all.reduce(|line, more| line.text(between).then(more))
+        .unwrap_or_default()
 }
 
 /// Values with the names an ABI gives them.
@@ -352,6 +422,7 @@ mod tests {
             decimals: 0,
             symbol: symbol.into(),
         };
+        let symbol = |chain, token: &Token| symbol(chain, token).plain();
         assert_eq!(symbol(mainnet, &token("ETH")), "\"ETH\"");
         assert_eq!(symbol(mainnet, &token("a\nb")), "\"a\\u{a}b\"");
         assert_eq!(symbol(mainnet, &token("")), "0x0707…0707");

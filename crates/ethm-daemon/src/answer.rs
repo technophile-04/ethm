@@ -17,13 +17,12 @@ use ethm_core::{
 };
 use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId};
 use ethm_providers::{BlockRef, Labels, NameProvider, Resolution, in_parallel};
-use ethm_query::{BlockAt, no_label};
+use ethm_query::{BlockAt, NamedView, Proofs, no_label};
 use ethm_registry::{ChooseError, Described, Getters, Given, Layouts, Pinned, from_source};
 use ethm_state::{
     Block, BlockId, CodeIdentity, HeadView, Listed, ProofBudget, Source, State, StateError,
     StatePoint,
 };
-use ethm_views::ViewCall;
 use serde_json::json;
 
 use crate::{
@@ -113,6 +112,14 @@ pub(crate) struct OpenChain {
 }
 
 impl OpenChain {
+    /// What an answer of the other path can be proven with.
+    pub(crate) fn proofs(&self) -> Proofs<'_> {
+        Proofs {
+            state: &self.state,
+            getters: &self.getters,
+        }
+    }
+
     pub(crate) fn new(state: State) -> Self {
         Self {
             state,
@@ -151,7 +158,7 @@ enum Subject {
     Account(Address, Option<String>),
     Transaction(B256),
     Write(Box<Fact>),
-    View(Box<ViewCall>),
+    View(Box<NamedView>),
     Block,
 }
 
@@ -365,7 +372,12 @@ impl<'a> Reader<'a> {
                         }
                         Subject::Write(fact)
                     }
-                    Thing::View(view) => Subject::View(Box::new(view.call)),
+                    Thing::View(view) => Subject::View(view),
+                    Thing::Simulation(_) => {
+                        return Err(usage(format!(
+                            "{handle} is a simulation: `ethm inspect {handle}` has all of it"
+                        )));
+                    }
                     Thing::Event { .. } => {
                         return Err(usage(format!(
                             "{handle} is an event: `ethm inspect {handle}` has all of it"

@@ -9,14 +9,13 @@ use ethm_query::{
 
 use super::{Card, KINDS, LAST, code, duration, event, title};
 use crate::{
-    cards::label_of_name,
     line::{Line, Style},
-    text::{self, plural, short},
+    text::{self, plural},
     told::{
-        Room, Writes, Written, amount, money, named, native, of_token, party, plain, price, symbol,
-        value, values,
+        Writes, Written, amount, count, money, named, native, of_token, pair, party, plain, price,
+        rate, symbol, value, values,
     },
-    words::{grouped, label},
+    words::{Room, grouped, label, label_of_name},
 };
 use ethm_daemon::Thing;
 
@@ -82,7 +81,7 @@ fn number(it: u64) -> String {
 }
 
 /// Blocks with the time they took.
-fn span(it: &Blocks) -> String {
+pub(super) fn span(it: &Blocks) -> String {
     let blocks = match it.from == it.to {
         true => format!("block {}", number(it.to)),
         false => format!("blocks {}..{}", number(it.from), number(it.to)),
@@ -116,7 +115,13 @@ pub(super) fn kinds(all: &[(Kind, usize)], most: usize) -> String {
 
 /// Values that are not the same, before and after. Those that mean an amount
 /// or a price come first: `slot0` has seven, and one of them is the price.
-fn moved(chain: ChainId, line: Line, before: &[Shown], after: &[Shown], most: usize) -> Line {
+pub(super) fn moved(
+    chain: ChainId,
+    line: Line,
+    before: &[Shown],
+    after: &[Shown],
+    most: usize,
+) -> Line {
     let both = before.iter().zip(after);
     let mut both: Vec<_> = both
         .filter(|(one, other)| one.value != other.value)
@@ -131,10 +136,10 @@ fn moved(chain: ChainId, line: Line, before: &[Shown], after: &[Shown], most: us
             line = line.text(format!("{} ", label(&other.name)));
         }
         line = match of_one_unit(chain, one, other) {
-            Some(text) => line.text(text),
+            Some(both) => line.then(both),
             None => {
                 // Two long numbers can be the same where they are cut.
-                let text = |it: &Shown| plain(&it.value, Room::Ends);
+                let text = |it: &Shown| plain(&it.value, Room::Ends).plain();
                 let room = match text(one) == text(other) {
                     true => Room::Whole,
                     false => Room::Ends,
@@ -158,7 +163,7 @@ fn now<'s>(chain: ChainId, line: Line, changed: impl Iterator<Item = &'s Shown>)
     let first = changed.min_by_key(|it| !means_much(it));
     match first {
         Some(it) => match &it.reading {
-            Some(Reading::Price(of)) => line.text(price(chain, of)),
+            Some(Reading::Price(of)) => line.then(price(chain, of)),
             _ => value(chain, line, it, Room::Ends),
         },
         None => line.text("nothing"),
@@ -172,25 +177,22 @@ fn means_much(it: &Shown) -> bool {
 /// Two amounts of one token, or two prices of one pair, with their unit once.
 /// None when that is not what they are, or when what differs is in the digits
 /// that a price goes without.
-fn of_one_unit(chain: ChainId, one: &Shown, other: &Shown) -> Option<String> {
+fn of_one_unit(chain: ChainId, one: &Shown, other: &Shown) -> Option<Line> {
+    let both = |one: String, other: String| Line::from(format!("{one} → {other} "));
     match (one.reading.as_ref()?, other.reading.as_ref()?) {
         (Reading::Amount(one), Reading::Amount(other)) if one.token == other.token => {
-            let texts = [one, other].map(|it| of_token(chain, it));
-            let [one, other] = match texts[0] == texts[1] {
-                false => texts,
-                true => {
-                    [one, other].map(|it| format!("{} {}", it.scaled(), symbol(chain, &it.token)))
-                }
-            };
-            let (count, _) = one.split_once(' ')?;
-            Some(format!("{count} → {other}"))
+            let unit = symbol(chain, &one.token);
+            let [before, after] = [one, other].map(count);
+            Some(match before == after {
+                false => both(before, after).then(unit),
+                true => both(one.scaled(), other.scaled()).then(unit),
+            })
         }
         (Reading::Price(one), Reading::Price(other))
             if (&one.of, &one.per) == (&other.of, &other.per) =>
         {
-            let [one, other] = [one, other].map(|it| price(chain, it));
-            let (count, _) = one.split_once(' ').filter(|_| one != other)?;
-            Some(format!("{count} → {other}"))
+            let [before, after] = [one, other].map(rate);
+            (before != after).then(|| both(before, after).then(pair(chain, one)))
         }
         _ => None,
     }
@@ -207,7 +209,7 @@ fn telling(chain: ChainId, line: Line, fields: &[Shown]) -> Line {
     for it in &much {
         line = line.text(format!("{} ", label(&it.name)));
         line = match &it.reading {
-            Some(Reading::Price(of)) => line.text(price(chain, of)),
+            Some(Reading::Price(of)) => line.then(price(chain, of)),
             _ => value(chain, line, it, Room::Ends),
         }
         .text(", ");
@@ -232,7 +234,7 @@ fn said(chain: ChainId, line: Line, it: &DecodedEvent, with_name: bool, room: Ro
         }
         (Some(name), None) => line.text(format!("{name}, and its fields cannot be read")),
         (None, _) => match it.topics.first() {
-            Some(topic) => line.text(format!("topic {}", short(*topic))),
+            Some(topic) => line.text("topic ").hash(*topic),
             None => line.text(format!("no topic, {} bytes", it.data.len())),
         },
     }
@@ -400,6 +402,7 @@ impl Card {
             let line = said(self.chain, line, event, it.event.is_none(), self.each());
             self.rows.push(
                 line.text(" ·")
+                    .either("", format!(" {}", event.transaction))
                     .handle_again(Thing::Transaction(event.transaction)),
             );
         }
@@ -420,13 +423,14 @@ impl Card {
                 GroupKey::Contract(it) => party(self.chain, line, it),
                 GroupKey::Transaction { hash, block } => line
                     .text(format!("block {} ", number(*block)))
-                    .transaction(self.chain, format!("tx {}", short(*hash)), *hash),
+                    .tx(self.chain, *hash),
                 GroupKey::Block(block) => line.text(format!("block {}", number(*block))),
                 GroupKey::Event(it) => line.text(kind(it)),
             };
         }
         for (field, sum) in &it.sums {
-            line = line.text(format!("  {} {}", label(field), of_token(self.chain, sum)));
+            line = line.text(format!("  {} ", label(field)));
+            line = line.then(of_token(self.chain, sum));
         }
         line
     }
@@ -453,7 +457,8 @@ impl Card {
                 true => line.text(" · in"),
                 false => line.text(format!(" · largest {}", bare(&it.largest))),
             };
-            line.handle_again(Thing::Transaction(it.by))
+            line.either("", format!(" · {}", it.by))
+                .handle_again(Thing::Transaction(it.by))
         };
         let rows = |shown: usize| -> Vec<Line> {
             let lines = it
@@ -662,7 +667,7 @@ impl Card {
     fn tail_transaction(&self, card: &TailCard, it: &TailTransaction) -> Line {
         let mut line = Line::from(" ")
             .handle(Thing::Transaction(it.hash))
-            .text("  ");
+            .either("  ", format!("  {}  ", it.hash));
         if it.succeeded == Some(false) {
             line = line.styled(Style::Bad, "reverted ");
         }
@@ -711,7 +716,7 @@ impl Card {
                 Some((block, hash)) => line
                     .text(format!("block {}", number(block)))
                     .handle(Thing::Transaction(hash))
-                    .text("  "),
+                    .either("  ", format!("  {hash}  ")),
                 None => line,
             };
             let side = |line: Line, it: &Option<ethm_query::Party>| match it {
@@ -723,9 +728,9 @@ impl Card {
                 (Some(one), Some(other)) if one.address == other.address => {
                     let behind = it.after.proxy.as_ref().and_then(|it| it.code.as_ref());
                     let now = behind.unwrap_or(&it.after.code);
-                    line.text(format!(", whose code changed to {}", code(now)))
+                    line.text(", whose code changed to ").then(code(now))
                 }
-                (None, None) => line.text(format!(", which changed to {}", code(&it.after.code))),
+                (None, None) => line.text(", which changed to ").then(code(&it.after.code)),
                 _ => side(line.text(", before "), &runs.before),
             };
             self.page.push(line);
@@ -845,6 +850,7 @@ impl Card {
 
     pub(super) fn activity(&self, it: &ActivityLine) -> Line {
         let line = Line::from(" ").handle(Thing::Transaction(it.hash));
+        let line = line.either("", format!("  {}", it.hash));
         let mut line = line.text(format!("  block {}  ", number(it.block)));
         if it.succeeded == Some(false) {
             line = line.styled(Style::Bad, "reverted ");
@@ -910,7 +916,7 @@ pub(super) fn writes(it: &Writes) -> Vec<Line> {
                 }
             })];
             for fact in named.iter().take(WRITTEN) {
-                let bodies = fact.storage().map(|it| text::written(fact, it));
+                let bodies = fact.storage().map(|it| text::written(fact, it, Room::Ends));
                 for body in bodies.into_iter().flatten() {
                     let line = Line::from(format!("  {body}"));
                     lines.push(line.handle(Thing::Write(Box::new(fact.clone()))));

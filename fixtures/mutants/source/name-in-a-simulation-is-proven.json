@@ -1,0 +1,9 @@
+{
+  "about": "A simulation on proven state is called proven although its sender or its contract is what a node said a name stands for.",
+  "file": "crates/ethm-query/src/sim.rs",
+  "find": "is_proven && is_signed && !is_named",
+  "replace": "is_proven && is_signed",
+  "package": "ethm-query",
+  "test": "sim",
+  "caught_by": "an_address_that_a_node_gave_for_a_name_leaves_a_simulation_told"
+}

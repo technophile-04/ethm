@@ -64,6 +64,7 @@ fn engine_of(chain: &Arc<Chain>) -> Engine {
         )),
         labels: Labels::open(1, None, None).unwrap(),
         ens: None,
+        web: None,
     })
 }
 
@@ -247,7 +248,7 @@ fn view(engine: &Engine, call: &str) -> NamedView {
         calls: CallText::read_all(call),
         ..Calls::default()
     };
-    let answer = engine.call(&call, &newest(&NoHandles)).unwrap();
+    let answer = engine.call(&call, None, &newest(&NoHandles)).unwrap();
     let Data::Calls { mut calls, .. } = answer.data else {
         panic!()
     };
@@ -255,6 +256,7 @@ fn view(engine: &Engine, call: &str) -> NamedView {
     NamedView {
         call: call.view.unwrap(),
         names: call.names,
+        resolved: Vec::new(),
     }
 }
 

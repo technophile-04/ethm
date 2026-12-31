@@ -540,7 +540,10 @@ fn a_handle_of_a_dropped_block_says_so() {
     let first = user.text(&["tail", PROXY]);
     assert!(first.contains("@w1") && first.contains("_owner"), "{first}");
     let held = user.text(&["inspect", "@w1"]);
-    assert!(held.contains("_owner = 0x0000…0007"), "{held}");
+    assert!(
+        held.contains("_owner = 0x0000000000000000000000000000000000000007"),
+        "{held}"
+    );
 
     moving.head(moving.child(moving.latest, 9, "other"));
     let gone = user.run(&["inspect", "@w1", "--json"]);
@@ -1523,7 +1526,7 @@ fn stopping_and_asking_for_status_start_nothing() {
     user.text(&["inspect", PROXY]);
     let status = user.text(&["daemon", "status"]);
     for part in [
-        "protocol 9",
+        "protocol 10",
         "default",
         "hoodi",
         "recording hoodi-upgrade",
@@ -1554,4 +1557,35 @@ fn a_warm_show_takes_less_than_300_ms() {
     let (p50, p95) = (times[times.len() / 2], times[times.len() * 95 / 100]);
     println!("warm show: p50 {p50:.1?}, p95 {p95:.1?}");
     assert!(p50 < Duration::from_millis(300), "p50 is {p50:?}");
+}
+
+/// Which address a name has is what a node said, and the handle of the View
+/// does not make it any better.
+#[test]
+fn a_view_that_was_found_by_a_name_is_strict_by_its_handle_too() {
+    let user = User::on(MAINNET);
+    let refused = |line: &[&str]| {
+        let ran = user.run(&[line, &["--strict"]].concat());
+        assert_eq!(ran.code, 3, "{}", ran.shown());
+        assert!(
+            ran.stderr
+                .contains("the address of ens.eth is what a node said"),
+            "{}",
+            ran.shown()
+        );
+        assert!(
+            ran.stdout
+                .contains("ens.eth · resolved by the node, not checked"),
+            "{}",
+            ran.shown()
+        );
+        ran.stderr
+    };
+    let said = refused(&["why", "ens.eth", "owner()(address)"]);
+    assert_eq!(refused(&["why", "@v1"]), said);
+    // Seen by its handle, and with the daemon started again, it is the same.
+    user.text(&["daemon", "stop"]);
+    assert_eq!(refused(&["why", "@v1"]), said);
+    let object = user.run(&["why", "@v1", "--json"]).json();
+    assert!(object.to_string().contains("ens.eth"), "{object}");
 }

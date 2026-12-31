@@ -1,0 +1,9 @@
+{
+  "about": "A contract that is given other code in a simulation keeps the layout and the decimals of the code it had.",
+  "file": "crates/ethm-query/src/engine.rs",
+  "find": "codes.any(|it| self.replaced.contains(&it))",
+  "replace": "codes.any(|it| self.replaced.contains(&it)) && false",
+  "package": "ethm-query",
+  "test": "sim",
+  "caught_by": "a_contract_with_other_code_has_none_of_its_names"
+}

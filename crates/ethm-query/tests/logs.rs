@@ -364,6 +364,7 @@ fn engine_over(rpc: Arc<dyn ChainRpc>) -> Engine {
         )),
         labels: Labels::open(1, None, None).unwrap(),
         ens: None,
+        web: None,
     })
 }
 
@@ -603,6 +604,34 @@ fn without_a_contract_every_one_is_read() {
     assert_eq!((answer.count, answer.targets.len()), (2, 0));
     let answer = ask(&engine, &logs(&[], 3, LogsForm::Events, 10));
     assert_eq!((answer.count, answer.transactions), (3, 2));
+}
+
+/// A node looks for a topic as it looks for a contract, so only a question
+/// that has neither is held to a few blocks.
+#[test]
+fn a_topic_is_enough_to_look_further_back() {
+    let (chain, engine) = chain(120);
+    emit(&chain, 3, &[transfer(ONE, ALICE, BOB, 5)]);
+    emit(&chain, 90, &[transfer(TWO, BOB, ALICE, 7)]);
+    let involving = |what: &[&str]| LogsAsked {
+        involving: Some(BOB.to_string()),
+        ..logs(what, 119, LogsForm::Events, 10)
+    };
+    let to_alice = with(&["Transfer"], &[("to", &ALICE.to_string())]);
+    let to_alice = LogsAsked {
+        blocks: logs(&[], 119, LogsForm::Events, 10).blocks,
+        ..to_alice
+    };
+    for (asked, count) in [
+        (logs(&["Transfer"], 119, LogsForm::Events, 10), 2),
+        (involving(&["Transfer"]), 2),
+        (involving(&[]), 2),
+        (to_alice, 1),
+    ] {
+        assert_eq!(ask(&engine, &asked).count, count, "{asked:?}");
+    }
+    let said = wrong(&engine, &logs(&[], 119, LogsForm::Events, 10));
+    assert!(said.contains("at most 50 blocks"), "{said}");
 }
 
 /// Each block is 12 seconds after the one before.

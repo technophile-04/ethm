@@ -1,0 +1,9 @@
+{
+  "about": "A node that says two amounts of ETH for one move is taken to say one, and the other is not in the comparison.",
+  "file": "crates/ethm-query/src/sim/compared.rs",
+  "find": "(&by.topics, &by.data) == (&it.topics, &it.data)",
+  "replace": "by.topics == it.topics",
+  "package": "ethm-query",
+  "test": "sim",
+  "caught_by": "a_difference_between_the_two_runs_is_in_the_answer"
+}

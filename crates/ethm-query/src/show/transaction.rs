@@ -1,5 +1,7 @@
 //! A transaction: what it called, and what moved.
 
+use std::{panic::resume_unwind, thread};
+
 use alloy_primitives::{Address, B256};
 use ethm_providers::{BlockRef, FunctionName, Log, Pinned, Receipt, Selector};
 use ethm_state::{State, StateError};
@@ -12,6 +14,7 @@ use crate::{
     events::{Ledger, Thing},
     known::Questions,
     logs,
+    replay::again,
 };
 
 impl Command<'_> {
@@ -138,7 +141,7 @@ impl Command<'_> {
 
     /// The transaction with its receipt, then what is at the address it
     /// called and what its tokens are, both in its own block.
-    pub(super) fn transaction(mut self, hash: B256) -> Result<Answer, QueryError> {
+    pub(crate) fn transaction(mut self, hash: B256) -> Result<Answer, QueryError> {
         let sent = self.rpc.transaction(hash)?;
         let (transaction, receipt) = (sent.transaction, sent.receipt);
         let logs: Vec<Log> = receipt.iter().flat_map(|it| it.logs.clone()).collect();
@@ -162,8 +165,23 @@ impl Command<'_> {
         if let Some(to) = transaction.to {
             self.wants(to, selector.map(FunctionName::Selector));
         }
-        let named =
-            self.settled(|command| command.names_around(transaction.to.as_slice(), logs.iter()));
+        // Why it reverted takes a run of its own, beside the names.
+        let reverted = receipt.as_ref().filter(|it| it.succeeded() == Some(false));
+        let block = reverted.map(|it| Pinned {
+            number: it.block_number.to(),
+            hash: it.block_hash,
+        });
+        let chain = &self.engine.chain;
+        let (again, named) = thread::scope(|scope| {
+            let again = block.map(|it| {
+                let (rpc, transaction) = (self.rpc.until(self.until), &transaction);
+                scope.spawn(move || again(chain, rpc, transaction, it))
+            });
+            let to = transaction.to.as_slice();
+            let named = self.settled(|command| command.names_around(to, logs.iter()));
+            (again.map(|it| it.join()), named)
+        });
+        let again = again.map(|it| it.unwrap_or_else(|panic| resume_unwind(panic)));
         let questions = match named {
             Ok(questions) => questions,
             // What moved is in the receipt still. It is shown as it is there,
@@ -230,6 +248,14 @@ impl Command<'_> {
         }
         let moved = self.moved(&net);
 
+        let replay = match again {
+            None => None,
+            Some(Ok(again)) => Some(self.replayed(&again, transaction.to)),
+            Some(Err(reason)) => {
+                self.note(&format!("why it reverted is not known: {reason}"));
+                None
+            }
+        };
         let gas_used = receipt.as_ref().map(|it| it.gas_used);
         let price = receipt.as_ref().and_then(|it| it.effective_gas_price);
         let card = TransactionCard {
@@ -249,6 +275,7 @@ impl Command<'_> {
                 .and_then(|(gas, price)| gas.checked_mul(price)),
             moved,
             events,
+            replay,
         };
         let names = card.names();
         Ok(self.finish(Data::Transaction(Box::new(card)), names))

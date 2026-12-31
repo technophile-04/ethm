@@ -20,8 +20,8 @@ use ethm_daemon::{
 };
 use ethm_providers::{BlockRef, ChainId, GivenAbi, MAINNET, NodeChoice, Pinned};
 use ethm_query::{
-    BlockAt, BlocksAsked, CallText, Calls, Data, DiffAsked, Function, Last, LogsAsked, LogsForm,
-    TailAsked,
+    BlockAt, BlocksAsked, CallText, Calls, Data, DiffAsked, Does, Function, Last, LogsAsked,
+    LogsForm, SimAsked, TailAsked, TxText, WhyAsked,
 };
 use ethm_registry::Registry;
 use ethm_state::{Chain, Endpoints};
@@ -37,6 +37,7 @@ use crate::{
     text::{self, Limits},
     told::{self, Writes},
     why,
+    words::Room,
 };
 
 /// How long one question of a followed `tail` waits for a new block.
@@ -47,6 +48,8 @@ const RETRY: Duration = Duration::from_secs(3);
 const RETRIES: u32 = 10;
 /// How long a question to a node may take when nobody says otherwise.
 const TOLD: Duration = Duration::from_secs(10);
+/// The same for a run on proven state.
+const PROVEN: Duration = Duration::from_secs(60);
 /// How long an answer that is told waits for what was written in its blocks.
 const WRITES: Duration = Duration::from_millis(1_500);
 
@@ -122,8 +125,8 @@ fn project() -> Option<PathBuf> {
     here.ancestors().find(has_settings).map(Path::to_path_buf)
 }
 
-/// The calls of a batch: the lines of a file, or of stdin when it is `-`.
-fn batch(file: &Path) -> Result<Vec<Result<CallText, String>>, Failure> {
+/// What is in a file, or in stdin when it is `-`.
+fn bounded(file: &Path) -> Result<Vec<u8>, Failure> {
     let mut bytes = Vec::new();
     let read = match file.as_os_str() == "-" {
         true => io::stdin().take(BATCH + 1).read_to_end(&mut bytes),
@@ -132,10 +135,23 @@ fn batch(file: &Path) -> Result<Vec<Result<CallText, String>>, Failure> {
     read.map_err(|error| Failure::missing(format!("{}: {error}", file.display())))?;
     if bytes.len() as u64 > BATCH {
         return Err(Failure::usage(format!(
-            "the batch is longer than {} MB: ask in several",
+            "{} is longer than {} MB: ask in several",
+            file.display(),
             BATCH >> 20
         )));
     }
+    Ok(bytes)
+}
+
+/// The transactions of a bundle: the lines of a file, or of stdin.
+fn bundle(file: &Path) -> Result<Vec<TxText>, Failure> {
+    let bytes = bounded(file)?;
+    TxText::read_all(&String::from_utf8_lossy(&bytes)).map_err(Failure::usage)
+}
+
+/// The calls of a batch: the lines of a file, or of stdin when it is `-`.
+fn batch(file: &Path) -> Result<Vec<Result<CallText, String>>, Failure> {
+    let bytes = bounded(file)?;
     // Bytes that are no text are a problem of the line they are on.
     let calls = CallText::read_all(&String::from_utf8_lossy(&bytes));
     if calls.is_empty() {
@@ -327,6 +343,54 @@ impl<'a> Ask<'a> {
                 };
                 self.call(calls, &named.abi)
             }
+            Reading::Sim {
+                target,
+                function,
+                args,
+                from,
+                value,
+                to,
+                data,
+                tx,
+                bundle: file,
+                overrides,
+                writes,
+                named,
+            } => {
+                let hex = |it: String| ethm_query::hex(&it).map_err(Failure::usage);
+                let one = |does| {
+                    Ok(vec![TxText {
+                        does,
+                        from: None,
+                        value,
+                    }])
+                };
+                let transactions = match (file, tx, target) {
+                    (Some(file), ..) => self.within(move || bundle(&file)),
+                    (None, Some(raw), _) => one(Does::Raw(hex(raw)?)),
+                    (None, None, Some(target)) => one(Does::Call(CallText {
+                        target,
+                        function: function.map(|signature| Function { signature, args }),
+                    })),
+                    (None, None, None) => match (to, data) {
+                        (Some(target), None) => one(Does::Call(CallText {
+                            target,
+                            function: None,
+                        })),
+                        (to, data) => one(Does::Data {
+                            to,
+                            data: hex(data.unwrap_or_else(|| "0x".into()))?,
+                        }),
+                    },
+                }?;
+                let overrides = overrides.into_iter().map(|it| self.with_code(it));
+                let asked = SimAsked {
+                    transactions,
+                    from,
+                    overrides: overrides.collect::<Result<_, _>>()?,
+                };
+                self.sim(&asked, writes, &named.abi)
+            }
             Reading::Logs {
                 what,
                 last,
@@ -419,8 +483,17 @@ impl<'a> Ask<'a> {
                 target,
                 function,
                 args,
+                last,
+                named,
                 given,
-            } => self.why(&target, function.as_deref(), &args, &given.layout),
+            } => self.why(&Asking {
+                target: &target,
+                function: function.as_deref(),
+                args: &args,
+                last,
+                abis: &named.abi,
+                layouts: &given.layout,
+            }),
             Reading::Source {
                 contract,
                 file,
@@ -510,8 +583,20 @@ impl<'a> Ask<'a> {
         // Waiting for a block is not answering.
         let usual = match &question {
             Question::Tail { wait_ms, .. } => TOLD + Duration::from_millis(*wait_ms),
+            // Proofs are more to send and to check.
+            Question::Call {
+                proofs: Some(_), ..
+            }
+            | Question::Sim {
+                proofs: Some(_), ..
+            }
+            | Question::Simulation {
+                proofs: Some(_), ..
+            } => PROVEN,
             _ => TOLD,
         };
+        // Nothing else asks about a simulation by its handle.
+        let is_inspect = matches!(question, Question::Simulation { .. });
         let query = Query {
             session: self.session.clone(),
             node,
@@ -530,6 +615,8 @@ impl<'a> Ask<'a> {
             answer,
             is_recorded,
             writes: None,
+            lists_writes: false,
+            is_inspect,
         })
     }
 
@@ -542,12 +629,13 @@ impl<'a> Ask<'a> {
     /// Prints an answer in at most `cap` characters, or all of it.
     fn tell_within(&mut self, told: &Told, cap: Option<usize>) -> Result<(), Reported> {
         let answer = &told.answer;
-        let asks_proof = self.globals.strict.is_some();
-        let refusal =
-            told::unanswered(answer).or_else(|| told::refusal(answer).filter(|_| asks_proof));
+        let strict = self.globals.strict;
+        let refusal = told::unanswered(answer).or_else(|| told::refusal(answer, strict?));
         let extra = told::Extra {
             ago: told.ago(),
             writes: told.writes.as_ref(),
+            lists_writes: told.lists_writes,
+            is_inspect: told.is_inspect,
         };
         let lines = told::card(answer, extra, cap);
         let is_json = self.globals.json && self.kept.is_none();
@@ -583,15 +671,78 @@ impl<'a> Ask<'a> {
             .into());
         }
         let at = self.globals.block.unwrap_or_default();
-        let mut told = self.query(Question::Call(calls), at, abis)?;
-        if self.wants_proof() {
-            let note = match Chain::of(told.answer.chain) {
-                Some(_) => "not proven: `ethm why` runs a call on proven state".into(),
-                None => Failure::no_proof(told.answer.chain).message,
-            };
-            told.answer.trust.notes.push(note);
-        }
+        let question = |proofs| Question::Call {
+            asked: calls.clone(),
+            proofs,
+        };
+        let proven = self.proven_first(self.if_asked(), abis, |it| {
+            let chain = it.provable()?;
+            let proofs = it.endpoints(chain)?;
+            let proven = it.query(question(Some(proofs)), at, abis)?;
+            it.tell(&proven)
+        })?;
+        let Some(note) = proven.note() else {
+            return Ok(());
+        };
+        let mut told = self.query(question(None), at, abis)?;
+        told.answer.trust.notes.extend(note);
         self.tell(&told)
+    }
+
+    // --- What would happen ---
+
+    /// An override with the code of the file that it names. Hex stays as it is.
+    fn with_code(&self, it: String) -> Result<String, Failure> {
+        let Some((account, file)) = code_in_a_file(&it) else {
+            return Ok(it);
+        };
+        let (account, file) = (account.to_owned(), PathBuf::from(file.trim()));
+        self.within(move || {
+            let code = bounded(&file)?;
+            let code = String::from_utf8_lossy(&code);
+            let digits = code.trim().trim_start_matches("0x");
+            Ok(format!("code:{account}=0x{digits}"))
+        })
+    }
+
+    fn sim(&mut self, asked: &SimAsked, writes: bool, abis: &[PathBuf]) -> Result<(), Reported> {
+        if self.globals.delta {
+            return Err(Failure::usage("`sim` compares nothing with a look before".into()).into());
+        }
+        let at = self.globals.block.unwrap_or_default();
+        let cap = (!self.globals.all).then_some(self.globals.most_chars());
+        let question = |proofs| Question::Sim {
+            asked: asked.clone(),
+            proofs,
+        };
+        self.simulate(self.if_asked(), &question, at, abis, writes, cap)
+    }
+
+    /// Runs it on proven state where that is asked for and can be had, and on
+    /// what a node says otherwise.
+    fn simulate(
+        &mut self,
+        proof: Proof,
+        question: &dyn Fn(Option<Endpoints>) -> Question,
+        at: BlockAt,
+        abis: &[PathBuf],
+        writes: bool,
+        cap: Option<usize>,
+    ) -> Result<(), Reported> {
+        let proven = self.proven_first(proof, abis, |it| {
+            let chain = it.provable()?;
+            let proofs = it.endpoints(chain)?;
+            let mut proven = it.query(question(Some(proofs)), at, abis)?;
+            proven.lists_writes = writes;
+            it.tell_within(&proven, cap)
+        })?;
+        let Some(note) = proven.note() else {
+            return Ok(());
+        };
+        let mut told = self.query(question(None), at, abis)?;
+        told.answer.trust.notes.extend(note);
+        told.lists_writes = writes;
+        self.tell_within(&told, cap)
     }
 
     fn logs(&mut self, asked: LogsAsked, abis: &[PathBuf]) -> Result<(), Reported> {
@@ -636,6 +787,15 @@ impl<'a> Ask<'a> {
         match self.wants_proof() {
             true => Proof::First,
             false => Proof::None,
+        }
+    }
+
+    /// How far `inspect` proves what a handle names. Who does not insist hears
+    /// what a node says where a chain has no proof.
+    fn of_handle(&self) -> Proof {
+        match self.globals.strict {
+            Some(_) => Proof::Only,
+            None => Proof::First,
         }
     }
 
@@ -915,6 +1075,11 @@ impl<'a> Ask<'a> {
             lines.splice(after_first..after_first, note);
             lines
         };
+        let is_whole = self.globals.all;
+        let lines = || match is_whole {
+            true => line::in_full(lines()),
+            false => lines(),
+        };
         if self.kept.is_some() {
             let lines = with_note(lines(), self.head_note());
             let things = line::things(&lines);
@@ -1059,6 +1224,15 @@ impl<'a> Ask<'a> {
         if matches!(&target, Target::Handle(handle) if handle.starts_with("@e")) {
             return self.inspect_event(text);
         }
+        if matches!(&target, Target::Handle(handle) if handle.starts_with("@s")) {
+            let cap = self.limits_of_whole().cap;
+            let question = |proofs| Question::Simulation {
+                handle: text.into(),
+                proofs,
+            };
+            let at = BlockAt::default();
+            return self.simulate(self.of_handle(), &question, at, &[], true, cap);
+        }
         let is_contract = match &target {
             Target::Account(_) | Target::Name(_) | Target::Label(_) => true,
             Target::Handle(handle) => handle.starts_with("@c"),
@@ -1103,11 +1277,7 @@ impl<'a> Ask<'a> {
             handle: handle.into(),
             proofs,
         };
-        let proof = match self.globals.strict {
-            Some(_) => Proof::Only,
-            None => Proof::First,
-        };
-        let proven = self.proven_first(proof, &[], |it| {
+        let proven = self.proven_first(self.of_handle(), &[], |it| {
             let chain = it.provable()?;
             let proofs = it.endpoints(chain)?;
             let proven = it.query(question(Some(proofs)), BlockAt::default(), &[])?;
@@ -1146,7 +1316,81 @@ impl<'a> Ask<'a> {
         )
     }
 
-    fn why(
+    /// Which of the two paths says why. Only Change Lists have the writes that
+    /// moved something, so they are asked first where a chain has them.
+    fn why(&mut self, asking: &Asking<'_>) -> Result<(), Reported> {
+        let target = asking.target;
+        let (what, _) = args::target(target)?;
+        let is_handle = |of: &str| matches!(&what, Target::Handle(it) if it.starts_with(of));
+        let at = self.globals.block.unwrap_or_default();
+        // A recorded chain has only what is proven, and the proven path says
+        // what it takes in place of a transaction.
+        let is_transaction = matches!(what, Target::Transaction(_)) || is_handle("@tx");
+        let asked = if is_transaction && !self.has_only_writes()? {
+            if asking.function.is_some() || asking.last.is_some() {
+                return Err(Failure::usage(
+                    "why a transaction reverted takes nothing but the transaction".into(),
+                )
+                .into());
+            }
+            WhyAsked::Transaction(target.into())
+        } else {
+            let is_view = is_handle("@v") || asking.function.is_some();
+            let only_proven = !is_view || !asking.layouts.is_empty() || self.has_only_writes()?;
+            let proof = match only_proven {
+                true => Proof::Only,
+                false if asking.last.is_some() && !self.wants_proof() => Proof::None,
+                false if self.wants_proof() || self.has_change_lists() => Proof::First,
+                false => Proof::None,
+            };
+            if asking.last.is_some() && proof != Proof::None {
+                return Err(Failure::usage(
+                    "--last is for what a node says: what is proven is of one block, which --block names".into(),
+                )
+                .into());
+            }
+            let proven = self.proven_first(proof, asking.abis, |it| {
+                it.why_proven(target, asking.function, asking.args, asking.layouts)
+            })?;
+            let Some(note) = proven.note() else {
+                return Ok(());
+            };
+            let asked = WhyAsked::View {
+                call: CallText {
+                    target: target.into(),
+                    function: asking.function.map(|signature| Function {
+                        signature: signature.into(),
+                        args: asking.args.to_vec(),
+                    }),
+                },
+                blocks: BlocksAsked {
+                    last: asking.last,
+                    ..BlocksAsked::default()
+                },
+            };
+            let mut told = self.query(Question::Why(asked), at, asking.abis)?;
+            told.answer.trust.notes.extend(note);
+            return self.tell(&told);
+        };
+        let mut told = self.query(Question::Why(asked), at, asking.abis)?;
+        if self.wants_proof() {
+            let note = "not proven: a transaction is replayed on what the node says";
+            told.answer.trust.notes.push(note.into());
+        }
+        self.tell(&told)
+    }
+
+    /// Whether the blocks of the chain have Change Lists by now.
+    fn has_change_lists(&mut self) -> bool {
+        let Ok(chain) = self.provable() else {
+            return false;
+        };
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let fork = ChainId::from(chain).profile().fork_time;
+        now.is_ok_and(|now| fork.is_some_and(|fork| fork <= now.as_secs()))
+    }
+
+    fn why_proven(
         &mut self,
         target: &str,
         function: Option<&str>,
@@ -1187,18 +1431,21 @@ impl<'a> Ask<'a> {
                     scope::viewed_refusal(&viewed, strict),
                 )
             }
-            Answer::Written(written) => self.finish(
-                || why::written(chain, &written),
-                |refusal| json::written(chain, &written, refusal),
-                || {
-                    let by = written.by.as_ref();
-                    let mut things = vec![Thing::Account(written.fact.account)];
-                    things.extend(by.map(|by| Thing::Transaction(by.hash)));
-                    things.push(Thing::Write(written.fact.clone()));
-                    things
-                },
-                scope::written_refusal(&written, strict),
-            ),
+            Answer::Written(written) => {
+                let room = Room::of(self.limits().cap);
+                self.finish(
+                    || why::written(chain, &written, room),
+                    |refusal| json::written(chain, &written, refusal),
+                    || {
+                        let by = written.by.as_ref();
+                        let mut things = vec![Thing::Account(written.fact.account)];
+                        things.extend(by.map(|by| Thing::Transaction(by.hash)));
+                        things.push(Thing::Write(written.fact.clone()));
+                        things
+                    },
+                    scope::written_refusal(&written, strict),
+                )
+            }
             _ => Err(unexpected().into()),
         }
     }
@@ -1495,12 +1742,26 @@ fn count(last: Option<Last>) -> Result<Option<u64>, Failure> {
     }
 }
 
+/// What `why` was asked.
+struct Asking<'a> {
+    target: &'a str,
+    function: Option<&'a str>,
+    args: &'a [String],
+    last: Option<Last>,
+    abis: &'a [PathBuf],
+    layouts: &'a [PathBuf],
+}
+
 /// An answer that a node gave.
 struct Told {
     answer: ethm_query::Answer,
     is_recorded: bool,
     /// What the other path says was written meanwhile.
     writes: Option<Writes>,
+    /// Whether each write of a simulation is listed.
+    lists_writes: bool,
+    /// Whether it is what `inspect` was asked for.
+    is_inspect: bool,
 }
 
 impl Told {
@@ -1657,4 +1918,11 @@ pub(crate) fn stop(globals: &Globals) -> Result<(), Failure> {
         });
     }
     Ok(())
+}
+
+/// The account and the file of an override that takes code from a file. An
+/// MCP call may not have one.
+pub(crate) fn code_in_a_file(it: &str) -> Option<(&str, &str)> {
+    let parts = it.strip_prefix("code:")?.split_once('=');
+    parts.filter(|(_, code)| !code.trim().starts_with("0x"))
 }

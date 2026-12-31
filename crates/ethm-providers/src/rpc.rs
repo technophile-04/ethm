@@ -6,7 +6,7 @@ mod sent;
 mod state;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -16,7 +16,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, Bytes, U64, U256, hex};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 
 pub use fold::{CallBlock, MULTICALL3};
@@ -58,7 +58,7 @@ pub enum Called {
 }
 
 /// A transaction to try.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Unsent {
     /// Who would send it.
     pub from: Address,
@@ -68,6 +68,80 @@ pub struct Unsent {
     pub value: U256,
     /// What it calls with.
     pub data: Bytes,
+    /// The gas it may use. The node decides when nobody says.
+    pub gas: Option<u64>,
+    /// What it pays for gas. Code can read that. Without it gas is free.
+    pub gas_price: Option<GasPrice>,
+    /// What it says that it will read, which it pays for at the start.
+    pub access_list: Vec<AccessEntry>,
+}
+
+/// What a transaction pays for each unit of gas, in wei.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GasPrice {
+    /// This much.
+    Flat(u128),
+    /// The base fee of its block and a tip, and no more than `most` for both
+    /// (EIP-1559).
+    Capped {
+        /// The most for both.
+        most: u128,
+        /// The most of it that is the tip.
+        tip: u128,
+    },
+}
+
+/// One account of the access list that a transaction has (EIP-2930).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessEntry {
+    /// The account.
+    pub address: Address,
+    /// Its slots.
+    pub storage_keys: Vec<B256>,
+}
+
+/// State that is taken to be another than it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StateOverrides {
+    /// The ETH of accounts, in wei.
+    pub balances: BTreeMap<Address, U256>,
+    /// The code of accounts.
+    pub codes: BTreeMap<Address, Bytes>,
+    /// Single slots. The others of an account stay as they are.
+    pub slots: BTreeMap<(Address, U256), U256>,
+}
+
+/// The block that transactions are tried in. It is not there yet, so somebody
+/// has to say what it is: with one that both sides are given, a node and a
+/// local run have the same clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NextBlock {
+    /// Its number.
+    pub number: u64,
+    /// Its time in seconds.
+    pub timestamp: u64,
+    /// The gas there is room for.
+    pub gas_limit: u64,
+    /// Who gets the fees.
+    pub beneficiary: Address,
+}
+
+/// How long after a block the next one is, in seconds. That is Ethereum's rule.
+const SLOT: u64 = 12;
+
+impl NextBlock {
+    /// The block that comes right after one, if nothing is missed: 12 seconds
+    /// later, with the same room and the same address for the fees.
+    pub fn after(number: u64, timestamp: u64, gas_limit: u64, beneficiary: Address) -> Self {
+        Self {
+            number: number + 1,
+            timestamp: timestamp + SLOT,
+            gas_limit,
+            beneficiary,
+        }
+    }
 }
 
 /// What a transaction would do.
@@ -269,8 +343,14 @@ impl Rpc {
     }
 
     /// Runs transactions one after another on the state after a block, without
-    /// sending any.
-    pub fn simulate(&self, transactions: &[Unsent], at: Pinned) -> Answer<Vec<Simulated>> {
+    /// sending any. The node says which block they are in when nobody does.
+    pub fn simulate(
+        &self,
+        transactions: &[Unsent],
+        overrides: &StateOverrides,
+        block: Option<NextBlock>,
+        at: Pinned,
+    ) -> Answer<Vec<Simulated>> {
         const METHOD: &str = "eth_simulateV1";
         #[derive(Deserialize)]
         struct Ran {
@@ -287,11 +367,15 @@ impl Rpc {
             #[serde(default)]
             error: Option<Value>,
         }
-        let calls: Vec<Value> = transactions
-            .iter()
-            .map(|it| json!({ "from": it.from, "to": it.to, "value": it.value, "input": it.data }))
-            .collect();
-        let blocks = json!({ "blockStateCalls": [{ "calls": calls }], "traceTransfers": true });
+        let calls: Vec<Value> = transactions.iter().map(Unsent::request).collect();
+        let mut one = json!({ "calls": calls });
+        if let Some(block) = block {
+            one["blockOverrides"] = block.request();
+        }
+        if *overrides != StateOverrides::default() {
+            one["stateOverrides"] = overrides.request();
+        }
+        let blocks = json!({ "blockStateCalls": [one], "traceTransfers": true });
         let ran: Vec<Ran> = self.found(METHOD, json!([blocks, by_hash(at)]), "that run")?;
         let ran: Vec<One> = ran.into_iter().flat_map(|block| block.calls).collect();
         if ran.len() != transactions.len() {
@@ -319,28 +403,40 @@ impl Rpc {
         Ok(ran.into_iter().map(one).collect())
     }
 
-    /// Asks what a call is going to read.
-    pub fn access_list(&self, call: &ContractCall, at: Pinned) -> Answer<AccessList> {
+    /// Asks what each of these is going to read when it is the first to run
+    /// after a block. That is one round trip.
+    pub fn access_lists(&self, runs: &[Unsent], at: Pinned) -> Vec<Answer<AccessList>> {
         const METHOD: &str = "eth_createAccessList";
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Listed {
-            access_list: Vec<Entry>,
+        struct Expects {
+            access_list: Vec<AccessEntry>,
             gas_used: U64,
         }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Entry {
-            address: Address,
-            storage_keys: Vec<B256>,
-        }
-        let listed: Listed =
-            self.found(METHOD, json!([call.request(), by_hash(at)]), "that list")?;
-        let accounts = listed.access_list.into_iter();
-        Ok(AccessList {
-            accounts: accounts.map(|it| (it.address, it.storage_keys)).collect(),
-            gas_used: listed.gas_used.to(),
-        })
+        let call = |run: &Unsent| {
+            let mut call = json!({ "to": run.to, "data": run.data });
+            if !run.from.is_zero() {
+                call["from"] = json!(run.from);
+            }
+            if !run.value.is_zero() {
+                call["value"] = json!(run.value);
+            }
+            RpcCall {
+                method: METHOD,
+                params: json!([call, by_hash(at)]),
+            }
+        };
+        let read = |said: Said| {
+            let said = said.map_err(|error| self.failed(METHOD, &error))?;
+            let listed: Expects = self.read_as(METHOD, &said, "that list")?;
+            let accounts = listed.access_list.into_iter();
+            Ok(AccessList {
+                accounts: accounts.map(|it| (it.address, it.storage_keys)).collect(),
+                gas_used: listed.gas_used.to(),
+            })
+        };
+        let said = self.send(runs.iter().map(call).collect());
+        said.into_iter().map(read).collect()
     }
 
     /// The code of an account. It is empty when there is none.
@@ -571,6 +667,63 @@ impl Rpc {
         if let Some(cache) = self.cache() {
             cache.keep_of_block(&self.node.name(), hash, part, said);
         }
+    }
+}
+
+impl Unsent {
+    fn request(&self) -> Value {
+        let mut call =
+            json!({ "from": self.from, "to": self.to, "value": self.value, "input": self.data });
+        if let Some(gas) = self.gas {
+            call["gas"] = json!(U64::from(gas));
+        }
+        match self.gas_price {
+            None => {}
+            Some(GasPrice::Flat(price)) => call["gasPrice"] = json!(U256::from(price)),
+            Some(GasPrice::Capped { most, tip }) => {
+                call["maxFeePerGas"] = json!(U256::from(most));
+                call["maxPriorityFeePerGas"] = json!(U256::from(tip));
+            }
+        }
+        if !self.access_list.is_empty() {
+            call["accessList"] = json!(self.access_list);
+        }
+        call
+    }
+}
+
+impl NextBlock {
+    /// With no fee and no random number, which nobody knows before.
+    fn request(&self) -> Value {
+        json!({
+            "number": U64::from(self.number),
+            "time": U64::from(self.timestamp),
+            "gasLimit": U64::from(self.gas_limit),
+            "feeRecipient": self.beneficiary,
+            "prevRandao": B256::ZERO,
+            "baseFeePerGas": U64::ZERO,
+        })
+    }
+}
+
+impl StateOverrides {
+    fn request(&self) -> Value {
+        let mut all: BTreeMap<Address, serde_json::Map<String, Value>> = BTreeMap::new();
+        for (account, balance) in &self.balances {
+            let of = all.entry(*account).or_default();
+            of.insert("balance".into(), json!(balance));
+        }
+        for (account, code) in &self.codes {
+            all.entry(*account)
+                .or_default()
+                .insert("code".into(), json!(code));
+        }
+        for ((account, slot), value) in &self.slots {
+            let of = all.entry(*account).or_default();
+            let slots = of.entry("stateDiff").or_insert_with(|| json!({}));
+            slots[B256::from(*slot).to_string()] = json!(B256::from(*value));
+        }
+        json!(all)
     }
 }
 

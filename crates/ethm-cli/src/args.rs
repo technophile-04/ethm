@@ -106,6 +106,49 @@ pub(crate) enum Reading {
         #[command(flatten)]
         named: Named,
     },
+    /// What would this transaction do? It runs on the state of a block, at the
+    /// node and here, and is never signed or sent.
+    Sim {
+        /// The contract, or a View such as @v1 to try its call.
+        #[arg(required_unless_present_any = ["to", "data", "tx", "bundle"], conflicts_with_all = ["to", "data", "tx", "bundle"])]
+        target: Option<String>,
+        /// The function: its name when the contract has an ABI, or
+        /// `name(types)`. Without one it only sends --value.
+        #[arg(value_name = "FUNCTION")]
+        function: Option<String>,
+        /// Its arguments, as for `call`.
+        #[arg(value_name = "ARGUMENT", allow_negative_numbers = true)]
+        args: Vec<String>,
+        /// Who sends it. No key is needed, and none is asked for.
+        #[arg(long, value_name = "ADDRESS")]
+        from: Option<String>,
+        /// The ETH it sends: 0.1ether, 5gwei or a number of wei.
+        #[arg(long, value_name = "AMOUNT")]
+        value: Option<String>,
+        /// Whom it calls, for --data.
+        #[arg(long, value_name = "ADDRESS")]
+        to: Option<String>,
+        /// The calldata, as hex.
+        #[arg(long, value_name = "HEX")]
+        data: Option<String>,
+        /// A signed transaction, as hex. It is tried, and not sent.
+        #[arg(long, value_name = "HEX", conflicts_with_all = ["to", "data", "bundle", "from", "value"])]
+        tx: Option<String>,
+        /// One transaction on each line of a file, or of stdin, each on what
+        /// those before it left: what follows `ethm sim`, or a signed one.
+        #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "-", conflicts_with_all = ["to", "data", "value"])]
+        bundle: Option<PathBuf>,
+        /// Try it with something else there: balance:<address>=<amount>,
+        /// slot:<address>:<slot>=<value>, code:<address>=<hex or file>, or
+        /// '<contract>.<getter>(<args>)=<value>'. Repeatable.
+        #[arg(long = "override", value_name = "WHAT=VALUE")]
+        overrides: Vec<String>,
+        /// List each storage write.
+        #[arg(long)]
+        writes: bool,
+        #[command(flatten)]
+        named: Named,
+    },
     /// What did these contracts emit? The events of some blocks, or what they
     /// come to with --net, --group or --tx. With --block alone, those of that
     /// block.
@@ -114,7 +157,8 @@ pub(crate) enum Reading {
         /// `Transfer`, or `name(types)`. Without a contract, those of all.
         #[arg(value_name = "TARGET|EVENT")]
         what: Vec<String>,
-        /// The last blocks: how many, or the time they took, such as `10m`.
+        /// The last blocks: how many, or the time they took, such as `10m`
+        /// or `7d`.
         /// [default: 50]
         #[arg(long, value_name = "N|TIME", value_parser = last, conflicts_with = "from")]
         last: Option<Last>,
@@ -211,25 +255,31 @@ pub(crate) enum Reading {
     /// What is proven of this? The code, the named storage and the recent
     /// writes of a contract, or everything behind a handle, step by step.
     Inspect {
-        /// A contract, or a handle such as @w1 or @e1.
+        /// A contract, or a handle such as @w1, @e1 or @s1.
         target: String,
         #[command(flatten)]
         given: Given,
     },
-    /// Why did this move? A contract's own function, run here on checked
-    /// state, with the writes that moved its answer; or one write, with the
-    /// transaction behind it.
+    /// Why did this move, or revert? In which blocks what a function returns
+    /// moved, and with --verify the exact writes; the calls down to the one
+    /// that failed in a transaction; or the transaction behind one write.
     Why {
-        /// A contract, or a handle: a View such as @v1, or a write such as
-        /// @w1.
+        /// A contract, a transaction, or a handle: a View such as @v1, a
+        /// transaction such as @tx1, or a write such as @w1.
         target: String,
         /// The function, as `balanceOf(address)(uint256)`. Its name alone is
         /// enough when the contract has verified source.
         #[arg(value_name = "FUNCTION")]
         function: Option<String>,
-        /// The function's arguments. @c1 stands for its address.
+        /// The function's arguments, as for `call`.
         #[arg(value_name = "ARGUMENT", allow_negative_numbers = true)]
         args: Vec<String>,
+        /// The last blocks to look in: how many, or the time they took.
+        /// [default: 10]
+        #[arg(long, value_name = "N|TIME", value_parser = last)]
+        last: Option<Last>,
+        #[command(flatten)]
+        named: Named,
         #[command(flatten)]
         given: Given,
     },
@@ -501,7 +551,7 @@ fn last(text: &str) -> Result<Last, String> {
         Ok(blocks) => Ok(Last::Blocks(blocks)),
         Err(_) => match duration(text) {
             Ok(time) if time.as_secs() > 0 => Ok(Last::Seconds(time.as_secs())),
-            _ => Err("give a number of blocks, or a time such as 90s, 10m or 2h".into()),
+            _ => Err("give a number of blocks, or a time such as 90s, 10m, 2h or 7d".into()),
         },
     }
 }
@@ -510,14 +560,15 @@ fn duration(text: &str) -> Result<Duration, String> {
     let digits = text.trim_end_matches(|letter: char| letter.is_ascii_alphabetic());
     let number: u64 = digits
         .parse()
-        .map_err(|_| "a time is a number with a unit, such as 90s, 60m or 2h")?;
+        .map_err(|_| "a time is a number with a unit, such as 90s, 60m, 2h or 7d")?;
     let ms = match &text[digits.len()..] {
         "" if number == 0 => 0,
         "ms" => 1,
         "s" => 1_000,
         "m" => 60_000,
         "h" => 3_600_000,
-        _ => return Err("a time has the unit ms, s, m or h".into()),
+        "d" => 86_400_000,
+        _ => return Err("a time has the unit ms, s, m, h or d".into()),
     };
     number
         .checked_mul(ms)
@@ -639,17 +690,21 @@ mod tests {
         assert!(unit("amountOut").is_err() && unit("=USDC").is_err() && unit("a=").is_err());
         assert_eq!(duration("90s"), Ok(Duration::from_secs(90)));
         assert_eq!(duration("0"), Ok(Duration::ZERO));
-        for bad in ["90", "s", "1d", "18446744073709551615h"] {
+        assert_eq!(duration("1d"), Ok(Duration::from_secs(86_400)));
+        for bad in ["90", "s", "1w", "d", "18446744073709551615h"] {
             assert!(duration(bad).is_err(), "{bad}");
         }
         for (text, blocks) in [
             ("50", Last::Blocks(50)),
             ("1,000", Last::Blocks(1_000)),
             ("10m", Last::Seconds(600)),
+            ("1d", Last::Seconds(86_400)),
+            ("7d", Last::Seconds(604_800)),
+            ("30d", Last::Seconds(2_592_000)),
         ] {
             assert_eq!(last(text), Ok(blocks), "{text}");
         }
-        assert!(last("0").is_err() && last("1d").is_err() && last("500ms").is_err());
+        assert!(last("0").is_err() && last("0d").is_err() && last("500ms").is_err());
         assert_eq!(field("to=a=b"), Ok(("to".into(), "a=b".into())));
         assert!(field("to").is_err() && field("=1").is_err() && field("to=").is_err());
         assert_eq!(lines("10-60"), Ok((10, 60)));

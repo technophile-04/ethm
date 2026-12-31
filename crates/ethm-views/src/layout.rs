@@ -11,8 +11,9 @@ use serde_json::{Map, Value, json};
 use crate::{
     call::ViewCall,
     env::BlockEnv,
-    getter::{GetterSlot, NotGetter, probe_getter},
-    run::ViewError,
+    getter::{GetterSlot, NotGetter, probe},
+    run::{FROM, RunError, ViewError, read_ahead},
+    source::{Source, ToldState},
 };
 
 /// What a contract's getters say about its storage.
@@ -76,21 +77,57 @@ pub fn probe_layout(
     identity: &CodeIdentity,
     calls: &[ViewCall],
 ) -> Result<ProbedLayout, ProbeError> {
+    probed(&state, env, identity, calls).map_err(|error| match error {
+        Problem::Run(error) => ProbeError::View(error.proven()),
+        Problem::Unbound => ProbeError::Unbound,
+        Problem::Layout(problem) => ProbeError::Layout(problem),
+    })
+}
+
+/// The same on what a node says. `None` when the functions make no layout.
+pub fn probe_layout_told(
+    state: &ToldState,
+    env: &BlockEnv,
+    identity: &CodeIdentity,
+    calls: &[ViewCall],
+) -> Result<Option<ProbedLayout>, RunError> {
+    match probed(state, env, identity, calls) {
+        Ok(probed) => Ok(Some(probed)),
+        Err(Problem::Run(error)) => Err(error),
+        Err(Problem::Unbound | Problem::Layout(_)) => Ok(None),
+    }
+}
+
+/// Why getters make no layout, wherever the state is from.
+enum Problem {
+    Run(RunError),
+    Unbound,
+    Layout(String),
+}
+
+fn probed(
+    state: &impl Source,
+    env: &BlockEnv,
+    identity: &CodeIdentity,
+    calls: &[ViewCall],
+) -> Result<ProbedLayout, Problem> {
     let mut storage = Vec::new();
     let mut types = Map::new();
     let mut evidence = Map::new();
     let mut left_out = Vec::new();
     // The bits of each root slot that are taken, and whether by a mapping.
     let mut taken: BTreeSet<(U256, u16)> = BTreeSet::new();
-    let block = env.header.number();
+    let block = env.number();
     let target = identity.account;
     let (running, code_hash) = identity
         .running()
         .filter(|(_, code_hash)| *code_hash != KECCAK256_EMPTY)
-        .ok_or(ProbeError::Unbound)?;
+        .ok_or(Problem::Unbound)?;
+    let first: Vec<_> = calls.iter().map(|it| (FROM, &it.spec)).collect();
+    read_ahead(state, env, &first).map_err(Problem::Run)?;
     for call in calls {
         let name = &call.function.name;
-        let probe = probe_getter(state, env, &call.spec)?;
+        let probe = probe(state, env, &call.spec).map_err(Problem::Run)?;
         let getter = match probe.getter {
             Ok(getter) => getter,
             Err(reason) => {
@@ -142,7 +179,7 @@ pub fn probe_layout(
         "types": types,
     });
     let file = file.to_string().into_bytes();
-    let invalid = |error: String| ProbeError::Layout(error);
+    let invalid = |error: String| Problem::Layout(error);
     let layout = Layout::parse(&file).map_err(|error| invalid(error.to_string()))?;
     let envelope = json!({
         "envelope": 1,

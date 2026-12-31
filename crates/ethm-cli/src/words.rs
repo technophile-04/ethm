@@ -7,6 +7,8 @@ use ethm_eip8317::{
     EnvelopeError, KeyEnc, LayoutError, NamedValue, Root, SlotPath, Step, ValueKind,
 };
 
+use crate::text::MAX_CHARS;
+
 /// The most characters of outside text printed in one place.
 pub(crate) const QUOTE_CHARS: usize = 64;
 /// The most characters of one error message.
@@ -144,12 +146,52 @@ pub(crate) fn grouped(digits: &str) -> String {
     out
 }
 
+/// How much of a value is printed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Room {
+    /// Its ends, for a line that has other things in it.
+    Ends,
+    /// All of it, unless it is long.
+    Whole,
+}
+
+impl Room {
+    /// Who asks for more than a card wants to copy what is printed.
+    pub(crate) fn of(cap: Option<usize>) -> Self {
+        match cap {
+            Some(cap) if cap <= MAX_CHARS => Self::Ends,
+            _ => Self::Whole,
+        }
+    }
+}
+
+/// The longest bytes that are printed whole.
+pub(crate) const WHOLE_BYTES: usize = 32;
+
 pub(crate) fn ends(hex: &str) -> String {
     format!("0x{}…{}", &hex[..4], &hex[hex.len() - 4..])
 }
 
 pub(crate) fn address(address: Address) -> String {
     ends(&hex::encode(address))
+}
+
+pub(crate) fn address_in(account: Address, room: Room) -> String {
+    match room {
+        Room::Ends => address(account),
+        Room::Whole => account.to_checksum(None),
+    }
+}
+
+/// A name with dots in it, such as an ENS name or a compiler version. Like a
+/// [`label`] it is bare only when it is short and nothing in it can pass for
+/// something else.
+pub(crate) fn label_of_name(name: &str) -> String {
+    let plain = name.len() <= QUOTE_CHARS
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_+".contains(&byte));
+    if plain { name.into() } else { quoted(name) }
 }
 
 /// An unsigned integer: every digit while that stays readable, and its size
@@ -177,6 +219,15 @@ pub(crate) fn word(value: U256) -> String {
     }
 }
 
+/// The same with every digit where there is room.
+pub(crate) fn word_in(value: U256, room: Room) -> String {
+    match room {
+        Room::Whole if value.bit_len() > 160 => raw_in(&value.to_be_bytes::<32>(), room),
+        Room::Whole if value.bit_len() > 128 => Address::from_word(value.into()).to_checksum(None),
+        _ => word(value),
+    }
+}
+
 /// Bytes as the hex they are: all of it when short, its ends otherwise.
 pub(crate) fn raw(value: &[u8]) -> String {
     if value.len() <= 8 {
@@ -186,10 +237,13 @@ pub(crate) fn raw(value: &[u8]) -> String {
     }
 }
 
-pub(crate) fn typed(value: &[u8], kind: ValueKind, bits: u16) -> String {
+pub(crate) fn typed(value: &[u8], kind: ValueKind, bits: u16, room: Room) -> String {
     let number = U256::from_be_slice(value);
     match kind {
-        ValueKind::Uint | ValueKind::Length => self::number(number),
+        ValueKind::Uint | ValueKind::Length => match room {
+            Room::Ends => self::number(number),
+            Room::Whole => grouped(&number.to_string()),
+        },
         ValueKind::Int => {
             let signed = json::signed(value, bits);
             let digits = grouped(&signed.unsigned_abs().to_string());
@@ -203,10 +257,10 @@ pub(crate) fn typed(value: &[u8], kind: ValueKind, bits: u16) -> String {
             let mut padded = [0u8; 20];
             let tail = &value[value.len().saturating_sub(20)..];
             padded[20 - tail.len()..].copy_from_slice(tail);
-            address(Address::from(padded))
+            address_in(Address::from(padded), room)
         }
         ValueKind::Bool => (!number.is_zero()).to_string(),
-        ValueKind::Bytes => raw(value),
+        ValueKind::Bytes => raw_in(value, room),
         ValueKind::String => quoted(&String::from_utf8_lossy(value)),
     }
 }
@@ -214,28 +268,36 @@ pub(crate) fn typed(value: &[u8], kind: ValueKind, bits: u16) -> String {
 /// The bytes of one named value as text. Bytes that are not a value of the
 /// type are printed as the hex they are: reading a `bool` of 2 as `true`
 /// would give a wrong slot a right-looking value.
-pub(crate) fn shown(value: &NamedValue, bytes: &[u8]) -> String {
+pub(crate) fn shown(value: &NamedValue, bytes: &[u8], room: Room) -> String {
     if value.valid {
-        typed(bytes, value.kind, value.bits)
+        typed(bytes, value.kind, value.bits, room)
     } else {
-        raw(bytes)
+        raw_in(bytes, room)
     }
 }
 
-pub(crate) fn key(step_key: &[u8], enc: KeyEnc, kind: Option<ValueKind>) -> String {
+/// The same, all of it where there is room.
+pub(crate) fn raw_in(value: &[u8], room: Room) -> String {
+    match room {
+        Room::Whole if value.len() <= WHOLE_BYTES => format!("0x{}", hex::encode(value)),
+        _ => raw(value),
+    }
+}
+
+fn key(step_key: &[u8], enc: KeyEnc, kind: Option<ValueKind>, room: Room) -> String {
     match (enc, kind) {
-        (KeyEnc::Word, Some(kind)) => typed(step_key, kind, 256),
-        (KeyEnc::Word, None) => word(U256::from_be_slice(step_key)),
+        (KeyEnc::Word, Some(kind)) => typed(step_key, kind, 256, room),
+        (KeyEnc::Word, None) => word_in(U256::from_be_slice(step_key), room),
         (_, Some(ValueKind::String)) => quoted(&String::from_utf8_lossy(step_key)),
-        _ => raw(step_key),
+        _ => raw_in(step_key, room),
     }
 }
 
 /// A path as text: `slot 9[0x9aae…fc51]`, `erc1967.implementation`,
 /// `slot 8[0xa3f5…fd74].items+355,047`.
-pub(crate) fn path(path: &SlotPath) -> String {
+pub(crate) fn path(path: &SlotPath, room: Room) -> String {
     let mut out = match path.root() {
-        Root::Slot(slot) => format!("slot {}", word(*slot)),
+        Root::Slot(slot) => format!("slot {}", word_in(*slot, room)),
         Root::Erc1967(role) => format!("erc1967.{}", role.name()),
         Root::Erc7201(id) => format!("erc7201({})", quoted(id)),
         Root::Keccak(id) => format!("keccak({})", quoted(id)),
@@ -244,7 +306,7 @@ pub(crate) fn path(path: &SlotPath) -> String {
         match step {
             Step::Key {
                 key: bytes, enc, ..
-            } => out += &format!("[{}]", key(bytes, *enc, None)),
+            } => out += &format!("[{}]", key(bytes, *enc, None, room)),
             Step::Deref => out += ".items",
             Step::Add(offset) => out += &format!("+{}", word(*offset)),
         }
@@ -254,7 +316,7 @@ pub(crate) fn path(path: &SlotPath) -> String {
 
 /// The name a layout gives the value at `position` in a slot: the entry, its
 /// keys from the path, the value's own indices, then the members down to it.
-pub(crate) fn name(storage: &StorageFact, position: usize) -> String {
+pub(crate) fn name(storage: &StorageFact, position: usize, room: Room) -> String {
     let Some(naming) = &storage.naming else {
         return String::new();
     };
@@ -272,7 +334,10 @@ pub(crate) fn name(storage: &StorageFact, position: usize) -> String {
             _ => None,
         });
     for (position, (bytes, enc)) in keys.enumerate() {
-        out += &format!("[{}]", key(bytes, enc, naming.keys.get(position).copied()));
+        out += &format!(
+            "[{}]",
+            key(bytes, enc, naming.keys.get(position).copied(), room)
+        );
     }
     for index in naming.indices_of(position) {
         out += &format!("[{}]", grouped(&index.to_string()));
@@ -388,17 +453,17 @@ mod tests {
     #[test]
     fn bytes_that_are_not_a_value_of_the_type_print_as_hex() {
         let two = value("paused", ValueKind::Bool, 8, &[2], false);
-        assert_eq!(shown(&two, &two.new), "0x02");
-        assert!(!shown(&two, &two.new).contains("true"));
+        assert_eq!(shown(&two, &two.new, Room::Ends), "0x02");
+        assert!(!shown(&two, &two.new, Room::Ends).contains("true"));
         let one = value("paused", ValueKind::Bool, 8, &[1], true);
-        assert_eq!(shown(&one, &one.new), "true");
+        assert_eq!(shown(&one, &one.new, Room::Ends), "true");
 
         // The same for text that is not UTF-8 and for a number: the bytes,
         // never a reading of them.
         let text = value("name", ValueKind::String, 16, &[0xff, 0xfe], false);
-        assert_eq!(shown(&text, &text.new), "0xfffe");
+        assert_eq!(shown(&text, &text.new, Room::Ends), "0xfffe");
         let number = value("count", ValueKind::Uint, 16, &[0x01, 0x00], false);
-        assert_eq!(shown(&number, &number.new), "0x0100");
+        assert_eq!(shown(&number, &number.new, Room::Ends), "0x0100");
     }
 
     /// Four elements of a packed array in one slot are four names.
@@ -412,7 +477,7 @@ mod tests {
             Some(naming(values, vec![U256::from(4)])),
         );
         let names: Vec<String> = (0..4)
-            .map(|position| name(fact.storage().unwrap(), position))
+            .map(|position| name(fact.storage().unwrap(), position, Room::Ends))
             .collect();
         assert_eq!(names, ["arr[7][4]", "arr[7][5]", "arr[7][6]", "arr[7][7]"]);
     }

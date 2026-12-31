@@ -14,9 +14,9 @@ use std::{
 use alloy_primitives::{Address, B256, Bytes, U256, b256, hex};
 use common::{replay, rpc};
 use ethm_providers::{
-    BlockRange, BlockRef, CallBlock, Called, ChainRpc, ContractCall, ETH, Failure, Hints,
-    LogFilter, MULTICALL3, Pinned, ReplayRpc, Rpc, RpcCall, RpcError, RpcFailure, StateAnswer,
-    StateQuery,
+    AccessEntry, BlockRange, BlockRef, CallBlock, Called, ChainRpc, ContractCall, ETH, Failure,
+    GasPrice, Hints, LogFilter, MULTICALL3, Pinned, ReplayRpc, Rpc, RpcCall, RpcError, RpcFailure,
+    StateAnswer, StateOverrides, StateQuery, Unsent,
 };
 use serde_json::{
     Value, json,
@@ -189,8 +189,8 @@ fn the_state_of_an_account_is_read_as_types() {
 #[test]
 fn an_access_list_has_the_proxy_and_the_code_behind_it() {
     let (rpc, _, at) = rpc("mainnet-state");
-    let call = ContractCall::new(questions::USDC, questions::DECIMALS);
-    let list = rpc.access_list(&call, at).unwrap();
+    let list = rpc.access_lists(&[questions::decimals()], at).remove(0);
+    let list = list.unwrap();
     let usdc = list
         .accounts
         .iter()
@@ -206,7 +206,14 @@ fn an_access_list_has_the_proxy_and_the_code_behind_it() {
 #[test]
 fn a_simulation_shows_eth_and_tokens_that_move() {
     let (rpc, _, at) = rpc("mainnet-state");
-    let ran = rpc.simulate(&questions::transactions(), at).unwrap();
+    let ran = rpc
+        .simulate(
+            &questions::transactions(),
+            &StateOverrides::default(),
+            None,
+            at,
+        )
+        .unwrap();
     assert_eq!(ran.len(), 2);
     assert_eq!(ran[0].outcome, Called::Returned(Bytes::new()));
     let emitters: Vec<_> = ran[0].logs.iter().map(|log| log.address).collect();
@@ -214,6 +221,35 @@ fn a_simulation_shows_eth_and_tokens_that_move() {
     assert_eq!(U256::from_be_slice(&ran[0].logs[0].data), U256::ONE);
     assert_eq!(ran[1].outcome, Called::Reverted(Bytes::new()));
     assert!(ran[1].logs.is_empty());
+}
+
+/// What a contract can read of a transaction is asked of the node as well.
+#[test]
+fn a_transaction_is_sent_with_its_price_and_its_access_list() {
+    let (rpc, replay, at) = rpc("mainnet-state");
+    let with = |gas_price| Unsent {
+        gas_price: Some(gas_price),
+        access_list: vec![AccessEntry {
+            address: questions::USDC,
+            storage_keys: vec![B256::ZERO],
+        }],
+        ..questions::decimals()
+    };
+    let flat = with(GasPrice::Flat(7));
+    let capped = with(GasPrice::Capped { most: 9, tip: 2 });
+    // The recording has no answer, and what was asked is there to look at.
+    let none = StateOverrides::default();
+    assert!(rpc.simulate(&[flat, capped], &none, None, at).is_err());
+    let asked = replay.asked().pop().unwrap().remove(0);
+    let calls = &asked.params[0]["blockStateCalls"][0]["calls"];
+    assert_eq!(calls[0]["gasPrice"], "0x7");
+    assert_eq!(calls[1]["maxFeePerGas"], "0x9");
+    assert_eq!(calls[1]["maxPriorityFeePerGas"], "0x2");
+    let list = json!([{ "address": questions::USDC, "storageKeys": [B256::ZERO] }]);
+    assert_eq!(
+        (&calls[0]["accessList"], &calls[1]["accessList"]),
+        (&list, &list)
+    );
 }
 
 fn window(at: Pinned) -> BlockRange {
@@ -344,6 +380,55 @@ fn a_busy_contract_does_not_narrow_the_question_about_a_quiet_one() {
     assert!(asked < 20, "{asked}");
 }
 
+/// A node that refuses more than 10,000 blocks at once, and says so.
+struct Limited(AtomicUsize);
+
+impl ChainRpc for Limited {
+    fn name(&self) -> String {
+        "https://node.example".into()
+    }
+
+    fn is_public(&self) -> bool {
+        true
+    }
+
+    fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let answer = |call: &RpcCall| {
+            let end = |name: &str| {
+                let number = call.params[0][name].as_str().unwrap();
+                u64::from_str_radix(&number[2..], 16).unwrap()
+            };
+            let range = end("toBlock") - end("fromBlock");
+            // A range between the two is one that such a node stalls over.
+            assert!(!(10_000..=50_000).contains(&range), "{range}");
+            if range >= 10_000 {
+                return Err(RpcError::Refused {
+                    code: -32602,
+                    message: format!("range {range} exceeds limit of 10000"),
+                    data: None,
+                    status: None,
+                });
+            }
+            Ok(RawValue::from_string("[]".into()).unwrap())
+        };
+        calls.iter().map(answer).collect()
+    }
+}
+
+/// The width that a node names is the next one that it is asked for.
+#[test]
+fn a_limit_that_a_node_names_is_not_searched_for() {
+    let node = std::sync::Arc::new(Limited(AtomicUsize::new(0)));
+    let rpc = Rpc::new(node.clone(), None);
+    let week = BlockRange {
+        from: 1,
+        to: 50_400,
+    };
+    assert_eq!(rpc.logs(&LogFilter::default(), week).unwrap(), []);
+    assert_eq!(node.0.load(Ordering::Relaxed), 2);
+}
+
 /// A node that runs the calls of a batch in an order of its own, as a client
 /// with several workers does, while a new block comes in. Whatever it is asked
 /// at `latest` is of the block before or of the new one, in turns. Each call
@@ -392,7 +477,7 @@ impl OutOfOrder {
                 let is_other = self.is_replaced && call.params[0] == json!("0x1");
                 let hash = block_hash(if is_other { 9 } else { number });
                 json!({ "number": format!("{number:#x}"), "hash": hash,
-                    "parentHash": B256::ZERO, "timestamp": "0x1" })
+                    "parentHash": B256::ZERO, "timestamp": "0x1", "miner": Address::ZERO, "gasLimit": "0x1c9c380" })
             }
             "eth_getCode" => json!(Bytes::from(vec![
                 u8::try_from(self.block(&call.params[1])?)

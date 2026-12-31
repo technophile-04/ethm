@@ -125,7 +125,7 @@ impl<K: Ord, T: Clone> Memory<K, T> {
 }
 
 /// Calls that go out together, each once, and what came of them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Questions {
     pub(crate) calls: Vec<ContractCall>,
     answers: Vec<Result<Called, RpcFailure>>,

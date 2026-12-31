@@ -19,7 +19,8 @@ use ethm_state::StateReader;
 
 use crate::{
     env::BlockEnv,
-    run::{Outcome, ViewError, ViewEval, ViewSpec, eval},
+    run::{Outcome, RunError, ViewError, ViewEval, ViewSpec, run_ahead},
+    source::{Source, ToldState},
     trial::{Place, Trials},
 };
 
@@ -101,7 +102,24 @@ pub fn probe_getter(
     env: &BlockEnv,
     call: &ViewSpec,
 ) -> Result<GetterProbe, ViewError> {
-    let eval = eval(state, env, call)?;
+    probe(&state, env, call).map_err(RunError::proven)
+}
+
+/// The same on what a node says.
+pub fn probe_told(
+    state: &ToldState,
+    env: &BlockEnv,
+    call: &ViewSpec,
+) -> Result<GetterProbe, RunError> {
+    probe(state, env, call)
+}
+
+pub(crate) fn probe(
+    state: &impl Source,
+    env: &BlockEnv,
+    call: &ViewSpec,
+) -> Result<GetterProbe, RunError> {
+    let eval = run_ahead(state, env, call)?;
     let getter = test(state, env, call, &eval)?;
     Ok(GetterProbe { eval, getter })
 }
@@ -127,11 +145,11 @@ fn word(outcome: &Outcome) -> Option<U256> {
 }
 
 fn test(
-    state: StateReader<'_>,
+    state: &impl Source,
     env: &BlockEnv,
     call: &ViewSpec,
     eval: &ViewEval,
-) -> Result<Result<GetterSlot, NotGetter>, ViewError> {
+) -> Result<Result<GetterSlot, NotGetter>, RunError> {
     let reads = &eval.reads;
     match &eval.outcome {
         Outcome::Returned(bytes) if bytes.is_empty() => return Ok(Err(NotGetter::Fails)),
@@ -144,7 +162,7 @@ fn test(
     }
     let seed = state.point().block;
     let mut trials = Trials::new(state, env, call, reads);
-    let mut run = |changed: &[(Place, U256)]| -> Result<Said, ViewError> {
+    let mut run = |changed: &[(Place, U256)]| -> Result<Said, RunError> {
         Ok(match trials.run(changed)? {
             Some(Outcome::Returned(bytes)) if bytes.is_empty() => Said::Nothing,
             Some(ref returned @ Outcome::Returned(_)) => {
@@ -204,7 +222,11 @@ fn test(
             continue;
         }
         let mut agreed = false;
-        for changed in changes(state.slot(other.0, other.1)?, seed, other.1) {
+        for changed in changes(
+            state.slot(other.0, other.1).map_err(RunError::from)?,
+            seed,
+            other.1,
+        ) {
             // With zero in the slot a product would be zero whatever the
             // other one holds.
             for (value, part) in held {

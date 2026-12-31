@@ -5,9 +5,10 @@ use ethm_providers::NameOrigin;
 use serde::{Deserialize, Serialize};
 
 use crate::answer::{
-    Called, ContractCard, DecodedEvent, DiffCard, Found, GroupKey, Kind, LogsCard, Party, Returned,
-    TailCard, Tailed, TransactionCard, WalletCard,
+    CallCard, Called, ContractCard, DecodedEvent, DiffCard, Found, GroupKey, Kind, LogsCard, Party,
+    Returned, TailCard, Tailed, TransactionCard, WalletCard,
 };
+use crate::replay::ReplayCard;
 
 /// Where values came from, the weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -82,6 +83,14 @@ impl NameWord {
     pub(crate) fn of_party(party: &Party) -> Option<Self> {
         Self::of(party.name.as_ref()?.origin)
     }
+
+    /// The word for the function of a call. What calls nothing has none.
+    pub(crate) fn of_call(call: Option<&CallCard>) -> Option<Self> {
+        match &call?.function {
+            Some(function) => Self::of(function.origin),
+            None => Some(Self::NoAbi),
+        }
+    }
 }
 
 impl ContractCard {
@@ -136,10 +145,7 @@ impl TransactionCard {
     /// The words for its names. An event that nobody names is counted and not
     /// named, so it claims nothing.
     pub(crate) fn names(&self) -> Vec<Option<NameWord>> {
-        let of_call = self.call.as_ref().and_then(|call| match &call.function {
-            Some(function) => NameWord::of(function.origin),
-            None => Some(NameWord::NoAbi),
-        });
+        let of_call = NameWord::of_call(self.call.as_ref());
         let of_events = self
             .events
             .iter()
@@ -152,6 +158,7 @@ impl TransactionCard {
         let mut names = vec![of_call];
         names.extend(of_events);
         names.extend(parties.map(NameWord::of_party));
+        names.extend(self.replay.iter().flat_map(ReplayCard::names));
         names
     }
 }
@@ -167,7 +174,7 @@ impl DecodedEvent {
 }
 
 impl Kind {
-    fn word(&self) -> Option<NameWord> {
+    pub(crate) fn word(&self) -> Option<NameWord> {
         self.origin.and_then(NameWord::of)
     }
 }
@@ -253,6 +260,10 @@ impl DiffCard {
 pub struct Trust {
     /// The weakest word among the values.
     pub values: ValueWord,
+    /// What the state was that a simulation started from. None for every other
+    /// answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<ValueWord>,
     /// The weakest word among the names. None when all come from exact source,
     /// or when there are none.
     pub names: Option<NameWord>,
@@ -272,6 +283,7 @@ impl Trust {
         Self {
             // An answer that shows no value was still a node's to give.
             values: values.into_iter().min().unwrap_or(ValueWord::Rpc),
+            basis: None,
             names: names.into_iter().flatten().max(),
             node,
             notes: Vec::new(),
@@ -279,9 +291,14 @@ impl Trust {
     }
 
     /// Whether the answer passes `--strict`. Every policy asks for proof, so
-    /// no answer with a value that was told passes any.
+    /// no answer with a value that was told passes any. A simulation is no
+    /// fact of a chain, and passes when the state it started from is proven.
     pub fn is_strict(&self) -> bool {
-        self.values == ValueWord::Proven
+        let shown = match self.values {
+            ValueWord::Simulated => self.basis,
+            word => Some(word),
+        };
+        shown == Some(ValueWord::Proven)
     }
 }
 

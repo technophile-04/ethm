@@ -1,0 +1,14 @@
+$ ethm sim 0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45 exactInputSingle((address,address,uint24,address,uint256,uint256,uint160)) (0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2,0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48,500,0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045,100000000000000000,1,0) --value 0.1ether --from 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 --strict
+mainnet simulation @s1 on block 26,752,668 · would succeed · simulated on proven state · partial abi
+call     SwapRouter02 0x68b3…fc45 @c2 exactInputSingle(params (tokenIn 0xc02a…6cc2, tokenOut 0xa0b8…eb48, fee 500, recipient 0xd8da…6045, amountIn 100,000,000,000,000,000, amountOutMinimum 1, sqrtPriceLimitX96 0)) · sends 0.1 ETH
+from     0xd8da…6045 @c3
+returns  amountOut 158,439,232
+moves    0xd8da…6045  -0.1 ETH  +158,439,232 units of USDC 0xa0b8…eb48 @c4
+         UniswapV3Pool 0x88e6…5640 @c5  -158,439,232 units of USDC 0xa0b8…eb48  +100,000,000,000,000,000 units of WETH 0xc02a…6cc2 @c6
+         WETH 0xc02a…6cc2  +0.1 ETH
+approval none changed
+events   2 Transfer · 1 Deposit · 1 Swap
+state    6 writes in 3 contracts · 1 named · 5 unnamed · --writes lists them
+gas      119,837 · about 0.0000124296 ETH
+checked  the node's run and the run here agree
+next     ethm inspect @s1 · ethm show @c2

@@ -7,7 +7,10 @@
 //! can turn into an option. An argument that is in no row does not exist, and
 //! no row has one that reads a file or names a node.
 
-use std::hash::{BuildHasher, RandomState};
+use std::{
+    collections::BTreeSet,
+    hash::{BuildHasher, RandomState},
+};
 
 use clap::Parser;
 use serde_json::{Map, Value, json};
@@ -80,6 +83,7 @@ const SESSION: Arg = option("session", Kind::Text, "");
 const BLOCK: Arg = option("block", Kind::Text, "number, hash or latest-10");
 const LAST: Arg = option("last", Kind::Text, "blocks or 10m");
 const ALL: Arg = option("all", Kind::Switch, "");
+const WRITES: Arg = option("writes", Kind::Switch, "proven storage writes");
 const DELTA: Arg = option("delta", Kind::Switch, "only what is new");
 const STRICT: Arg = option(
     "strict",
@@ -97,19 +101,19 @@ struct Tool {
     needs: usize,
 }
 
-const CORE: [Tool; 8] = [
+const CORE: [Tool; 9] = [
     Tool {
         command: "show",
         title: "Show",
-        about: "What is this? As a node tells it; with writes, the proven writes of a transaction or block.",
+        about: "What is this? With writes, what a transaction or block wrote.",
         args: &[
             placed(
                 "target",
                 Kind::Text,
                 "address, ENS name, label, tx, block or @handle",
             ),
-            option("writes", Kind::Switch, ""),
-            option("check_slot", Kind::Texts, "SLOT=NAME: fail if it differs"),
+            WRITES,
+            option("check_slot", Kind::Texts, "SLOT=NAME to compare"),
             CHAIN,
             SESSION,
             BLOCK,
@@ -135,6 +139,32 @@ const CORE: [Tool; 8] = [
             ALL,
         ],
         needs: 1,
+    },
+    Tool {
+        command: "sim",
+        title: "Simulate",
+        about: "What would a transaction do? Moves, approvals, writes or the revert. Never sent.",
+        args: &[
+            placed("target", Kind::Text, "contract, label or @v1"),
+            placed("function", Kind::Text, ""),
+            placed("args", Kind::Texts, ""),
+            option("from", Kind::Text, ""),
+            option("value", Kind::Text, "0.1ether"),
+            option("to", Kind::Text, "for data"),
+            option("data", Kind::Text, ""),
+            option(
+                "override",
+                Kind::Texts,
+                "balance:ADDR=1ether, slot:ADDR:SLOT=1, USDC.balanceOf(ADDR)=1e6",
+            ),
+            option("writes", Kind::Switch, "list each"),
+            CHAIN,
+            SESSION,
+            BLOCK,
+            STRICT,
+            ALL,
+        ],
+        needs: 0,
     },
     Tool {
         command: "logs",
@@ -163,12 +193,12 @@ const CORE: [Tool; 8] = [
     Tool {
         command: "diff",
         title: "Diff",
-        about: "What changed in a contract between two blocks? With writes, proven storage writes.",
+        about: "What changed in a contract between two blocks?",
         args: &[
             placed("target", Kind::Text, "contract or @handle"),
             placed("range", Kind::Text, "AFTER..TO"),
             LAST,
-            option("writes", Kind::Switch, ""),
+            WRITES,
             DELTA,
             CHAIN,
             SESSION,
@@ -180,12 +210,13 @@ const CORE: [Tool; 8] = [
     Tool {
         command: "why",
         title: "Why",
-        about: "The writes that moved what a view returns; with a write's handle, the transaction behind it.",
+        about: "What moved a view, why a transaction reverted, or who made a write.",
         args: &[
-            placed("target", Kind::Text, "contract, @v1 or @w1"),
+            placed("target", Kind::Text, "contract, tx, @v1 or @w1"),
             placed("function", Kind::Text, "name, or name(types)(returns)"),
             placed("args", Kind::Texts, ""),
-            NETWORK,
+            LAST,
+            CHAIN,
             SESSION,
             BLOCK,
             STRICT,
@@ -196,7 +227,7 @@ const CORE: [Tool; 8] = [
     Tool {
         command: "inspect",
         title: "Inspect",
-        about: "The proven values of a contract, or all behind a handle, with proofs.",
+        about: "Proven values of a contract, or all behind a handle.",
         args: &[
             placed("target", Kind::Text, "contract, tx hash or @handle"),
             DELTA,
@@ -229,12 +260,12 @@ const CORE: [Tool; 8] = [
     Tool {
         command: "tail",
         title: "Tail",
-        about: "What happened since this session's last tail? With writes, proven storage writes.",
+        about: "What happened since this session's last tail?",
         args: &[
             placed("contracts", Kind::Texts, "all if empty"),
             LAST,
             option("from", Kind::Text, "block"),
-            option("writes", Kind::Switch, ""),
+            WRITES,
             option("only", Kind::OneOf(&["named", "located", "dark"]), ""),
             CHAIN,
             SESSION,
@@ -410,6 +441,14 @@ impl Tool {
         let cli = self.parse(given)?;
         let globals = server.for_call(cli.globals)?;
         match cli.command {
+            // A command reads the file of its user. A call has none.
+            Command::Read(Reading::Sim { overrides, .. })
+                if overrides.iter().any(|it| ask::code_in_a_file(it).is_some()) =>
+            {
+                Err(Failure::usage(
+                    "code is written as hex here: code:<address>=0x…".into(),
+                ))
+            }
             Command::Read(reading) => Ok((reading, globals)),
             _ => Err(Failure::usage("no such tool".into())),
         }
@@ -483,9 +522,30 @@ fn find(name: &str) -> Option<&'static Tool> {
     CORE.iter().find(|tool| tool.command == command)
 }
 
+/// Leaves out what an earlier tool of the list said of an argument with the
+/// same name. All of them are read together, so `block` is explained once and
+/// the words of `strict` are listed once. A call is held to them as before.
+fn say_once(tools: &mut [Value]) {
+    let mut said = BTreeSet::new();
+    for tool in tools {
+        let args = tool["inputSchema"]["properties"].as_object_mut();
+        for (name, schema) in args.into_iter().flatten() {
+            let is_new = said.insert((name.clone(), schema.to_string()));
+            let Some(schema) = schema.as_object_mut().filter(|_| !is_new) else {
+                continue;
+            };
+            schema.remove("description");
+            if schema.remove("enum").is_some() {
+                schema.insert("type".into(), json!("string"));
+            }
+        }
+    }
+}
+
 /// The answer to `tools/list`.
 pub(super) fn list(set: ToolSet) -> Vec<Value> {
     let mut tools: Vec<Value> = CORE.iter().map(Tool::definition).collect();
+    say_once(&mut tools);
     if set == ToolSet::Core {
         return tools;
     }

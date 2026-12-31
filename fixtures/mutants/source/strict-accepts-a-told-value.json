@@ -1,8 +1,8 @@
 {
   "about": "`--strict` takes the word of a node.",
   "file": "crates/ethm-query/src/badge.rs",
-  "find": "        self.values == ValueWord::Proven\n",
-  "replace": "        self.values >= ValueWord::Rpc\n",
+  "find": "        shown == Some(ValueWord::Proven)\n",
+  "replace": "        shown >= Some(ValueWord::Rpc)\n",
   "package": "ethm-cli",
   "test": "told",
   "caught_by": "strict_turns_down_what_a_node_said"

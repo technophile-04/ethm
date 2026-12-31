@@ -1,0 +1,9 @@
+{
+  "about": "What a node said of a token is read where only what was proven is, so an unchecked decimal count scales a proven amount.",
+  "file": "crates/ethm-query/src/engine.rs",
+  "find": "        if self.proven.is_some() {\n",
+  "replace": "        if self.proven.is_some() && self.tokens.contains_key(&address) {\n",
+  "package": "ethm-query",
+  "test": "sim",
+  "caught_by": "a_proven_amount_is_not_scaled_by_what_a_node_said_before"
+}

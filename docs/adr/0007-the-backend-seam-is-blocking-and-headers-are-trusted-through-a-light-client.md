@@ -2,7 +2,9 @@
 
 Amended by [ADR 0016](0016-a-chain-is-data.md): a chain is a profile and not a variant of a type.
 
-`ethm-state` reads chain data through one trait, `StateBackend`, that hands over raw bytes. It has two adapters: a live node and a recorded chain. Which block hashes are trusted is a second, separate question, `TrustedHead`, so a node that serves data never vouches for itself.
+Amended with [ADR 0018](0018-access-hint-chooses-what-to-prove-first.md): a backend can say what it expects a run to read, and the live adapter can stand on a `ChainRpc`.
+
+`ethm-state` reads chain data through one trait, `StateBackend`, that hands over raw bytes. It has two adapters: a live node and a recorded chain. The live one asks a node over HTTP, or anything behind the `ChainRpc` seam of `ethm-providers`. So a recorded exchange with a node can stand where the node was, and the proofs in it are checked like any others. Which block hashes are trusted is a second, separate question, `TrustedHead`, so a node that serves data never vouches for itself.
 
 **Everything blocks.** A reader that waits on the network waits in its own thread. The daemon has a thread per connection, and one question fetches a few things at once with scoped threads. There are a handful of readers and a few requests each, so an async runtime would add a scheduler and a second kind of function, and save nothing a user can measure.
 

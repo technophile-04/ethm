@@ -138,8 +138,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        BlockRef, Called, ContractCall, Failure, Pinned, ReplayRpc, Rpc, ToldCache, hosts::Noted,
-        served::Served,
+        BlockRef, Called, ContractCall, Failure, Pinned, ReplayRpc, Rpc, StateOverrides, ToldCache,
+        hosts::Noted, served::Served,
     };
 
     const AT: Pinned = Pinned {
@@ -201,7 +201,9 @@ mod tests {
         });
         let rpc = Rpc::new(Arc::new(LiveRpc::new(&node.url)), None);
         for _ in 0..3 {
-            let failed = rpc.simulate(&[], AT).unwrap_err();
+            let failed = rpc
+                .simulate(&[], &StateOverrides::default(), None, AT)
+                .unwrap_err();
             assert_eq!(failed.failure, Failure::Unsupported);
             assert_eq!(
                 failed.to_string(),
@@ -299,7 +301,9 @@ mod tests {
             for _ in 0..2 {
                 let called = rpc.call(&ContractCall::new(Address::ZERO, vec![1]), AT);
                 assert_eq!(called, Ok(Called::Reverted(expected.clone())));
-                let failed = rpc.simulate(&[], AT).unwrap_err();
+                let failed = rpc
+                    .simulate(&[], &StateOverrides::default(), None, AT)
+                    .unwrap_err();
                 assert!(matches!(failed.failure, Failure::Refused(_)), "{failed}");
             }
             assert_eq!(node.bodies().len(), 4);
@@ -397,7 +401,7 @@ mod tests {
                 }
                 _ => {
                     let hash = B256::repeat_byte(1);
-                    json!({ "number": "0x1", "hash": hash, "parentHash": hash, "timestamp": "0x1" })
+                    json!({ "number": "0x1", "hash": hash, "parentHash": hash, "timestamp": "0x1", "miner": Address::ZERO, "gasLimit": "0x1" })
                 }
             };
             (200, json!({ "id": 1, "result": result }).to_string())

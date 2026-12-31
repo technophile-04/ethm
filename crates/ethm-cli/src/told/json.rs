@@ -5,14 +5,16 @@
 //! integer is an amount of, the amount stands beside it with every digit.
 
 use alloy_primitives::{U256, U512, hex};
+use ethm_core::Class;
 use ethm_core::json::{decimal, untrusted, untrusted_up_to};
 use ethm_daemon::Thing;
 use ethm_providers::{ChainId, NameOrigin};
 use ethm_query::{
-    ActivityLine, Amount, Answer, At, BlockCard, Blocks, CallCard, Called, CodeCard, ContractCard,
-    Data, DecodedError, DecodedEvent, DiffCard, EnsCard, Flow, Found, Group, GroupKey, Kind,
-    LogsCard, Money, Moved, Named, NamedView, NetLine, Older, Party, Primary, Reading, Returned,
-    Shown, Subject, TailBlock, TailCard, Tailed, Token, TransactionCard, WalletCard,
+    ActivityLine, Allowed, Amount, Answer, Approval, At, BlockCard, Blocks, CallCard, Called,
+    CodeCard, Compared, ContractCard, Data, DecodedError, DecodedEvent, DiffCard, Difference,
+    Ended, Ending, EnsCard, Flow, Found, FrameCard, Group, GroupKey, Kind, LogsCard, Money, Moved,
+    Named, NamedView, NetLine, Older, Party, Primary, Reading, Returned, Shown, SimulationCard,
+    Stopped, Subject, TailBlock, TailCard, Tailed, Token, TransactionCard, WalletCard, WhyCard,
 };
 use ethm_views::Value as Said;
 use serde_json::{Value, json};
@@ -56,6 +58,9 @@ pub(crate) fn answer(
         Data::Logs(it) => ("logs", logs(it)),
         Data::Tail(it) => ("tail", tail(chain, it, extra)),
         Data::Diff(it) => ("diff", diff(chain, it, extra)),
+        Data::Simulation(it) => ("sim", simulation(chain, it)),
+        Data::Why(it) => ("why", why(it)),
+        Data::Path(it) => ("why", transaction(chain, it)),
     };
     let mut whole = json!({
         "ok": refusal.is_none(),
@@ -70,6 +75,7 @@ pub(crate) fn answer(
         })),
         "trust": {
             "values": answer.trust.values,
+            "basis": answer.trust.basis,
             "names": answer.trust.names,
             "node": answer.trust.node,
             "notes": answer.trust.notes.iter().map(|it| untrusted_up_to(MESSAGE, it)).collect::<Vec<_>>(),
@@ -621,6 +627,161 @@ fn transaction(chain: ChainId, it: &TransactionCard) -> Value {
             "net": it.net.iter().map(money).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "events": it.events.iter().map(event).collect::<Vec<_>>(),
+        "replay": it.replay.as_ref().map(|it| {
+            let mut one = ended(&it.ended);
+            one["ran"] = json!(if it.is_here { "here" } else { "at the node" });
+            one["path"] = path(chain, &it.path);
+            one
+        }),
+    })
+}
+
+/// How something that ran ended, in the words that a call has for it.
+fn ended(it: &Ended) -> Value {
+    match it {
+        Ended::Succeeded(Returned::Values(values)) => {
+            json!({ "ended": "returned", "outputs": all(values) })
+        }
+        Ended::Succeeded(Returned::Bytes(bytes)) => json!({ "ended": "returned", "bytes": bytes }),
+        Ended::Succeeded(_) => json!({ "ended": "returned" }),
+        Ended::Reverted { data, error: said } => json!({
+            "ended": "reverted",
+            "revert": { "data": data, "error": said.as_ref().map(error) },
+        }),
+        Ended::Halted(rule) => {
+            json!({ "ended": "halted", "reason": untrusted_up_to(MESSAGE, rule) })
+        }
+    }
+}
+
+fn path(chain: ChainId, all: &[FrameCard]) -> Value {
+    let one = |it: &FrameCard| {
+        let mut one = ended(&it.ended);
+        one["kind"] = json!(it.kind.word());
+        one["from"] = party(&it.from);
+        one["to"] = json!(it.to.as_ref().map(party));
+        one["code"] = json!(it.code.as_ref().map(party));
+        one["call"] = json!(it.call.as_ref().map(called));
+        one["value"] = coin(chain, it.value);
+        one
+    };
+    all.iter().map(one).collect()
+}
+
+fn approval(it: &Approval) -> Value {
+    let (allowed, sum, id) = match &it.allowed {
+        Allowed::Nothing => ("nothing", None, None),
+        Allowed::Some(sum) => ("some", Some(money(sum)), None),
+        Allowed::Everything => ("everything", None, None),
+        Allowed::Item(id) => ("item", None, Some(decimal(*id))),
+        Allowed::EveryItem => ("every_item", None, None),
+    };
+    json!({
+        "owner": party(&it.owner),
+        "spender": party(&it.spender),
+        "token": party(&it.token),
+        "through": it.through.as_ref().map(party),
+        "allowed": allowed,
+        "sum": sum,
+        "id": id,
+    })
+}
+
+/// `writes` is null where nothing ran here, which is not the same as none.
+fn simulation(chain: ChainId, it: &SimulationCard) -> Value {
+    let transactions = it.transactions.iter().map(|it| {
+        let mut one = ended(&it.ended);
+        one["from"] = party(&it.from);
+        one["to"] = json!(it.to.as_ref().map(party));
+        one["value"] = coin(chain, it.value);
+        one["call"] = json!(it.call.as_ref().map(called));
+        one["gas_used"] = json!(it.gas_used.to_string());
+        one["events"] = events(&it.events);
+        one["path"] = path(chain, &it.path);
+        one
+    });
+    let (result, reason, differences) = match &it.compared {
+        Compared::Agree => ("agree", None, Vec::new()),
+        Compared::Differ(all) => {
+            let one = |it: &Difference| {
+                json!({
+                    "transaction": it.transaction,
+                    "about": it.about,
+                    "node": untrusted_up_to(MESSAGE, &it.node),
+                    "here": untrusted_up_to(MESSAGE, &it.here),
+                })
+            };
+            ("differ", None, all.iter().map(one).collect())
+        }
+        Compared::OnlyNode(why) => ("only_node", Some(why), Vec::new()),
+        Compared::OnlyHere(why) => ("only_here", Some(why), Vec::new()),
+    };
+    json!({
+        "kind": "simulation",
+        "transactions": transactions.collect::<Vec<_>>(),
+        "stopped": it.stopped.as_ref().map(|it| match it {
+            Stopped::NotEnough { sender, has, value, needs } => json!({
+                "reason": "not_enough",
+                "sender": sender,
+                "has": coin(chain, *has),
+                "sends": coin(chain, *value),
+                "needs": coin(chain, *needs),
+            }),
+            Stopped::Invalid(problem) => json!({
+                "reason": "invalid",
+                "message": untrusted_up_to(MESSAGE, problem),
+            }),
+        }),
+        "moved": moved(&it.moved),
+        "approvals": it.approvals.iter().map(approval).collect::<Vec<_>>(),
+        "writes": it.writes.as_ref().map(|all| {
+            let of = |class| all.iter().filter(|it| it.class() == Some(class)).count();
+            json!({
+                "count": all.len(),
+                "named": of(Class::Named),
+                "located": of(Class::Located),
+                "dark": of(Class::Dark),
+                "facts": all.iter().map(ethm_core::json::fact).collect::<Vec<_>>(),
+            })
+        }),
+        "base_fee": it.base_fee.map(decimal),
+        "overrides": it.spec.overrides(),
+        "compared": {
+            "result": result,
+            "reason": reason.map(|it| untrusted_up_to(MESSAGE, it)),
+            "differences": differences,
+        },
+    })
+}
+
+fn why(it: &WhyCard) -> Value {
+    let side = |it: &Option<Vec<Shown>>| it.as_deref().map(all);
+    let end = |it: &Ending| it.returned().map(all);
+    json!({
+        "kind": "why",
+        "contract": party(&it.contract),
+        "view": view(&it.view),
+        "range": blocks(&it.blocks),
+        "before": end(&it.before),
+        "after": end(&it.after),
+        "gaps": it.gaps.iter().map(|it| json!({
+            "from": it.from.to_string(),
+            "to": it.to.to_string(),
+            "moved": it.moved,
+        })).collect::<Vec<_>>(),
+        "reads": it.reads.iter().map(party).collect::<Vec<_>>(),
+        "has_change_lists": it.has_change_lists,
+        "moves": it.moves.iter().map(|it| json!({
+            "block": it.number.to_string(),
+            "hash": it.hash,
+            "time": it.time.to_string(),
+            "before": side(&it.before),
+            "after": side(&it.after),
+            "events_beside": kinds(&it.beside),
+            "transactions_beside": it.transactions,
+            "transaction_count": it.transactions_in_all,
+            "is_narrowed": it.is_narrowed,
+        })).collect::<Vec<_>>(),
     })
 }
 

@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
 use crate::{
-    chain_rpc::RpcError,
+    chain_rpc::{ChainRpc, RpcCall, RpcError},
     endpoint::{Endpoint, EndpointError, OUT_OF_TIME, is_over_in},
     failure::reverted,
     parallel::in_parallel,
@@ -101,37 +101,80 @@ impl Endpoint {
                     heard: None,
                 });
         };
-        let method = call.method;
-        let start = |text: &str| text.chars().take(200).collect::<String>();
         let said = error["message"]
             .as_str()
             .unwrap_or("an error with no message");
-        // What kind of error it is comes from the node's own words.
-        let message = start(said);
         let without_key = self.without_key(said);
-        let shown = start(&without_key);
-        let heard = Some(if status == 429 {
-            RpcError::Status(status)
-        } else {
-            RpcError::Refused {
-                code: error["code"].as_i64().unwrap_or_default(),
-                message: without_key.chars().take(WORDS).collect(),
-                data: error["data"].as_str().map(|data| self.without_key(data)),
-                status: (!(200..300).contains(&status)).then_some(status),
-            }
-        });
+        let heard = RpcError::Refused {
+            code: error["code"].as_i64().unwrap_or_default(),
+            message: without_key.chars().take(WORDS).collect(),
+            data: error["data"].as_str().map(|data| self.without_key(data)),
+            status: (!(200..300).contains(&status)).then_some(status),
+        };
+        // What kind of error it is comes from the node's own words.
+        let error = self.meant(call, status, &error["code"], said, &heard);
+        Err(NoResult {
+            error,
+            heard: Some(match status {
+                429 => RpcError::Status(status),
+                _ => heard,
+            }),
+        })
+    }
+
+    /// What an error of a node means to a caller who knows no more than bytes.
+    fn meant(
+        &self,
+        call: &Call,
+        status: u16,
+        code: &Value,
+        said: &str,
+        heard: &RpcError,
+    ) -> EndpointError {
+        let method = call.method;
+        let start = |text: &str| text.chars().take(200).collect::<String>();
+        let message = start(said);
+        let shown = match heard {
+            RpcError::Refused { message, .. } => start(message),
+            other => other.to_string(),
+        };
         let refused = format!("{} refused {method}: {shown}", self.name());
         // A contract chooses the words it reverts with.
-        let is_revert = heard.as_ref().and_then(|it| reverted(method, it)).is_some();
-        let error = if is_revert {
+        if reverted(method, heard).is_some() {
             EndpointError::NotFound(refused)
-        } else if says_later(status, &error["code"], &message) {
+        } else if says_later(status, code, &message) {
             self.failed(format!("{method}: {shown}"))
-        } else if call.is_state && says_too_old(&error["code"], &message) {
+        } else if call.is_state && says_too_old(code, &message) {
             EndpointError::TooOld(refused)
         } else {
             EndpointError::NotFound(refused)
+        }
+    }
+
+    /// What was heard of a node behind the seam, as if this had asked it.
+    fn heard(&self, call: &Call, said: Result<Json, RpcError>) -> Found {
+        let heard = match said {
+            Ok(said) if said.get() != "null" => return Ok(said),
+            Ok(_) => {
+                let error =
+                    EndpointError::NotFound(format!("{} does not have {}", self.name(), call.what));
+                return Err(NoResult { error, heard: None });
+            }
+            Err(heard) => heard,
         };
+        let error = match &heard {
+            RpcError::Refused {
+                code,
+                message,
+                status,
+                ..
+            } => {
+                let status = status.unwrap_or(200);
+                self.meant(call, status, &json!(code), message, &heard)
+            }
+            other => self.failed(other),
+        };
+        let heard = Some(heard);
         Err(NoResult { error, heard })
     }
 
@@ -173,6 +216,13 @@ impl Call {
     /// The method it calls.
     pub fn method(&self) -> &'static str {
         self.method
+    }
+
+    fn sent(&self) -> RpcCall {
+        RpcCall {
+            method: self.method,
+            params: self.params.clone(),
+        }
     }
 
     fn chain_id() -> Self {
@@ -250,6 +300,8 @@ impl Limits<'_> {
 /// believe the rest: nothing a node says is checked here.
 pub struct Node {
     endpoint: Endpoint,
+    /// Who answers in place of what is at the endpoint: a recording.
+    stands_in: Option<Arc<dyn ChainRpc>>,
     /// The chain it must be on: its id, and its name for the message. A node
     /// that anyone may name can be on any.
     chain: Option<(u64, String)>,
@@ -273,9 +325,19 @@ impl Node {
     pub(crate) fn on_any_chain(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
+            stands_in: None,
             chain: None,
             on_chain: OnceLock::new(),
             one_by_one: OnceLock::new(),
+        }
+    }
+
+    /// A node behind the seam that the told path has, such as what one said
+    /// once. The caller knows which chain it is on.
+    pub fn over(rpc: Arc<dyn ChainRpc>) -> Self {
+        Self {
+            stands_in: Some(rpc.clone()),
+            ..Self::on_any_chain(Endpoint::new(&rpc.name()))
         }
     }
 
@@ -321,6 +383,14 @@ impl Node {
         patience: Option<Duration>,
         last_start: Option<Instant>,
     ) -> Vec<Found> {
+        if let Some(rpc) = &self.stands_in {
+            let asked: Vec<RpcCall> = calls.iter().map(Call::sent).collect();
+            let said = rpc.send_until(&asked, last_start);
+            let said = calls.iter().zip(said);
+            return said
+                .map(|(call, said)| self.endpoint.heard(call, said))
+                .collect();
+        }
         let old = patience.map(Old::new);
         let limits = Limits {
             old: old.as_ref(),

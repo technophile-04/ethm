@@ -14,7 +14,7 @@ use crate::{
     answers::{BlockRange, BlockRef, Log, Receipt},
     chain_rpc::RpcCall,
     endpoint::is_over_in,
-    failure::{Failure, RpcFailure, wants_a_contract},
+    failure::{Failure, RpcFailure, most_blocks, wants_a_contract},
     ordered::OrderedLogs,
 };
 
@@ -68,8 +68,8 @@ pub(super) struct Widths([AtomicU64; 2]);
 
 impl Rpc {
     /// The logs of a range of blocks, in order. A range that the node refuses
-    /// is halved until it does not, and the width it took is where the next
-    /// question starts.
+    /// is cut to the width that the node names, or else halved until it is not
+    /// refused, and the width it took is where the next question starts.
     ///
     /// Some nodes give no logs at all unless they are told of which contract.
     /// Then a few blocks are read whole, and the logs are looked for in their
@@ -173,11 +173,14 @@ impl Rpc {
                 }
                 // A node that wants the name of a contract takes one block at
                 // most, so there is nothing to try in between.
-                let half = match wants_a_contract(&error) {
+                // One that says how many it takes is believed: some of them
+                // stall over a range that is only a little too wide.
+                let said = most_blocks(&error).filter(|it| (1..part.blocks()).contains(it));
+                let fewer = match wants_a_contract(&error) {
                     true => 1,
-                    false => part.blocks().div_ceil(2),
+                    false => said.unwrap_or(part.blocks().div_ceil(2)),
                 };
-                width = width.min(half);
+                width = width.min(fewer);
                 refused.push(part);
             }
             // They were asked for from the newest down.

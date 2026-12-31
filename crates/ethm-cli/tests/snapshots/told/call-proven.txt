@@ -1,0 +1,8 @@
+$ ethm call UniswapV3QuoterV2 quoteExactInputSingle (WETH,USDC,1000ether,500,0) --strict
+mainnet UniswapV3QuoterV2 0x61ff…b21e @c1 at block 26,752,668 · proven · partial abi
+quoteExactInputSingle(params (tokenIn 0xc02a…6cc2, tokenOut 0xa0b8…eb48, amountIn 1,000,000,000,000,000,000,000, fee 500, sqrtPriceLimitX96 0)) @v1
+  amountOut                1,506,686,085,786
+  sqrtPriceX96After        2,128,813,208,498,383,841,489,545,650,961,428
+  initializedTicksCrossed  123
+  gasEstimate              3,148,526
+next     ethm why @v1 · ethm call @v1

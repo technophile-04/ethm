@@ -6,6 +6,8 @@
 use alloy_primitives::{Address, B256, Bytes, U64, U256};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::rpc::{AccessEntry, Head};
+
 /// Which block a question is about, before anyone looked it up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,8 +93,35 @@ pub struct Block {
     /// The hash of its Change List, on a chain that commits to one.
     #[serde(default)]
     pub block_access_list_hash: Option<B256>,
+    /// Who gets the fees.
+    #[serde(rename = "miner")]
+    pub beneficiary: Address,
+    /// Its random number.
+    #[serde(default)]
+    pub mix_hash: B256,
+    /// What the price of a blob is reckoned from.
+    #[serde(default)]
+    pub excess_blob_gas: Option<U64>,
     /// Its transactions in order.
     pub transactions: Vec<Transaction>,
+}
+
+impl Block {
+    /// Its head.
+    pub fn head(&self) -> Head {
+        Head {
+            number: self.number,
+            hash: self.hash,
+            parent_hash: self.parent_hash,
+            timestamp: self.timestamp,
+            has_change_list: self.block_access_list_hash.is_some(),
+            gas_limit: self.gas_limit,
+            base_fee: self.base_fee_per_gas.map(|it| it.saturating_to()),
+            beneficiary: self.beneficiary,
+            mix_hash: self.mix_hash,
+            excess_blob_gas: self.excess_blob_gas.map(|it| it.to()),
+        }
+    }
 }
 
 /// A transaction.
@@ -116,6 +145,15 @@ pub struct Transaction {
     /// Which one of its sender it is.
     #[serde(deserialize_with = "quantity")]
     pub nonce: u64,
+    /// Its type of EIP-2718, when the node says one.
+    #[serde(rename = "type", default)]
+    pub kind: Option<U64>,
+    /// What it paid for each unit of gas in its block, in wei.
+    #[serde(default)]
+    pub gas_price: Option<U256>,
+    /// What it said that it would read.
+    #[serde(default)]
+    pub access_list: Option<Vec<AccessEntry>>,
 }
 
 /// What came of a transaction.
@@ -215,7 +253,7 @@ fn is_false(it: &bool) -> bool {
     !it
 }
 
-fn quantity<'de, D: Deserializer<'de>>(from: D) -> Result<u64, D::Error> {
+pub(crate) fn quantity<'de, D: Deserializer<'de>>(from: D) -> Result<u64, D::Error> {
     U64::deserialize(from).map(|quantity| quantity.to())
 }
 

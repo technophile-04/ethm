@@ -226,7 +226,7 @@ fn a_view_runs_again_by_its_handle() {
             handles: &session,
             until: None,
         };
-        engine.call(&calls, &asked)
+        engine.call(&calls, None, &asked)
     };
     let again = ask("@v1").unwrap();
     assert_eq!(calls(again)[0].returned, calls(first)[0].returned);

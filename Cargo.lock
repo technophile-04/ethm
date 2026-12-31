@@ -2165,10 +2165,15 @@ dependencies = [
 name = "ethm-query"
 version = "0.0.0"
 dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
  "alloy-json-abi",
  "alloy-primitives",
  "alloy-sol-types",
+ "ethm-core",
+ "ethm-eip8317",
  "ethm-providers",
+ "ethm-registry",
  "ethm-state",
  "ethm-views",
  "serde",
@@ -2220,6 +2225,7 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
+ "alloy-eip7928",
  "alloy-eips",
  "alloy-evm",
  "alloy-hardforks",
@@ -2228,6 +2234,7 @@ dependencies = [
  "alloy-rlp",
  "ethm-core",
  "ethm-eip8317",
+ "ethm-providers",
  "ethm-state",
  "revm",
  "serde",

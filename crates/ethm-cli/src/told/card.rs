@@ -1,6 +1,7 @@
 //! One card for each kind of answer.
 
 mod heard;
+mod tried;
 
 use std::collections::BTreeMap;
 
@@ -14,13 +15,11 @@ use ethm_query::{
 use ethm_state::Chain;
 use ethm_views::{Output, Value, ViewCall};
 
-use super::{Extra, Room, amount, money, named, native, party, value, values};
+use super::{Extra, amount, joined, money, named, native, output, party, value, values};
 use crate::{
-    cards::label_of_name,
     line::{self, Line, Page, Style},
-    text::{RERUN, plural, short},
-    why,
-    words::{escaped, grouped, label, quoted, raw},
+    text::{RERUN, plural},
+    words::{Room, escaped, grouped, label, label_of_name, quoted, raw},
 };
 
 /// The most characters of one note.
@@ -31,8 +30,10 @@ const ARGUMENTS: usize = 60;
 const NAMES: usize = 28;
 /// The most kinds of events that are counted by name.
 const KINDS: usize = 6;
-/// What is left free for the line that says what was left out.
-const LAST: usize = 60;
+/// The least that is left free for the line that says what was left out: what
+/// it takes when only the ends of lines are.
+const LAST: usize = 13 + ENDS.len() + 3 + RERUN.len() + 1;
+const ENDS: &str = "the ends of some lines";
 /// That there is more, in the fewest words.
 const MORE: &str = "… more: --all";
 /// The shortest that a line is cut to when a card has too little room.
@@ -48,6 +49,8 @@ pub(crate) fn card(answer: &Answer, extra: Extra<'_>, cap: Option<usize>) -> Vec
         what: "line",
         left_out: Vec::new(),
         not_shown: Vec::new(),
+        kept: BTreeMap::new(),
+        alarm: None,
     };
     let writes = |has_change_lists: bool| match extra.writes {
         Some(writes) => heard::writes(writes),
@@ -70,8 +73,15 @@ pub(crate) fn card(answer: &Answer, extra: Extra<'_>, cap: Option<usize>) -> Vec
             writes(it.has_change_lists && !it.targets.is_empty()),
         ),
         Data::Diff(it) => card.diff(answer, it, writes(it.has_change_lists)),
+        Data::Simulation(it) => card.simulation(answer, it, extra),
+        Data::Path(it) => card.reverted(answer, it),
+        Data::Why(it) => card.why(answer, it),
     }
-    card.end(answer)
+    let lines = card.end(answer);
+    match cap {
+        None => line::in_full(lines),
+        Some(_) => lines,
+    }
 }
 
 /// The View of a call. One that somebody else makes is none.
@@ -80,6 +90,7 @@ fn view_of(call: &Called) -> Option<Thing> {
     Some(Thing::View(Box::new(NamedView {
         call: view,
         names: call.names,
+        resolved: call.resolved.clone(),
     })))
 }
 
@@ -208,6 +219,39 @@ pub(crate) fn next(answer: &Answer, things: &[Thing]) -> Vec<Line> {
             let busiest = busiest.filter(has).map(|it| of("ethm show ", &it, ""));
             writes.into_iter().chain(busiest).collect()
         }
+        Data::Transaction(it) if it.replay.is_some() && has(&Thing::Transaction(it.hash)) => {
+            let hash = Thing::Transaction(it.hash);
+            let inspect = is_provable.then(|| of("ethm inspect ", &hash, ""));
+            let why = [of("ethm why ", &hash, "")];
+            why.into_iter().chain(inspect).collect()
+        }
+        Data::Path(it) => {
+            let hash = Some(Thing::Transaction(it.hash)).filter(has);
+            let to = it.to.as_ref().map(|it| Thing::Account(it.address));
+            let all = hash.into_iter().chain(to.filter(has));
+            all.map(|it| of("ethm show ", &it, "")).collect()
+        }
+        Data::Simulation(it) => {
+            let own = Thing::Simulation(Box::new(it.spec.clone()));
+            let own = Some(own).filter(has);
+            let to = it.transactions.first().and_then(|it| it.to.as_ref());
+            let to = to.map(|it| Thing::Account(it.address)).filter(has);
+            let inspect = own.map(|it| of("ethm inspect ", &it, ""));
+            let show = to.map(|it| of("ethm show ", &it, ""));
+            inspect.into_iter().chain(show).collect()
+        }
+        Data::Why(it) => {
+            let view = Some(Thing::View(Box::new(it.view.clone()))).filter(has);
+            let is_exact = is_provable && it.has_change_lists && !it.moves.is_empty();
+            let view = view.map(|it| match is_exact {
+                true => of("ethm why ", &it, " --verify"),
+                false => of("ethm call ", &it, ""),
+            });
+            let by = it.moves.iter().rev().flat_map(|it| &it.transactions);
+            let by = by.map(|it| Thing::Transaction(*it)).find(has);
+            let by = by.map(|it| of("ethm show ", &it, ""));
+            by.into_iter().chain(view).collect()
+        }
         Data::Transaction(it)
             if is_provable && answer.at.is_some() && has(&Thing::Transaction(it.hash)) =>
         {
@@ -266,6 +310,11 @@ struct Card {
     left_out: Vec<Line>,
     /// What the card has no line for: how many, and what one is.
     not_shown: Vec<(usize, &'static str)>,
+    /// Which lines of the page are there in any room that has more than two
+    /// lines, by their place, with what stands for each in the fewest words.
+    kept: BTreeMap<usize, Option<Line>>,
+    /// What the first line has to say in any room.
+    alarm: Option<String>,
 }
 
 fn title(name: &str) -> Line {
@@ -281,7 +330,15 @@ fn place(at: Option<At>) -> String {
 
 /// The two words of the Trust Badge.
 fn badge(line: Line, answer: &Answer) -> Line {
-    let line = line.text(format!(" · {}", answer.trust.values.word()));
+    let line = line.text(match answer.trust.basis {
+        // What would happen is no fact of the chain. What it starts from is.
+        Some(basis) => format!(
+            " · {} on {} state",
+            answer.trust.values.word(),
+            basis.word()
+        ),
+        None => format!(" · {}", answer.trust.values.word()),
+    });
     match answer.trust.names {
         Some(word) => line.text(format!(" · {}", word.word())),
         None => line,
@@ -302,8 +359,10 @@ fn size(bytes: usize) -> String {
     format!("{kilobytes:.1} KB")
 }
 
-fn code(it: &CodeCard) -> String {
-    format!("{} · {}", short(it.hash), size(it.size))
+fn code(it: &CodeCard) -> Line {
+    Line::new()
+        .hash(it.hash)
+        .text(format!(" · {}", size(it.size)))
 }
 
 fn gas(gas: u64) -> String {
@@ -326,26 +385,77 @@ fn duration(seconds: u64) -> String {
     }
 }
 
-/// Cuts the longest of these lines until all of them take no more than `most`
-/// characters, or each is as short as a line can be. Whether any was cut.
-fn fit(lines: &mut [Line], most: usize) -> bool {
+/// A line of a card while it is made to fit.
+struct Fitted {
+    line: Line,
+    /// What stands for it in the fewest words. Only one that is
+    /// [`Card::kept`] can have that, and it is never cut in its place.
+    short: Option<Line>,
+    is_kept: bool,
+}
+
+impl From<Line> for Fitted {
+    fn from(line: Line) -> Self {
+        Self {
+            line,
+            short: None,
+            is_kept: false,
+        }
+    }
+}
+
+impl Fitted {
+    /// The least it can be made to take.
+    fn least(&self) -> usize {
+        let width = self.line.width();
+        let shortest = self.short.as_ref().map_or(SHORTEST, Line::width);
+        width.min(shortest)
+    }
+
+    /// Makes it take less, by as much as `over` where it has that.
+    fn give(&mut self, over: usize) {
+        let line = std::mem::take(&mut self.line);
+        self.line = match self.short.take() {
+            Some(short) => short,
+            None => {
+                let without = line.width().saturating_sub(over);
+                let half = line.width() / 2;
+                line.cut(without.max(half).max(SHORTEST))
+            }
+        };
+    }
+}
+
+/// Cuts the longest lines until all of them take at most `most` characters.
+/// Those that a card keeps in any room give way last. Whether any was cut.
+fn fit(lines: &mut [Fitted], most: usize) -> bool {
     let mut is_cut = false;
     loop {
-        let all: usize = lines.iter().map(|it| it.width() + 1).sum();
-        let longest = lines.iter_mut().max_by_key(|it| it.width());
-        let Some(longest) = longest.filter(|it| all > most && it.width() > SHORTEST) else {
+        let all: usize = lines.iter().map(|it| it.line.width() + 1).sum();
+        if all <= most {
+            return is_cut;
+        }
+        let can_give = lines.iter_mut().filter(|it| it.line.width() > it.least());
+        // Those that are kept come after all others, and then the longest.
+        let next = can_give.max_by_key(|it| (!it.is_kept, it.line.width()));
+        let Some(next) = next else {
             return is_cut;
         };
-        let without = longest.width().saturating_sub(all - most);
-        *longest = std::mem::take(longest).cut(without.max(longest.width() / 2).max(SHORTEST));
+        next.give(all - most);
         is_cut = true;
     }
 }
 
 /// A card in a room that does not have its first line and its last: what the
 /// answer is of, how far to trust it and that there is more, each as far as it
-/// goes.
-fn smallest(lines: Vec<Line>, left_out: &str, answer: &Answer, cap: usize) -> Vec<Line> {
+/// goes. An alarm is before all of them.
+fn smallest(
+    lines: Vec<Line>,
+    left_out: &str,
+    alarm: Option<&str>,
+    answer: &Answer,
+    cap: usize,
+) -> Vec<Line> {
     let Some(header) = lines.into_iter().next().filter(|_| cap > 1) else {
         return Vec::new();
     };
@@ -360,11 +470,21 @@ fn smallest(lines: Vec<Line>, left_out: &str, answer: &Answer, cap: usize) -> Ve
     let rest = rest.filter(|rest| cap >= SHORTEST + rest.width());
     let room = cap - 1 - rest.as_ref().map_or(0, |it| it.width() + 1);
     let badge = badge(Line::new(), answer);
-    let header = match room.checked_sub(badge.width()) {
-        _ if header.width() <= room => header,
+    let within = |header: Line, room: usize| match room.checked_sub(badge.width()) {
         // The end of the line is what says how far to trust the rest.
-        Some(room) if room > badge.width() => header.cut(room).then(badge),
+        Some(room) if room > badge.width() => header.cut(room).then(badge.clone()),
         _ => header.cut(room),
+    };
+    let header = match alarm {
+        _ if header.width() <= room => header,
+        None => within(header, room),
+        Some(alarm) => {
+            let alarm = Line::new().styled(Style::Bad, alarm);
+            match room.checked_sub(alarm.width() + 3) {
+                Some(room) if room > 0 => alarm.text(" · ").then(within(header, room)),
+                _ => alarm.cut(room),
+            }
+        }
     };
     [header].into_iter().chain(rest).collect()
 }
@@ -395,6 +515,15 @@ impl Card {
         let whole = [&lines[..], &self.rows[..]].concat();
         let after = widths(&last) + widths(next(&whole).as_slice());
         let all = widths(&whole) + widths(&notes) + after;
+        // What the line about the rest takes, with a count of rows and one of
+        // lines that may still come to it.
+        let more = [(9_999, self.what), (99, "line")];
+        let counts = self.not_shown.iter().chain(&more);
+        let counts = counts.map(|(count, what)| plural(*count as u64, what).len() + 2);
+        let of_rest = match self.not_shown.is_empty() {
+            true => LAST,
+            false => LAST.max(LAST - ENDS.len() + counts.sum::<usize>()),
+        };
         let mut cut = 0;
         let mut is_cut = false;
         let mut has_next = true;
@@ -404,31 +533,48 @@ impl Card {
             // What a card always has goes before its rows, and is cut only
             // where it takes all the room there is. The first line is whole
             // in any room: it says how far to trust the rest.
-            let mut room = cap.saturating_sub(after + LAST);
+            let mut room = cap.saturating_sub(after + of_rest);
             // In a small room the next commands go first, then the last lines,
-            // then the notes: each line has some characters or is not there.
-            let least = |lines: &[Line], notes: &[Line]| {
-                let rest = lines.iter().skip(1).chain(notes);
-                let rest = rest.map(|it| it.width().min(SHORTEST) + 1);
-                widths(&lines[..lines.len().min(1)]) + rest.sum::<usize>()
+            // then the notes, and then those that are kept: each line has some
+            // characters or is not there.
+            let mut kept = std::mem::take(&mut self.kept);
+            let fitted = |(at, line): (usize, Line)| {
+                let short = kept.remove(&at);
+                Fitted {
+                    line,
+                    is_kept: short.is_some(),
+                    short: short.flatten(),
+                }
             };
-            if least(&lines, &notes) > room {
+            let mut all: Vec<Fitted> = lines.into_iter().enumerate().map(fitted).collect();
+            let mut asides: Vec<Fitted> = notes.into_iter().map(Fitted::from).collect();
+            let least = |all: &[Fitted], asides: &[Fitted]| {
+                let first = all.first().map_or(0, |it| it.line.width() + 1);
+                let rest = all.iter().skip(1).chain(asides);
+                first + rest.map(|it| it.least() + 1).sum::<usize>()
+            };
+            if least(&all, &asides) > room {
                 has_next = false;
-                room = cap.saturating_sub(widths(&last) + LAST);
+                room = cap.saturating_sub(widths(&last) + of_rest);
             }
-            while least(&lines, &notes) > room {
-                if lines.len() > 1 {
-                    lines.pop();
-                } else if notes.pop().is_none() {
-                    break;
+            while least(&all, &asides) > room {
+                let ordinary = all.iter().skip(1).rposition(|it| !it.is_kept);
+                if let Some(at) = ordinary {
+                    all.remove(at + 1);
+                } else if asides.pop().is_none() {
+                    if all.len() < 2 {
+                        break;
+                    }
+                    all.pop();
                 }
                 gone += 1;
             }
-            let count = lines.len();
-            lines.append(&mut notes);
-            if let Some((first, rest)) = lines.split_first_mut() {
-                is_cut = fit(rest, room.saturating_sub(first.width() + 1));
+            let count = all.len();
+            all.append(&mut asides);
+            if let Some((first, rest)) = all.split_first_mut() {
+                is_cut = fit(rest, room.saturating_sub(first.line.width() + 1));
             }
+            lines = all.into_iter().map(|it| it.line).collect();
             notes = lines.split_off(count);
             let mut page = Page::new(Some(room.saturating_sub(widths(&lines) + widths(&notes))));
             for row in std::mem::take(&mut self.rows) {
@@ -462,7 +608,7 @@ impl Card {
             .map(|(count, what)| plural(*count as u64, what))
             .collect();
         if left_out.is_empty() && is_cut {
-            left_out.push("the ends of some lines".into());
+            left_out.push(ENDS.into());
         }
         let left_out = left_out.join(", ");
         if !left_out.is_empty() {
@@ -473,7 +619,9 @@ impl Card {
             page.push(line);
         }
         match self.cap {
-            Some(cap) if widths(&page.lines) > cap => smallest(page.lines, &left_out, answer, cap),
+            Some(cap) if widths(&page.lines) > cap => {
+                smallest(page.lines, &left_out, self.alarm.as_deref(), answer, cap)
+            }
             _ => page.lines,
         }
     }
@@ -492,14 +640,20 @@ impl Card {
         self.page.push(badge(header.text(place(answer.at)), answer));
         let line = title("code");
         self.page.push(match &it.proxy {
-            None => line.text(format!("its own · {} · no proxy", code(&it.code))),
+            None => line
+                .text("its own · ")
+                .then(code(&it.code))
+                .text(" · no proxy"),
             Some(proxy) => {
                 let line = line.text(format!("{} proxy → ", proxy.pattern.name()));
                 match (&proxy.implementation, &proxy.beacon) {
-                    (Some(to), _) => party(chain, line, to).text(match &proxy.code {
-                        Some(behind) => format!(" · {}", code(behind)),
-                        None => " · no code there".into(),
-                    }),
+                    (Some(to), _) => {
+                        let line = party(chain, line, to);
+                        match &proxy.code {
+                            Some(behind) => line.text(" · ").then(code(behind)),
+                            None => line.text(" · no code there"),
+                        }
+                    }
                     (None, Some(beacon)) => {
                         let line = party(chain, line.text("unresolved: the beacon "), beacon);
                         line.text(" names no code")
@@ -680,11 +834,8 @@ impl Card {
             header = header.text(format!(" · {} ago", duration(ago)));
         }
         self.page.push(is_final(badge(header, answer), answer.at));
-        self.page.push(title("hash").text(format!(
-            "{} · parent {}",
-            short(hash),
-            short(it.parent)
-        )));
+        let line = title("hash").hash(hash).text(" · parent ");
+        self.page.push(line.hash(it.parent));
         let used = it.gas_used.saturating_mul(100) / it.gas_limit.max(1);
         let mut txs = grouped(&it.transactions.to_string());
         let outcome = it.outcome.as_ref();
@@ -735,24 +886,8 @@ impl Card {
     // --- A transaction ---
 
     fn transaction(&mut self, answer: &Answer, it: &TransactionCard) {
+        self.transaction_header(answer, it);
         let chain = self.chain;
-        let mut header =
-            self.header()
-                .transaction(chain, format!("tx {}", short(it.hash)), it.hash);
-        header = match (answer.at, it.index) {
-            (Some(at), Some(index)) => header.text(format!(
-                " · block {} index {index}",
-                grouped(&at.number.to_string())
-            )),
-            _ => header.text(" · in no block yet"),
-        };
-        header = match it.succeeded {
-            Some(true) => header.text(" · succeeded"),
-            Some(false) => header.styled(Style::Bad, " · reverted"),
-            None if answer.at.is_some() => header.text(" · nobody says whether it succeeded"),
-            None => header,
-        };
-        self.page.push(is_final(badge(header, answer), answer.at));
         let mut from = party(chain, title("from"), &it.from).text(" → ");
         from = match (&it.to, &it.created) {
             (Some(to), _) => party(chain, from, to),
@@ -764,31 +899,10 @@ impl Card {
         }
         self.page.push(from);
         if let Some(call) = &it.call {
-            let line = title("call");
-            self.page.push(match &call.function {
-                None => line.text(format!(
-                    "{} · nobody knows this function",
-                    raw(&call.data[..call.data.len().min(4)])
-                )),
-                Some(function) => {
-                    let line = line.text(named(&function.name, Some(function.origin)));
-                    match &function.arguments {
-                        Some(all) => {
-                            let line = values(chain, line.text("("), all, ", ").text(")");
-                            // A call with much in it would take the card.
-                            match self.cap.is_some() && line.width() > 300 {
-                                true => title("call").text(format!(
-                                    "{}(…) with {} · {RERUN}",
-                                    named(&function.name, Some(function.origin)),
-                                    plural(all.len() as u64, "argument")
-                                )),
-                                false => line,
-                            }
-                        }
-                        None => line.text("(…), and its arguments are not of these types"),
-                    }
-                }
-            });
+            self.page.push(self.function(title("call"), call, 300));
+        }
+        if let Some(replay) = &it.replay {
+            self.page.push(self.replay(replay));
         }
         let mut paid = Vec::new();
         if let Some(wei) = it.paid {
@@ -819,6 +933,26 @@ impl Card {
             self.rows
                 .extend(it.events.iter().map(|it| heard::whole_event(chain, it)));
         }
+    }
+
+    /// The first line of a transaction.
+    fn transaction_header(&mut self, answer: &Answer, it: &TransactionCard) {
+        let chain = self.chain;
+        let mut header = self.header().tx(chain, it.hash);
+        header = match (answer.at, it.index) {
+            (Some(at), Some(index)) => header.text(format!(
+                " · block {} index {index}",
+                grouped(&at.number.to_string())
+            )),
+            _ => header.text(" · in no block yet"),
+        };
+        header = match it.succeeded {
+            Some(true) => header.text(" · succeeded"),
+            Some(false) => header.styled(Style::Bad, " · reverted"),
+            None if answer.at.is_some() => header.text(" · nobody says whether it succeeded"),
+            None => header,
+        };
+        self.page.push(is_final(badge(header, answer), answer.at));
     }
 
     // --- Calls ---
@@ -858,7 +992,10 @@ impl Card {
                 None => line,
             };
             let line = match &call.view {
-                Some(view) => line.text(format!("{}({arguments})  ", label(&view.function.name))),
+                Some(view) => {
+                    let line = line.text(format!("{}(", label(&view.function.name)));
+                    line.then(arguments).text(")  ")
+                }
                 None => line,
             };
             self.rows.push(self.returned(line, &call.returned));
@@ -875,12 +1012,9 @@ impl Card {
         self.page.push(badge(header.text(place(answer.at)), answer));
         if let Some(view) = &call.view {
             let args = view.args().unwrap_or_default();
-            let args: Vec<String> = args.iter().map(argument).collect();
-            let mut line = Line::from(format!(
-                "{}({})",
-                label(&view.function.name),
-                args.join(", ")
-            ));
+            let args = args.iter().map(|it| output(it, Room::Ends)).collect();
+            let line = Line::from(format!("{}(", label(&view.function.name)));
+            let mut line = line.then(joined(args, ", ")).text(")");
             line = match (view_of(call), call.from) {
                 (Some(view), _) => line.handle(view),
                 (None, Some(from)) => line.text(" from ").account(chain, from, true),
@@ -986,7 +1120,7 @@ fn compiler(text: &str) -> String {
 }
 
 /// How many events there are of each name, the most frequent first.
-fn counted(events: &[DecodedEvent]) -> String {
+fn counted<'e>(events: impl IntoIterator<Item = &'e DecodedEvent>) -> String {
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut unknown = 0;
     for it in events {
@@ -1022,25 +1156,18 @@ fn event(chain: ChainId, it: &DecodedEvent) -> Line {
         }
         (Some(name), None) => line.text(format!("{}(…)", named(name, it.origin))),
         (None, _) => match it.topics.first() {
-            Some(topic) => line.text(format!("topic {}", short(*topic))),
+            Some(topic) => line.text("topic ").hash(*topic),
             None => line.text(format!("no topic, {} bytes", it.data.len())),
         },
     }
 }
 
-fn argument(it: &Output) -> String {
-    match it.name.as_str() {
-        "" => why::value(&it.value),
-        name => format!("{} {}", label(name), why::value(&it.value)),
-    }
-}
-
 /// The arguments of a call with the fields of its tuples among them.
-fn leaves(view: &ViewCall) -> Vec<String> {
-    fn add(it: &Output, all: &mut Vec<String>) {
+fn leaves(view: &ViewCall) -> Vec<Line> {
+    fn add(it: &Output, all: &mut Vec<Line>) {
         match &it.value {
             Value::Tuple(fields) => fields.iter().for_each(|it| add(it, all)),
-            _ => all.push(argument(it)),
+            _ => all.push(output(it, Room::Ends)),
         }
     }
     let mut all = Vec::new();
@@ -1052,7 +1179,7 @@ fn leaves(view: &ViewCall) -> Vec<String> {
 
 /// The arguments of each call. Of several calls of one function only those are
 /// given that are not the same in all of them.
-fn told_apart(calls: &[Called]) -> Vec<String> {
+fn told_apart(calls: &[Called]) -> Vec<Line> {
     let signature = |it: &Called| {
         let function = &it.view.as_ref()?.function;
         Some((function.name.clone(), function.selector()))
@@ -1068,28 +1195,28 @@ fn told_apart(calls: &[Called]) -> Vec<String> {
         .collect();
     all.iter()
         .map(|(function, mine)| {
-            let others: Vec<&Vec<String>> = all
+            let others: Vec<&Vec<Line>> = all
                 .iter()
                 .filter(|it| it.0 == *function && it.1.len() == mine.len())
                 .map(|it| &it.1)
                 .collect();
             let differs = |at: usize| others.iter().any(|it| it[at] != mine[at]);
             let is_alone = others.len() == 1;
-            let mut shown = String::new();
+            let mut shown = Line::new();
             let mut left_out = false;
             for (at, it) in mine.iter().enumerate() {
-                if !is_alone && !differs(at) || shown.len() + it.len() > ARGUMENTS {
+                if !is_alone && !differs(at) || shown.width() + it.width() > ARGUMENTS {
                     left_out = true;
                     continue;
                 }
-                if !shown.is_empty() {
-                    shown += ", ";
+                if shown.width() > 0 {
+                    shown = shown.text(", ");
                 }
-                shown += it;
+                shown = shown.then(it.clone());
             }
-            match (left_out, shown.as_str()) {
-                (true, "") => "…".into(),
-                (true, _) => format!("{shown}, …"),
+            match (left_out, shown.width()) {
+                (true, 0) => "…".into(),
+                (true, _) => shown.text(", …"),
                 _ => shown,
             }
         })

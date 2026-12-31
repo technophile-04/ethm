@@ -94,7 +94,8 @@ pub fn advance<E: From<ViewError>>(
     let before = state.at(from).map_err(ViewError::from)?;
     let inside = state.at(to).map_err(ViewError::from)?;
     // It mostly reads what it read last time.
-    before.fetch_ahead(&prev.reads.slots, &prev.reads.accounts());
+    let ahead = before.fetch_ahead(&prev.reads.slots, &prev.reads.accounts());
+    ahead.map_err(ViewError::from)?;
 
     // The state from before the block, in the block: the clock's step.
     let mut now = eval(before, &env, spec)?;
@@ -134,7 +135,8 @@ pub fn advance<E: From<ViewError>>(
     // the state at the end is, so there the View is run once more.
     let mut explained = true;
     if !block.committed {
-        inside.fetch_ahead(&now.reads.slots, &now.reads.accounts());
+        let ahead = inside.fetch_ahead(&now.reads.slots, &now.reads.accounts());
+        ahead.map_err(ViewError::from)?;
         let end = eval(inside, &env, spec)?;
         explained = end.outcome == now.outcome;
         now = end;

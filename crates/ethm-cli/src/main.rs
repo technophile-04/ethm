@@ -105,7 +105,10 @@ fn recorded(
             cap: (!globals.all).then_some(globals.most_chars()),
             only: None,
         };
-        let lines = text::block(&scope, limits, Vec::new());
+        let mut lines = text::block(&scope, limits, Vec::new());
+        if globals.all {
+            lines = line::in_full(lines);
+        }
         emit(&line::write(&lines, &[], globals.color.decorate()));
     }
     refusal.map_or(Ok(()), |failure| Err(Reported::After(failure)))

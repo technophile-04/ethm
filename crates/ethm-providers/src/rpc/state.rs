@@ -13,7 +13,8 @@ use serde_json::{Value, json, value::RawValue};
 use super::{Answer, Called, ContractCall, Rpc, RpcCall, RpcError, block_id, by_hash};
 use crate::answers::{Block, BlockRef, Pinned, Receipt, Transaction};
 
-/// The head of a block.
+/// The head of a block: which one it is, and what a run in it or after it can
+/// ask of it. All of it comes with the one question that finds the block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Head {
     /// Its number.
@@ -26,6 +27,16 @@ pub struct Head {
     pub timestamp: u64,
     /// Whether it commits to a Change List.
     pub has_change_list: bool,
+    /// The gas there is room for.
+    pub gas_limit: u64,
+    /// The price of gas that is burned, in wei.
+    pub base_fee: Option<u64>,
+    /// Who gets the fees.
+    pub beneficiary: Address,
+    /// Its random number.
+    pub mix_hash: B256,
+    /// What the price of a blob is reckoned from.
+    pub excess_blob_gas: Option<u64>,
 }
 
 impl Head {
@@ -312,6 +323,14 @@ impl Rpc {
             parent_hash: B256,
             timestamp: U64,
             block_access_list_hash: Option<B256>,
+            gas_limit: U64,
+            #[serde(default)]
+            base_fee_per_gas: Option<U64>,
+            miner: Address,
+            #[serde(default)]
+            mix_hash: B256,
+            #[serde(default)]
+            excess_blob_gas: Option<U64>,
         }
         let said: Said = self.read_as(method, said, "that block")?;
         let hash = self.same(method, at, said.hash)?;
@@ -325,6 +344,11 @@ impl Rpc {
             parent_hash: said.parent_hash,
             timestamp: said.timestamp.to(),
             has_change_list: said.block_access_list_hash.is_some(),
+            gas_limit: said.gas_limit.to(),
+            base_fee: said.base_fee_per_gas.map(|it| it.to()),
+            beneficiary: said.miner,
+            mix_hash: said.mix_hash,
+            excess_blob_gas: said.excess_blob_gas.map(|it| it.to()),
         })
     }
 

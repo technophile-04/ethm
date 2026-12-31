@@ -24,13 +24,16 @@ const COUNTS: [&str; 6] = [
     "block",
     "blocks",
 ];
+/// What an answer says that has hardly room to say it.
+const ASK: &str = "ask with all";
 /// The characters of `null` and of `"_left_out":1,`.
 const MARK: usize = 20;
 /// A part of an answer is worth cutting when it has more characters.
 const LONG: usize = 200;
 
-/// `answer` in at most `room` characters, where its counts and what it is an
-/// answer of fit in that. A command in `next` has its handles in `refs`, and
+/// `answer` in at most `room` characters. What it is an answer of and its
+/// counts are there where they fit in that, and in any room there is that
+/// something is not. A command in `next` has its handles in `refs`, and
 /// the handles that `text` shows go last of all. A Fact is there whole or not
 /// at all, and a long string is there whole or null.
 pub(crate) fn bounded(mut answer: Value, room: usize, text: &str) -> Value {
@@ -73,7 +76,61 @@ pub(crate) fn bounded(mut answer: Value, room: usize, text: &str) -> Value {
     // of what is wrong or dark stays in any room.
     while is_over(&answer) && blank(&mut answer["data"]) {}
     while is_over(&answer) && pop_ref(&mut answer, &[]) {}
+    for squeeze in [drop_blank, drop_origin, drop_uncounted, drop_all] {
+        if is_over(&answer) {
+            squeeze(&mut answer);
+        }
+    }
     answer
+}
+
+/// Takes out the members of the data that are gone, and those that say so of
+/// each. One number says how many went.
+fn drop_blank(answer: &mut Value) {
+    drop_members(&mut answer["data"], |name, value, has_mark| {
+        (value.is_null() || value == &json!([])) && has_mark || name.ends_with("_left_out")
+    });
+}
+
+/// Takes out which node said it, and all but the number of its block.
+fn drop_origin(answer: &mut Value) {
+    if let Some(at) = answer.get_mut("at").and_then(Value::as_object_mut) {
+        at.retain(|name, _| name == "block");
+    }
+    if let Some(trust) = answer.get_mut("trust").and_then(Value::as_object_mut) {
+        trust.retain(|name, _| name == "values" || name == "names");
+    }
+    answer["left_out"] = json!(ASK);
+}
+
+/// Leaves only the counts of the data.
+fn drop_uncounted(answer: &mut Value) {
+    drop_members(&mut answer["data"], |name, _, _| !COUNTS.contains(&name));
+}
+
+/// Leaves only that there is an answer, and more of it than this.
+fn drop_all(answer: &mut Value) {
+    let is_ok = answer.get("ok").cloned().unwrap_or(json!(true));
+    *answer = json!({ "ok": is_ok, "left_out": ASK });
+}
+
+/// Takes the members out that `goes` says yes to, by name, value and whether a
+/// count beside it says that something is gone. `members_left_out` says how
+/// many went, without the counts. What is wrong is never one of them.
+fn drop_members(data: &mut Value, goes: impl Fn(&str, &Value, bool) -> bool) {
+    let Some(members) = data.as_object_mut() else {
+        return;
+    };
+    let marks: Vec<String> = members.keys().cloned().collect();
+    let has_mark = |name: &str| marks.contains(&format!("{name}_left_out"));
+    let mut gone = 0;
+    members.retain(|name, value| {
+        let warns = WARNINGS.contains(&name.strip_suffix("_left_out").unwrap_or(name));
+        let is_gone = !warns && goes(name, value, has_mark(name));
+        gone += usize::from(is_gone && !name.ends_with("_left_out"));
+        !is_gone
+    });
+    leave_out(data, "members", gone);
 }
 
 /// The text of an answer without the handles that its object lost when it was
@@ -154,7 +211,8 @@ fn blank(data: &mut Value) -> bool {
     };
     // The number beside it takes some room too.
     let gains = |(name, value): &(&String, &Value)| {
-        let is_count = name.ends_with("_left_out") || COUNTS.contains(&name.as_str());
+        let is_list = value.is_array() && !are_folded(name, value);
+        let is_count = name.ends_with("_left_out") || (COUNTS.contains(&name.as_str()) && !is_list);
         let size = value.to_string().len();
         (!is_count && size > name.len() + MARK).then(|| (size, (*name).clone()))
     };
@@ -273,8 +331,7 @@ fn longest(value: &Value, at: &str, name: &str, with_warnings: bool) -> Option<S
     if WARNINGS.contains(&name) {
         return (with_warnings && parts.len() > 1).then(|| at.into());
     }
-    // Blocks are folded and not cut: each has counts of its own.
-    let is_list = is_list && name != "blocks";
+    let is_list = is_list && !are_folded(name, value);
     let mut parts: Vec<_> = parts
         .into_iter()
         .map(|(key, part)| (size(part), key, part))
@@ -293,6 +350,16 @@ fn longest(value: &Value, at: &str, name: &str, with_warnings: bool) -> Option<S
         .or_else(|| is_list.then(|| at.into()))
 }
 
+/// Whether a member holds blocks that each have counts of their own. They are
+/// folded and not cut, so that no Dark Write goes without a word. Blocks that
+/// a node told of have none, and are a list as any other.
+fn are_folded(name: &str, value: &Value) -> bool {
+    name == "blocks"
+        && value
+            .get(0)
+            .is_some_and(|block| block.get("coverage").is_some())
+}
+
 /// Takes half of the blocks out of a `tail`, the last ones, and adds what
 /// they had to the counts in `folded`. With `only_quiet`, a block with
 /// something wrong or upgraded in it stays.
@@ -302,7 +369,9 @@ fn fold(data: &mut Value, only_quiet: bool) -> bool {
             || count(block, "upgrades") > 0
             || count(block, "contradictions") > 0
     };
-    let Some(blocks) = data.get_mut("blocks").and_then(Value::as_array_mut) else {
+    let blocks = data.get_mut("blocks");
+    let blocks = blocks.filter(|blocks| are_folded("blocks", blocks));
+    let Some(blocks) = blocks.and_then(Value::as_array_mut) else {
         return false;
     };
     let can_go: Vec<usize> = (1..blocks.len())
@@ -455,6 +524,44 @@ mod tests {
             assert_eq!(count(&cut["data"], "contradictions"), 2);
         }
         assert_eq!(had_next, [true; 3]);
+    }
+
+    /// The members around the data alone are more than a small room has.
+    #[test]
+    fn no_room_is_too_small() {
+        let hash = "0x".to_owned() + &"2".repeat(64);
+        let whole = json!({
+            "ok": true,
+            "ethm": "0.0.0",
+            "verb": "logs",
+            "at": { "block": "26751240", "hash": hash, "time": null, "final": true },
+            "trust": { "values": "rpc", "names": "abi", "node": "https://a.node", "notes": [] },
+            "data": {
+                "kind": "logs",
+                "contradictions": ["a", "b"],
+                "groups": vec![json!({ "key": hash }); 9],
+                "net": { "accounts": vec![&hash; 9] },
+                "blocks": { "from": "1", "to": "2" },
+                "count": 9,
+            },
+            "refs": { "@c1": hash },
+            "next": ["ethm show @c1"],
+            "left_out": null,
+        });
+        let mut had = [0; 2];
+        for room in 45..1_500 {
+            let cut = bounded(whole.clone(), room, "");
+            assert!(cut.to_string().len() <= room, "{room}: {cut}");
+            assert!(cut["left_out"].is_string() && cut["ok"] == true, "{cut}");
+            if cut["data"].is_object() {
+                assert_eq!(cut["data"]["kind"], "logs", "{room}: {cut}");
+                assert_eq!(count(&cut["data"], "contradictions"), 2, "{cut}");
+                assert_eq!(cut["trust"]["values"], "rpc");
+                had[0] += 1;
+            }
+            had[1] += usize::from(cut["data"]["members_left_out"].is_number());
+        }
+        assert!(had[0] > 1_000 && had[1] > 0, "{had:?}");
     }
 
     /// The two forms of an answer have the same handles.

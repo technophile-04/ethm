@@ -1,0 +1,9 @@
+{
+  "about": "A token that had other decimals only between other blocks keeps its unit.",
+  "file": "crates/ethm-query/src/spans.rs",
+  "find": "Some(Some(then)) => Some(then == now),",
+  "replace": "Some(Some(then)) => Some(then == now || moment.is_after),",
+  "package": "ethm-query",
+  "test": "logs",
+  "caught_by": "decimals_that_changed_and_changed_back_fit_no_sum"
+}

@@ -1,5 +1,5 @@
 $ ethm call 0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc getReserves()(uint112,uint112,uint32)
-mainnet UniswapV2Pair 0xb4e1…c9dc @c24 at block 26,750,029 · rpc · partial abi
+mainnet UniswapV2Pair 0xb4e1…c9dc @c25 at block 26,750,029 · rpc · partial abi
 getReserves() @v2
   _reserve0            8,309,814.238658 "USDC"
   _reserve1            5,076.427766 "WETH"

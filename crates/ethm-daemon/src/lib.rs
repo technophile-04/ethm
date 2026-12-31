@@ -1,8 +1,9 @@
 //! The warm process behind the CLI.
 //!
 //! This crate owns sessions, the handles in them, `--delta` baselines, `tail`
-//! cursors and the Views a session follows, the protocol between the `ethm` binary and its daemon,
-//! and how one daemon per user is started, replaced and stopped.
+//! cursors and the Views a session follows, the protocol between the `ethm`
+//! binary and its daemon, and how one daemon per user is started, replaced and
+//! stopped.
 //!
 //! [`Client::connect`] gives a line to a running daemon of this same build.
 //! [`Client::ask`] sends one [`Request`] and gives typed data back. The

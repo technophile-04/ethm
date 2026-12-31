@@ -157,6 +157,22 @@ pub fn function(
     }
 }
 
+/// One value as a person writes it, and its words as the ABI encodes them.
+pub fn written(param: &Param, text: &str, names: Names<'_>) -> Result<(Value, Bytes), CallError> {
+    let wrong = || CallError::Argument {
+        at: 1,
+        given: text.into(),
+        ty: param.selector_type().into_owned(),
+    };
+    let ty: DynSolType = param.resolve().map_err(|_| wrong())?;
+    let read = argument::read(&ty, text, names).map_err(|error| match error {
+        Wrong::Form => wrong(),
+        Wrong::Name(problem) => CallError::Name { at: 1, problem },
+    })?;
+    let words = read.abi_encode().into();
+    Ok((value(read, &param.components).ok_or_else(wrong)?, words))
+}
+
 impl ViewCall {
     /// A call of `function` on `target`.
     pub fn new(target: Address, function: Function, args: &[String]) -> Result<Self, CallError> {
@@ -296,6 +312,36 @@ mod tests {
 
     fn abi() -> JsonAbi {
         serde_json::from_str(ABI).unwrap()
+    }
+
+    /// What somebody looks for in an event is written as an argument is, and
+    /// is found by the word that a topic has.
+    #[test]
+    fn a_value_is_its_word_as_well() {
+        let mut names = |name: &str| match name {
+            "Pool" => Ok(Address::with_last_byte(7)),
+            _ => Err("nobody".to_owned()),
+        };
+        let mut read = |ty: &str, text: &str| {
+            let param: Param = serde_json::from_value(serde_json::json!({
+                "name": "it", "type": ty
+            }))
+            .unwrap();
+            written(&param, text, &mut names)
+        };
+        let word = |last: u8| Bytes::from(U256::from(last).to_be_bytes::<32>());
+        let pool = Value::Address(Address::with_last_byte(7));
+        assert_eq!(read("address", "Pool").unwrap(), (pool, word(7)));
+        let nine = Value::Uint(U256::from(9));
+        assert_eq!(read("uint256", "9").unwrap(), (nine, word(9)));
+        assert!(matches!(
+            read("uint8", "256"),
+            Err(CallError::Argument { .. })
+        ));
+        assert!(matches!(
+            read("address", "Nobody"),
+            Err(CallError::Name { .. })
+        ));
     }
 
     #[test]

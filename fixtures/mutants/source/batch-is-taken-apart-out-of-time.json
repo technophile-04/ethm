@@ -1,0 +1,9 @@
+{
+  "about": "What a node refused together is asked one by one after the time is over.",
+  "file": "crates/ethm-providers/src/json_rpc.rs",
+  "find": "is_over_in(Duration::ZERO, limits.last_start)",
+  "replace": "false && is_over_in(Duration::ZERO, limits.last_start)",
+  "package": "ethm-providers",
+  "test": "history",
+  "caught_by": "nothing_is_asked_again_out_of_time"
+}

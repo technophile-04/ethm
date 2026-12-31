@@ -1,0 +1,5 @@
+$ ethm tail BeaconDeposit --last 5
+hoodi BeaconDeposit 0x0000…05fa @c6 · blocks 4,325,603..4,325,607 (48 s) · rpc
+writes   not read here: --writes has them, each with its proof
+5 blocks with no events or calls
+next     ethm tail @c6 --writes

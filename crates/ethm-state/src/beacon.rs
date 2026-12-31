@@ -539,6 +539,18 @@ impl TrustedHead for BeaconLightClient {
             .ok_or_else(|| refused("the head", "it names no execution block"))
     }
 
+    /// Whoever follows the committees right now holds the lock while they are
+    /// asked, and that is not waited for either.
+    fn at_hand(&self) -> Option<Anchor> {
+        let held = self.held.try_lock().ok()?;
+        let Held::Following(synced) = &*held else {
+            return None;
+        };
+        let is_refused = matches!(synced.missed, Some(TrustError::Refused { .. }));
+        let is_fresh = synced.signed.fresh_at(self.slot_now()).is_ok();
+        synced.signed.anchor().filter(|_| is_fresh && !is_refused)
+    }
+
     fn trust(&self) -> HeadTrust {
         let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         match &*held {
@@ -746,6 +758,12 @@ mod tests {
                 store.finalized_header.beacon_mut().slot = now;
             }
             assert_eq!(client.anchor().is_ok(), stands, "{:?}", client.anchor());
+            // Whoever does not wait gets the same head, and none while the
+            // committees are asked.
+            assert_eq!(client.at_hand(), client.anchor().ok().flatten());
+            let asks = client.held.lock().unwrap();
+            assert_eq!(client.at_hand(), None);
+            drop(asks);
         }
     }
 

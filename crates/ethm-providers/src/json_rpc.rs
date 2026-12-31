@@ -1,14 +1,18 @@
 //! JSON-RPC over an [`Endpoint`]: many questions in one request, and what an
 //! error of a node says.
 
-use std::{collections::HashMap, sync::OnceLock, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
 use crate::{
     chain_rpc::RpcError,
-    endpoint::{Endpoint, EndpointError},
+    endpoint::{Endpoint, EndpointError, OUT_OF_TIME, is_over_in},
     failure::reverted,
     parallel::in_parallel,
 };
@@ -54,12 +58,16 @@ impl Endpoint {
         what: &str,
     ) -> Result<Value, EndpointError> {
         let call = Call::new(method, params, what);
-        let result = self.ask(&call, None).map_err(|none| none.error)?;
+        let result = self
+            .ask(&call, Limits::default())
+            .map_err(|none| none.error)?;
         serde_json::from_str(result.get()).map_err(|error| self.failed(error))
     }
 
-    fn ask(&self, call: &Call, patience: Option<Duration>) -> Found {
-        let (status, body) = self.send_one("", Some(&call.request(1)), patience)?;
+    fn ask(&self, call: &Call, limits: Limits<'_>) -> Found {
+        let request = call.request(1);
+        let answer = self.send_until("", Some(&request), limits.patience(), limits.last_start)?;
+        let (status, body) = self.fits(answer)?;
         let answer = serde_json::from_slice(&body).map_err(|_| {
             let method = call.method;
             NoResult {
@@ -205,10 +213,6 @@ impl Old {
         }
     }
 
-    fn patience(old: Option<&Self>) -> Option<Duration> {
-        old.map(|old| old.patience)
-    }
-
     fn gone(&self) -> Option<NoResult> {
         self.gone.get().cloned()
     }
@@ -222,6 +226,20 @@ impl Old {
             let _ = old.gone.set(error.clone());
         }
         error
+    }
+}
+
+/// What ends the asking.
+#[derive(Clone, Copy, Default)]
+struct Limits<'a> {
+    old: Option<&'a Old>,
+    /// Nothing is sent after this.
+    last_start: Option<Instant>,
+}
+
+impl Limits<'_> {
+    fn patience(self) -> Option<Duration> {
+        self.old.map(|old| old.patience)
     }
 }
 
@@ -285,7 +303,7 @@ impl Node {
         calls: &[Call],
         patience: Option<Duration>,
     ) -> Vec<Result<Json, EndpointError>> {
-        let answers = calls.iter().zip(self.hear(calls, patience));
+        let answers = calls.iter().zip(self.hear(calls, patience, None));
         answers
             .map(|(call, answer)| match answer.map_err(|none| none.error) {
                 // Only state is ever too old. The rest was just late.
@@ -296,22 +314,32 @@ impl Node {
     }
 
     /// The same with what the node itself said when there is no result.
-    pub(crate) fn hear(&self, calls: &[Call], patience: Option<Duration>) -> Vec<Found> {
+    /// Nothing is sent after `last_start`, and nothing tried once more.
+    pub(crate) fn hear(
+        &self,
+        calls: &[Call],
+        patience: Option<Duration>,
+        last_start: Option<Instant>,
+    ) -> Vec<Found> {
         let old = patience.map(Old::new);
+        let limits = Limits {
+            old: old.as_ref(),
+            last_start,
+        };
         let some: Vec<&[Call]> = calls.chunks(BATCH).collect();
-        let answers = in_parallel(&some, |calls| self.together(calls, old.as_ref()));
+        let answers = in_parallel(&some, |calls| self.together(calls, limits));
         answers.into_iter().flatten().collect()
     }
 
     /// Asks in one request. What only the batch was too much for is asked
     /// again by itself.
-    fn together(&self, calls: &[Call], old: Option<&Old>) -> Vec<Found> {
-        if let Some(gone) = old.and_then(Old::gone) {
-            return vec![Err(gone); calls.len()];
+    fn together(&self, calls: &[Call], limits: Limits<'_>) -> Vec<Found> {
+        if let Some(why) = self.is_over(limits) {
+            return vec![Err(why); calls.len()];
         }
         let greets = self.greets();
         if self.one_by_one.get().is_some() || (calls.len() == 1 && !greets) {
-            return self.each(calls, old);
+            return self.each(calls, limits);
         }
         let failed = |none: NoResult| vec![Err(none); calls.len()];
         // The number of a call is its place, and the greeting comes last.
@@ -319,16 +347,17 @@ impl Node {
         if greets {
             requests.push(Call::chain_id().request(calls.len()));
         }
-        let (status, body) =
-            match self
-                .endpoint
-                .send("", Some(&Value::Array(requests)), Old::patience(old))
-            {
-                Ok(Some(answered)) => answered,
-                // Each answer can still be short enough by itself.
-                Ok(None) => return self.each(calls, old),
-                Err(error) => return failed(Old::seen(old, error)),
-            };
+        let (status, body) = match self.endpoint.send_until(
+            "",
+            Some(&Value::Array(requests)),
+            limits.patience(),
+            limits.last_start,
+        ) {
+            Ok(Some(answered)) => answered,
+            // Each answer can still be short enough by itself.
+            Ok(None) => return self.each(calls, limits),
+            Err(error) => return failed(Old::seen(limits.old, error)),
+        };
         let Ok(answers) = serde_json::from_slice::<Vec<Answer<'_>>>(&body) else {
             // One answer for all of them, or none.
             let one = serde_json::from_slice::<Answer<'_>>(&body);
@@ -346,11 +375,11 @@ impl Node {
                     },
                 )) if !is_busy => {
                     let _ = self.one_by_one.set(());
-                    self.each(calls, old)
+                    self.each(calls, limits)
                 }
                 Ok(Err(later)) => failed(later),
                 _ if is_busy => failed(self.endpoint.only_status(status)),
-                _ => self.each(calls, old),
+                _ => self.each(calls, limits),
             };
         };
         let mut answers: HashMap<u64, Answer<'_>> = answers
@@ -368,7 +397,7 @@ impl Node {
             .map(|(id, call)| {
                 let answer = answers.remove(&id)?;
                 let read = self.endpoint.read(status, call, &answer);
-                let read = read.map_err(|none| Old::seen(old, none));
+                let read = read.map_err(|none| Old::seen(limits.old, none));
                 match read.as_ref().map_err(|none| &none.error) {
                     Err(EndpointError::Unreachable { .. }) => None,
                     Err(EndpointError::NotFound(why)) if is_too_much(why) => None,
@@ -381,7 +410,7 @@ impl Node {
             .zip(calls)
             .filter_map(|(found, call)| found.is_none().then_some(call))
             .collect();
-        let again = in_parallel(&again, |call| self.alone(call, old));
+        let again = in_parallel(&again, |call| self.alone(call, limits));
         let missing = found.iter_mut().filter(|found| found.is_none());
         for (missing, answer) in missing.zip(again) {
             *missing = Some(answer);
@@ -389,21 +418,28 @@ impl Node {
         found.into_iter().flatten().collect()
     }
 
-    fn each(&self, calls: &[Call], old: Option<&Old>) -> Vec<Found> {
+    fn each(&self, calls: &[Call], limits: Limits<'_>) -> Vec<Found> {
         if self.greets()
-            && let Err(other) = self.greeted(self.alone(&Call::chain_id(), old))
+            && let Err(other) = self.greeted(self.alone(&Call::chain_id(), limits))
         {
             return vec![Err(other); calls.len()];
         }
-        in_parallel(calls, |call| self.alone(call, old))
+        in_parallel(calls, |call| self.alone(call, limits))
     }
 
-    fn alone(&self, call: &Call, old: Option<&Old>) -> Found {
-        if let Some(gone) = old.and_then(Old::gone) {
-            return Err(gone);
+    fn alone(&self, call: &Call, limits: Limits<'_>) -> Found {
+        if let Some(why) = self.is_over(limits) {
+            return Err(why);
         }
-        let answer = self.endpoint.ask(call, Old::patience(old));
-        answer.map_err(|error| Old::seen(old, error))
+        let answer = self.endpoint.ask(call, limits);
+        answer.map_err(|error| Old::seen(limits.old, error))
+    }
+
+    /// Why nothing more is sent, when that is so.
+    fn is_over(&self, limits: Limits<'_>) -> Option<NoResult> {
+        let gone = limits.old.and_then(Old::gone);
+        let is_late = is_over_in(Duration::ZERO, limits.last_start);
+        gone.or_else(|| is_late.then(|| self.endpoint.failed(OUT_OF_TIME).into()))
     }
 
     /// Takes a node's chain id.

@@ -179,6 +179,14 @@ pub struct Endpoint {
     pub(crate) agent: &'static ureq::Agent,
 }
 
+/// What is said of a question that was not sent for want of time.
+pub(crate) const OUT_OF_TIME: &str = "the time for it ran out";
+
+/// Whether nothing may start any more once this long has passed.
+pub(crate) fn is_over_in(pause: Duration, last_start: Option<Instant>) -> bool {
+    last_start.is_some_and(|last| Instant::now() + pause >= last)
+}
+
 impl Endpoint {
     /// The endpoint at `url`. Nothing is sent yet.
     pub fn new(url: &str) -> Self {
@@ -275,6 +283,18 @@ impl Endpoint {
         body: Option<&Value>,
         patience: Option<Duration>,
     ) -> Result<Option<Served>, EndpointError> {
+        self.send_until(path, body, patience, None)
+    }
+
+    /// The same, tried once more only when that can still start before
+    /// `last_start`.
+    pub(crate) fn send_until(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        patience: Option<Duration>,
+        last_start: Option<Instant>,
+    ) -> Result<Option<Served>, EndpointError> {
         let until = patience.map(|patience| Instant::now() + patience);
         let left = || until.map(|until| until.saturating_duration_since(Instant::now()));
         let url = format!("{}{path}", self.url);
@@ -334,7 +354,11 @@ impl Endpoint {
             Ok((status, _)) => *status == 429 || *status >= 500,
             Err(_) => true,
         };
-        if !again || !self.asks_again || left().is_some_and(|left| left <= PAUSE) {
+        if !again
+            || !self.asks_again
+            || left().is_some_and(|left| left <= PAUSE)
+            || is_over_in(PAUSE, last_start)
+        {
             return whole(first);
         }
         thread::sleep(PAUSE);
@@ -348,7 +372,12 @@ impl Endpoint {
         body: Option<&Value>,
         patience: Option<Duration>,
     ) -> Result<Served, EndpointError> {
-        self.send(path, body, patience)?.ok_or_else(|| {
+        self.fits(self.send(path, body, patience)?)
+    }
+
+    /// An answer that was short enough to be read.
+    pub(crate) fn fits(&self, answer: Option<Served>) -> Result<Served, EndpointError> {
+        answer.ok_or_else(|| {
             self.failed(format!(
                 "the answer is over {} MB, which is the most that is read",
                 self.most >> 20

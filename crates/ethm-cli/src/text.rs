@@ -4,7 +4,10 @@
 //! and what is cut when the answer does not fit. It decides nothing about
 //! trust: every grade it prints was set by `ethm-core`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Display,
+};
 
 use alloy_primitives::{Address, B256, U256};
 use ethm_core::{Class, Coverage, CrossCheck, Fact, FactKind, StorageFact, Verdict};
@@ -895,7 +898,7 @@ pub(crate) fn ether(wei: U256) -> String {
 }
 
 /// An integer that counts in units of 10^-`decimals`, to the last digit.
-pub(crate) fn scaled(amount: U256, decimals: u8) -> String {
+pub(crate) fn scaled(amount: impl Display, decimals: u8) -> String {
     let decimals = usize::from(decimals);
     let digits = format!("{amount:0>width$}", width = decimals + 1);
     let (whole, part) = digits.split_at(digits.len() - decimals);

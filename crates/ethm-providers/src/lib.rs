@@ -7,7 +7,8 @@
 //! - [`AbiProvider`], what code is called inside. [`AbiLookup`] asks all of
 //!   them in one order.
 //! - [`NameProvider`], names for addresses: [`EnsUniversal`] and [`Labels`].
-//! - [`HistoryProvider`], what an account did.
+//! - [`HistoryProvider`], what an account did: [`RecentLogs`] of a node, and
+//!   [`RecordedHistory`].
 //!
 //! This crate owns the HTTP transport ([`Endpoint`]): the connections, how
 //! long an answer may take and how large it may be, when a request is sent
@@ -35,6 +36,7 @@ mod history;
 mod hosts;
 mod json_rpc;
 mod names;
+mod ordered;
 mod parallel;
 mod private;
 mod profile;
@@ -48,17 +50,18 @@ pub use abi::{
     AbiLookup, AbiProvider, Code, Described, FunctionName, GivenAbi, GivenAbiError, LocalArtifacts,
     Looked, NameOrigin, Selector, Sourcify, Wanted,
 };
-pub use answers::{Block, BlockRange, BlockRef, Log, Pinned, Receipt, Transaction};
+pub use answers::{Block, BlockRange, BlockRef, Log, Mined, Pinned, Receipt, Transaction};
 pub use cache::ToldCache;
 pub use chain_rpc::{ChainRpc, LiveRpc, RpcCall, RpcError};
 pub use endpoint::{Endpoint, EndpointError};
 pub use failure::{Failure, RpcFailure};
-pub use history::{Activity, HistoryProvider, RecordedHistory};
+pub use history::{Activity, HistoryProvider, RecentLogs, RecordedHistory};
 pub use json_rpc::{Call, Node};
 pub use names::{
     EnsUniversal, Label, LabelKind, Labels, LabelsError, NameProvider, Resolution, Resolved,
     ResolvedBy, UNIVERSAL_RESOLVER,
 };
+pub use ordered::{NotOneChain, OrderedLogs};
 pub use parallel::in_parallel;
 pub use private::{is_own_dir, private_dir, write_private};
 pub use profile::{
@@ -66,8 +69,9 @@ pub use profile::{
 };
 pub use replay::{Exchange, Fetched, Recording, RecordingError, ReplayRpc};
 pub use rpc::{
-    AccessList, AccountState, Called, ContractCall, ETH, Head, Hints, LogFilter, MULTICALL3, Rpc,
-    SentTransaction, Simulated, SimulatedLog, StateAnswer, StateQuery, Unsent, WholeBlock,
+    AccessList, AccountState, CallBlock, Called, ContractCall, ETH, Enough, Head, Hints, LogFilter,
+    MULTICALL3, NewestLogs, Rpc, SentTransaction, Simulated, SimulatedLog, StateAnswer, StateQuery,
+    Unsent, WholeBlock,
 };
 pub use web::{Fetch, FetchFrom, LiveWeb, Web};
 

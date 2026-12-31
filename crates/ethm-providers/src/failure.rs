@@ -156,6 +156,18 @@ pub(crate) fn unreadable(error: &serde_json::Error) -> String {
     )
 }
 
+/// What `publicnode` says to several blocks with no contract named.
+const NAME_A_CONTRACT: &str = "specify an address";
+
+/// Whether a node gives the logs of more than one block only for a contract
+/// that is named.
+pub(crate) fn wants_a_contract(error: &RpcError) -> bool {
+    let RpcError::Refused { message, .. } = error else {
+        return false;
+    };
+    message.to_ascii_lowercase().contains(NAME_A_CONTRACT)
+}
+
 const UNSUPPORTED: [&str; 4] = [
     "method not found",
     "does not exist/is not available",
@@ -170,10 +182,9 @@ const TOO_OFTEN: [&str; 4] = [
     "over capacity",
 ];
 
-/// Of logs alone. The first is what `publicnode` says to several blocks with
-/// no contract named.
+/// Of logs alone.
 const TOO_WIDE: [&str; 10] = [
-    "specify an address",
+    NAME_A_CONTRACT,
     "block range",
     "range is too",
     "too many blocks",

@@ -1,0 +1,9 @@
+{
+  "about": "A log that its node marks as removed counts as one of the chain.",
+  "file": "crates/ethm-providers/src/ordered.rs",
+  "find": "if log.removed {",
+  "replace": "if log.removed && false {",
+  "package": "ethm-providers",
+  "test": "history",
+  "caught_by": "logs_of_a_replaced_block_are_no_answer"
+}

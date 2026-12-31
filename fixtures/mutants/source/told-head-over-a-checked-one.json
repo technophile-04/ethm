@@ -1,0 +1,9 @@
+{
+  "about": "What a node says of a block takes the place of the header that was checked.",
+  "file": "crates/ethm-query/src/engine.rs",
+  "find": "if self.only_proven && self.head.is_some() {",
+  "replace": "if self.only_proven && self.head.is_none() {",
+  "package": "ethm-query",
+  "test": "proven",
+  "caught_by": "a_node_changes_nothing_of_a_checked_block"
+}

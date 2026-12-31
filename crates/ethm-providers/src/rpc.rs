@@ -2,6 +2,7 @@
 
 mod fold;
 mod logs;
+mod sent;
 mod state;
 
 use std::{
@@ -10,20 +11,23 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    thread,
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::{Address, B256, Bytes, U64, U256, hex};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 
-pub use fold::MULTICALL3;
-pub use logs::LogFilter;
+pub use fold::{CallBlock, MULTICALL3};
+pub use logs::{Enough, LogFilter, NewestLogs};
 pub use state::{AccountState, Head, Hints, SentTransaction, StateAnswer, StateQuery, WholeBlock};
 
 use crate::{
     answers::{Block, BlockRef, Pinned, Receipt},
     cache::ToldCache,
     chain_rpc::{ChainRpc, RpcCall, RpcError},
+    endpoint::{OUT_OF_TIME, is_over_in},
     failure::{Failure, RpcFailure, unreadable},
 };
 
@@ -130,8 +134,18 @@ pub struct Rpc {
     folds: Arc<fold::Folds>,
     /// Whether the node was seen to take no hash for the block of its state.
     takes_no_hash: Arc<AtomicBool>,
-    round_trips: AtomicUsize,
+    /// The newest block that it told of in this command.
+    head: Arc<Mutex<Option<Pinned>>>,
+    round_trips: Arc<AtomicUsize>,
+    /// Nothing is sent after this.
+    last_start: Option<Instant>,
 }
+
+/// How often a node is asked again for a block that it told of itself, and how
+/// long after. Behind one name there can be many nodes, and some of them have
+/// the newest block a moment later.
+const BEHIND: u32 = 4;
+const A_MOMENT: Duration = Duration::from_millis(250);
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
@@ -149,7 +163,9 @@ impl Rpc {
             widths: Arc::default(),
             folds: Arc::default(),
             takes_no_hash: Arc::default(),
-            round_trips: AtomicUsize::new(0),
+            head: Arc::default(),
+            round_trips: Arc::default(),
+            last_start: None,
         }
     }
 
@@ -157,13 +173,31 @@ impl Rpc {
     /// of round trips starts again.
     pub fn for_command(&self) -> Self {
         Self {
+            head: Arc::default(),
+            round_trips: Arc::default(),
+            last_start: None,
+            ..self.until(None)
+        }
+    }
+
+    /// The same node in the same command, for questions that nobody wants an
+    /// answer to when they start after `last_start`. This is the one place
+    /// that holds them to it, so a question that takes many round trips, or is
+    /// asked again, stops there too. A time that it is held to already is not
+    /// made longer.
+    #[must_use]
+    pub fn until(&self, last_start: Option<Instant>) -> Self {
+        let both = self.last_start.into_iter().chain(last_start);
+        Self {
             node: self.node.clone(),
             kept: self.kept.clone(),
             unsupported: self.unsupported.clone(),
             widths: self.widths.clone(),
             folds: self.folds.clone(),
             takes_no_hash: self.takes_no_hash.clone(),
-            round_trips: AtomicUsize::new(0),
+            head: self.head.clone(),
+            round_trips: self.round_trips.clone(),
+            last_start: both.min(),
         }
     }
 
@@ -230,7 +264,7 @@ impl Rpc {
 
     /// Calls a contract.
     pub fn call(&self, call: &ContractCall, at: Pinned) -> Answer<Called> {
-        let mut answers = self.each(std::slice::from_ref(call), at);
+        let mut answers = self.each(std::slice::from_ref(call), &by_hash(at));
         answers.pop().expect("each call has an answer")
     }
 
@@ -351,28 +385,65 @@ impl Rpc {
         answer.map_err(|error| self.failed(method, &error))
     }
 
+    /// Remembers the newest block that the node told of.
+    fn told_of(&self, block: Pinned) {
+        let mut head = held(&self.head);
+        if head.is_none_or(|known| known.number <= block.number) {
+            *head = Some(block);
+        }
+    }
+
+    /// Sends calls in one round trip, and again for as long as whoever answers
+    /// does not have the newest block yet and there is time.
+    fn send(&self, calls: Vec<RpcCall>) -> Vec<Said> {
+        let mut said = self.send_once(&calls);
+        let Some(head) = *held(&self.head) else {
+            return said;
+        };
+        for _ in 0..BEHIND {
+            let mut answers = calls.iter().zip(&said);
+            if !answers.any(|(call, said)| is_behind(call, said, head))
+                || is_over_in(A_MOMENT, self.last_start)
+            {
+                break;
+            }
+            thread::sleep(A_MOMENT);
+            said = self.send_once(&calls);
+        }
+        said
+    }
+
     /// Sends calls in one round trip. A node that takes no hash for the block
     /// of its state is asked by the number instead: see [`Rpc::by_number`].
-    fn send(&self, calls: Vec<RpcCall>) -> Vec<Result<Box<RawValue>, RpcError>> {
+    fn send_once(&self, calls: &[RpcCall]) -> Vec<Said> {
         let Some(hash) = calls.iter().find_map(block_of_state) else {
-            return self.send_as_is(&calls);
+            return self.send_as_is(calls);
         };
         if self.takes_no_hash.load(Ordering::Relaxed)
-            && let Some(said) = self.by_number(&calls, hash)
+            && let Some(said) = self.by_number(calls, hash)
         {
             return said;
         }
-        let said = self.send_as_is(&calls);
-        if !refuses_its_block(&calls, &said) {
+        let said = self.send_as_is(calls);
+        if !refuses_its_block(calls, &said) {
             return said;
         }
-        match self.by_number(&calls, hash) {
+        match self.by_number(calls, hash) {
             Some(by_number) => {
                 self.takes_no_hash.store(true, Ordering::Relaxed);
                 by_number
             }
             None => said,
         }
+    }
+
+    /// Whether calls about one block got no answer for how that is named, or
+    /// for its being too new.
+    fn has_no_such_block(&self, calls: &[RpcCall], said: &[Said]) -> bool {
+        let head = *held(&self.head);
+        let is_new = |(call, said)| head.is_some_and(|head| is_behind(call, said, head));
+        let is_by_hash = calls.iter().any(|it| block_of_state(it).is_some());
+        (is_by_hash && refuses_its_block(calls, said)) || calls.iter().zip(said).any(is_new)
     }
 
     /// Asks calls that name a block by its hash by its number, for a node from
@@ -405,8 +476,12 @@ impl Rpc {
     }
 
     /// Sends calls in one round trip. A method that the node was seen not to
-    /// have is not sent again.
+    /// have is not sent again, and nothing is once the time is over.
     fn send_as_is(&self, calls: &[RpcCall]) -> Vec<Said> {
+        if is_over_in(Duration::ZERO, self.last_start) {
+            let late = |_| Err(RpcError::Silent(OUT_OF_TIME.into()));
+            return calls.iter().map(late).collect();
+        }
         let lacks = held(&self.unsupported).clone();
         let has = |call: &&RpcCall| !lacks.contains(call.method);
         let sent: Vec<RpcCall> = calls.iter().filter(has).cloned().collect();
@@ -414,7 +489,7 @@ impl Rpc {
             true => Vec::new(),
             false => {
                 self.round_trips.fetch_add(1, Ordering::Relaxed);
-                self.node.send(&sent)
+                self.node.send_until(&sent, self.last_start)
             }
         }
         .into_iter();
@@ -461,7 +536,7 @@ impl Rpc {
         }
     }
 
-    fn odd(&self, method: &'static str, problem: &str) -> RpcFailure {
+    pub(crate) fn odd(&self, method: &'static str, problem: &str) -> RpcFailure {
         RpcFailure {
             node: self.node.name(),
             method,
@@ -527,6 +602,24 @@ fn block_of_state(call: &RpcCall) -> Option<B256> {
     let block = call.params.as_array()?.last()?.as_object()?;
     let hash = block.get("blockHash").filter(|_| block.len() == 1)?;
     serde_json::from_value(hash.clone()).ok()
+}
+
+/// Whether an answer says that there is no such block, when it is one that the
+/// node told of.
+fn is_behind(call: &RpcCall, said: &Said, head: Pinned) -> bool {
+    match said {
+        Ok(said) => {
+            let is_head =
+                |id: &Value| *id == json!(head.hash) || *id == json!(U64::from(head.number));
+            said.get() == "null" && call.params.get(0).is_some_and(is_head)
+        }
+        Err(RpcError::Refused { message, .. }) => {
+            const WORDS: [&str; 3] = ["block not found", "header not found", "unknown block"];
+            let message = message.to_ascii_lowercase();
+            block_of_state(call) == Some(head.hash) && WORDS.iter().any(|it| message.contains(it))
+        }
+        Err(_) => false,
+    }
 }
 
 /// Whether a node refused how all of these that are about state name their

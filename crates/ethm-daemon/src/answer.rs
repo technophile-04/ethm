@@ -5,7 +5,7 @@ mod why;
 use std::{
     collections::{BTreeMap, BTreeSet},
     iter,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     thread,
     time::Duration,
 };
@@ -17,7 +17,7 @@ use ethm_core::{
 };
 use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId};
 use ethm_providers::{BlockRef, Labels, NameProvider, Resolution, in_parallel};
-use ethm_query::no_label;
+use ethm_query::{BlockAt, no_label};
 use ethm_registry::{ChooseError, Described, Getters, Given, Layouts, Pinned, from_source};
 use ethm_state::{
     Block, BlockId, CodeIdentity, HeadView, Listed, ProofBudget, Source, State, StateError,
@@ -56,6 +56,12 @@ type Result<T, E = Failed> = std::result::Result<T, E>;
 
 impl From<StateError> for Failed {
     fn from(error: StateError) -> Self {
+        (&error).into()
+    }
+}
+
+impl From<&StateError> for Failed {
+    fn from(error: &StateError) -> Self {
         Self {
             kind: if error.is_too_old() {
                 FailedKind::TooOld
@@ -103,6 +109,23 @@ pub(crate) struct Answered {
 pub(crate) struct OpenChain {
     pub(crate) state: State,
     pub(crate) getters: Getters,
+    at_hand: OnceLock<Arc<OpenChain>>,
+}
+
+impl OpenChain {
+    pub(crate) fn new(state: State) -> Self {
+        Self {
+            state,
+            getters: Getters::default(),
+            at_hand: OnceLock::new(),
+        }
+    }
+
+    /// The same chain for a question that does not wait for a trusted head.
+    pub(crate) fn at_hand(&self) -> Arc<Self> {
+        let open = || Arc::new(Self::new(self.state.at_hand()));
+        self.at_hand.get_or_init(open).clone()
+    }
 }
 
 /// One request being answered.
@@ -134,7 +157,7 @@ enum Subject {
 
 impl<'a> Reader<'a> {
     pub(crate) fn new(
-        OpenChain { state, getters }: &'a OpenChain,
+        OpenChain { state, getters, .. }: &'a OpenChain,
         session: &'a Mutex<Session>,
         read: &'a Read,
         labels: &'a Labels,
@@ -206,7 +229,7 @@ impl<'a> Reader<'a> {
                     ));
                 }
                 Subject::Block => {
-                    let header = self.state.find(self.read.block)?;
+                    let header = self.asked()?;
                     let block = self.state.block(header.hash())?;
                     let shown = self.changes(&block, None, None)?;
                     let of = format!("block {:?}", self.read.block);
@@ -216,11 +239,14 @@ impl<'a> Reader<'a> {
             Verb::Tail {
                 contracts,
                 from,
+                last,
+                moves,
                 after,
                 wait_ms,
             } => Answer::Tail(Box::new(self.tail(
                 contracts,
-                *from,
+                (*from, *last),
+                *moves,
                 *after,
                 Duration::from_millis(*wait_ms),
             )?)),
@@ -248,6 +274,32 @@ impl<'a> Reader<'a> {
     /// chain at the same time, so it is kept here and not with the chain.
     fn head(&self) -> Result<HeadView> {
         Ok(self.used(self.state.head()?))
+    }
+
+    /// The block that the question is about.
+    fn asked(&self) -> Result<Header> {
+        self.find(self.read.block)
+    }
+
+    fn find(&self, at: BlockAt) -> Result<Header> {
+        let id = match at {
+            BlockAt::Is(BlockRef::Latest) => BlockId::Latest,
+            BlockAt::Is(BlockRef::Finalized) => BlockId::Finalized,
+            BlockAt::Is(BlockRef::Number(number)) => BlockId::Number(number),
+            BlockAt::Is(
+                BlockRef::Hash(hash) | BlockRef::At(ethm_providers::Pinned { hash, .. }),
+            ) => BlockId::Hash(hash),
+            BlockAt::Back(back) => {
+                let head = self.state.head()?.latest.number();
+                let number = head.checked_sub(back).ok_or_else(|| {
+                    usage(format!(
+                        "there is no block {back} before the newest one, which is {head}"
+                    ))
+                })?;
+                BlockId::Number(number)
+            }
+        };
+        Ok(self.state.find(id)?)
     }
 
     fn used(&self, head: HeadView) -> HeadView {
@@ -279,7 +331,7 @@ impl<'a> Reader<'a> {
         Ok(match target {
             Target::Account(account) => Subject::Account(*account, None),
             Target::Name(name) => {
-                let at = self.state.find(self.read.block)?.hash();
+                let at = self.asked()?.hash();
                 let found = self.state.resolve_name(name, at)?.ok_or_else(|| {
                     missing(format!(
                         "{name} points to no address on {}",
@@ -314,6 +366,11 @@ impl<'a> Reader<'a> {
                         Subject::Write(fact)
                     }
                     Thing::View(view) => Subject::View(Box::new(view.call)),
+                    Thing::Event { .. } => {
+                        return Err(usage(format!(
+                            "{handle} is an event: `ethm inspect {handle}` has all of it"
+                        )));
+                    }
                 }
             }
         })
@@ -595,7 +652,7 @@ impl<'a> Reader<'a> {
         check_slots: &[(U256, String)],
     ) -> Result<Card> {
         self.state.source_ahead(account);
-        let header = self.state.find(self.read.block)?;
+        let header = self.asked()?;
         let at = StatePoint::end(header.hash());
         let identity = self.layouts.identity(account, at)?;
         let block = self.line(&header)?;
@@ -926,7 +983,8 @@ impl<'a> Reader<'a> {
     fn tail(
         &self,
         contracts: &[Target],
-        from: Option<u64>,
+        (from, count): (Option<BlockAt>, Option<u64>),
+        moves: bool,
         after: Option<Cursor>,
         wait: Duration,
     ) -> Result<Tail> {
@@ -948,15 +1006,22 @@ impl<'a> Reader<'a> {
         });
 
         let mut head = self.head()?;
-        if from.is_none()
+        let is_named = from.is_some() || count.is_some();
+        if !is_named
             && let Some(cursor) = cursor
             && !wait.is_zero()
         {
             head = self.used(self.state.wait_head(cursor.number, cursor.hash, wait)?);
         }
         let last = match self.read.block {
-            BlockId::Latest => head.latest.clone(),
-            other => self.state.find(other)?,
+            BlockAt::Is(BlockRef::Latest) => head.latest.clone(),
+            other => self.find(other)?,
+        };
+        let from = match (from, count) {
+            (Some(from), _) => Some(self.find(from)?.number()),
+            (None, Some(0)) => return Err(usage("0 blocks are none to read")),
+            (None, Some(count)) => Some((last.number() + 1).saturating_sub(count)),
+            (None, None) => None,
         };
         let (mut first, reorg) = match (from, cursor) {
             (Some(from), _) => (from, None),
@@ -998,7 +1063,9 @@ impl<'a> Reader<'a> {
             // The node fell behind what was read already.
             reached = cursor;
         }
-        self.note(Note::Cursor(of, reached));
+        if moves {
+            self.note(Note::Cursor(of, reached));
+        }
         Ok(Tail {
             head: reached,
             names: self.names(&asked, StatePoint::end(last.hash()))?,
@@ -1087,16 +1154,16 @@ impl<'a> Reader<'a> {
     fn diff(
         &self,
         contract: &Target,
-        after: Option<u64>,
+        after: Option<BlockAt>,
         last_blocks: Option<u64>,
     ) -> Result<RangeDiff> {
         let (account, _) = self.account(contract)?;
-        let to = self.state.find(self.read.block)?;
+        let to = self.asked()?;
         let of = format!("diff {} {account:#x}", self.read.chain);
         let (mark, reorged) = self.baseline(&of)?;
         let before_all = || usage("there is no block before the first one");
         let start = match (after, last_blocks, &mark) {
-            (Some(after), _, _) => after,
+            (Some(after), _, _) => self.find(after)?.number(),
             (None, Some(last), _) => to.number().checked_sub(last).ok_or_else(before_all)?,
             (None, None, Some(mark)) => mark.at.number,
             (None, None, None) => to.number().checked_sub(1).ok_or_else(before_all)?,
@@ -1315,7 +1382,7 @@ impl<'a> Reader<'a> {
 
     fn source(&self, contract: &Target, want: &SourceWant) -> Result<SourceAnswer> {
         let (account, _) = self.account(contract)?;
-        let header = self.state.find(self.read.block)?;
+        let header = self.asked()?;
         let identity = self
             .layouts
             .identity(account, StatePoint::end(header.hash()))?;

@@ -13,6 +13,7 @@ use crate::{
     decode,
     engine::{Command, HandleError, Meant, QueryError, error_of},
     known::Questions,
+    spans::Needed,
     target::Target,
     units::Rule,
 };
@@ -379,7 +380,7 @@ impl Command<'_> {
                 named.extend(rule.named(place, &|call| questions.returned(call)));
             });
         }
-        self.learn_named(named)?;
+        self.learn_named(named, &Needed::new())?;
 
         let mut calls = Vec::new();
         for it in pending {

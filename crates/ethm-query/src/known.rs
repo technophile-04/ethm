@@ -22,7 +22,7 @@ const MOST: usize = 2_000;
 /// The longest symbol that is kept.
 const LONGEST_SYMBOL: usize = 40;
 
-const DECIMALS: Bytes = bytes!("313ce567");
+pub(crate) const DECIMALS: Bytes = bytes!("313ce567");
 const SYMBOL: Bytes = bytes!("95d89b41");
 
 /// Whose code a contract runs in place of its own.

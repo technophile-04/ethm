@@ -1,0 +1,8 @@
+$ ethm logs USDC Transfer --last 5 --tx --top 3
+mainnet USDC 0xa0b8…eb48 @c1 · Transfer · blocks 26,751,236..26,751,240 (48 s) · rpc · partial abi
+449 events in 285 transactions · 285 groups by tx
+      1  block 26,751,240 tx 0x46da…a842 @tx8  value 255 "USDC"
+      2  block 26,751,240 tx 0x9327…4054 @tx9  value 3.104146 "USDC"
+      1  block 26,751,240 tx 0x62a9…68fa @tx10  value 31.119865 "USDC"
+next     ethm show @tx8
+… not shown: 282 groups · add --all to list them

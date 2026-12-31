@@ -4,18 +4,20 @@
 //! have chosen is an object with `untrusted`. Where a rule says what an
 //! integer is an amount of, the amount stands beside it with every digit.
 
-use alloy_primitives::{U256, hex};
+use alloy_primitives::{U256, U512, hex};
 use ethm_core::json::{decimal, untrusted, untrusted_up_to};
 use ethm_daemon::Thing;
 use ethm_providers::{ChainId, NameOrigin};
 use ethm_query::{
-    Amount, Answer, BlockCard, CallCard, Called, CodeCard, ContractCard, Data, DecodedError,
-    DecodedEvent, EnsCard, Money, Named, Party, Primary, Reading, Returned, Shown, Token,
-    TransactionCard, WalletCard,
+    ActivityLine, Amount, Answer, At, BlockCard, Blocks, CallCard, Called, CodeCard, ContractCard,
+    Data, DecodedError, DecodedEvent, DiffCard, EnsCard, Flow, Found, Group, GroupKey, Kind,
+    LogsCard, Money, Moved, Named, NamedView, NetLine, Older, Party, Primary, Reading, Returned,
+    Shown, Subject, TailBlock, TailCard, Tailed, Token, TransactionCard, WalletCard,
 };
 use ethm_views::Value as Said;
 use serde_json::{Value, json};
 
+use super::{Extra, Written};
 use crate::{failure::Failure, json as object, line};
 
 /// The longest message of this program's own that is given.
@@ -27,6 +29,7 @@ const WHOLE: u64 = (1 << 53) - 1;
 /// commands.
 pub(crate) fn answer(
     answer: &Answer,
+    extra: Extra<'_>,
     refusal: Option<&Failure>,
     things: &[Thing],
     handles: &[String],
@@ -45,6 +48,14 @@ pub(crate) fn answer(
                 "round_trips": round_trips,
             }),
         ),
+        Data::Event(it) => {
+            let mut one = event(it);
+            one["kind"] = json!("event");
+            ("show", one)
+        }
+        Data::Logs(it) => ("logs", logs(it)),
+        Data::Tail(it) => ("tail", tail(chain, it, extra)),
+        Data::Diff(it) => ("diff", diff(chain, it, extra)),
     };
     let mut whole = json!({
         "ok": refusal.is_none(),
@@ -149,7 +160,7 @@ fn coin(chain: ChainId, wei: U256) -> Value {
 }
 
 fn money(it: &Money) -> Value {
-    let signed = |raw: &U256, negative: bool| format!("{}{raw}", if negative { "-" } else { "" });
+    let signed = |raw: &U512, negative: bool| format!("{}{raw}", if negative { "-" } else { "" });
     match it {
         Money::Amount(it) => json!({ "amount": amount(it) }),
         Money::Raw {
@@ -228,6 +239,11 @@ fn contract(chain: ChainId, it: &ContractCard) -> Value {
             "outputs": all(&read.outputs),
         })).collect::<Vec<_>>(),
         "readable": it.readable,
+        "recent": it.recent.as_ref().map(|it| json!({
+            "blocks": blocks(&it.blocks),
+            "events": it.count,
+            "kinds": kinds(&it.kinds),
+        })),
     })
 }
 
@@ -257,7 +273,21 @@ fn wallet(chain: ChainId, it: &WalletCard) -> Value {
         "balance": coin(chain, it.balance),
         "tokens": it.tokens.iter().map(money).collect::<Vec<_>>(),
         "tokens_checked": it.checked,
+        "tokens_checked_recent": it.checked_recent,
         "tokens_silent": it.silent,
+        "activity": it.activity.as_ref().map(|it| json!({
+            "blocks": blocks(&it.blocks),
+            "transactions": it.transactions.iter().map(activity).collect::<Vec<_>>(),
+            "has_more": it.more,
+            "older": match &it.older {
+                None => Value::Null,
+                Some(Older::NotKept) => json!({ "reason": "not_kept" }),
+                Some(Older::Failed(problem)) => json!({
+                    "reason": "failed",
+                    "message": untrusted_up_to(MESSAGE, problem),
+                }),
+            },
+        })),
     })
 }
 
@@ -300,12 +330,274 @@ fn called(it: &CallCard) -> Value {
 fn event(it: &DecodedEvent) -> Value {
     json!({
         "index": it.index,
+        "block": it.block.to_string(),
+        "tx": it.transaction,
         "emitter": party(&it.emitter),
         "name": it.name.as_deref().map(untrusted),
         "origin": it.origin.map(origin),
         "fields": it.fields.as_deref().map(all),
         "topics": it.topics,
         "data": it.data,
+    })
+}
+
+fn blocks(it: &Blocks) -> Value {
+    json!({
+        "from": it.from.to_string(),
+        "to": it.to.to_string(),
+        "count": it.count(),
+        "seconds": it.seconds,
+        "asked_from": it.asked.map(|it| it.to_string()),
+    })
+}
+
+fn kind(it: &Kind) -> Value {
+    json!({ "name": it.name.as_deref().map(untrusted), "origin": it.origin.map(origin) })
+}
+
+fn kinds(all: &[(Kind, usize)]) -> Value {
+    let one = |(it, count): &(Kind, usize)| {
+        let mut one = kind(it);
+        one["count"] = json!(count);
+        one
+    };
+    all.iter().map(one).collect()
+}
+
+fn moneys(all: &[Money]) -> Value {
+    all.iter().map(money).collect()
+}
+
+fn moved(all: &[Moved]) -> Value {
+    let one = |it: &Moved| json!({ "account": party(&it.account), "net": moneys(&it.net) });
+    all.iter().map(one).collect()
+}
+
+fn events(them: &[DecodedEvent]) -> Value {
+    them.iter().map(event).collect()
+}
+
+fn activity(it: &ActivityLine) -> Value {
+    json!({
+        "hash": it.hash,
+        "block": it.block.to_string(),
+        "from": party(&it.from),
+        "to": it.to.as_ref().map(party),
+        "succeeded": it.succeeded,
+        "call": it.call.as_ref().map(kind),
+        "net": moneys(&it.net),
+    })
+}
+
+fn subjects(all: &[Subject]) -> Value {
+    let one = |it: &Subject| {
+        let mut one = party(&it.account);
+        one["ens_name"] = json!(it.ens_name.as_deref().map(untrusted));
+        one
+    };
+    all.iter().map(one).collect()
+}
+
+fn group_key(it: &GroupKey) -> Value {
+    match it {
+        GroupKey::Field(it) => shown(it),
+        GroupKey::Contract(it) => json!({ "contract": party(it) }),
+        GroupKey::Transaction { hash, block } => {
+            json!({ "tx": hash, "block": block.to_string() })
+        }
+        GroupKey::Block(block) => json!({ "block": block.to_string() }),
+        GroupKey::Event(it) => json!({ "event": kind(it) }),
+    }
+}
+
+fn group(it: &Group) -> Value {
+    json!({
+        "key": it.key.iter().map(group_key).collect::<Vec<_>>(),
+        "count": it.count,
+        "sums": it.sums.iter().map(|(field, sum)| json!({
+            "field": untrusted(field),
+            "amount": amount(sum),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn flow(it: &Flow) -> Value {
+    let lines = |all: &[NetLine]| -> Value {
+        let one = |it: &NetLine| {
+            json!({
+                "account": party(&it.account),
+                "net": money(&it.net),
+                "largest": money(&it.largest),
+                "largest_tx": it.by,
+            })
+        };
+        all.iter().map(one).collect()
+    };
+    json!({
+        "token": party(&it.token),
+        "events": it.events,
+        "accounts": it.accounts,
+        "gained": lines(&it.gained),
+        "lost": lines(&it.lost),
+    })
+}
+
+fn logs(it: &LogsCard) -> Value {
+    let mut out = json!({
+        "kind": "logs",
+        "targets": subjects(&it.targets),
+        "event": it.event.as_deref().map(untrusted),
+        "blocks": blocks(&it.blocks),
+        "count": it.count,
+        "transactions": it.transactions,
+        "kinds": kinds(&it.kinds),
+    });
+    match &it.found {
+        Found::Events(all) => out["events"] = events(all),
+        Found::Groups {
+            fields,
+            groups,
+            total,
+        } => {
+            out["grouped_by"] = json!(fields);
+            out["group_count"] = json!(total);
+            out["groups"] = groups.iter().map(group).collect();
+        }
+        Found::Net { flows, tokens } => {
+            out["token_count"] = json!(tokens);
+            out["net"] = flows.iter().map(flow).collect();
+        }
+    }
+    out
+}
+
+/// What was written, or null when nobody said.
+fn writes(extra: Extra<'_>) -> Value {
+    let Some(it) = extra.writes else {
+        return Value::Null;
+    };
+    match &it.found {
+        Written::Counts(blocks) => json!({
+            "blocks": blocks.iter().map(|(block, writes)| json!({
+                "number": block.to_string(),
+                "writes": writes,
+            })).collect::<Vec<_>>(),
+            "is_proven": it.is_proven,
+        }),
+        Written::Moved {
+            writes,
+            places,
+            named,
+        } => json!({
+            "writes": writes,
+            "places": places,
+            "named": named.iter().map(ethm_core::json::fact).collect::<Vec<_>>(),
+            "is_proven": it.is_proven,
+        }),
+    }
+}
+
+fn view(it: &NamedView) -> Value {
+    json!({
+        "contract": it.call.spec.target,
+        "function": untrusted(&it.call.function.name),
+        "data": it.call.spec.call,
+        "names": it.names.map(origin),
+    })
+}
+
+fn tail(chain: ChainId, it: &TailCard, extra: Extra<'_>) -> Value {
+    let mut out = json!({
+        "kind": "tail",
+        "contracts": subjects(&it.targets),
+        "range": blocks(&it.blocks),
+        "head": { "number": it.last.number.to_string(), "hash": it.last.hash },
+        "is_reorg": it.is_reorg,
+        "followed": it.followed.iter().map(|it| json!({
+            "view": view(&it.view),
+            "before": all(&it.before),
+            "after": all(&it.after),
+        })).collect::<Vec<_>>(),
+        "writes": writes(extra),
+    });
+    out["blocks"] = match &it.found {
+        Tailed::Blocks(lines) => lines
+            .iter()
+            .map(|it| {
+                let mut one = block(chain, &it.block);
+                one["number"] = json!(it.number.to_string());
+                one["hash"] = json!(it.hash);
+                one["time"] = json!(it.time.to_string());
+                one
+            })
+            .collect(),
+        Tailed::Targets(found) => found.iter().map(|one| tail_block(it, one)).collect(),
+    };
+    out
+}
+
+fn tail_block(card: &TailCard, it: &TailBlock) -> Value {
+    json!({
+        "number": it.number.to_string(),
+        "hash": it.hash,
+        "time": it.time.to_string(),
+        "events": kinds(&it.kinds),
+        "calls": kinds(&it.calls),
+        "net": moved(&it.net),
+        "views": it.moves.iter().map(|it| json!({
+            "view": card.followed.get(it.view).map(|it| view(&it.view)),
+            "before": all(&it.before),
+            "after": all(&it.after),
+        })).collect::<Vec<_>>(),
+        "transactions": it.transactions.iter().map(|it| json!({
+            "hash": it.hash,
+            "from": party(&it.from),
+            "to": it.to.as_ref().map(party),
+            "succeeded": it.succeeded,
+            "call": it.call.as_ref().map(kind),
+            "events": events(&it.events),
+            "net": moved(&it.net),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn diff(chain: ChainId, it: &DiffCard, extra: Extra<'_>) -> Value {
+    let at = |it: &At| {
+        json!({
+            "number": it.number.to_string(),
+            "hash": it.hash,
+            "time": it.time.map(|it| it.to_string()),
+        })
+    };
+    let side = |it: &Option<Party>| it.as_ref().map(party);
+    json!({
+        "kind": "diff",
+        "account": party(&it.after.account),
+        "ens_name": it.after.ens_name.as_deref().map(untrusted),
+        "after": at(&it.from),
+        "to": at(&it.to),
+        "is_compared": it.is_compared,
+        "runs": it.runs.as_ref().map(|it| json!({
+            "before": side(&it.before),
+            "after": side(&it.after),
+            "block": it.by.map(|(block, _)| block.to_string()),
+            "tx": it.by.map(|(_, hash)| hash),
+        })),
+        "code": code(&it.after.code),
+        "balance": { "before": coin(chain, it.balance), "after": coin(chain, it.after.balance) },
+        "changed": it.changed.iter().map(|it| json!({
+            "function": untrusted(&it.function),
+            "before": it.before.as_deref().map(all),
+            "after": it.after.as_deref().map(all),
+        })).collect::<Vec<_>>(),
+        "same": it.same,
+        "events": {
+            "blocks": blocks(&it.blocks),
+            "count": it.count,
+            "kinds": kinds(&it.kinds),
+            "samples": events(&it.samples),
+        },
+        "writes": writes(extra),
     })
 }
 
@@ -371,7 +663,7 @@ fn call(it: &Called) -> Value {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, B256};
-    use ethm_query::{At, Trust, ValueWord};
+    use ethm_query::{Trust, ValueWord};
 
     use super::*;
 
@@ -402,13 +694,15 @@ mod tests {
                 balance: U256::from(1_500_000_000_000_000_000_u64),
                 tokens: Vec::new(),
                 checked: 0,
+                checked_recent: 0,
                 silent: 0,
+                activity: None,
             })),
         }
     }
 
     fn printed(answer: &Answer) -> String {
-        let lines = super::super::card(answer, None, None);
+        let lines = super::super::card(answer, Extra::default(), None);
         let handles = vec!["@c1".to_owned(); line::things(&lines).len()];
         line::write(&lines, &handles, false)
     }
@@ -417,7 +711,7 @@ mod tests {
     #[test]
     fn a_chain_id_is_never_rounded() {
         let id = |chain| {
-            let whole = answer(&wallet_on(chain, "a.eth"), None, &[], &[]);
+            let whole = answer(&wallet_on(chain, "a.eth"), Extra::default(), None, &[], &[]);
             whole["chain"]["id"].clone()
         };
         assert_eq!(id(9_007_199_254_740_993), json!("9007199254740993"));
@@ -431,7 +725,7 @@ mod tests {
             let answer = wallet_on(chain, "a.eth");
             let text = printed(&answer);
             let symbol =
-                super::answer(&answer, None, &[], &[])["data"]["balance"]["symbol"].clone();
+                super::answer(&answer, Extra::default(), None, &[], &[])["data"]["balance"]["symbol"].clone();
             (text, symbol)
         };
         let (text, symbol) = shown(9_007_199_254_740_993);

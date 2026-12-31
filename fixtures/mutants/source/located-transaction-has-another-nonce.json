@@ -1,0 +1,9 @@
+{
+  "about": "A transaction that was found by its nonce is taken with another one.",
+  "file": "crates/ethm-providers/src/history.rs",
+  "find": "is_some_and(|expected| expected != sent)",
+  "replace": "is_some_and(|expected| expected.0 != sent.0)",
+  "package": "ethm-providers",
+  "test": "history",
+  "caught_by": "a_transaction_is_of_the_block_that_it_was_found_in"
+}

@@ -1,17 +1,20 @@
 //! One card for each kind of answer.
 
+mod heard;
+
 use std::collections::BTreeMap;
 
 use ethm_daemon::Thing;
 use ethm_providers::{ChainId, NameOrigin};
 use ethm_query::{
-    Answer, At, BlockCard, Called, CodeCard, ContractCard, Data, DecodedError, DecodedEvent,
-    EnsCard, NamedView, Primary, Returned, Shown, TransactionCard, WalletCard, panic_words,
+    ActivityCard, Answer, At, BlockCard, Called, CodeCard, ContractCard, Data, DecodedError,
+    DecodedEvent, EnsCard, Followed, Found, Further, GroupKey, NamedView, Older, Primary, Recent,
+    Returned, Shown, Tailed, TransactionCard, USUAL_BLOCKS, WalletCard, panic_words,
 };
 use ethm_state::Chain;
 use ethm_views::{Output, Value, ViewCall};
 
-use super::{Room, amount, money, named, native, party, value, values};
+use super::{Extra, Room, amount, money, named, native, party, value, values};
 use crate::{
     cards::label_of_name,
     line::{self, Line, Page, Style},
@@ -30,26 +33,43 @@ const NAMES: usize = 28;
 const KINDS: usize = 6;
 /// What is left free for the line that says what was left out.
 const LAST: usize = 60;
+/// That there is more, in the fewest words.
+const MORE: &str = "… more: --all";
 /// The shortest that a line is cut to when a card has too little room.
 const SHORTEST: usize = 40;
 
-/// An answer as lines. `ago` is how long ago its block was, when that means
-/// something.
-pub(crate) fn card(answer: &Answer, ago: Option<u64>, cap: Option<usize>) -> Vec<Line> {
+/// An answer as lines, in at most `cap` characters.
+pub(crate) fn card(answer: &Answer, extra: Extra<'_>, cap: Option<usize>) -> Vec<Line> {
     let mut card = Card {
         chain: answer.chain,
         page: Page::new(cap),
         cap,
         rows: Vec::new(),
         what: "line",
-        left_out: None,
+        left_out: Vec::new(),
+        not_shown: Vec::new(),
+    };
+    let writes = |has_change_lists: bool| match extra.writes {
+        Some(writes) => heard::writes(writes),
+        None if has_change_lists && Chain::of(answer.chain).is_some() => {
+            vec![title("writes").text("not read here: --writes has them, each with its proof")]
+        }
+        None => Vec::new(),
     };
     match &answer.data {
         Data::Contract(it) => card.contract(answer, it),
         Data::Wallet(it) => card.wallet(answer, it),
-        Data::Block(it) => card.block(answer, it, ago),
+        Data::Block(it) => card.block(answer, it, extra.ago),
         Data::Transaction(it) => card.transaction(answer, it),
         Data::Calls { calls, round_trips } => card.calls(answer, calls, *round_trips),
+        Data::Event(it) => card.one_event(answer, it),
+        Data::Logs(it) => card.logs(answer, it),
+        Data::Tail(it) => card.tail(
+            answer,
+            it,
+            writes(it.has_change_lists && !it.targets.is_empty()),
+        ),
+        Data::Diff(it) => card.diff(answer, it, writes(it.has_change_lists)),
     }
     card.end(answer)
 }
@@ -72,14 +92,114 @@ pub(crate) fn next(answer: &Answer, things: &[Thing]) -> Vec<Line> {
         Line::from(before).again(thing.clone()).text(after)
     };
     match &answer.data {
-        Data::Contract(it) if is_provable && has(&Thing::Account(it.account.address)) => {
+        Data::Contract(it) if has(&Thing::Account(it.account.address)) => {
             let account = Thing::Account(it.account.address);
-            vec![
-                of("ethm inspect ", &account, ""),
-                of("ethm source ", &account, ""),
-            ]
+            // What the card did not wait for is the first thing to ask for.
+            let all = || Some(format!(" --last {USUAL_BLOCKS}"));
+            let events = it.recent.as_ref().map_or_else(all, further);
+            let has_events = events.is_some();
+            let events = events.map(|after| of("ethm logs ", &account, &after));
+            let source = is_provable.then(|| match has_events {
+                true => of("ethm source ", &account, " --abi"),
+                false => of("ethm source ", &account, ""),
+            });
+            let inspect = (is_provable && !has_events).then(|| of("ethm inspect ", &account, ""));
+            events.into_iter().chain(inspect).chain(source).collect()
         }
-        Data::Contract(_) | Data::Wallet(_) => Vec::new(),
+        Data::Contract(_) => Vec::new(),
+        Data::Wallet(it) => {
+            let activity = it.activity.iter().flat_map(|it| &it.transactions);
+            let newest = activity.map(|it| Thing::Transaction(it.hash)).find(has);
+            let newest = newest.map(|it| of("ethm show ", &it, ""));
+            newest.into_iter().collect()
+        }
+        Data::Event(it) => {
+            let hash = Thing::Transaction(it.transaction);
+            let emitter = Thing::Account(it.emitter.address);
+            let all = [hash, emitter].into_iter().filter(has);
+            all.map(|it| of("ethm show ", &it, "")).collect()
+        }
+        Data::Logs(it) => match &it.found {
+            Found::Events(events) => {
+                let event = heard::event_things(events).find(has);
+                let by = events.iter().map(|it| Thing::Transaction(it.transaction));
+                let event = event.map(|it| of("ethm inspect ", &it, ""));
+                let by = by.into_iter().find(has).map(|it| of("ethm show ", &it, ""));
+                event.into_iter().chain(by).collect()
+            }
+            Found::Groups { groups, .. } => {
+                let keys = groups.iter().flat_map(|it| &it.key);
+                let first = keys.filter_map(|key| match key {
+                    GroupKey::Transaction { hash, .. } => Some(Thing::Transaction(*hash)),
+                    GroupKey::Contract(it) => Some(Thing::Account(it.address)),
+                    GroupKey::Field(it) => match it.value {
+                        Value::Address(it) => Some(Thing::Account(it)),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let first = first.into_iter().find(has);
+                first
+                    .map(|it| of("ethm show ", &it, ""))
+                    .into_iter()
+                    .collect()
+            }
+            Found::Net { flows, .. } => {
+                let lines = || flows.iter().flat_map(|it| it.lost.iter().chain(&it.gained));
+                let by = lines().map(|it| Thing::Transaction(it.by)).find(has);
+                let who = lines()
+                    .map(|it| Thing::Account(it.account.address))
+                    .find(has);
+                let all = by.into_iter().chain(who);
+                all.map(|it| of("ethm show ", &it, "")).collect()
+            }
+        },
+        Data::Tail(it) => {
+            let moved = |it: &&Followed| {
+                let values =
+                    |all: &[Shown]| all.iter().map(|it| it.value.clone()).collect::<Vec<_>>();
+                values(&it.before) != values(&it.after)
+            };
+            let view = it.followed.iter().find(moved);
+            let view = view.map(|it| Thing::View(Box::new(it.view.clone())));
+            let why = view.filter(|it| is_provable && it_has_lists(answer) && has(it));
+            let why = why.map(|it| of("ethm why ", &it, ""));
+            let account = match &it.targets[..] {
+                [one] => Some(Thing::Account(one.account.address)).filter(has),
+                _ => None,
+            };
+            let writes = account.filter(|_| is_provable && it.has_change_lists);
+            let writes = writes.map(|it| of("ethm tail ", &it, " --writes"));
+            let first = match &it.found {
+                Tailed::Targets(blocks) => {
+                    let all = blocks.iter().flat_map(|it| &it.transactions);
+                    all.map(|it| Thing::Transaction(it.hash)).find(has)
+                }
+                Tailed::Blocks(blocks) => {
+                    let all = blocks
+                        .iter()
+                        .rev()
+                        .filter_map(|it| it.block.outcome.as_ref());
+                    let all = all.flat_map(|it| &it.busiest);
+                    all.map(|(it, _)| Thing::Account(it.address))
+                        .into_iter()
+                        .find(has)
+                }
+            };
+            let first = first.map(|it| of("ethm show ", &it, ""));
+            why.into_iter().chain(first).chain(writes).take(2).collect()
+        }
+        Data::Diff(it) => {
+            let account = Thing::Account(it.after.account.address);
+            let by = it.runs.as_ref().and_then(|it| it.by);
+            let by = by.map(|(_, hash)| Thing::Transaction(hash)).filter(has);
+            let by = by.map(|it| of("ethm show ", &it, ""));
+            let event = heard::event_things(&it.samples).find(has);
+            let event = event.map(|it| of("ethm inspect ", &it, ""));
+            let writes = (is_provable && it.has_change_lists && has(&account))
+                .then(|| of("ethm diff ", &account, " --writes"));
+            by.into_iter().chain(event).chain(writes).take(2).collect()
+        }
         Data::Block(it) => {
             let number = answer.at.filter(|_| is_provable).map(|at| at.number);
             let writes = number.map(|it| Line::from(format!("ethm show {it} --writes")));
@@ -110,6 +230,29 @@ pub(crate) fn next(answer: &Answer, things: &[Thing]) -> Vec<Line> {
     }
 }
 
+/// Whether the blocks of an answer can be proven.
+fn it_has_lists(answer: &Answer) -> bool {
+    matches!(&answer.data, Data::Tail(it) if it.has_change_lists)
+}
+
+/// The rest of a `logs` command that looks at the most frequent event of a
+/// contract. None when its name is not one that a command line takes as it is.
+fn further(it: &Recent) -> Option<String> {
+    let (kind, _) = it.kinds.first()?;
+    let is_word = |it: &str| {
+        !it.is_empty()
+            && it.len() <= 40
+            && it.chars().all(|it| it.is_ascii_alphanumeric() || it == '_')
+    };
+    let name = kind.name.as_deref().filter(|it| is_word(it))?;
+    let how = match it.further.as_ref()? {
+        Further::Net => "--net".to_owned(),
+        Further::Group(field) if is_word(field) => format!("--group {field}"),
+        Further::Group(_) => return None,
+    };
+    Some(format!(" {name} --last {USUAL_BLOCKS} {how} --top 5"))
+}
+
 struct Card {
     chain: ChainId,
     page: Page,
@@ -119,8 +262,10 @@ struct Card {
     rows: Vec<Line>,
     /// What one of them is.
     what: &'static str,
-    /// What a line of its own left out.
-    left_out: Option<Line>,
+    /// What was left out of it, each on a line of its own.
+    left_out: Vec<Line>,
+    /// What the card has no line for: how many, and what one is.
+    not_shown: Vec<(usize, &'static str)>,
 }
 
 fn title(name: &str) -> Line {
@@ -197,6 +342,33 @@ fn fit(lines: &mut [Line], most: usize) -> bool {
     }
 }
 
+/// A card in a room that does not have its first line and its last: what the
+/// answer is of, how far to trust it and that there is more, each as far as it
+/// goes.
+fn smallest(lines: Vec<Line>, left_out: &str, answer: &Answer, cap: usize) -> Vec<Line> {
+    let Some(header) = lines.into_iter().next().filter(|_| cap > 1) else {
+        return Vec::new();
+    };
+    let rest = match left_out.is_empty() {
+        true => MORE.into(),
+        false => format!("… not shown: {left_out} · --all"),
+    };
+    let fits = |rest: &String| header.width() + 1 + rest.chars().count() < cap;
+    let rest = Some(rest).filter(fits).unwrap_or_else(|| MORE.into());
+    let rest = Some(Line::new().styled(Style::Faint, rest));
+    // A room of a few words has only the first line.
+    let rest = rest.filter(|rest| cap >= SHORTEST + rest.width());
+    let room = cap - 1 - rest.as_ref().map_or(0, |it| it.width() + 1);
+    let badge = badge(Line::new(), answer);
+    let header = match room.checked_sub(badge.width()) {
+        _ if header.width() <= room => header,
+        // The end of the line is what says how far to trust the rest.
+        Some(room) if room > badge.width() => header.cut(room).then(badge),
+        _ => header.cut(room),
+    };
+    [header].into_iter().chain(rest).collect()
+}
+
 impl Card {
     fn header(&self) -> Line {
         Line::new()
@@ -217,8 +389,8 @@ impl Card {
             title("note").styled(Style::Faint, note)
         });
         let mut notes: Vec<Line> = notes.collect();
-        let last: Vec<Line> = self.left_out.take().into_iter().collect();
-        let mut lines = self.page.lines;
+        let last = std::mem::take(&mut self.left_out);
+        let mut lines = std::mem::take(&mut self.page.lines);
 
         let whole = [&lines[..], &self.rows[..]].concat();
         let after = widths(&last) + widths(next(&whole).as_slice());
@@ -259,7 +431,7 @@ impl Card {
             }
             notes = lines.split_off(count);
             let mut page = Page::new(Some(room.saturating_sub(widths(&lines) + widths(&notes))));
-            for row in self.rows {
+            for row in std::mem::take(&mut self.rows) {
                 // One that comes after a row that was cut would look like the
                 // next one.
                 if cut + gone > 0 || !page.offer(vec![row]) {
@@ -272,19 +444,38 @@ impl Card {
         }
         let next = next(&lines).filter(|_| has_next);
         let mut page = Page::new(None);
-        for line in lines.into_iter().chain(notes).chain(next).chain(last) {
+        for line in lines.into_iter().chain(notes).chain(next) {
             page.push(line);
         }
-        let left_out = match (gone, cut, is_cut) {
-            (0, 0, false) => None,
-            (0, 0, true) => Some("the ends of some lines".into()),
-            (0, cut, _) => Some(plural(cut, self.what)),
-            (gone, cut, _) => Some(plural(gone + cut, "line")),
-        };
-        if let Some(what) = left_out {
-            page.push(Line::new().styled(Style::Faint, format!("… not shown: {what} · {RERUN}")));
+        match (gone, cut) {
+            (0, 0) => {}
+            (0, cut) => self.not_shown(cut, self.what),
+            (gone, cut) => {
+                if cut > 0 {
+                    self.not_shown(cut, self.what);
+                }
+                self.not_shown(gone, "line");
+            }
         }
-        page.lines
+        let not_shown = self.not_shown.iter();
+        let mut left_out: Vec<String> = not_shown
+            .map(|(count, what)| plural(*count as u64, what))
+            .collect();
+        if left_out.is_empty() && is_cut {
+            left_out.push("the ends of some lines".into());
+        }
+        let left_out = left_out.join(", ");
+        if !left_out.is_empty() {
+            let rest = format!("… not shown: {left_out} · {RERUN}");
+            page.push(Line::new().styled(Style::Faint, rest));
+        }
+        for line in last {
+            page.push(line);
+        }
+        match self.cap {
+            Some(cap) if widths(&page.lines) > cap => smallest(page.lines, &left_out, answer, cap),
+            _ => page.lines,
+        }
     }
 
     // --- A contract ---
@@ -332,6 +523,9 @@ impl Card {
         });
         self.page
             .push(title("holds").text(native(chain, it.balance)));
+        if let Some(recent) = &it.recent {
+            self.page.push(self.recent(recent));
+        }
         for (at, read) in it.reads.iter().enumerate() {
             let line = title(if at == 0 { "reads" } else { "" });
             let line = line.text(format!("{}() ", label(&read.function)));
@@ -395,16 +589,57 @@ impl Card {
                 0 => String::new(),
                 silent => format!(" · {silent} gave no answer"),
             };
+            let recent = match it.checked_recent {
+                0 => String::new(),
+                recent => format!(" and {recent} that moved lately"),
+            };
             self.page.push(title("tokens").text(format!(
-                "{} were checked, and no other{silent}",
+                "{}{recent} were checked, and no other{silent}",
                 plural(it.checked as u64, "known token")
             )));
         }
+        if let Some(activity) = &it.activity {
+            self.happened(activity);
+        }
         if left_out > 0 {
             let cut = plural(left_out, "token");
-            self.left_out =
-                Some(Line::new().styled(Style::Faint, format!("… not shown: {cut} · {RERUN}")));
+            self.left_out
+                .push(Line::new().styled(Style::Faint, format!("… not shown: {cut} · {RERUN}")));
         }
+    }
+
+    fn happened(&mut self, it: &ActivityCard) {
+        let blocks = plural(it.blocks.count(), "block");
+        let of_blocks = it.transactions.iter();
+        let of_blocks = of_blocks
+            .filter(|line| line.block >= it.blocks.from)
+            .count();
+        let before = it.transactions.len() - of_blocks;
+        let mut line = title("recent").text(match (of_blocks, it.more) {
+            (0, _) => format!("nothing in the last {blocks}"),
+            (count, true) => format!("the newest {count} of the last {blocks}"),
+            (count, false) => format!(
+                "{} in the last {blocks}",
+                plural(count as u64, "transaction")
+            ),
+        });
+        if before > 0 {
+            line = line.text(format!(" · {before} older of its own"));
+        }
+        self.page.push(match &it.older {
+            None => line,
+            Some(Older::NotKept) => {
+                line.text(" · older ones need an archive node: give one with --rpc")
+            }
+            Some(Older::Failed(problem)) => {
+                let problem: String = escaped(problem).chars().take(80).collect();
+                line.text(format!(" · older ones are not known: {problem}"))
+            }
+        });
+        for one in &it.transactions {
+            self.rows.push(self.activity(one));
+        }
+        self.what = "transaction";
     }
 
     fn ens(&self, it: &EnsCard, has_name: bool) -> Line {
@@ -463,7 +698,10 @@ impl Card {
             gas(it.gas_limit)
         );
         if let Some(fee) = it.base_fee {
-            txs += &format!(" · base fee {} gwei", amount(fee, 9));
+            txs += &format!(
+                " · base fee {} gwei",
+                amount(alloy_primitives::U512::from(fee), 9)
+            );
         }
         self.page.push(title("txs").text(txs));
         // Only receipts say what came of the transactions.
@@ -579,7 +817,7 @@ impl Card {
         self.what = "account";
         if self.cap.is_none() {
             self.rows
-                .extend(it.events.iter().map(|it| event(chain, it)));
+                .extend(it.events.iter().map(|it| heard::whole_event(chain, it)));
         }
     }
 

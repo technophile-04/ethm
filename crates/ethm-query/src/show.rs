@@ -12,17 +12,14 @@ use crate::{
 };
 
 impl Command<'_> {
-    pub(crate) fn show(mut self, target: &Target) -> Result<Answer, QueryError> {
+    pub(crate) fn show(self, target: &Target) -> Result<Answer, QueryError> {
         match target {
-            Target::Block(at) => {
-                // A block that is named is the block to answer at.
-                self.at = *at;
-                self.block()
-            }
+            Target::Block(_) => self.block(),
             Target::Transaction(hash) => self.transaction(*hash),
             Target::Handle(handle) => match self.handles.resolve(handle)? {
                 Meant::Transaction(hash) => self.transaction(hash),
                 Meant::Account(_) => self.shown_account(target),
+                Meant::Event { .. } => self.event_of(handle, None),
                 Meant::View(_) => Err(QueryError::Usage(format!(
                     "{handle} is a View: `ethm call {handle}` runs it again"
                 ))),
@@ -35,6 +32,7 @@ impl Command<'_> {
         let resolved = self.account(target)?;
         let address = resolved.address;
         self.is_target(address);
+        let mut asking = None;
         let (data, names) = self.settled(|command| {
             // What is known of a contract is enough to ask for the rest at
             // once. A name mostly stands for a wallet, and its block is known
@@ -49,8 +47,12 @@ impl Command<'_> {
                 let names = card.names();
                 return Ok(Some((Data::Wallet(Box::new(card)), names)));
             }
+            if asking.is_none() {
+                asking = Some(command.ask_recent(address)?);
+            }
             let card = command.contract_card(&resolved)?;
-            Ok(card.map(|card| {
+            Ok(card.map(|mut card| {
+                card.recent = asking.as_ref().and_then(|it| command.recent(it));
                 let names = card.names();
                 (Data::Contract(Box::new(card)), names)
             }))

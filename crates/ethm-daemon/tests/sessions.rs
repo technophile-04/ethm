@@ -22,7 +22,9 @@ use ethm_daemon::{
     Answer, Baseline, Build, Client, ConnectError, Home, Read, Reply, Request, SourceWant, Target,
     Thing, Verb, Why, serve,
 };
-use ethm_state::{BlockId, Chain, Endpoints, FixtureBackend};
+use ethm_providers::BlockRef;
+use ethm_query::BlockAt;
+use ethm_state::{Chain, Endpoints, FixtureBackend};
 use serde_json::json;
 
 const PROXY: Address = address!("d5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d");
@@ -184,13 +186,15 @@ impl Reader {
             },
             2 | 3 => Verb::Tail {
                 contracts: [vec![], vec![contract]][self.numbers.next(2)].clone(),
-                from: [None, Some(4_317_228)][self.numbers.next(2)],
+                from: [None, Some(BlockRef::Number(4_317_228).into())][self.numbers.next(2)],
+                last: None,
+                moves: true,
                 after: None,
                 wait_ms: 0,
             },
             4 => Verb::Diff {
                 contract,
-                after: [None, Some(4_317_226)][self.numbers.next(2)],
+                after: [None, Some(BlockRef::Number(4_317_226).into())][self.numbers.next(2)],
                 last: None,
             },
             5 => Verb::Source {
@@ -232,8 +236,9 @@ impl Reader {
             },
             registry: None,
             layouts: Vec::new(),
-            block: BlockId::Latest,
+            block: BlockAt::default(),
             delta: delta[self.numbers.next(4)],
+            is_beside: false,
             verb,
         };
         let asked = format!("{:?} {:?}", read.delta, read.verb);

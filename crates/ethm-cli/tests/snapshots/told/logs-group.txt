@@ -1,0 +1,9 @@
+$ ethm logs PoolManager Swap --last 10 --group id --top 5
+mainnet PoolManager 0x0000…8a90 @c22 · Swap · blocks 26,751,231..26,751,240 (108 s) · rpc · partial abi
+136 events in 103 transactions · 66 groups by id
+     10  0xe500…a657  amount0 -90.043539 "USDC"  amount1 0.055592 "WETH"
+      8  0xefb1…7804  amount0 -0.0419274 ETH  amount1 0.441005 "wTAO"
+      6  0x395f…13a5  amount0 -33,613.135538 "USDC"  amount1 33,647.339311 "USDT"
+      6  0x5993…615e  amount0 -26.028 ETH  amount1 0.840047 "WBTC"
+      6  0x00b9…22d7  amount0 0.296646 ETH  amount1 -480.448129 "USDC"
+… not shown: 61 groups · add --all to list them

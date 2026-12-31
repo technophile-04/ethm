@@ -1,0 +1,10 @@
+$ ethm logs USDC Transfer --last 5
+mainnet USDC 0xa0b8…eb48 @c1 · Transfer · blocks 26,751,236..26,751,240 (48 s) · rpc · partial abi
+449 events in 285 transactions
+@e1 block 26,751,240  from 0x080c…607d @c12, to 0x7ab6…cccf @c13, value 255 "USDC" · @tx8
+@e2 block 26,751,240  from UniversalRouter 0x66a9…a8af @c14, to 0xe407…f853 @c15, value 1.552073 "USDC" · @tx9
+@e3 block 26,751,240  from 0x7bb8…37cb @c16, to UniversalRouter 0x66a9…a8af, value 1.552073 "USDC" · @tx9
+@e4 block 26,751,240  from 0x75a0…4da9 @c17, to 0x03ba…a436 @c18, value 31.119865 "USDC" · @tx10
+@e5 block 26,751,240  from 0xa31d…c16e @c19, to 0x5827…5cb0 @c20, value 0.0001 "USDC" · @tx11
+next     ethm inspect @e1 · ethm show @tx8
+… not shown: 444 events · add --all to list them

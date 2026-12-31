@@ -1,6 +1,6 @@
 //! The seam to a node, and the node over HTTP behind it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{
@@ -68,6 +68,16 @@ pub trait ChainRpc: Send + Sync {
     /// has no such thing says `null`. All calls go out together, so they take
     /// one round trip.
     fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>>;
+
+    /// The same, when nobody wants an answer to what is sent after
+    /// `last_start`. It is for a node that sends calls again on its own.
+    fn send_until(
+        &self,
+        calls: &[RpcCall],
+        _last_start: Option<Instant>,
+    ) -> Vec<Result<Box<RawValue>, RpcError>> {
+        self.send(calls)
+    }
 }
 
 /// A node over HTTP.
@@ -90,13 +100,21 @@ impl ChainRpc for LiveRpc {
     }
 
     fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
+        self.send_until(calls, None)
+    }
+
+    fn send_until(
+        &self,
+        calls: &[RpcCall],
+        last_start: Option<Instant>,
+    ) -> Vec<Result<Box<RawValue>, RpcError>> {
         let calls: Vec<Call> = calls
             .iter()
             .map(|call| Call::new(call.method, call.params.clone(), "it"))
             .collect();
         let null = || to_raw_value(&()).expect("null is JSON");
         self.0
-            .hear(&calls, None)
+            .hear(&calls, None, last_start)
             .into_iter()
             .map(|answer| answer.or_else(|none| none.heard.map_or_else(|| Ok(null()), Err)))
             .collect()
@@ -425,7 +443,7 @@ mod tests {
     fn nothing_is_kept_of_a_public_name_that_leads_to_this_machine() {
         let recording = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/rpc/hoodi-block.json"
+            "/../../fixtures/rpc/hoodi-block.json.gz"
         );
         let recording = ReplayRpc::open(recording.as_ref()).unwrap();
         let recording = recording.recording().clone();

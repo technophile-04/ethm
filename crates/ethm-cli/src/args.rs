@@ -6,9 +6,8 @@ use alloy_primitives::{B256, U256};
 use clap::{Parser, Subcommand, ValueEnum};
 use ethm_core::Class;
 use ethm_daemon::Target;
-use ethm_providers::{BlockRef, ChainId, Pinned};
-use ethm_query::OutputSelector;
-use ethm_state::BlockId;
+use ethm_providers::ChainId;
+use ethm_query::{BlockAt, Last, OutputSelector};
 
 use crate::{Failure, line::Color, scope::Strict, text, words};
 
@@ -28,13 +27,15 @@ pub(crate) struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant, reason = "there is one for each run")]
 pub(crate) enum Command {
     #[command(flatten)]
     Read(Reading),
-    /// What an agent needs to know to use this program, for this version.
+    /// What an agent needs to know to use this program, for this version. It
+    /// lists the topics when nothing follows.
     Skills {
         #[command(subcommand)]
-        command: Skills,
+        command: Option<Skills>,
     },
     /// The warm process that answers. It starts by itself.
     Daemon {
@@ -105,19 +106,82 @@ pub(crate) enum Reading {
         #[command(flatten)]
         named: Named,
     },
+    /// What did these contracts emit? The events of some blocks, or what they
+    /// come to with --net, --group or --tx. With --block alone, those of that
+    /// block.
+    Logs {
+        /// The contracts, and after them the event: its name, such as
+        /// `Transfer`, or `name(types)`. Without a contract, those of all.
+        #[arg(value_name = "TARGET|EVENT")]
+        what: Vec<String>,
+        /// The last blocks: how many, or the time they took, such as `10m`.
+        /// [default: 50]
+        #[arg(long, value_name = "N|TIME", value_parser = last, conflicts_with = "from")]
+        last: Option<Last>,
+        /// The first block: a number, or `-50` for the one 50 before the
+        /// newest.
+        #[arg(long, value_name = "BLOCK", value_parser = block, allow_hyphen_values = true)]
+        from: Option<BlockAt>,
+        /// The last block.
+        #[arg(long, value_name = "BLOCK", value_parser = block, allow_hyphen_values = true)]
+        to: Option<BlockAt>,
+        /// Only events in which a field has this value. Repeatable.
+        #[arg(long = "where", value_name = "FIELD=VALUE", value_parser = field)]
+        fields: Vec<(String, String)>,
+        /// Only events that have this address in an indexed field.
+        #[arg(long, value_name = "ADDRESS")]
+        involving: Option<String>,
+        /// Count and add up by the values of these fields, or by `contract`,
+        /// `event`, `block` or `tx`.
+        #[arg(
+            long,
+            value_name = "FIELD,FIELD",
+            value_delimiter = ',',
+            group = "form"
+        )]
+        group: Vec<String>,
+        /// What each account gained and lost of each token.
+        #[arg(long, group = "form")]
+        net: bool,
+        /// One line for each transaction.
+        #[arg(long, group = "form")]
+        tx: bool,
+        /// Show only the first N. [default: 10, or 5 each way with --net]
+        #[arg(long, value_name = "N")]
+        top: Option<usize>,
+        /// Put the largest first by this field, or by `count`.
+        #[arg(long, value_name = "FIELD", conflicts_with = "net")]
+        by: Option<String>,
+        #[command(flatten)]
+        named: Named,
+    },
     /// What happened since the last look? Each session has its own place.
     Tail {
-        /// Only these contracts. Without any, every write of each block.
+        /// Only these accounts. Without any, one line for each block.
         contracts: Vec<String>,
+        /// The last blocks, whatever was read before: how many, or the time
+        /// they took. [default for the first look: 10]
+        #[arg(long, value_name = "N|TIME", value_parser = last, conflicts_with = "from")]
+        last: Option<Last>,
         /// Start at this block, whatever was read before.
-        #[arg(long, value_name = "BLOCK")]
-        from: Option<u64>,
+        #[arg(long, value_name = "BLOCK", value_parser = block, allow_hyphen_values = true)]
+        from: Option<BlockAt>,
+        /// End at this block.
+        #[arg(long, value_name = "BLOCK", value_parser = block, allow_hyphen_values = true)]
+        to: Option<BlockAt>,
         /// Keep running and print each new block as it comes.
         #[arg(long)]
         follow: bool,
-        /// Only writes of one class. The counts stay those of all.
+        /// The storage writes, each with its proof, where the chain has
+        /// Change Lists.
+        #[arg(long)]
+        writes: bool,
+        /// Only writes of one class. The counts stay those of all. It implies
+        /// --writes.
         #[arg(long, value_name = "CLASS")]
         only: Option<Only>,
+        #[command(flatten)]
+        named: Named,
         #[command(flatten)]
         given: Given,
     },
@@ -125,22 +189,29 @@ pub(crate) enum Reading {
     Diff {
         /// A contract, or a block recorded by `cargo xtask record`.
         target: String,
-        /// `<after>..<to>`: from the end of one block to the end of another.
-        #[arg(value_name = "BLOCK..BLOCK")]
+        /// `<after>..<to>`: from the end of one block to the end of another,
+        /// such as `-20..latest`.
+        #[arg(value_name = "BLOCK..BLOCK", allow_hyphen_values = true)]
         range: Option<String>,
-        /// The last N blocks.
-        #[arg(long, value_name = "N", conflicts_with = "range")]
-        last: Option<u64>,
+        /// The last blocks: how many, or the time they took. [default: 10]
+        #[arg(long, value_name = "N|TIME", value_parser = last, conflicts_with = "range")]
+        last: Option<Last>,
+        /// The storage writes between, each with its proof, where the chain
+        /// has Change Lists.
+        #[arg(long)]
+        writes: bool,
         /// Only this transaction of a recorded block: its index, or its hash.
         #[arg(long, value_name = "INDEX|HASH")]
         tx: Option<String>,
+        #[command(flatten)]
+        named: Named,
         #[command(flatten)]
         given: Given,
     },
     /// What is proven of this? The code, the named storage and the recent
     /// writes of a contract, or everything behind a handle, step by step.
     Inspect {
-        /// A contract, or a handle such as @w1.
+        /// A contract, or a handle such as @w1 or @e1.
         target: String,
         #[command(flatten)]
         given: Given,
@@ -283,9 +354,10 @@ pub(crate) struct Globals {
         default_missing_value = "unverified"
     )]
     pub(crate) strict: Option<Strict>,
-    /// The block to read at: a number, `latest`, `finalized` or a hash.
-    #[arg(long, global = true, value_name = "BLOCK", value_parser = block_id)]
-    pub(crate) block: Option<BlockId>,
+    /// The block to read at: a number, `latest`, `finalized`, a hash, or `-10`
+    /// for the one 10 before the newest.
+    #[arg(long, global = true, value_name = "BLOCK", value_parser = block, allow_hyphen_values = true)]
+    pub(crate) block: Option<BlockAt>,
     /// Print every line: no character cap.
     #[arg(long, global = true, conflicts_with = "max_chars")]
     pub(crate) all: bool,
@@ -406,17 +478,30 @@ fn lines(text: &str) -> Result<(usize, usize), String> {
         .ok_or_else(|| "write it as <first>-<last>, such as 10-60".into())
 }
 
-fn block_id(text: &str) -> Result<BlockId, String> {
-    match text {
-        "latest" => Ok(BlockId::Latest),
-        "finalized" => Ok(BlockId::Finalized),
-        _ => match ethm_query::block_ref(text) {
-            Some(BlockRef::Number(number)) => Ok(BlockId::Number(number)),
-            _ if text.len() == 66 => text
-                .parse()
-                .map(BlockId::Hash)
-                .map_err(|_| "not a block hash".into()),
-            _ => Err("a block is a number, `latest`, `finalized` or a 0x hash".into()),
+fn field(text: &str) -> Result<(String, String), String> {
+    let parts = text.split_once('=');
+    let (field, value) = parts.ok_or("write it as <field>=<value>, such as to=@c1")?;
+    if field.is_empty() || value.is_empty() {
+        return Err("a field and a value are both needed".into());
+    }
+    Ok((field.into(), value.into()))
+}
+
+fn block(text: &str) -> Result<BlockAt, String> {
+    BlockAt::read(text).ok_or_else(|| {
+        "a block is a number, `latest`, `finalized`, a 0x hash, or `-10` for the one 10 before the newest"
+            .into()
+    })
+}
+
+/// How many blocks, or how much time they took.
+fn last(text: &str) -> Result<Last, String> {
+    match text.replace([',', '_'], "").parse() {
+        Ok(0) => Err("0 blocks are none to read".into()),
+        Ok(blocks) => Ok(Last::Blocks(blocks)),
+        Err(_) => match duration(text) {
+            Ok(time) if time.as_secs() > 0 => Ok(Last::Seconds(time.as_secs())),
+            _ => Err("give a number of blocks, or a time such as 90s, 10m or 2h".into()),
         },
     }
 }
@@ -442,7 +527,7 @@ fn duration(text: &str) -> Result<Duration, String> {
 
 /// What a user pointed at, with the block when it is one. What each form means
 /// is a rule of [`ethm_query::Target`]. `block` is the one in `--block`.
-pub(crate) fn target(text: &str) -> Result<(Target, Option<BlockId>), Failure> {
+pub(crate) fn target(text: &str) -> Result<(Target, Option<BlockAt>), Failure> {
     use ethm_query::Target as Form;
 
     if text == "block" {
@@ -454,48 +539,46 @@ pub(crate) fn target(text: &str) -> Result<(Target, Option<BlockId>), Failure> {
         Form::Handle(handle) => (Target::Handle(handle), None),
         Form::Ens(name) => (Target::Name(name), None),
         Form::Label(name) => (Target::Label(name), None),
-        Form::Block(BlockRef::Latest) => (Target::Block, Some(BlockId::Latest)),
-        Form::Block(BlockRef::Finalized) => (Target::Block, Some(BlockId::Finalized)),
-        Form::Block(BlockRef::Number(number)) => (Target::Block, Some(BlockId::Number(number))),
-        Form::Block(BlockRef::Hash(hash) | BlockRef::At(Pinned { hash, .. })) => {
-            (Target::Block, Some(BlockId::Hash(hash)))
-        }
+        Form::Block(block) => (Target::Block, Some(block)),
     })
 }
 
 /// A `<after>..<to>` range. Either end may be left out: the start is then
-/// the session's last look, and the end the block in `--block`.
-pub(crate) fn range(text: &str) -> Result<(Option<u64>, Option<BlockId>), Failure> {
+/// where the command starts by itself, and the end the block in `--block`.
+pub(crate) fn range(text: &str) -> Result<(Option<BlockAt>, Option<BlockAt>), Failure> {
     let wrong = || {
         Failure::usage(format!(
-            "{} is not a range of blocks, such as 4317225..4317230",
+            "{} is not a range of blocks, such as 4317225..4317230 or -20..latest",
             words::quoted(text)
         ))
     };
     let (after, to) = text.split_once("..").ok_or_else(wrong)?;
-    let after = match after {
-        "" => None,
-        number => Some(number.parse().map_err(|_| wrong())?),
+    let end = |text: &str| match text {
+        "" => Ok(None),
+        text => BlockAt::read(text).map(Some).ok_or_else(wrong),
     };
-    let to = match to {
-        "" => None,
-        block => Some(block_id(block).map_err(|_| wrong())?),
-    };
-    Ok((after, to))
+    Ok((end(after)?, end(to)?))
 }
 
 #[cfg(test)]
 mod tests {
+    use ethm_providers::BlockRef;
+
     use super::*;
+
+    fn number(number: u64) -> BlockAt {
+        BlockRef::Number(number).into()
+    }
 
     /// The rest is in `ethm_query::Target`, which reads them all.
     #[test]
     fn a_target_that_is_a_block_says_which() {
         let read = |text: &str| target(text).ok();
-        let number = |number| Some((Target::Block, Some(BlockId::Number(number))));
-        assert_eq!(read("4317229"), number(4_317_229));
-        assert_eq!(read("4,317,229"), number(4_317_229));
-        assert_eq!(read("latest"), Some((Target::Block, Some(BlockId::Latest))));
+        let block = |block| Some((Target::Block, Some(block)));
+        assert_eq!(read("4317229"), block(number(4_317_229)));
+        assert_eq!(read("4,317,229"), block(number(4_317_229)));
+        assert_eq!(read("latest"), block(BlockRef::Latest.into()));
+        assert_eq!(read("latest-10"), block(BlockAt::Back(10)));
         assert_eq!(read("block"), Some((Target::Block, None)));
         assert_eq!(
             read("Vitalik.eth"),
@@ -504,13 +587,44 @@ mod tests {
         assert!(read("fixtures/blocks/x.json").is_none());
     }
 
+    /// A block before the newest one starts with a dash, as an option does.
+    #[test]
+    fn a_block_before_the_newest_is_no_option() {
+        let read = |line: &str| Cli::try_parse_from(line.split(' ')).map_err(|it| it.to_string());
+        for line in [
+            "ethm show USDC --block -10",
+            "ethm call USDC name --block latest-10",
+            "ethm --block -10 tail",
+        ] {
+            assert_eq!(read(line).unwrap().globals.block, Some(BlockAt::Back(10)));
+        }
+        let Command::Read(Reading::Logs { from, to, .. }) =
+            read("ethm logs USDC --from -50 --to -5").unwrap().command
+        else {
+            panic!("that is `logs`");
+        };
+        assert_eq!(
+            (from, to),
+            (Some(BlockAt::Back(50)), Some(BlockAt::Back(5)))
+        );
+        let Command::Read(Reading::Diff { range, writes, .. }) =
+            read("ethm diff USDC -20..latest --writes").unwrap().command
+        else {
+            panic!("that is `diff`");
+        };
+        assert_eq!((range.as_deref(), writes), (Some("-20..latest"), true));
+    }
+
     #[test]
     fn ranges_slots_and_times_are_read_or_refused_whole() {
         let ends = |text: &str| range(text).ok();
-        assert_eq!(ends("5..9"), Some((Some(5), Some(BlockId::Number(9)))));
-        assert_eq!(ends("5.."), Some((Some(5), None)));
-        assert_eq!(ends("..latest"), Some((None, Some(BlockId::Latest))));
-        for bad in ["5", "a..b", "5...9", "latest..5"] {
+        assert_eq!(ends("5..9"), Some((Some(number(5)), Some(number(9)))));
+        assert_eq!(ends("5.."), Some((Some(number(5)), None)));
+        assert_eq!(ends("..latest"), Some((None, Some(BlockAt::default()))));
+        let back = |blocks| Some(BlockAt::Back(blocks));
+        assert_eq!(ends("-20..-5"), Some((back(20), back(5))));
+        assert_eq!(ends("latest-20.."), Some((back(20), None)));
+        for bad in ["5", "a..b", "5...9", "5..-", "--..5", "--nothing"] {
             assert!(ends(bad).is_none(), "{bad}");
         }
         assert_eq!(slot_check("5=owner"), Ok((U256::from(5), "owner".into())));
@@ -528,6 +642,16 @@ mod tests {
         for bad in ["90", "s", "1d", "18446744073709551615h"] {
             assert!(duration(bad).is_err(), "{bad}");
         }
+        for (text, blocks) in [
+            ("50", Last::Blocks(50)),
+            ("1,000", Last::Blocks(1_000)),
+            ("10m", Last::Seconds(600)),
+        ] {
+            assert_eq!(last(text), Ok(blocks), "{text}");
+        }
+        assert!(last("0").is_err() && last("1d").is_err() && last("500ms").is_err());
+        assert_eq!(field("to=a=b"), Ok(("to".into(), "a=b".into())));
+        assert!(field("to").is_err() && field("=1").is_err() && field("to=").is_err());
         assert_eq!(lines("10-60"), Ok((10, 60)));
         assert!(lines("0-5").is_err() && lines("9-5").is_err());
     }

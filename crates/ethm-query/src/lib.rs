@@ -1,14 +1,19 @@
 //! What a question is answered with.
 //!
-//! [`Engine`] is asked `show` and `call` on the told path (ADR 0014) and gives
-//! an [`Answer`]: typed, for one chain, about one block, with a [`Trust`] that
-//! says where its values and its names came from.
+//! [`Engine`] is asked `show`, `call`, `logs`, `tail` and `diff` on the told
+//! path (ADR 0014) and gives an [`Answer`]: typed, for one chain, held to one
+//! block, with a [`Trust`] that says where its values and its names came from.
+//! `logs` alone can be asked with a `State` too, and then its logs are those
+//! that the headers commit to.
 //!
 //! The rules that live here and nowhere else:
 //!
 //! - what a target is ([`Target`]). Text that the chain supplied never says
 //!   which address is meant: a token can call itself anything.
 //! - how events and errors are decoded, and whose ABI is tried first.
+//! - which logs a question means, and what they come to: `logs/picked.rs`.
+//! - what an account gained and lost, from the logs of token movements, and
+//!   that every sum is exact: `total.rs`.
 //! - which token an integer is an amount of ([`UnitRules`]). An integer that
 //!   no rule and no `--unit` speaks of is never scaled.
 //! - the Trust Badge (ADR 0015).
@@ -25,24 +30,35 @@ mod answer;
 mod badge;
 mod call;
 mod decode;
+mod diff;
 mod engine;
+mod events;
 mod known;
+mod logs;
 mod show;
+mod spans;
+mod tail;
 mod target;
+mod total;
 mod units;
 
 pub use amount::{Amount, Price, Token};
 pub use answer::{
-    Answer, At, BlockCard, BlockOutcome, CallCard, Called, CalledFunction, CodeCard, ContractCard,
-    Data, DecodedError, DecodedEvent, EnsCard, Money, Moved, Named, NamedView, Party, Primary,
-    ProxyCard, Read, Reading, Returned, Sent, Shown, SourceCard, TransactionCard, WalletCard,
-    Wrong,
+    ActivityCard, ActivityLine, Answer, At, BlockCard, BlockLine, BlockOutcome, Blocks, CallCard,
+    Called, CalledFunction, CodeCard, ContractCard, Data, DecodedError, DecodedEvent, DiffCard,
+    EnsCard, Flow, Followed, Found, Further, Group, GroupKey, Kind, LogsCard, Money, Moved, Named,
+    NamedView, NetLine, Older, Party, Primary, ProxyCard, Read, ReadChange, Reading, Recent,
+    Returned, RunChange, Sent, Shown, SourceCard, Subject, TailBlock, TailCard, TailTransaction,
+    Tailed, TransactionCard, ViewMove, WalletCard, Wrong,
 };
 pub use badge::{NameWord, Trust, ValueWord};
 pub use call::{CallText, Calls, Function, MOST_CALLS, OutputSelector};
 pub use decode::panic_words;
+pub use diff::{DiffAsked, USUAL_DIFF};
 pub use engine::{
     Asked, Engine, HandleError, Handles, Meant, NoHandles, QueryError, Sources, no_label,
 };
-pub use target::{Target, block_ref};
+pub use logs::{BlocksAsked, Last, LogsAsked, LogsForm, MOST_EVENTS, MOST_WHOLE, USUAL_BLOCKS};
+pub use tail::{MOST_TAIL, MOST_TAIL_WHOLE, TailAsked, USUAL_TAIL};
+pub use target::{BlockAt, Target};
 pub use units::{UnitRules, UnitRulesError};

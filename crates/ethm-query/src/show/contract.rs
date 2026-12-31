@@ -1,20 +1,43 @@
 //! A contract: its code, its source, and what it says of itself.
 
+use std::{
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
 use alloy_json_abi::{Function, StateMutability};
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::{SolCall, sol};
 use ethm_providers::{
-    BlockRef, Called, ContractCall, MULTICALL3, Resolved, ResolvedBy, StateQuery,
+    BlockRange, BlockRef, Called, ContractCall, Enough, LogFilter, MULTICALL3, NewestLogs,
+    Resolved, ResolvedBy, RpcFailure, StateQuery,
 };
 use ethm_state::ProxyPattern;
 use ethm_views::{ViewSpec, decoded};
 
 use crate::{
-    answer::{ContractCard, ProxyCard, Read},
+    answer::{Blocks, ContractCard, Further, ProxyCard, Read, Recent},
     decode,
     engine::{Command, QueryError},
+    events::Ledger,
     known::Questions,
+    logs::{Heard, MOST_EVENTS},
+    spans::Needed,
 };
+
+/// How many blocks a card looks for events in. A busy token emits thousands in
+/// more of them, and a node takes seconds for those.
+const RECENT_BLOCKS: u64 = 10;
+/// The longest that a card waits for them.
+const RECENT_WITHIN: Duration = Duration::from_millis(450);
+
+/// Logs that somebody was asked for.
+pub(super) struct Asking {
+    range: BlockRange,
+    until: Instant,
+    heard: mpsc::Receiver<Result<NewestLogs, RpcFailure>>,
+}
 
 /// The most functions that are asked.
 const MOST_READS: usize = 24;
@@ -57,9 +80,10 @@ sol! {
 
 impl Command<'_> {
     /// One round trip, and one before it when nobody has asked for the head yet.
+    /// What it emitted lately is asked for beside that.
     /// The contract is looked at again in it. None when it runs other code than
     /// what was known of it.
-    pub(super) fn contract_card(
+    pub(crate) fn contract_card(
         &mut self,
         resolved: &Resolved,
     ) -> Result<Option<ContractCard>, QueryError> {
@@ -110,7 +134,7 @@ impl Command<'_> {
                 named.extend(rule.named(place, &|call| questions.returned(call)));
             });
         }
-        self.learn_named(named)?;
+        self.learn_named(named, &Needed::new())?;
 
         if let Some(failure) = questions.unanswered() {
             self.note(&format!("not every function was read: {failure}"));
@@ -156,7 +180,73 @@ impl Command<'_> {
             balance,
             reads: said,
             readable: readable.len(),
+            recent: None,
         }))
+    }
+
+    /// Asks for what a contract emitted lately, beside whatever is asked next.
+    /// A contract that emits a lot takes a node long, and then the card goes
+    /// without it.
+    pub(super) fn ask_recent(&mut self, address: Address) -> Result<Asking, QueryError> {
+        let head = self.pin()?;
+        let range = BlockRange {
+            from: (head.number + 1).saturating_sub(RECENT_BLOCKS),
+            to: head.number,
+        };
+        let filter = LogFilter {
+            addresses: vec![address],
+            topics: Vec::new(),
+        };
+        let until = Instant::now() + RECENT_WITHIN;
+        let enough = Enough {
+            logs: Some(MOST_EVENTS),
+            until: Some(until),
+        };
+        let (send, heard) = mpsc::channel();
+        let rpc = self.rpc.for_command();
+        thread::spawn(move || send.send(rpc.newest_logs(&filter, range, enough)));
+        Ok(Asking {
+            range,
+            until,
+            heard,
+        })
+    }
+
+    /// Takes in what [`Command::ask_recent`] asked for.
+    pub(super) fn recent(&mut self, asking: &Asking) -> Option<Recent> {
+        let left = asking.until.saturating_duration_since(Instant::now());
+        let newest = match asking.heard.recv_timeout(left) {
+            Ok(Ok(newest)) => newest,
+            Ok(Err(failure)) => {
+                self.note(&format!("its last events are missing: {failure}"));
+                return None;
+            }
+            Err(_) => {
+                self.note("its last events were not there in time: `ethm logs` waits for them");
+                return None;
+            }
+        };
+        let heard: Vec<Heard> = newest.logs.into_iter().map(|it| self.hear(it)).collect();
+        let kinds = self.kinds(heard.iter());
+        let top = kinds.first().and_then(|(kind, _)| kind.name.as_deref());
+        let further = top.and_then(|top| {
+            let of_top = heard.iter().find(|it| it.is_called(top))?;
+            match self.enter(&mut Ledger::default(), &of_top.log) {
+                Some(_) => Some(Further::Net),
+                None => of_top.first_indexed().map(Further::Group),
+            }
+        });
+        Some(Recent {
+            blocks: Blocks {
+                from: newest.from,
+                to: asking.range.to,
+                seconds: None,
+                asked: (newest.from != asking.range.from).then_some(asking.range.from),
+            },
+            count: heard.len(),
+            kinds,
+            further,
+        })
     }
 
     fn balance(&mut self, address: Address) -> Result<U256, QueryError> {

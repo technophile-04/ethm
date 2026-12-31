@@ -12,6 +12,7 @@ publish.workspace = true
 alloy-json-abi = { workspace = true, features = ["std"] }
 alloy-primitives = { workspace = true, features = ["std", "serde"] }
 alloy-sol-types = { workspace = true, features = ["std"] }
+flate2.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
 thiserror = { workspace = true, features = ["std"] }

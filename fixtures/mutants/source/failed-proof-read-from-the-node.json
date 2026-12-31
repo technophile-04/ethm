@@ -1,8 +1,8 @@
 {
   "about": "A proof that fails is answered by what the same node says.",
   "file": "crates/ethm-cli/src/ask.rs",
-  "find": "if !only_proven && failure.code == \"not_available\" =>",
-  "replace": "if !only_proven =>",
+  "find": "if proof == Proof::First && failure.code == \"not_available\" =>",
+  "replace": "if proof == Proof::First =>",
   "package": "ethm-cli",
   "test": "told",
   "caught_by": "a_proof_that_fails_is_never_answered_by_the_word_of_the_node"

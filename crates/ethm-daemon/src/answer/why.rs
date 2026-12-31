@@ -119,7 +119,7 @@ impl Reader<'_> {
     }
 
     fn call(&self, target: Address, signature: &str, args: &[String]) -> Result<ViewCall> {
-        let header = self.state.find(self.read.block)?;
+        let header = self.asked()?;
         let at = StatePoint::end(header.hash());
         let identity = self.layouts.identity(target, at)?;
         if !identity.has_code() {
@@ -150,7 +150,7 @@ impl Reader<'_> {
     /// Runs a View, and says what moved it. With `resumes` that is since
     /// this session last saw it, and otherwise in the block asked about.
     fn viewed(&self, call: ViewCall, resumes: bool) -> Result<Viewed> {
-        let to = self.state.find(self.read.block)?;
+        let to = self.asked()?;
         let view = Thing::View(Box::new(call.clone().into()));
         let of = format!("{} {}", self.read.chain, key(self.read.chain.into(), &view));
         let seen = self.session().watched(&of).cloned();

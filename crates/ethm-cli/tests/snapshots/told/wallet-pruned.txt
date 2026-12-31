@@ -1,0 +1,8 @@
+$ ethm show 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045
+mainnet "vitalik.eth" 0xd8da…6045 @c1 at block 26,751,268 · rpc
+name     its primary name
+account  nonce 5,979 · delegates to AmbireAccount7702 0x5a7f…6f6d @c2 (EIP-7702)
+holds    5.994036 ETH · 55.500364 "USDC" · 362.290488 "USDT" · 2.206368 "WETH" · 14.372082 "DAI" · 43.091714 "sUSDS" · 14 more
+tokens   32 known tokens were checked, and no other
+recent   nothing in the last 50 blocks · older ones need an archive node: give one with --rpc
+… not shown: 14 tokens · add --all to list them

@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use alloy_primitives::{Address, address};
+use alloy_primitives::{Address, U64, address};
 use alloy_sol_types::{SolCall, sol};
 
 use super::{Answer, Called, ContractCall, Rpc, by_hash};
@@ -13,6 +13,7 @@ use crate::{
     answers::Pinned,
     chain_rpc::{RpcCall, RpcError},
     failure::{Failure, reverted},
+    parallel::in_parallel,
 };
 use serde_json::{Value, json};
 
@@ -63,9 +64,54 @@ impl Rpc {
     /// have had too little of it, and is asked again alone. One that reverts
     /// with a reason is taken at its word.
     pub fn call_batch(&self, calls: &[ContractCall], at: Pinned) -> Vec<Answer<Called>> {
-        let asked = self.together(calls, Some(at.number));
-        let said = self.send(asked.iter().map(|call| call.at(&by_hash(at))).collect());
-        self.heard_together(calls, &asked, said, at)
+        self.calls_at(calls, at.number, &by_hash(at))
+    }
+
+    /// Calls contracts in many blocks, in one round trip, with the answers of
+    /// each block in the order of its calls.
+    pub fn call_in_blocks(
+        &self,
+        asked: &[(CallBlock, Vec<ContractCall>)],
+    ) -> Vec<Vec<Answer<Called>>> {
+        let alone = |(at, calls): &(CallBlock, Vec<ContractCall>)| {
+            self.calls_at(calls, at.number(), &at.tag())
+        };
+        // Each block would have to be asked for by its number on its own.
+        if self.takes_no_hash.load(Ordering::Relaxed) {
+            return in_parallel(asked, alone);
+        }
+        let folded = asked.iter().map(|(at, calls)| {
+            let together = self.together(calls, Some(at.number()));
+            let sent: Vec<RpcCall> = together.iter().map(|it| it.at(&at.tag())).collect();
+            (together, sent)
+        });
+        let folded: Vec<(Together, Vec<RpcCall>)> = folded.collect();
+        let sent: Vec<RpcCall> = folded.iter().flat_map(|(_, sent)| sent.clone()).collect();
+        let mut said = self.send_as_is(&sent).into_iter();
+        let said = folded.into_iter().map(|(together, sent)| {
+            let its: Vec<_> = said.by_ref().take(sent.len()).collect();
+            (together, sent, its)
+        });
+        let said: Vec<_> = said.collect();
+        let each = asked.iter().zip(said);
+        each.map(|(one, (together, sent, said))| {
+            // One that knows no such block, or no hash of one, is asked again
+            // the way that a question about a single block is.
+            match self.has_no_such_block(&sent, &said) {
+                true => alone(one),
+                false => {
+                    let (at, calls) = one;
+                    self.heard_together(calls, &together, said, at.number(), &at.tag())
+                }
+            }
+        })
+        .collect()
+    }
+
+    fn calls_at(&self, calls: &[ContractCall], number: u64, tag: &Value) -> Vec<Answer<Called>> {
+        let asked = self.together(calls, Some(number));
+        let said = self.send(asked.iter().map(|call| call.at(tag)).collect());
+        self.heard_together(calls, &asked, said, number, tag)
     }
 
     /// Chooses how calls go out together, at a block with this number when it
@@ -88,14 +134,15 @@ impl Rpc {
         calls: &[ContractCall],
         asked: &Together,
         said: Vec<Result<Box<serde_json::value::RawValue>, RpcError>>,
-        at: Pinned,
+        number: u64,
+        tag: &Value,
     ) -> Vec<Answer<Called>> {
         if let Together::Each(_) = asked {
             return said.into_iter().map(|said| self.called(said)).collect();
         }
         let mut answers: Vec<Option<Answer<Called>>> = Vec::with_capacity(calls.len());
         for (some, said) in calls.chunks(FOLD).zip(said) {
-            answers.extend(self.unfold(some.len(), said, at));
+            answers.extend(self.unfold(some.len(), said, number));
         }
         // What the fold could not say is asked without one.
         let left =
@@ -103,7 +150,7 @@ impl Rpc {
         let left: Vec<ContractCall> = calls.iter().zip(&answers).filter_map(left).collect();
         let mut alone = match left.is_empty() {
             true => Vec::new(),
-            false => self.each(&left, at),
+            false => self.each(&left, tag),
         }
         .into_iter();
         let answer = |answer: Option<_>| answer.or_else(|| alone.next());
@@ -116,7 +163,7 @@ impl Rpc {
         &self,
         count: usize,
         said: Result<Box<serde_json::value::RawValue>, RpcError>,
-        at: Pinned,
+        number: u64,
     ) -> Vec<Option<Answer<Called>>> {
         let returned = match self.called(said) {
             Ok(Called::Returned(returned)) => returned,
@@ -129,7 +176,7 @@ impl Rpc {
         };
         if returned.is_empty() {
             // An address with no code answers every call with nothing.
-            let until = at.number.saturating_add(1);
+            let until = number.saturating_add(1);
             self.folds.missing_until.fetch_max(until, Ordering::Relaxed);
             return vec![None; count];
         }
@@ -148,8 +195,8 @@ impl Rpc {
     }
 
     /// Calls contracts in one request, each by itself.
-    pub(super) fn each(&self, calls: &[ContractCall], at: Pinned) -> Vec<Answer<Called>> {
-        let said = self.send(calls.iter().map(|call| call.at(&by_hash(at))).collect());
+    pub(super) fn each(&self, calls: &[ContractCall], tag: &Value) -> Vec<Answer<Called>> {
+        let said = self.send(calls.iter().map(|call| call.at(tag)).collect());
         said.into_iter().map(|said| self.called(said)).collect()
     }
 
@@ -165,6 +212,33 @@ impl Rpc {
             Err(error) => reverted(METHOD, &error)
                 .map(Called::Reverted)
                 .ok_or_else(|| self.failed(METHOD, &error)),
+        }
+    }
+}
+
+/// The block that some calls run in, when there are calls in many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallBlock {
+    /// This block.
+    At(Pinned),
+    /// The one before it, for what was there when its first transaction ran.
+    /// Only its number is known. When the block after it is asked by its hash
+    /// beside it, that one says whether this is still its chain.
+    Before(Pinned),
+}
+
+impl CallBlock {
+    fn number(self) -> u64 {
+        match self {
+            Self::At(at) => at.number,
+            Self::Before(at) => at.number.saturating_sub(1),
+        }
+    }
+
+    fn tag(self) -> Value {
+        match self {
+            Self::At(at) => by_hash(at),
+            Self::Before(_) => json!(U64::from(self.number())),
         }
     }
 }

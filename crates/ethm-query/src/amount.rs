@@ -49,8 +49,9 @@ impl Token {
 /// A quantity of a token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Amount {
-    /// The whole number, without its sign.
-    pub raw: U256,
+    /// The whole number, without its sign. A sum can be larger than any one
+    /// value on a chain.
+    pub raw: U512,
     /// Whether it is less than nothing.
     pub negative: bool,
     /// The token.
@@ -61,7 +62,7 @@ impl Amount {
     /// So many of the smallest part of a token.
     pub fn new(raw: U256, token: Token) -> Self {
         Self {
-            raw,
+            raw: U512::from(raw),
             negative: false,
             token,
         }

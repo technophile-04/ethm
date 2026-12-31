@@ -1,28 +1,38 @@
 //! The told path: the nodes whose word is taken, and an engine for each.
 //!
-//! Nothing here reaches the checked state of the other path, and nothing
-//! there reads what is kept here (ADR 0014).
+//! Only `logs` with proof reaches the checked state of the other path, and
+//! nothing there reads what is kept here (ADR 0014).
 
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 
 use alloy_primitives::Address;
 use ethm_providers::{
-    AbiLookup, ChainError, ChainId, EnsUniversal, Failure, GivenAbi, Labels, LiveWeb,
-    LocalArtifacts, MAINNET, NameProvider, NodeChoice, Rpc, RpcFailure, Sourcify, ToldCache, Web,
+    AbiLookup, BlockRef, ChainError, ChainId, EnsUniversal, Failure, GivenAbi, Labels, LiveWeb,
+    LocalArtifacts, MAINNET, NameProvider, NodeChoice, Pinned, Rpc, RpcFailure, Sourcify,
+    ToldCache, Web,
 };
-use ethm_query::{Answer, Asked, Engine, HandleError, Handles, Meant, QueryError, Sources, Target};
+use ethm_query::{
+    Answer, Asked, Data, Engine, HandleError, Handles, Meant, NamedView, QueryError, Sources,
+    Target,
+};
+use ethm_state::{Chain, Endpoints};
 
 use crate::{
+    answer::OpenChain,
     home::Home,
-    protocol::{Failed, FailedKind, GivenFile, NodeLine, Query, Question, Thing},
+    protocol::{Cursor, Failed, FailedKind, GivenFile, NodeLine, Query, Question, Thing},
     server::{MAX_STATES, held},
-    session::{Session, usage},
+    session::{Note, Session, usage},
 };
+
+/// How long to wait before a node is asked for its newest block again.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// Everybody whose word the daemon takes.
 pub(crate) struct Told {
@@ -74,7 +84,13 @@ impl Told {
         nodes
     }
 
-    pub(crate) fn answer(&self, query: &Query, session: &Mutex<Session>) -> Result<Answer, Failed> {
+    /// `open` gives the checked state of a chain, for what is asked with proof.
+    pub(crate) fn answer(
+        &self,
+        query: &Query,
+        session: &Mutex<Session>,
+        open: impl FnOnce(Chain, &Endpoints) -> Result<Arc<OpenChain>, Failed>,
+    ) -> Result<Answer, Failed> {
         let within = query.within_ms.map(Duration::from_millis);
         let until = within.map(|within| Instant::now() + within);
         let node = self.node(&query.node)?;
@@ -90,6 +106,11 @@ impl Told {
             },
             until,
         };
+        let open_for = |proofs: Option<&Endpoints>| match (proofs, Chain::of(node.chain)) {
+            (None, _) => Ok(None),
+            (Some(it), Some(chain)) => open(chain, it).map(Some),
+            (Some(_), None) => Err(usage(format!("nothing can be proven on {}", node.chain))),
+        };
         let answer = match &query.question {
             Question::Show(target) => {
                 let target = Target::read(target).map_err(usage)?;
@@ -97,8 +118,38 @@ impl Told {
             }
             Question::Block => engine.show(&Target::Block(query.at), &asked),
             Question::Call(calls) => engine.call(calls, &asked),
-        };
-        answer.map_err(Failed::from)
+            Question::Logs {
+                asked: logs,
+                proofs,
+            } => {
+                let proofs = open_for(proofs.as_ref())?;
+                engine.logs(logs, proofs.as_ref().map(|it| &it.state), &asked)
+            }
+            Question::Event { handle, proofs } => {
+                let proofs = open_for(proofs.as_ref())?;
+                engine.event(handle, proofs.as_ref().map(|it| &it.state), &asked)
+            }
+            Question::Tail {
+                asked: tail,
+                wait_ms,
+            } => {
+                if let Some(since) = tail.since {
+                    wait_for_more(&node.rpc, since, Duration::from_millis(*wait_ms))?;
+                }
+                engine.tail(tail, &asked)
+            }
+            Question::Diff(diff) => engine.diff(diff, &asked),
+        }?;
+        if let Data::Tail(card) = &answer.data {
+            let accounts = card.targets.iter().map(|it| it.account.address);
+            let reached = Cursor {
+                number: card.last.number,
+                hash: card.last.hash,
+            };
+            let note = Note::Cursor(place(node.chain, accounts), reached);
+            held(session).keep(vec![note], &self.home.session(&query.session))?;
+        }
+        Ok(answer)
     }
 
     fn node(&self, choice: &NodeChoice) -> Result<Arc<Node>, Failed> {
@@ -196,6 +247,33 @@ impl Told {
     }
 }
 
+/// What a session calls its place in a told `tail` of some accounts. The proven
+/// one has a place of its own: what it says of a block is something else.
+fn place(chain: ChainId, accounts: impl Iterator<Item = Address>) -> String {
+    let mut accounts: Vec<String> = accounts.map(|it| format!("{it:#x}")).collect();
+    accounts.sort_unstable();
+    accounts.dedup();
+    let mut words = vec!["told".to_owned(), chain.0.to_string()];
+    words.append(&mut accounts);
+    words.join(" ")
+}
+
+/// Waits until the node has another newest block than this one, or until the
+/// time is over.
+fn wait_for_more(rpc: &Rpc, since: Pinned, wait: Duration) -> Result<(), Failed> {
+    let until = Instant::now() + wait;
+    loop {
+        let head = rpc.head(BlockRef::Latest)?;
+        let is_new =
+            head.number > since.number || (head.number == since.number && head.hash != since.hash);
+        let left = until.saturating_duration_since(Instant::now());
+        if is_new || left.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(LOOK_AGAIN.min(left));
+    }
+}
+
 /// Lets go of those that nobody uses when there are too many.
 fn make_room<K: Ord, V>(held: &mut BTreeMap<K, Arc<V>>) {
     if held.len() >= MAX_STATES {
@@ -221,6 +299,15 @@ impl Handles for OfSession<'_> {
             Ok(Thing::Account(account)) => Ok(Meant::Account(account)),
             Ok(Thing::Transaction(hash)) => Ok(Meant::Transaction(hash)),
             Ok(Thing::View(view)) => Ok(Meant::View(view)),
+            Ok(Thing::Event {
+                block,
+                transaction,
+                index,
+            }) => Ok(Meant::Event {
+                block,
+                transaction,
+                index,
+            }),
             Ok(Thing::Write(_)) => Err(HandleError::Wrong(format!(
                 "{handle} is a write, and `ethm inspect {handle}` has what is behind it"
             ))),
@@ -233,6 +320,18 @@ impl Handles for OfSession<'_> {
 
     fn accounts(&self) -> Vec<Address> {
         held(self.session).accounts(self.chain)
+    }
+
+    fn views(&self) -> Vec<NamedView> {
+        held(self.session).views(self.chain)
+    }
+
+    fn place(&self, accounts: &[Address]) -> Option<Pinned> {
+        let cursor = held(self.session).cursor(&place(self.chain, accounts.iter().copied()))?;
+        Some(Pinned {
+            number: cursor.number,
+            hash: cursor.hash,
+        })
     }
 }
 
@@ -270,6 +369,7 @@ impl From<QueryError> for Failed {
     fn from(error: QueryError) -> Self {
         let kind = match error {
             QueryError::Node(failure) => return failure.into(),
+            QueryError::Proof(error) => return (&*error).into(),
             QueryError::Usage(_) | QueryError::Handle(HandleError::Wrong(_)) => FailedKind::Usage,
             QueryError::Handle(HandleError::Gone(_)) => FailedKind::RefExpired,
             QueryError::NoAddress(_) => FailedKind::NoName,
@@ -296,12 +396,8 @@ mod tests {
     fn told(nodes: &[(&NodeChoice, &str)]) -> Told {
         let told = Told::new(Home::at(&std::env::temp_dir().join("ethm-told-test")));
         for (choice, name) in nodes {
-            let file = format!(
-                "{}/../../fixtures/rpc/{name}.json",
-                env!("CARGO_MANIFEST_DIR")
-            );
-            let recording: Recording =
-                serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            let rpc = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/rpc");
+            let recording = Recording::open(&rpc.join(format!("{name}.json.gz"))).unwrap();
             let chain = ChainId(recording.chain_id);
             let replay = Arc::new(ReplayRpc::new(recording));
             let node = Node {
@@ -333,7 +429,7 @@ mod tests {
                 session: "default".into(),
                 node: base.clone(),
                 ens: ens.cloned(),
-                at: ethm_providers::BlockRef::Latest,
+                at: BlockRef::Latest.into(),
                 abis: Vec::new(),
                 project: project.map(PathBuf::from),
                 within_ms: None,

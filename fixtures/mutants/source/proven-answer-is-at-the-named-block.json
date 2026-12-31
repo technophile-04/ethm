@@ -1,0 +1,9 @@
+{
+  "about": "A proven answer is at the block that was named beside its range, which nobody may vouch for.",
+  "file": "crates/ethm-query/src/logs.rs",
+  "find": "self.hold_checked(&last);",
+  "replace": "self.hold_checked(newest);",
+  "package": "ethm-query",
+  "test": "proven",
+  "caught_by": "a_proven_answer_is_at_the_end_of_its_range"
+}

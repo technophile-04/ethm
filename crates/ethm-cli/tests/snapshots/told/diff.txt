@@ -1,0 +1,10 @@
+$ ethm diff 0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640 --last 10
+mainnet UniswapV3Pool 0x88e6…5640 @c1 · after block 26,751,230 to 26,751,240 · rpc · partial abi
+events   23 Swap @e2
+reads    5 of 11 functions changed
+  slot0()  sqrtPriceX96 1,617.951493 → 1,620.815661 "USDC" per "WETH" · tick 202,431 → 202,413 · 1 more
+  liquidity()  1,390,047,428,016,660,164 → 1,398,336,889,496,079,620
+  feeGrowthGlobal0X128()  5,074,048,017,510,907,676,005,939,658,311,998 → 5,074,062,093,703,895,550,118,834,266,722,791
+  feeGrowthGlobal1X128()  2,197,062,655,474,122,828,529,784,108,202,507,792,101,969 → 2,197,068,535,669,041,455,389,878,391,554,398,815,926,856
+  protocolFees()  token0 4,975,676 → 24,217,073 · token1 7,107,568,945,545,832 → 15,151,753,589,614,275
+next     ethm inspect @e2

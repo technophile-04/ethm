@@ -7,13 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use alloy_json_abi::Event;
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, bytes};
 use ethm_providers::{
-    AbiLookup, BlockRef, Called, ChainId, ChainProfile, Code, ContractCall, FunctionName, Head,
-    Hints, Labels, Looked, MAINNET, NameOrigin, NameProvider, Pinned, ProviderError, Resolution,
-    Resolved, ResolvedBy, Rpc, RpcFailure, Selector, StateAnswer, StateQuery, Wanted,
+    AbiLookup, BlockRef, Called, ChainId, ChainProfile, Code, ContractCall, Failure, FunctionName,
+    Head, Hints, Labels, Looked, MAINNET, NameOrigin, NameProvider, Pinned, ProviderError,
+    Resolution, Resolved, ResolvedBy, Rpc, RpcFailure, Selector, StateAnswer, StateQuery, Wanted,
 };
-use ethm_state::{DelegationRules, ProxyPattern, in_code, pointed};
+use ethm_state::{DelegationRules, Header, ProxyPattern, State, StateError, in_code, pointed};
 
 use crate::{
     amount::Token,
@@ -21,8 +22,12 @@ use crate::{
     badge::{NameWord, Trust, ValueWord},
     call::Calls,
     decode::Origined,
+    diff::DiffAsked,
     known::{Contract, Memory, Names, Questions, Running},
-    target::Target,
+    logs::LogsAsked,
+    spans::{Moment, Needed, Said, Spans},
+    tail::TailAsked,
+    target::{BlockAt, Target},
     units::{POSITIONS, Place, Rule, UnitRules},
 };
 
@@ -30,6 +35,9 @@ use crate::{
 const IMPLEMENTATION: Bytes = bytes!("5c60da1b");
 /// The longest a command waits for names. An answer goes without them.
 const NAMES_WITHIN: Duration = Duration::from_secs(5);
+/// The longest it waits for a signature database. What anybody could have put
+/// there is worth less than the names of an ABI.
+const SIGNATURES_WITHIN: Duration = Duration::from_millis(1_500);
 /// What is left of a deadline for the node after the names were waited for.
 const FOR_THE_NODE: Duration = Duration::from_secs(2);
 /// How often a contract that changes while it is read is learned again.
@@ -51,7 +59,7 @@ pub struct Sources {
     pub ens: Option<Arc<dyn NameProvider>>,
 }
 
-/// Answers `show` and `call` for one chain by what a node says.
+/// Answers for one chain by what a node says.
 ///
 /// It keeps the names for code, which are looked up elsewhere. Whose code a
 /// contract runs is looked at again in each block, and so is everything that
@@ -71,7 +79,9 @@ pub struct Engine {
     tokens: Arc<Memory<(B256, Address), Option<Token>>>,
     /// The tokens that a contract named when it was asked for them. It only
     /// says whom to ask beside the next question.
-    named: Arc<Memory<(Address, Bytes), Vec<Address>>>,
+    pub(crate) named: Arc<Memory<(Address, Bytes), Vec<Address>>>,
+    /// What tokens said of their decimals around the blocks of amounts.
+    pub(crate) decimals: Arc<Memory<(Moment, Address), Said>>,
 }
 
 /// What a handle names.
@@ -83,6 +93,15 @@ pub enum Meant {
     Transaction(B256),
     /// A call with its arguments.
     View(Box<NamedView>),
+    /// An event.
+    Event {
+        /// The hash of its block.
+        block: B256,
+        /// The transaction that made it.
+        transaction: B256,
+        /// Its place in the block.
+        index: u64,
+    },
 }
 
 /// Why a handle names nothing that can be asked about.
@@ -96,8 +115,9 @@ pub enum HandleError {
     Gone(String),
 }
 
-/// The handles of one session.
-pub trait Handles {
+/// The handles of one session. A command can ask two things at once, so they
+/// are read from more than one thread.
+pub trait Handles: Sync {
     /// What a handle such as `@c1` names on this chain.
     fn resolve(&self, handle: &str) -> Result<Meant, HandleError>;
 
@@ -105,6 +125,13 @@ pub trait Handles {
     /// names to an answer that does not ask for them, so that no session sees
     /// what another one did.
     fn accounts(&self) -> Vec<Address>;
+
+    /// The Views that have a handle, the one that was used last first.
+    fn views(&self) -> Vec<NamedView>;
+
+    /// The last block in which these accounts were looked at, with none for
+    /// every account.
+    fn place(&self, accounts: &[Address]) -> Option<Pinned>;
 }
 
 /// A session without handles.
@@ -118,13 +145,21 @@ impl Handles for NoHandles {
     fn accounts(&self) -> Vec<Address> {
         Vec::new()
     }
+
+    fn views(&self) -> Vec<NamedView> {
+        Vec::new()
+    }
+
+    fn place(&self, _: &[Address]) -> Option<Pinned> {
+        None
+    }
 }
 
 /// What every question has.
 #[derive(Clone, Copy)]
 pub struct Asked<'a> {
     /// The block to answer at.
-    pub at: BlockRef,
+    pub at: BlockAt,
     /// The handles of the session.
     pub handles: &'a dyn Handles,
     /// When the one who asks stops waiting.
@@ -132,7 +167,7 @@ pub struct Asked<'a> {
 }
 
 /// Why there is no answer.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum QueryError {
     /// The question is wrong, whatever the chain holds.
     #[error("{0}")]
@@ -149,6 +184,43 @@ pub enum QueryError {
     /// Somebody else that is needed did not.
     #[error(transparent)]
     Provider(ProviderError),
+    /// What was served could not be checked, or did not pass.
+    #[error(transparent)]
+    Proof(Arc<StateError>),
+}
+
+/// The head that a checked header is.
+pub(crate) fn head_of(header: &Header) -> Head {
+    Head {
+        number: header.number(),
+        hash: header.hash(),
+        parent_hash: header.parent_hash(),
+        timestamp: header.timestamp(),
+        has_change_list: header.change_list_hash().is_some(),
+    }
+}
+
+impl QueryError {
+    /// Whether something was served that does not pass its check. One that is
+    /// only missing is no such thing.
+    fn is_failed_check(&self) -> bool {
+        matches!(self, Self::Proof(error) if !error.is_missing())
+    }
+
+    /// A block is not what it was when the command started. No answer is of
+    /// two blocks, and none leaves out what the first one had.
+    pub(crate) fn replaced(rpc: &Rpc) -> Self {
+        Self::Provider(ProviderError::Odd {
+            provider: rpc.node(),
+            problem: "the newest block was replaced while it was read, ask again".into(),
+        })
+    }
+}
+
+impl From<StateError> for QueryError {
+    fn from(error: StateError) -> Self {
+        Self::Proof(Arc::new(error))
+    }
 }
 
 impl From<ProviderError> for QueryError {
@@ -181,6 +253,7 @@ impl Engine {
             contracts: Arc::default(),
             tokens: Arc::default(),
             named: Arc::default(),
+            decimals: Arc::default(),
         }
     }
 
@@ -199,21 +272,67 @@ impl Engine {
             contracts: self.contracts.clone(),
             tokens: self.tokens.clone(),
             named: self.named.clone(),
+            decimals: self.decimals.clone(),
         }
     }
 
     /// What is this?
     pub fn show(&self, target: &Target, asked: &Asked<'_>) -> Result<Answer, QueryError> {
-        self.command(asked).show(target)
+        // A block that is named is the block to answer at.
+        let at = match target {
+            Target::Block(at) => *at,
+            _ => asked.at,
+        };
+        self.command(&Asked { at, ..*asked })?.show(target)
     }
 
     /// What do these functions return? All of them at one block. A call that
     /// fails takes nothing from the others.
     pub fn call(&self, calls: &Calls, asked: &Asked<'_>) -> Result<Answer, QueryError> {
-        self.command(asked).call(calls)
+        self.command(asked)?.call(calls)
     }
 
-    fn command<'a>(&'a self, asked: &Asked<'a>) -> Command<'a> {
+    /// What does the handle of an event name? With `proofs` it is what the
+    /// header of its block commits to.
+    pub fn event(
+        &self,
+        handle: &str,
+        proofs: Option<&State>,
+        asked: &Asked<'_>,
+    ) -> Result<Answer, QueryError> {
+        self.command(asked)?.event_of(handle, proofs)
+    }
+
+    /// What did these contracts emit? With `proofs` it is what the headers of
+    /// the blocks commit to, and nothing that only a node says is a value.
+    pub fn logs(
+        &self,
+        logs: &LogsAsked,
+        proofs: Option<&State>,
+        asked: &Asked<'_>,
+    ) -> Result<Answer, QueryError> {
+        let Some(state) = proofs else {
+            return self.command(asked)?.logs(logs, None);
+        };
+        // Which block is meant is for the headers to say, so nobody is asked.
+        let newest = Asked {
+            at: BlockAt::default(),
+            ..*asked
+        };
+        self.command(&newest)?.logs(logs, Some((state, asked.at)))
+    }
+
+    /// What happened in the last blocks?
+    pub fn tail(&self, tail: &TailAsked, asked: &Asked<'_>) -> Result<Answer, QueryError> {
+        self.command(asked)?.tail(tail)
+    }
+
+    /// What changed of a contract between two blocks?
+    pub fn diff(&self, diff: &DiffAsked, asked: &Asked<'_>) -> Result<Answer, QueryError> {
+        self.command(asked)?.diff(diff)
+    }
+
+    pub(crate) fn command<'a>(&'a self, asked: &Asked<'a>) -> Result<Command<'a>, QueryError> {
         let now = Instant::now();
         let left = asked
             .until
@@ -221,12 +340,13 @@ impl Engine {
         let wait = left.map_or(NAMES_WITHIN, |left| {
             left.saturating_sub(FOR_THE_NODE).min(NAMES_WITHIN)
         });
-        Command {
+        let mut command = Command {
             engine: self,
-            rpc: self.rpc.for_command(),
-            at: asked.at,
+            rpc: Arc::new(self.rpc.for_command()),
+            at: BlockRef::Latest,
             head: None,
-            is_final: (asked.at == BlockRef::Finalized).then_some(true),
+            is_final: (asked.at == BlockRef::Finalized.into()).then_some(true),
+            until: asked.until,
             about: None,
             handles: asked.handles,
             names_until: now + wait,
@@ -235,9 +355,16 @@ impl Engine {
             settled: BTreeSet::new(),
             wallets: BTreeMap::new(),
             tokens: BTreeMap::new(),
+            written: Vec::new(),
             notes: Vec::new(),
             asked_ens: false,
-        }
+            only_proven: false,
+            newest: None,
+            is_without_state: false,
+            spans: Spans::default(),
+        };
+        command.at = command.find(asked.at)?;
+        Ok(command)
     }
 }
 
@@ -295,7 +422,7 @@ struct Found {
 /// One command while it is answered.
 pub(crate) struct Command<'a> {
     pub(crate) engine: &'a Engine,
-    pub(crate) rpc: Rpc,
+    pub(crate) rpc: Arc<Rpc>,
     /// The block everything is asked at. It has a hash from the first answer
     /// on.
     pub(crate) at: BlockRef,
@@ -305,6 +432,8 @@ pub(crate) struct Command<'a> {
     /// The block the answer is about, when it is not the one that is asked at.
     pub(crate) about: Option<Option<At>>,
     pub(crate) handles: &'a dyn Handles,
+    /// When the one who asks stops waiting.
+    pub(crate) until: Option<Instant>,
     names_until: Instant,
     /// What the question says of the contracts that it is about.
     wanted: BTreeMap<Address, Wanted>,
@@ -313,17 +442,57 @@ pub(crate) struct Command<'a> {
     settled: BTreeSet<Address>,
     pub(crate) wallets: BTreeMap<Address, Wallet>,
     tokens: BTreeMap<Address, Option<Token>>,
+    /// Events whose whole signature is in the question.
+    pub(crate) written: Vec<Event>,
     pub(crate) notes: Vec<String>,
     pub(crate) asked_ens: bool,
+    /// Whether every value has to be proven. The block is out of a checked
+    /// header then, and nothing of a token is asked.
+    pub(crate) only_proven: bool,
+    /// The newest block, when the question is about an older one. A node need
+    /// not have the state of that, and what it emitted can be told without.
+    pub(crate) newest: Option<Head>,
+    /// Whether the state of the block could not be had, so that no token can
+    /// say what it was then.
+    is_without_state: bool,
+    /// In which blocks there are amounts, and what tokens said there.
+    pub(crate) spans: Spans,
 }
 
 impl Command<'_> {
     // --- The block ---
 
-    /// Holds the rest of the command to the block with this head.
+    /// The block as a node can be asked for it.
+    pub(crate) fn find(&self, at: BlockAt) -> Result<BlockRef, QueryError> {
+        match at {
+            BlockAt::Is(at) => Ok(at),
+            BlockAt::Back(back) => {
+                let head = self.rpc.head(BlockRef::Latest)?.number;
+                let number = at.number(head).ok_or_else(|| {
+                    QueryError::Usage(format!(
+                        "there is no block {back} before the newest one, which is {head}"
+                    ))
+                })?;
+                Ok(BlockRef::Number(number))
+            }
+        }
+    }
+
+    /// Holds the rest of the command to the block with this head. A block that
+    /// was checked is held for good: what a node says of its number and its
+    /// time is no better than what its header says.
     pub(crate) fn hold(&mut self, head: Head) {
+        if self.only_proven && self.head.is_some() {
+            return;
+        }
         self.at = BlockRef::At(head.pinned());
         self.head = Some(head);
+    }
+
+    /// Holds the command to a block that was checked, and to what is proven.
+    pub(crate) fn hold_checked(&mut self, header: &Header) {
+        self.hold(head_of(header));
+        self.only_proven = true;
     }
 
     /// The hash of the block, once there is one.
@@ -365,6 +534,9 @@ impl Command<'_> {
                 Meant::View(view) => Ok(plain(view.call.spec.target)),
                 Meant::Transaction(_) => Err(QueryError::Usage(format!(
                     "{handle} is a transaction, and an account is needed here"
+                ))),
+                Meant::Event { .. } => Err(QueryError::Usage(format!(
+                    "{handle} is an event, and an account is needed here"
                 ))),
             },
             Target::Label(name) => match self.engine.labels.resolve(name, self.at)? {
@@ -555,6 +727,29 @@ impl Command<'_> {
             let is_same = command.looked(&look, &answer, &questions)?;
             Ok(is_same.then_some(()))
         })
+    }
+
+    /// Asks for something while [`Command::settle`] learns what is at
+    /// addresses. It is for what does not depend on that.
+    ///
+    /// A check that failed is said before anything else that went wrong. What
+    /// a node does not have can be answered without proof, and that must not
+    /// take the place of a proof that does not hold.
+    pub(crate) fn settle_beside<T: Send>(
+        &mut self,
+        addresses: &[Address],
+        beside: impl FnOnce(&Rpc) -> Result<T, QueryError> + Send,
+    ) -> Result<Result<T, QueryError>, QueryError> {
+        let rpc = self.rpc.clone();
+        let (settled, came) = thread::scope(|scope| {
+            let beside = scope.spawn(move || beside(&rpc));
+            (self.settle(addresses), beside.join())
+        });
+        let came = came.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        match came {
+            Err(error) if error.is_failed_check() => Err(error),
+            came => settled.map(|()| came),
+        }
     }
 
     /// Those of these addresses that this session has met before.
@@ -753,6 +948,7 @@ impl Command<'_> {
             let _ = send.send(abis.signatures(&wanted));
         });
         let left = self.names_until.saturating_duration_since(Instant::now());
+        let left = left.min(SIGNATURES_WITHIN);
         match heard.recv_timeout(left) {
             Ok(looked) => self.heard(looked),
             Err(_) => {
@@ -775,14 +971,38 @@ impl Command<'_> {
         mut ask: impl FnMut(&mut Self) -> Result<Option<T>, QueryError>,
     ) -> Result<T, QueryError> {
         for _ in 0..AGAIN {
-            if let Some(answer) = ask(self)? {
-                return Ok(answer);
+            match ask(self) {
+                Ok(Some(answer)) => return Ok(answer),
+                Ok(None) => {}
+                Err(QueryError::Node(failure)) if failure.failure == Failure::TooOld => {
+                    self.go_on_without_state(failure)?;
+                }
+                Err(error) => return Err(error),
             }
         }
         Err(QueryError::Provider(ProviderError::Odd {
             provider: self.rpc.node(),
             problem: "it says another thing of whose code runs each time it is asked".into(),
         }))
+    }
+
+    /// Names what an older block emitted by what there is now, when nobody has
+    /// the state of that block. An amount is not scaled then: its token could
+    /// have had other decimals.
+    fn go_on_without_state(&mut self, failure: RpcFailure) -> Result<(), QueryError> {
+        let Some(newest) = self.newest.take() else {
+            return Err(failure.into());
+        };
+        let number = self.head.map_or(newest.number, |head| head.number);
+        self.hold(newest);
+        // What is proven is of its own block still, and only the names are not.
+        self.at = BlockRef::At(newest.pinned());
+        self.settled.clear();
+        self.is_without_state = true;
+        self.note(&format!(
+            "the node has no state of block {number} any more, so the names are of the newest block and amounts are whole numbers: name an archive node with --rpc"
+        ));
+        Ok(())
     }
 
     // --- Tokens ---
@@ -793,11 +1013,25 @@ impl Command<'_> {
         if address.is_zero() {
             return Some(Some(Token::native(&self.engine.chain)));
         }
+        if self.has_no_units() {
+            return Some(None);
+        }
         self.tokens.get(&address).cloned().or_else(|| {
             let kept = self.engine.tokens.get(&(self.block_hash()?, address));
             // A block of a chain on somebody's own machine can be changed.
             kept.filter(|_| self.rpc.is_public())
         })
+    }
+
+    /// Whether no token is asked what it is, and every amount is a whole
+    /// number.
+    pub(crate) fn has_no_units(&self) -> bool {
+        self.only_proven || self.is_without_state
+    }
+
+    /// Leaves the amounts of a token whole numbers for the rest of the answer.
+    pub(crate) fn take_unit(&mut self, token: Address) {
+        self.tokens.insert(token, None);
     }
 
     /// The token at an address. None when it has no decimals, or when nobody
@@ -818,7 +1052,11 @@ impl Command<'_> {
         for token in rule.tokens(place) {
             self.ask_token(questions, token);
         }
-        for question in rule.questions(place) {
+        let asked = match self.has_no_units() {
+            true => Vec::new(),
+            false => rule.questions(place),
+        };
+        for question in asked {
             let named = self.engine.named.get(&(question.to, question.data.clone()));
             questions.ask(question);
             // They are most likely the same again.
@@ -835,20 +1073,26 @@ impl Command<'_> {
             {
                 self.engine.tokens.keep((hash, address), token.clone());
             }
-            self.tokens.insert(address, token);
+            // One that lost its unit in this answer does not get it back.
+            self.tokens.entry(address).or_insert(token);
         }
     }
 
-    /// Asks the tokens that contracts named, and were not asked yet, what they
-    /// are.
+    /// Asks the tokens that contracts named what they are, unless each of them
+    /// said so already, and beside it what decimals they had where they are
+    /// needed.
     pub(crate) fn learn_named(
         &mut self,
         named: Vec<(ContractCall, Address)>,
+        needed: &Needed,
     ) -> Result<(), QueryError> {
         let mut by_question: BTreeMap<(Address, Bytes), Vec<Address>> = BTreeMap::new();
         let mut questions = Questions::default();
+        let is_open = named.iter().any(|(_, token)| self.said(*token).is_none());
         for (question, token) in named {
-            self.ask_token(&mut questions, token);
+            if is_open && !token.is_zero() {
+                questions.ask_token(token);
+            }
             let of = by_question.entry((question.to, question.data));
             of.or_default().push(token);
         }
@@ -859,8 +1103,13 @@ impl Command<'_> {
             return Ok(());
         }
         let at = self.pin()?.pinned();
-        questions.hear(self.rpc.call_batch(&questions.calls, at));
+        let calls = questions.calls.clone();
+        let said = self.beside_spans(needed, |rpc| rpc.call_batch(&calls, at));
+        questions.hear(said);
         self.hear_tokens(&questions);
+        if let Some(failure) = questions.unanswered() {
+            self.note(&format!("not every token was read: {failure}"));
+        }
         Ok(())
     }
 

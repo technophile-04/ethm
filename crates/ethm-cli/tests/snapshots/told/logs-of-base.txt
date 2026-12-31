@@ -1,0 +1,16 @@
+$ ethm logs USDC Transfer --last 3 --net
+base USDC 0x8335…2913 @c1 · Transfer · blocks 77,707,777..77,707,779 · rpc
+31 events in 26 transactions
+net of USDC 0x8335…2913 · 45 accounts moved by 31 events · the 5 largest each way
+  +1,908.215083  0xf4b6…2c35 @c2 · largest +1,908.185963 @tx1
+  +697.803116  0xc60a…066f @c3 · largest +521.954472 @tx2
+  +330.811298  0x5e76…42a9 @c4 · in @tx3
+  +326.541043  0xb381…27db @c5 · in @tx4
+  +300.106062  0x66dc…c153 @c6 · in @tx5
+  -2,590.036644  0x4760…f04d @c7 · largest -1,908.185963 @tx1
+  -521.954472  0x423a…dcf7 @c8 · in @tx2
+  -267.935647  0x72ab…2d38 @c9 · in @tx6
+  -188.003498  0x278d…f8d2 @c10 · largest -169.613829 @tx7
+  -175.848644  0x8f90…a177 @c11 · in @tx8
+next     ethm show @tx1 · ethm show @c7
+… not shown: 35 accounts · add --all to list them

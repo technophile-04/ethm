@@ -82,6 +82,18 @@ impl Contract {
     }
 }
 
+/// The log of a transfer: who emits it, its topics and its data.
+pub(crate) fn transfer(
+    token: Address,
+    from: Address,
+    to: Address,
+    value: u64,
+) -> (Address, Vec<B256>, Vec<u8>) {
+    let topic = keccak256("Transfer(address,address,uint256)");
+    let data = U256::from(value).to_be_bytes_vec();
+    (token, vec![topic, from.into_word(), to.into_word()], data)
+}
+
 type State = BTreeMap<Address, Contract>;
 
 /// The chain. The last block is the newest one.
@@ -98,6 +110,8 @@ pub(crate) struct Chain {
     /// the one before, in turns.
     pub(crate) is_out_of_order: AtomicBool,
     turns: AtomicUsize,
+    /// The first block that the node still has the state of.
+    pub(crate) pruned: AtomicUsize,
     /// What a node that has lost it does not answer.
     pub(crate) silent: Mutex<Option<Lost>>,
 }
@@ -120,6 +134,53 @@ impl Chain {
         let mut state = blocks.last().cloned().unwrap_or_default();
         state.extend(changed);
         blocks.push(state);
+    }
+
+    /// Puts a transaction in a block that is there: who sends it, whom it
+    /// calls, and who emits what, as topics and data.
+    pub(crate) fn emit(
+        &self,
+        at: usize,
+        from: Address,
+        to: Address,
+        logs: &[(Address, Vec<B256>, Vec<u8>)],
+    ) -> B256 {
+        let mut sent = self.sent.lock().unwrap();
+        let hash = keccak256([sent.len().to_be_bytes(), at.to_be_bytes()].concat());
+        let in_block = json!(hash_of(at));
+        let before = sent.values().filter(|it| it.0["blockHash"] == in_block);
+        let (index, first) = before.fold((0, 0), |(index, first), (_, receipt)| {
+            (index + 1, first + receipt["logs"].as_array().unwrap().len())
+        });
+        let block = json!({ "blockHash": in_block, "blockNumber": format!("{at:#x}"),
+            "transactionHash": hash, "transactionIndex": format!("{index:#x}") });
+        let with = |more: Value| {
+            let mut all = block.as_object().unwrap().clone();
+            all.extend(more.as_object().unwrap().clone());
+            Value::from(all)
+        };
+        let logs = logs.iter().enumerate().map(|(place, (by, topics, data))| {
+            with(
+                json!({ "address": by, "topics": topics, "data": Bytes::copy_from_slice(data),
+                    "logIndex": format!("{:#x}", first + place) }),
+            )
+        });
+        let logs: Vec<Value> = logs.collect();
+        let transaction = with(
+            json!({ "hash": hash, "from": from, "to": to, "value": "0x0",
+            "input": "0x", "gas": "0x5208", "nonce": "0x0" }),
+        );
+        let receipt = with(json!({ "from": from, "to": to, "status": "0x1",
+            "gasUsed": "0x5208", "logs": logs }));
+        sent.insert(hash, (transaction, receipt));
+        hash
+    }
+
+    /// Changes a transaction and its receipt.
+    pub(crate) fn change(&self, hash: B256, with: impl FnOnce(&mut Value, &mut Value)) {
+        let mut sent = self.sent.lock().unwrap();
+        let (transaction, receipt) = sent.get_mut(&hash).unwrap();
+        with(transaction, receipt);
     }
 
     pub(crate) fn round_trips(&self) -> usize {
@@ -169,6 +230,10 @@ impl Chain {
             }
             "latest" => Some(last),
             "finalized" => Some(0),
+            number if number.len() < 20 => {
+                let number = usize::from_str_radix(&number[2..], 16).unwrap();
+                (number <= last).then_some(number)
+            }
             hash => (0..=last).find(|at| hash_of(*at).to_string() == hash),
         }
     }
@@ -177,6 +242,33 @@ impl Chain {
         let sent = self.sent.lock().unwrap();
         let of = |it: &&(Value, Value)| it.0["blockHash"] == json!(hash_of(at));
         sent.values().filter(of).map(|it| it.0.clone()).collect()
+    }
+
+    fn logs(&self, filter: &serde_json::Map<String, Value>) -> Value {
+        let at = |name: &str| self.block(&filter[name]).expect("a block of this chain");
+        let numbers: Vec<Value> = (at("fromBlock")..=at("toBlock"))
+            .map(|it| json!(format!("{it:#x}")))
+            .collect();
+        let sent = self.sent.lock().unwrap();
+        let logs = sent
+            .values()
+            .flat_map(|(_, receipt)| receipt["logs"].as_array());
+        let any = |of: Option<&Value>, it: &Value| match of {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(all)) => all.contains(it),
+            Some(one) => one == it,
+        };
+        let is_asked = |log: &&Value| {
+            let topics = filter.get("topics").and_then(Value::as_array);
+            let mut topics = topics.into_iter().flatten().enumerate();
+            numbers.contains(&log["blockNumber"])
+                && any(filter.get("address"), &log["address"])
+                && topics.all(|(at, topic)| any(Some(topic), &log["topics"][at]))
+        };
+        let mut logs: Vec<Value> = logs.flatten().filter(is_asked).cloned().collect();
+        let number = |it: &Value| u64::from_str_radix(&it.as_str().unwrap()[2..], 16).unwrap();
+        logs.sort_by_key(|it| (number(&it["blockNumber"]), number(&it["logIndex"])));
+        logs.into()
     }
 
     fn answer(&self, call: &RpcCall) -> Result<Value, RpcError> {
@@ -189,6 +281,19 @@ impl Chain {
         };
         let params = &call.params;
         let at = |it: &Value| self.block(it).expect("a block of this chain");
+        let of_state = match call.method {
+            "eth_getStorageAt" => params.get(2),
+            "eth_call" | "eth_getCode" | "eth_getBalance" => params.get(1),
+            _ => None,
+        };
+        if of_state.is_some_and(|it| at(it) < self.pruned.load(Ordering::Relaxed)) {
+            return Err(RpcError::Refused {
+                code: -32000,
+                message: "missing trie node".into(),
+                data: None,
+                status: None,
+            });
+        }
         Ok(match call.method {
             "eth_chainId" => json!("0x1"),
             "eth_getBlockByNumber" | "eth_getBlockByHash" => {
@@ -211,6 +316,7 @@ impl Chain {
                 let receipts = sent.values().map(|(_, receipt)| receipt.clone());
                 receipts.filter(|it| it["blockHash"] == json!(at)).collect()
             }
+            "eth_getLogs" => self.logs(params[0].as_object().unwrap()),
             "eth_getCode" => json!(account(at(&params[1]), &params[0]).unwrap_or_default().code),
             "eth_getBalance" | "eth_getTransactionCount" => json!("0x0"),
             "eth_getStorageAt" => {

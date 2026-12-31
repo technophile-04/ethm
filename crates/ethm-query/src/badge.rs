@@ -4,7 +4,10 @@
 use ethm_providers::NameOrigin;
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{Called, ContractCard, Party, Returned, TransactionCard, WalletCard};
+use crate::answer::{
+    Called, ContractCard, DecodedEvent, DiffCard, Found, GroupKey, Kind, LogsCard, Party, Returned,
+    TailCard, Tailed, TransactionCard, WalletCard,
+};
 
 /// Where values came from, the weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -88,7 +91,10 @@ impl ContractCard {
             Some(source) => NameWord::of(source.origin),
             None => Some(NameWord::NoAbi),
         };
-        vec![of_code, NameWord::of_party(&self.account)]
+        let mut names = vec![of_code, NameWord::of_party(&self.account)];
+        let recent = self.recent.iter().flat_map(|it| &it.kinds);
+        names.extend(recent.map(|(kind, _)| kind.word()));
+        names
     }
 }
 
@@ -96,11 +102,17 @@ impl WalletCard {
     /// The words for its names.
     pub(crate) fn names(&self) -> Vec<Option<NameWord>> {
         let named = [Some(&self.account), self.delegate.as_ref()];
-        named
+        let mut names: Vec<_> = named
             .into_iter()
             .flatten()
             .map(NameWord::of_party)
-            .collect()
+            .collect();
+        for it in self.activity.iter().flat_map(|it| &it.transactions) {
+            names.push(it.call.as_ref().and_then(Kind::word));
+            names.push(NameWord::of_party(&it.from));
+            names.extend(it.to.as_ref().map(NameWord::of_party));
+        }
+        names
     }
 }
 
@@ -140,6 +152,98 @@ impl TransactionCard {
         let mut names = vec![of_call];
         names.extend(of_events);
         names.extend(parties.map(NameWord::of_party));
+        names
+    }
+}
+
+impl DecodedEvent {
+    /// The words for its names.
+    pub(crate) fn names(&self) -> [Option<NameWord>; 2] {
+        [
+            self.origin.and_then(NameWord::of),
+            NameWord::of_party(&self.emitter),
+        ]
+    }
+}
+
+impl Kind {
+    fn word(&self) -> Option<NameWord> {
+        self.origin.and_then(NameWord::of)
+    }
+}
+
+impl LogsCard {
+    /// The words for its names.
+    pub(crate) fn names(&self) -> Vec<Option<NameWord>> {
+        let targets = self
+            .targets
+            .iter()
+            .map(|it| NameWord::of_party(&it.account));
+        let mut names: Vec<Option<NameWord>> = targets.collect();
+        names.extend(self.kinds.iter().map(|(kind, _)| kind.word()));
+        match &self.found {
+            Found::Events(events) => names.extend(events.iter().flat_map(DecodedEvent::names)),
+            Found::Groups { groups, .. } => {
+                let keys = groups.iter().flat_map(|it| &it.key);
+                names.extend(keys.map(|it| match it {
+                    GroupKey::Contract(party) => NameWord::of_party(party),
+                    GroupKey::Event(kind) => kind.word(),
+                    _ => None,
+                }));
+            }
+            Found::Net { flows, .. } => {
+                for flow in flows {
+                    names.push(NameWord::of_party(&flow.token));
+                    let lines = flow.gained.iter().chain(&flow.lost);
+                    names.extend(lines.map(|it| NameWord::of_party(&it.account)));
+                }
+            }
+        }
+        names
+    }
+}
+
+impl TailCard {
+    /// The words for its names.
+    pub(crate) fn names(&self) -> Vec<Option<NameWord>> {
+        let targets = self
+            .targets
+            .iter()
+            .map(|it| NameWord::of_party(&it.account));
+        let mut names: Vec<Option<NameWord>> = targets.collect();
+        let views = self.followed.iter().filter_map(|it| it.view.names);
+        names.extend(views.map(NameWord::of));
+        match &self.found {
+            Tailed::Blocks(blocks) => {
+                let outcomes = blocks.iter().filter_map(|it| it.block.outcome.as_ref());
+                let busiest = outcomes.flat_map(|it| &it.busiest);
+                names.extend(busiest.map(|(party, _)| NameWord::of_party(party)));
+            }
+            Tailed::Targets(blocks) => {
+                for block in blocks {
+                    let kinds = block.kinds.iter().chain(&block.calls);
+                    names.extend(kinds.map(|(kind, _)| kind.word()));
+                    for it in &block.transactions {
+                        names.extend(it.events.iter().flat_map(DecodedEvent::names));
+                        names.push(it.call.as_ref().and_then(Kind::word));
+                        names.push(NameWord::of_party(&it.from));
+                        names.extend(it.to.as_ref().map(NameWord::of_party));
+                    }
+                }
+            }
+        }
+        names
+    }
+}
+
+impl DiffCard {
+    /// The words for its names.
+    pub(crate) fn names(&self) -> Vec<Option<NameWord>> {
+        let mut names = self.after.names();
+        names.extend(self.kinds.iter().map(|(kind, _)| kind.word()));
+        names.extend(self.samples.iter().flat_map(DecodedEvent::names));
+        let runs = self.runs.iter().flat_map(|it| [&it.before, &it.after]);
+        names.extend(runs.flatten().map(NameWord::of_party));
         names
     }
 }

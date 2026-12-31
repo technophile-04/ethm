@@ -38,10 +38,14 @@ mod state;
 mod store;
 mod trust;
 
-pub use backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want};
+pub use backend::{
+    BackendError, BlockId, Capabilities, ServedBlock, ServedReceipts, StateBackend, Want,
+};
 pub use beacon::BeaconLightClient;
 pub use chain::{Chain, ChainConfig, UnknownChain};
 pub use endpoints::{Endpoints, OpenError, Opened};
+/// What a [`State`] gives a header as: one whose bytes were checked.
+pub use ethm_core::Header;
 pub use ethm_providers::{private_dir, write_private};
 pub use fixture::FixtureBackend;
 pub use identity::{
@@ -52,6 +56,6 @@ pub use reader::StateReader;
 pub use recorded::{HeaderFrom, RecordedBlock, RecordedError};
 pub use rpc::VerifiedRpc;
 pub use source::{Fetched, Source, SourceMatch, SourceRepo, Sourcify};
-pub use state::{Block, HeadView, Listed, ProofBudget, State, StateError, StatePoint};
+pub use state::{Block, Emitted, HeadView, Listed, ProofBudget, State, StateError, StatePoint};
 pub use store::Store;
 pub use trust::{Anchor, HeadTrust, RecordedHead, RpcUntrusted, TrustError, TrustedHead};

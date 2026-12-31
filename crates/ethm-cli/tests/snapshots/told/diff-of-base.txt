@@ -1,0 +1,5 @@
+$ ethm diff USDC
+base USDC 0x8335…2913 @c1 · after block 77,707,769 to 77,707,779 · rpc
+events   144 Transfer @e3 · 7 Approval @e4 · 2 AuthorizationUsed @e5
+reads    17 functions gave the same answer
+next     ethm inspect @e3

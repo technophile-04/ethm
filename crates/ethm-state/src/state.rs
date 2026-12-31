@@ -15,8 +15,9 @@ use alloy_primitives::{
     Address, B256, BloomInput, Bytes, KECCAK256_EMPTY, U256, address, hex, keccak256,
 };
 use ethm_core::{
-    BlockError, BlockInput, ChangeList, Header, NeedSet, Prestate, ValueGrade, VerifyError,
-    verify::{self, AccountState},
+    BlockError, BlockInput, ChangeList, Header, InputError, NeedSet, Prestate, ValueGrade,
+    VerifyError,
+    verify::{self, AccountState, Receipt, Receipts, Transactions},
     wire,
 };
 use ethm_providers::in_parallel;
@@ -31,7 +32,7 @@ use crate::{
     reader::StateReader,
     source::{Fetched, Source, SourceRepo},
     store::Store,
-    trust::{HeadTrust, TrustError, TrustedHead},
+    trust::{AtHand, HeadTrust, TrustError, TrustedHead},
 };
 
 /// The contract of EIP-2935 that keeps the hashes of the last 8,191 blocks.
@@ -57,6 +58,8 @@ const SLOTS_PER_PROOF: usize = 100;
 const BLOCKS: usize = 64;
 /// Change Lists to ask for at one time. They fit in memory together.
 const LISTS: usize = 48;
+/// How many headers are asked for at first to find the one from some time ago.
+const SINCE: u64 = 16;
 /// Headers in memory, and blocks known to be on the trusted chain.
 const HEADERS: usize = 20_000;
 /// Codes in memory. One is at most 64 KiB.
@@ -176,7 +179,7 @@ impl StateError {
     /// Whether the answer is only missing. Everything else is a check that
     /// failed.
     pub fn is_missing(&self) -> bool {
-        matches!(self, Self::Backend(_))
+        matches!(self, Self::Backend(error) if error.is_missing())
     }
 
     /// Whether it is missing because it is state from too long ago for this
@@ -263,6 +266,23 @@ pub struct Block {
     pub transactions: Vec<B256>,
 }
 
+/// What a block's transactions emitted, checked against its header.
+#[derive(Clone, Debug)]
+pub struct Emitted {
+    /// The header.
+    pub header: Header,
+    transactions: Transactions,
+    receipts: Receipts,
+}
+
+impl Emitted {
+    /// The hash of each transaction with its receipt, in block order.
+    pub fn each(&self) -> impl Iterator<Item = (B256, &Receipt)> {
+        let hashes = self.transactions.txs().iter().map(|it| it.hash);
+        hashes.zip(self.receipts.receipts())
+    }
+}
+
 impl Deref for Block {
     type Target = Listed;
 
@@ -347,6 +367,19 @@ impl State {
             trust,
             sources,
             store,
+            memory: Mutex::default(),
+        }
+    }
+
+    /// The same chain for whoever does not wait for a trusted head: the one at
+    /// hand is used, and without one a header is only what the node says.
+    pub fn at_hand(&self) -> Self {
+        Self {
+            chain: self.chain,
+            backend: self.backend.clone(),
+            trust: Arc::new(AtHand(self.trust.clone())),
+            sources: self.sources.clone(),
+            store: self.store.clone(),
             memory: Mutex::default(),
         }
     }
@@ -994,6 +1027,36 @@ impl State {
         Ok(chain)
     }
 
+    /// The headers from the first one that is no older than `time` to `last`,
+    /// oldest first. `None` says that there are more than `most`.
+    ///
+    /// Each is the parent of the next, and the parent of the first was looked
+    /// at too: it is older, so none that is young enough is left out.
+    pub fn since(&self, time: u64, last: &Header, most: u64) -> Result<Option<Vec<Header>>> {
+        let mut chain = vec![last.clone()];
+        // How far the headers were asked for ahead, and how many more next.
+        let (mut ahead, mut step) = (last.number(), SINCE);
+        while let Some(oldest) = chain.last()
+            && oldest.number() > 0
+        {
+            if oldest.number() <= ahead {
+                ahead = ahead.saturating_sub(step);
+                step *= 3;
+                self.fetch_headers(ahead, oldest);
+            }
+            let parent = self.header(oldest.parent_hash())?;
+            if parent.timestamp() < time {
+                break;
+            }
+            if chain.len() as u64 >= most {
+                return Ok(None);
+            }
+            chain.push(parent);
+        }
+        chain.reverse();
+        Ok(Some(chain))
+    }
+
     // --- Blocks ---
 
     /// A block with every part checked. When its header is not trusted, no
@@ -1010,11 +1073,42 @@ impl State {
         for header in chain.iter().rev() {
             self.is_trusted(header)?;
         }
-        let blocks: Vec<Arc<Block>> = in_parallel(chain, |header| self.checked(header.hash()))
-            .into_iter()
-            .collect::<Result<_>>()?;
+        let blocks = all(in_parallel(chain, |header| self.checked(header.hash())))?;
         self.record(blocks.iter().map(|block| &block.listed));
         Ok(blocks)
+    }
+
+    /// What the blocks of these headers emitted. No Change List is needed for
+    /// it, so it can be had of a chain before its fork.
+    pub fn emitted(&self, headers: &[Header]) -> Result<Vec<Emitted>> {
+        let one = |header: &Header| {
+            let hash = header.hash();
+            let served = self.backend.receipts(hash)?;
+            let check = || -> Result<Emitted, BlockError> {
+                let transactions = wire::transactions_2718(&served.transactions)?;
+                let transactions = verify::transactions(&transactions, header)?;
+                let receipts = wire::receipts_2718(&served.receipts)?;
+                let receipts = verify::receipts(&receipts, header)?;
+                let counts = [transactions.txs().len(), receipts.receipts().len()];
+                if counts[0] != counts[1] {
+                    return Err(InputError::Count {
+                        transactions: counts[0],
+                        receipts: counts[1],
+                    }
+                    .into());
+                }
+                Ok(Emitted {
+                    header: header.clone(),
+                    transactions,
+                    receipts,
+                })
+            };
+            check().map_err(|source| StateError::Block {
+                block: hash,
+                source,
+            })
+        };
+        all(in_parallel(headers, one))
     }
 
     /// The Change Lists of these headers, which must be a chain, oldest
@@ -1024,10 +1118,7 @@ impl State {
         for header in chain.iter().rev() {
             self.is_trusted(header)?;
         }
-        let lists = self
-            .each_list(chain)
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+        let lists = all(self.each_list(chain))?;
         self.record(&lists);
         Ok(lists)
     }
@@ -1048,7 +1139,7 @@ impl State {
             self.is_trusted(header)?;
         }
         let mut lists = Vec::new();
-        for listed in self.each_list(&chain) {
+        for listed in failed_first(self.each_list(&chain))? {
             match present(listed)? {
                 Some(listed) => lists.push(listed),
                 None => break,
@@ -2053,6 +2144,22 @@ fn is_absent(error: &StateError) -> bool {
         error,
         StateError::Backend(BackendError::NotFound(_) | BackendError::TooOld(_))
     )
+}
+
+/// The results, unless one of them is a check that failed. What is missing
+/// before it says nothing of it, so the failed check is the one to report.
+fn failed_first<T>(mut results: Vec<Result<T>>) -> Result<Vec<Result<T>>> {
+    let is_failed = |it: &Result<T>| it.as_ref().is_err_and(|error| !error.is_missing());
+    match results.iter().position(is_failed) {
+        Some(at) => results.swap_remove(at).map(|_| Vec::new()),
+        None => Ok(results),
+    }
+}
+
+/// Every answer of some that were asked for together. A failed check comes
+/// before an answer that is only missing.
+fn all<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
+    failed_first(results)?.into_iter().collect()
 }
 
 /// An answer, or `None` when the backend does not have it. An unreachable

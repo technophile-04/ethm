@@ -69,6 +69,16 @@ pub struct ServedBlock {
     pub receipts: Vec<u8>,
 }
 
+/// What the transactions of a block are and what they left behind, as a backend
+/// served it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedReceipts {
+    /// The `transactions` of the full block.
+    pub transactions: Vec<u8>,
+    /// The `result` of `eth_getBlockReceipts`.
+    pub receipts: Vec<u8>,
+}
+
 impl ServedBlock {
     /// Checks every part against the header, and the header against `hash`.
     pub fn check(
@@ -108,6 +118,23 @@ pub enum BackendError {
         /// What went wrong.
         problem: String,
     },
+    /// The backend gave a block that is not the one it says it is. Somebody
+    /// changed a part of it, so nothing else of that answer can be used.
+    #[error("{endpoint} contradicts itself: {problem}")]
+    Contradiction {
+        /// The scheme and host asked.
+        endpoint: String,
+        /// What does not agree.
+        problem: String,
+    },
+}
+
+impl BackendError {
+    /// Whether the answer is only missing. A backend that contradicts itself
+    /// did answer, and a check of that answer failed.
+    pub fn is_missing(&self) -> bool {
+        !matches!(self, Self::Contradiction { .. })
+    }
 }
 
 impl From<EndpointError> for BackendError {
@@ -139,6 +166,16 @@ pub trait StateBackend: Send + Sync {
 
     /// A block with its Change List, transactions and receipts.
     fn block(&self, hash: B256) -> Result<ServedBlock, BackendError>;
+
+    /// The transactions and receipts of a block alone. Every header commits to
+    /// those, and not every one to a Change List.
+    fn receipts(&self, hash: B256) -> Result<ServedReceipts, BackendError> {
+        let block = self.block(hash)?;
+        Ok(ServedReceipts {
+            transactions: block.transactions,
+            receipts: block.receipts,
+        })
+    }
 
     /// The `result` of `eth_getBlockAccessList` alone. A block that changed
     /// nothing a reader asked about is not worth its transactions.

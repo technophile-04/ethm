@@ -138,10 +138,15 @@ pub fn panic_words(code: U256) -> Option<&'static str> {
 /// The event of an ABI that a log is. Two can have one signature and differ in
 /// what is indexed.
 pub(crate) fn event_of<'a>(abi: &'a JsonAbi, log: &Log) -> Option<&'a Event> {
-    let topic = log.topics.first()?;
-    let indexed = |it: &Event| it.inputs.iter().filter(|it| it.indexed).count();
-    abi.events()
-        .find(|it| !it.anonymous && it.selector() == *topic && indexed(it) + 1 == log.topics.len())
+    abi.events().find(|it| is_of(it, log))
+}
+
+/// Whether a log can be this event.
+pub(crate) fn is_of(event: &Event, log: &Log) -> bool {
+    let indexed = event.inputs.iter().filter(|it| it.indexed).count();
+    !event.anonymous
+        && log.topics.first() == Some(&event.selector())
+        && indexed + 1 == log.topics.len()
 }
 
 /// The fields of a log in the order of its event. A field of any length that
@@ -271,6 +276,7 @@ mod tests {
             transaction_hash: B256::ZERO,
             transaction_index: U64::ZERO,
             log_index: U64::ZERO,
+            removed: false,
         }
     }
 

@@ -1,0 +1,9 @@
+{
+  "about": "The parts of a range that a node refused are asked again in the order they were refused in, so blocks between two parts are missing and nothing says so.",
+  "file": "crates/ethm-providers/src/rpc/logs.rs",
+  "find": "open.extend(refused.into_iter().rev());",
+  "replace": "open.extend(refused);",
+  "package": "ethm-providers",
+  "test": "history",
+  "caught_by": "enough_logs_have_no_block_missing_among_them"
+}

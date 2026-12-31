@@ -7,9 +7,13 @@ A default answer needs more than state: an ABI for the code that runs, a name fo
 | `ChainRpc` | What does the chain say? | A node over HTTP, and a recorded exchange | IPC, WebSocket, a node in the same process |
 | `AbiProvider` | What is this code called, inside? | Sourcify with its signature database, local build artifacts, a file the user gives | An explorer that needs a key |
 | `NameProvider` | Which address is this name, and which name is this address? | ENS through its Universal Resolver, and **Labels** | Another naming system |
-| `HistoryProvider` | What did this account do? | The logs of recent blocks, and a recording | An indexer the user names |
+| `HistoryProvider` | What did this account do, and which tokens does it hold? | The logs of recent blocks, and a recording | An indexer the user names |
 
-`show` and `call` ask the first three, and no command asks for history yet. Each has two adapters or more, since a seam with one is only indirection. The logs of recent blocks are the one adapter still to come, and until then `HistoryProvider` has a recording alone.
+Each has two adapters or more, since a seam with one is only indirection. `show` of a wallet is the one question for `HistoryProvider`.
+
+**What a node alone can say of an account's past is in two parts.** Tokens that moved are in the logs of the last blocks, under the topic that holds the account. Its own transactions are not in any log, but each of them raised its nonce. So the nonce is asked for at 16 older blocks for each of the last five, all in one round trip, and what is left of each stretch is a seventeenth. That ends within six round trips. A node that dropped the old state says so to the first of these questions. The search ends there, and the answer says that older transactions need a node that keeps all state. It never asks another node: which one it is, is for the user to choose.
+
+**Which tokens an account holds is for an index to say.** `HistoryProvider::holdings` has an empty answer unless an adapter knows better, and the one for recent logs does not: it names the tokens that moved, and the ones with a Label are asked for a balance anyway.
 
 **An `AbiProvider` is given the code, and not only its hash.** An immutable value or the address of a library is in the code that runs and not in the build artifact. A hash would then find no contract that has one, and most proxies do. A repository is held to the hash: what it says of an address is used only when it is about this code.
 

@@ -10,7 +10,7 @@
   ],
   "events": [
     {"about": "ERC-20", "signature": "Transfer(address indexed from, address indexed to, uint256 value)", "amounts": {"2": "self"}},
-    {"about": "ERC-20", "signature": "Approval(address indexed owner, address indexed spender, uint256 value)", "amounts": {"2": "self"}},
+    {"about": "ERC-20", "signature": "Approval(address indexed owner, address indexed spender, uint256 value)", "allows": true, "amounts": {"2": "self"}},
     {"about": "ERC-721", "signature": "Transfer(address indexed from, address indexed to, uint256 indexed tokenId)"},
     {"about": "ERC-721", "signature": "Approval(address indexed owner, address indexed approved, uint256 indexed tokenId)"},
     {"about": "WETH9. Others use the signature for deposits of something else", "signature": "Deposit(address indexed dst, uint256 wad)", "only": "WETH", "amounts": {"1": "self"}},

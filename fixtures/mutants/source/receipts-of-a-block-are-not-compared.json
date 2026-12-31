@@ -1,0 +1,9 @@
+{
+  "about": "Logs out of receipts are taken though two of them are in one place.",
+  "file": "crates/ethm-providers/src/rpc/logs.rs",
+  "find": "let mut logs = self.one_chain(RECEIPTS, [logs])?.into_logs();",
+  "replace": "let mut logs: Vec<Log> = logs;",
+  "package": "ethm-providers",
+  "test": "history",
+  "caught_by": "logs_that_contradict_each_other_are_no_answer_wherever_they_come_from"
+}

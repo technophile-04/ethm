@@ -1,0 +1,9 @@
+{
+  "about": "A node that is busy is asked once more after the time is over.",
+  "file": "crates/ethm-providers/src/endpoint.rs",
+  "find": "|| is_over_in(PAUSE, last_start)",
+  "replace": "|| false",
+  "package": "ethm-providers",
+  "test": "history",
+  "caught_by": "nothing_is_asked_again_out_of_time"
+}

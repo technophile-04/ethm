@@ -24,6 +24,8 @@ pub struct Head {
     pub parent_hash: B256,
     /// Its time in seconds.
     pub timestamp: u64,
+    /// Whether it commits to a Change List.
+    pub has_change_list: bool,
 }
 
 impl Head {
@@ -185,6 +187,7 @@ impl Rpc {
                     number: block.number,
                     hash: block.hash,
                 };
+                self.told_of(pinned);
                 let receipts = next()
                     .map_err(|error| self.failed(RECEIPTS, &error))
                     .and_then(|said| self.heard_receipts(&said, &block))
@@ -284,12 +287,23 @@ impl Rpc {
                 self.heard_head(method, at, &head)?
             }
         };
-        let calls = self.heard_together(&query.calls, &asked, together, head.pinned());
+        let calls = self.heard_together(
+            &query.calls,
+            &asked,
+            together,
+            head.number,
+            &by_hash(head.pinned()),
+        );
         let alone = alone.into_iter().map(|said| self.called(said)).collect();
         Ok(self.heard_others(query, said).answer(head, calls, alone))
     }
 
-    fn heard_head(&self, method: &'static str, at: BlockRef, said: &RawValue) -> Answer<Head> {
+    pub(super) fn heard_head(
+        &self,
+        method: &'static str,
+        at: BlockRef,
+        said: &RawValue,
+    ) -> Answer<Head> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Said {
@@ -297,13 +311,20 @@ impl Rpc {
             hash: B256,
             parent_hash: B256,
             timestamp: U64,
+            block_access_list_hash: Option<B256>,
         }
         let said: Said = self.read_as(method, said, "that block")?;
+        let hash = self.same(method, at, said.hash)?;
+        self.told_of(Pinned {
+            number: said.number.to(),
+            hash,
+        });
         Ok(Head {
             number: said.number.to(),
-            hash: self.same(method, at, said.hash)?,
+            hash,
             parent_hash: said.parent_hash,
             timestamp: said.timestamp.to(),
+            has_change_list: said.block_access_list_hash.is_some(),
         })
     }
 
@@ -352,7 +373,7 @@ impl Rpc {
         }
     }
 
-    fn heard<T: serde::de::DeserializeOwned>(
+    pub(super) fn heard<T: serde::de::DeserializeOwned>(
         &self,
         method: &'static str,
         said: Result<Box<RawValue>, RpcError>,
@@ -429,7 +450,7 @@ fn are_of(receipts: &[Receipt], block: &Block) -> bool {
 }
 
 /// The question for the head of a block.
-fn block_head(at: BlockRef) -> RpcCall {
+pub(super) fn block_head(at: BlockRef) -> RpcCall {
     let (method, id) = block_id(at);
     RpcCall {
         method,

@@ -17,15 +17,22 @@ const BEFORE: &str = "0x07a7e371178afbdd6ad7af680ab388a7602e0485b65537326dc59f8a
 const UPGRADE: &str = "0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82";
 const HOLDER: &str = "0x1b4b1811f172ef5c313228a1046f0264bc361c8c";
 
-const CORE: [&str; 7] = [
+const CORE: [&str; 8] = [
     "ethm_show",
     "ethm_call",
+    "ethm_logs",
     "ethm_diff",
     "ethm_why",
     "ethm_inspect",
     "ethm_source",
     "ethm_tail",
 ];
+
+/// What the skill says of every answer. The list has no schema of it, since a
+/// host puts that before its model.
+fn envelope() -> Value {
+    json!({ "type": "object", "required": ["trust", "data", "refs"] })
+}
 
 /// The parameters of a request of 2026-07-28, with what each one carries.
 fn alone(version: &str, mut params: Value) -> Value {
@@ -367,7 +374,6 @@ fn the_core_tools_are_few_and_their_list_is_short() {
             "registry_root",
             "layouts",
             "follow",
-            "tx",
             "json",
             "color",
         ] {
@@ -551,15 +557,15 @@ fn a_tool_says_what_its_command_prints() {
             assert_eq!(
                 broken(&schema["inputSchema"], &arguments, "arguments")
                     .into_iter()
-                    // The block may come as a number too.
-                    .filter(|wrong| !wrong.contains(".block"))
+                    // A block may come as a number too.
+                    .filter(|wrong| {
+                        let is_block = |name| wrong.contains(name);
+                        ![".block", ".from", ".last"].into_iter().any(is_block)
+                    })
                     .collect::<Vec<_>>(),
                 Vec::<String>::new()
             );
-            assert_eq!(
-                broken(&schema["outputSchema"], object, &tool),
-                Vec::<String>::new()
-            );
+            assert_eq!(broken(&envelope(), object, &tool), Vec::<String>::new());
             assert!(object.to_string().len() <= 4_000, "{line:?}");
             // Asked for whole it is what `--json` prints. The handles are
             // those of the text, which `--json` gives to more things. `tail`
@@ -626,13 +632,37 @@ fn a_tight_cap_holds_both_forms_of_what_a_node_told() {
     const SWAP: &str = "0xbc92464e9ee7bbbb60a60f02212681e045810eeb7f3b88397d082379bca2838f";
     const REVERTED: &str = "0x7e6f4a68858fda8f00e712caae57bf5a9960798e9d92e38feadf9894df0b81db";
     const WALLET: &str = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
-    let user = User::on(("mainnet", "fixtures/rpc/mainnet-commands.json"));
+    const POOL: &str = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640";
+    let on = |recording| User::on(("mainnet", recording));
     let shown = [SWAP, REVERTED, WALLET, "USDC"].map(|it| ("ethm_show", json!({ "target": it })));
     let call = json!({ "target": "USDC", "function": "decimals()(uint8)" });
     let calls = [&shown[..], &[("ethm_call", call)]].concat();
-    for most in [250, 350, 400, 700, 1_000] {
+    hold_their_room(&on("fixtures/rpc/mainnet-commands.json.gz"), &calls);
+    let of = json!({ "what": ["USDC", "Transfer"], "last": 5 });
+    let logs = |name: &str, value: Value| {
+        let mut of = of.clone();
+        of[name] = value;
+        ("ethm_logs", of)
+    };
+    let calls = [
+        ("top", json!(5)),
+        ("net", json!(true)),
+        ("tx", json!(true)),
+        ("group", json!(["to"])),
+    ];
+    let calls = calls.map(|(name, value)| logs(name, value));
+    hold_their_room(&on("fixtures/rpc/mainnet-logs.json.gz"), &calls);
+    let calls = [
+        ("ethm_tail", json!({ "contracts": [POOL], "last": 4 })),
+        ("ethm_diff", json!({ "target": POOL, "last": 10 })),
+    ];
+    hold_their_room(&on("fixtures/rpc/mainnet-changes.json.gz"), &calls);
+}
+
+fn hold_their_room(user: &User, calls: &[(&str, Value)]) {
+    for most in [150, 200, 250, 350, 400, 700, 1_000] {
         let mut client = user.mcp(&["--max-chars", &most.to_string()]);
-        for (tool, arguments) in &calls {
+        for (tool, arguments) in calls {
             let result = client.call(tool, arguments);
             let (text, object) = (said(&result), &result["structuredContent"]);
             assert_eq!(result["isError"], false, "{text}");
@@ -645,7 +675,7 @@ fn a_tight_cap_holds_both_forms_of_what_a_node_told() {
             let in_both = format!("{text} {}", next.join(" "));
             for handle in in_both.split(|it: char| !(it == '@' || it.is_ascii_alphanumeric())) {
                 if handle.starts_with('@') {
-                    let has_it = object["refs"][handle].is_string();
+                    let has_it = !object["refs"][handle].is_null();
                     assert!(has_it, "{most} {handle}: {text}{object}");
                 }
             }
@@ -653,7 +683,7 @@ fn a_tight_cap_holds_both_forms_of_what_a_node_told() {
     }
     for most in [100, 250, 350, 1_000] {
         let mut client = user.mcp(&["--strict=unverified", "--max-chars", &most.to_string()]);
-        for (tool, arguments) in &calls {
+        for (tool, arguments) in calls {
             let result = client.call(tool, arguments);
             let text = said(&result);
             assert_eq!(result["isError"], true, "{text}");
@@ -667,7 +697,7 @@ fn a_tight_cap_holds_both_forms_of_what_a_node_told() {
 /// What the skill lists is what the tool takes.
 #[test]
 fn a_call_can_be_held_to_a_policy() {
-    let user = User::on(("mainnet", "fixtures/rpc/mainnet-commands.json"));
+    let user = User::on(("mainnet", "fixtures/rpc/mainnet-commands.json.gz"));
     let mut arguments = json!({ "target": "USDC", "function": "decimals()(uint8)" });
     let answer = user.mcp(&[]).call("ethm_call", &arguments);
     assert_eq!(answer["isError"], false, "{answer}");
@@ -1043,7 +1073,7 @@ fn a_batch_runs_in_order_and_stops_at_the_first_failure() {
     for answer in answers {
         let tool = answer["tool"].as_str().unwrap();
         assert_eq!(
-            broken(schema(tool), &answer["answer"], tool),
+            broken(&envelope(), &answer["answer"], tool),
             Vec::<String>::new()
         );
     }

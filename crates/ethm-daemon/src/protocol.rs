@@ -9,15 +9,15 @@ use std::{collections::BTreeMap, path::PathBuf};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{Coverage, Fact, FactStream};
 use ethm_eip8317::{Contradiction, NameGrade, NameGrades, ValueKind};
-use ethm_providers::{BlockRef, ChainId, NodeChoice};
-use ethm_query::{Calls, NamedView};
+use ethm_providers::{ChainId, NodeChoice};
+use ethm_query::{BlockAt, Calls, DiffAsked, LogsAsked, NamedView, TailAsked};
 use ethm_registry::{LayoutGrade, SnapshotId};
-use ethm_state::{BlockId, Chain, CodeIdentity, Endpoints, HeadTrust, SourceMatch};
+use ethm_state::{Chain, CodeIdentity, Endpoints, HeadTrust, SourceMatch};
 use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
 use serde::{Deserialize, Serialize};
 
 /// The version of the shapes below.
-pub const PROTOCOL: u32 = 8;
+pub const PROTOCOL: u32 = 9;
 
 /// One request of the CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,7 +74,7 @@ pub struct Query {
     /// A node on mainnet for ENS, when this is about another chain.
     pub ens: Option<NodeChoice>,
     /// The block to answer at.
-    pub at: BlockRef,
+    pub at: BlockAt,
     /// The ABIs the user gave, the first one first.
     pub abis: Vec<GivenFile>,
     /// The project whose artifacts and deployments are looked at.
@@ -104,6 +104,32 @@ pub enum Question {
     Block,
     /// What do these functions return?
     Call(Calls),
+    /// What does this handle of an event name?
+    Event {
+        /// The handle.
+        handle: String,
+        /// Where the header and the receipts of its block come from, when it
+        /// is to be proven.
+        proofs: Option<Endpoints>,
+    },
+    /// What did these contracts emit?
+    Logs {
+        /// Which contracts and events, and what to make of them.
+        asked: LogsAsked,
+        /// Where the headers and receipts come from that prove it, when that is
+        /// asked for.
+        proofs: Option<Endpoints>,
+    },
+    /// What happened in the last blocks?
+    Tail {
+        /// Around which accounts, and in which blocks. The session's place is
+        /// used and moved.
+        asked: TailAsked,
+        /// How long to wait for a new block when there is none.
+        wait_ms: u64,
+    },
+    /// What changed of a contract between two blocks?
+    Diff(DiffAsked),
 }
 
 /// What every read verb has.
@@ -121,10 +147,12 @@ pub struct Read {
     /// Layouts to try first.
     pub layouts: Vec<GivenLayout>,
     /// The block to read at, as the user named it.
-    #[serde(with = "block_id")]
-    pub block: BlockId,
+    pub block: BlockAt,
     /// How to use the session's baseline.
     pub delta: Baseline,
+    /// Whether it goes beside an answer that a node gave. Then no trusted head
+    /// is waited for: the one at hand is used, or none.
+    pub is_beside: bool,
     /// The verb.
     pub verb: Verb,
 }
@@ -186,7 +214,11 @@ pub enum Verb {
         /// The contracts to look at, or every one.
         contracts: Vec<Target>,
         /// The first block, in place of the cursor.
-        from: Option<u64>,
+        from: Option<BlockAt>,
+        /// So many blocks, in place of the cursor.
+        last: Option<u64>,
+        /// Whether the session goes on from here the next time.
+        moves: bool,
         /// The end of the last answer, for a reader that follows the head.
         after: Option<Cursor>,
         /// How long to wait for a new head when there is none.
@@ -198,7 +230,7 @@ pub enum Verb {
         contract: Target,
         /// Count changes after the end of this block. `None` is the
         /// session's baseline or, without one, the block before.
-        after: Option<u64>,
+        after: Option<BlockAt>,
         /// Count changes of this many blocks.
         last: Option<u64>,
     },
@@ -1006,6 +1038,16 @@ pub enum Thing {
     Write(#[serde(with = "fact")] Box<Fact>),
     /// A View: `@vN`.
     View(Box<NamedView>),
+    /// An event: `@eN`.
+    Event {
+        /// The hash of its block. The same transaction in another block made
+        /// another event.
+        block: B256,
+        /// The transaction that made it.
+        transaction: B256,
+        /// Its place in the block.
+        index: u64,
+    },
 }
 
 /// How a value of another crate crosses the line: as its canonical bytes
@@ -1087,25 +1129,6 @@ canonical!(
         .and_then(|position| KINDS.get(position).copied())
         .ok_or("no such kind of value")
 );
-canonical!(
-    block_id,
-    BlockId,
-    |id| match id {
-        BlockId::Latest => "latest".to_owned(),
-        BlockId::Finalized => "finalized".to_owned(),
-        BlockId::Number(number) => number.to_string(),
-        BlockId::Hash(hash) => hash.to_string(),
-    },
-    |text: String| Ok::<_, String>(match text.as_str() {
-        "latest" => BlockId::Latest,
-        "finalized" => BlockId::Finalized,
-        other => match other.parse() {
-            Ok(number) => BlockId::Number(number),
-            Err(_) => BlockId::Hash(other.parse().map_err(|_| "not a block".to_owned())?),
-        },
-    })
-);
-
 canonical!(
     name_grades,
     NameGrades,

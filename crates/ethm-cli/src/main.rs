@@ -118,11 +118,14 @@ fn run(command: Command, globals: &Globals) -> Result<(), Reported> {
             range,
             last,
             tx,
+            named,
             given,
+            // It has nothing but writes.
+            writes: _,
         }) if is_recorded(&target) => {
-            if range.is_some() || last.is_some() {
+            if range.is_some() || last.is_some() || !named.abi.is_empty() {
                 return Err(Failure::usage(
-                    "a recorded block is one block, so no range and not --last".into(),
+                    "a recorded block is one block and has writes alone, so no range, not --last and not --abi".into(),
                 )
                 .into());
             }
@@ -131,8 +134,8 @@ fn run(command: Command, globals: &Globals) -> Result<(), Reported> {
         Command::Read(reading) => Ask::new(globals)?.answer(reading),
         Command::Skills { command } => {
             let text = match command {
-                Skills::List => skills::list(),
-                Skills::Get { topic, full } => skills::get(&topic, full)?,
+                None | Some(Skills::List) => skills::list(),
+                Some(Skills::Get { topic, full }) => skills::get(&topic, full)?,
             };
             if globals.json {
                 let data = serde_json::json!({ "text": text });

@@ -29,7 +29,7 @@ mod why;
 
 pub use alloy_json_abi::{Function, JsonAbi, Param, StateMutability};
 pub use argument::{Names, split};
-pub use call::{CallError, Output, Value, ViewCall, called, decoded, function};
+pub use call::{CallError, Output, Value, ViewCall, called, decoded, function, written};
 pub use env::BlockEnv;
 pub use getter::{GetterProbe, GetterSlot, NotGetter, probe_getter};
 pub use layout::{LeftOut, ProbeError, ProbedLayout, probe_layout};

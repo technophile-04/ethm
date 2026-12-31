@@ -39,6 +39,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Unit and fixture tests
         run: cargo test --workspace --locked
+      - name: Compare Format 1 bytes with the independent Python decoder
+        run: |
+          python3 -m venv "$RUNNER_TEMP/reference"
+          "$RUNNER_TEMP/reference/bin/python" -m pip install -r tools/reference-decoder/requirements.txt
+          cargo build --locked -p ethm-cli --bin ethm
+          cargo build --locked -p xtask --example stream
+          "$RUNNER_TEMP/reference/bin/python" tools/reference-decoder/verify.py
 
   no-std:
     runs-on: ubuntu-latest

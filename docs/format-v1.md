@@ -17,6 +17,25 @@ Names of values come from [EIP-8317](https://eips.ethereum.org/EIPS/eip-8317) La
 
 Transaction `n`, counted from 0, has block access index `n + 1`. Index 0 is what runs before the transactions, and an index past the last transaction is what runs after them. Neither belongs to a transaction. Lists of the block (accounts, slots, changes, logs) are read in the order the block holds them.
 
+### From a recording to checked bytes
+
+The caller supplies the chain id and the expected block hash. Check `keccak256(header RLP)` against that hash before reading the header. In the execution headers in the recordings, fields 4 and 5 are the transaction and receipt roots, 8 is the block number and 11 is the timestamp (counting from 0). Field 21, when present, is the Change List commitment. A slot number can follow it, so taking the last field does not work.
+
+Hash the following RLP for the Change List, including on a block with no commitment. The outermost list contains the accounts directly.
+
+```text
+change list  account*
+account      [address, storage*, read slot*, balance*, nonce*, code*]
+storage      [slot, [index, post value]*]
+balance      [index, post balance]
+nonce        [index, post nonce]
+code         [index, new code bytes]
+```
+
+The address is 20 bytes. Every other scalar except code is an integer, including a slot or value received as padded hex. The RPC spellings `slot/slotChanges/blockAccessIndex` and `key/changes/index` give the same triple. `postValue`, `postBalance` and `postNonce` also appear as `value`, and `newCode` as `code`. Keep every empty list. Check the hash against field 21 before interpreting the list. A mismatch is an error. A match gives grade `chain`. An explicitly accepted list without a commitment gives grade `unverified` and still contributes its computed hash to the Stream.
+
+Check the two ordered Ethereum trie roots before using the transactions and logs. Each key is the RLP of the zero-based transaction number. Each value is the signed transaction or receipt in its block encoding, including the type byte for typed envelopes. Take the called account and input from the transaction (no called account for creation), and the emitter, topics and data from the receipt. RPC annotations such as `from` and `logIndex` do not enter the calculation.
+
 ## Finding the place of a write
 
 ### Targets
@@ -125,6 +144,8 @@ Every hit of a stage is remembered under its hash, with the path that sorted fir
 
 A key is a 32-byte word. An address is padded with zeros on the left. Each class below is an ordered list for one transaction with no word in it twice, and `Class(n)` is its first `n` words.
 
+Keep the first occurrence. The transaction position in Shown is the zero-based number `n`. The packed scan includes the selector. The written values in Shown are storage values in account and slot order. In a hash input, slots and integer keys take exactly 32 bytes, big-endian. A text step carries the original text bytes even when its encoding calls for hashing them before concatenation.
+
 | Class | Words, in order |
 | --- | --- |
 | Named | The accounts with a nonce change in the transaction. The account it calls. For each log: its emitter, then its topics after the first |
@@ -176,6 +197,8 @@ A **constant** of code is the operand of a `PUSH32` that is at least 2^128 and h
 ### Known roots
 
 The three [ERC-1967](https://eips.ethereum.org/EIPS/eip-1967) slots: `implementation`, `admin` and `beacon`.
+
+For a role `r`, hash the UTF-8 bytes of `eip1967.proxy.` followed by `r` and subtract 1 from the resulting integer. For an ERC-7201 namespace `s`, hash its UTF-8 bytes, subtract 1, hash the 32-byte result and clear the low eight bits. Subtraction is modulo 2^256. The path carries the role number or the full namespace string, before derivation.
 
 [ERC-7201](https://eips.ethereum.org/EIPS/eip-7201) namespaces, with the slots of each that hold a mapping:
 
@@ -281,6 +304,8 @@ There is one Fact per entry of the Change List: per slot and index for storage, 
 
 The evidence of a Layout File is an envelope beside it. A value is looked up by its labels joined with `.`, and its entry is the first label.
 
+Look up the joined label in the envelope's `entries` object. Read `getter.kind` and the counts `live.writes`, `live.blocks` and `live.contradictions` there. The build fields are `build.match` and `build.hand_written`. The envelope's top-level `contradictions` list identifies each affected entry by `entry`. Intersect the sets of grades of all values in the slot. An empty intersection still allows a naming with an empty grade list.
+
 | Name grade | Earned when |
 | --- | --- |
 | build | the `match` of the build is `exact`, and `hand_written` does not list the entry |
@@ -294,6 +319,8 @@ Facts are sorted by block access index, account, kind tag and slot.
 ## The log cross-check
 
 The Stream header lists each standard event of the block with the slots that answer it.
+
+The optional log position is zero-based within that transaction's receipt, counting every log, including ones that produce no check.
 
 | Tag | Event | Told by |
 | --- | --- | --- |
@@ -344,6 +371,8 @@ step         [0, key, encoding, order] | [1] | [2, offset]
 
 The value grade, the key origin, a name grade, a key kind, a value kind, an encoding, an order, an event and a verdict are each a `tag`. A role is a plain integer.
 
+The leading discriminants in `kind`, `root` and `step` are also plain integers. Encode slots, offsets, indices, masks (including `unexplained`) and the outer Fact's `new` and `old` as integers. A word key and the hashes in the header keep all 32 bytes. Encode labels, enum names and strings in roots as UTF-8. The fixed widths below apply to values inside a naming.
+
 | Tag | Numbers |
 | --- | --- |
 | value grade | 0 chain, 1 unverified |
@@ -373,3 +402,7 @@ prior value root  keccak256([[account, slot, value]*, [account, keccak256(code)]
 ```
 
 The entries of a root are sorted by their first fields, and an empty set is the hash of empty lists. A layout id is `keccak256` of the file as [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON, and for a layout joined from several files `keccak256` of their ids one after the other. The envelope digests are one string: `keccak256` of each envelope as canonical JSON, 32 bytes each, sorted by the id of the file it is for.
+
+Apply RFC 8785 to the Layout File as supplied, including comments. For an envelope, first restore the empty collections of the evidence record. Absent `entries` becomes `{}` and absent `contradictions` becomes `[]`. When `build` is present, absent `twins` and `hand_written` each become `[]` inside it. Absent optional records such as `live` stay absent. With no envelope, the digest string is empty. An empty layout or hint set hashes `c0` in hex. Empty prior values hash `c2c0c0`.
+
+For example, the [KenomicTestDollar envelope](../fixtures/layouts/sourcify/sepolia-kenomic-test-dollar.envelope.json) has digest `0x27361a329c71820c86cf42113a6b242983485a909c94e86b9834c5fcbcce1e6d` after restoring those four collections. The [independent decoder](../tools/reference-decoder/README.md) compares the full RLP including these roots.

@@ -30,7 +30,7 @@ use std::{
 
 use alloy_primitives::B256;
 use clap::Parser;
-use ethm_core::{HintSet, Prestate, decode};
+use ethm_core::{HintSet, Prestate, prepare};
 use ethm_daemon::{Build, Home};
 
 use crate::{
@@ -61,7 +61,8 @@ fn is_recorded(target: &str) -> bool {
     args::target(target).is_err() || Path::new(target).exists()
 }
 
-/// `ethm diff` on a recorded block. It needs no daemon and no network.
+/// `ethm diff` on a recorded block. It needs no daemon, and no network but
+/// for a registry on one.
 fn recorded(
     file: &Path,
     tx: Option<&str>,
@@ -77,12 +78,15 @@ fn recorded(
     let block = block::load(file)?;
     let layouts = block::layouts(&given.layout, &block)?;
     let tx = tx.map(|wanted| transaction(wanted, &block)).transpose()?;
-    let stream = decode(
-        &block.input,
-        &layouts,
-        &HintSet::default(),
-        &Prestate::empty(),
-    );
+    let none = HintSet::default();
+    let mut prepared = prepare(&block.input, &layouts, &none);
+    // Only one that was asked for here. The one of the environment names a
+    // live block, and may not be there where a file is read.
+    if globals.registry.is_some() {
+        let supplied = ask::pinned(globals)?.supplied(&prepared.unplaced())?;
+        prepared = prepared.hinted(supplied);
+    }
+    let stream = prepared.decode(&Prestate::empty());
     let scope = Scope::recorded(&block, &layouts, &stream, tx);
 
     let refusal = scope::refusal([&scope], globals.strict);

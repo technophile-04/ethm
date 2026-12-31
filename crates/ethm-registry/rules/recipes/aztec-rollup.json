@@ -1,0 +1,40 @@
+{
+  "recipe": 1,
+  "name": "aztec-rollup",
+  "about": "storage of the Aztec rollup, whose libraries each start at the hash of a string",
+  "source": "https://github.com/AztecProtocol/aztec-packages/tree/master/l1-contracts/src/core/libraries",
+  "slots": [
+    {
+      "from": {
+        "keccak": [
+          "aztec.stf.storage",
+          "aztec.fee.storage",
+          "aztec.reward.storage",
+          "aztec.time.storage",
+          "aztec.validator_selection.storage",
+          "aztec.core.staking.storage"
+        ]
+      }
+    },
+    {
+      "from": {
+        "keccak": [
+          "aztec.stf.storage"
+        ]
+      },
+      "then": [
+        {
+          "add": 2
+        },
+        {
+          "key": {
+            "range": [
+              0,
+              4096
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

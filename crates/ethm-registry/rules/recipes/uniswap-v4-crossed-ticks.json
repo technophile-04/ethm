@@ -1,0 +1,66 @@
+{
+  "recipe": 1,
+  "name": "uniswap-v4-crossed-ticks",
+  "about": "ticks a swap crossed in a pool of the Uniswap v4 PoolManager, around the tick it ended at",
+  "source": "https://github.com/Uniswap/v4-core/blob/main/src/libraries/Pool.sol",
+  "events": [
+    "ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)",
+    "Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "word": "0x6"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "topic": 1
+          }
+        },
+        {
+          "add": 4
+        },
+        {
+          "key": {
+            "near": [
+              {
+                "data": 4
+              },
+              8192
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "word": "0x6"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "topic": 1
+          }
+        },
+        {
+          "add": 5
+        },
+        {
+          "key": {
+            "near": [
+              {
+                "word": "0x0"
+              },
+              512
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

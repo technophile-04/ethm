@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-alloy-primitives.workspace = true
+alloy-primitives = { workspace = true, features = ["serde"] }
 serde.workspace = true
 # `float_roundtrip` keeps a parsed number bit-exact, which the Layout File id
 # depends on: RFC 8785 prints the double that was parsed.

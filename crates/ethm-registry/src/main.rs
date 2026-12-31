@@ -17,14 +17,18 @@ use std::{
 
 use alloy_primitives::{Address, B256, Bytes};
 use clap::{Args, Parser, Subcommand};
-use ethm_core::Prestate;
+use ethm_core::{BlockInput, Prestate};
+use ethm_eip8317::Layout;
 use ethm_registry::{
-    Archive, ArchiveError, Archived, CHECKED, ChooseError, Compared, IngestError, Ingested,
-    LocalTree, Pinned, ProbeFailed, Probed, Registry, RegistryError, Round, Row, Tier, compare,
-    ingest_answers, ingest_export, plan, probe, score, score_alone, seal, verify, worklist,
+    Archive, ArchiveError, Archived, CHECKED, ChooseError, Compared, Gate, Given, IngestError,
+    Ingested, Judged, Layouts, LocalTree, NameCheck, Pinned, ProbeFailed, Probed, Proposal, Reason,
+    RecordedTraces, Registry, RegistryError, Round, Row, Said, Tier, TraceNode, TraceSource,
+    check_names, collect_hints, compare, ingest_answers, ingest_export, note_names, plan, probe,
+    score, score_alone, seal, verify, worklist,
 };
 use ethm_state::{
-    BlockId, Endpoints, Network, OpenError, RecordedBlock, State, StateBackend, StateError, Store,
+    BlockId, Endpoints, Network, OpenError, RecordedBlock, State, StateBackend, StateError,
+    StatePoint, Store,
 };
 use ethm_views::{ProbeError, ViewError};
 
@@ -101,6 +105,90 @@ enum Command {
         /// Fill what is missing and stop.
         #[arg(long)]
         once: bool,
+    },
+    /// Run transactions again for the keys of writes nothing else places.
+    ///
+    /// The node only says what was hashed. Each hash is made again here, and
+    /// one that is not the slot is dropped.
+    CollectHints {
+        #[command(flatten)]
+        node: Node,
+        /// The node that answers `debug_traceTransaction`, when not the one
+        /// of --rpc. `fixture:<directory>` is one with recorded `traces`.
+        #[arg(long, value_name = "URL")]
+        trace_rpc: Option<String>,
+        /// A block. Repeatable. The newest one without any.
+        #[arg(long, value_name = "BLOCK")]
+        block: Vec<u64>,
+        /// A recorded block. Repeatable.
+        #[arg(long, value_name = "FILE", conflicts_with = "block")]
+        block_file: Vec<PathBuf>,
+    },
+    /// Test a layout nobody compiled on real writes, and add it with the
+    /// grade `tested` when it passes.
+    ///
+    /// It exits with 4 and every reason when it does not. A layout passes
+    /// when nothing is against it and at least one of its values explains 20
+    /// writes in 5 blocks that could have shown it wrong.
+    Gate {
+        #[command(flatten)]
+        node: Node,
+        /// The Layout File.
+        #[arg(long, value_name = "FILE")]
+        layout: PathBuf,
+        /// The evidence that came with it. Only what is against the layout is
+        /// taken from it.
+        #[arg(long, value_name = "FILE")]
+        envelope: Option<PathBuf>,
+        /// A contract that runs the code. Repeatable. Without any, each one
+        /// the blocks wrote to is looked at, which takes more requests.
+        #[arg(long, value_name = "ADDRESS", conflicts_with = "block_file")]
+        contract: Vec<Address>,
+        /// The first block.
+        #[arg(long, value_name = "BLOCK", requires = "to")]
+        from: Option<u64>,
+        /// The last block.
+        #[arg(long, value_name = "BLOCK", requires = "from")]
+        to: Option<u64>,
+        /// A block. Repeatable.
+        #[arg(long, value_name = "BLOCK", conflicts_with = "from")]
+        block: Vec<u64>,
+        /// A recorded block, read with no node: no getter is asked then, and
+        /// nobody says that the block is on the chain. Repeatable.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["block", "from"], requires = "codes")]
+        block_file: Vec<PathBuf>,
+        /// The code each account runs, for recorded blocks: `{address: code}`.
+        #[arg(long, value_name = "FILE", requires = "block_file")]
+        codes: Option<PathBuf>,
+        /// More signatures of getters to ask, one on a line.
+        #[arg(long, value_name = "FILE")]
+        signatures: Option<PathBuf>,
+        /// Only say whether it passes, and write nothing.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Hold the names in layouts against the getters of contracts.
+    ///
+    /// It exits with 4 when one of them returns another slot. That is written
+    /// into the evidence of the tree's layout, whose entry loses its grade.
+    CheckNames {
+        #[command(flatten)]
+        node: Node,
+        /// A contract. Repeatable.
+        #[arg(long, value_name = "ADDRESS")]
+        contract: Vec<Address>,
+        /// A file with `probes`: contracts, each with the calls to try.
+        #[arg(long, value_name = "FILE", conflicts_with = "contract")]
+        plan: Option<PathBuf>,
+        /// A Layout File to check instead of those in the tree.
+        #[arg(long, value_name = "FILE")]
+        layout: Option<PathBuf>,
+        /// More signatures of getters to ask, one on a line.
+        #[arg(long, value_name = "FILE")]
+        signatures: Option<PathBuf>,
+        /// The block to read at. The newest one without it.
+        #[arg(long, value_name = "BLOCK")]
+        block: Option<u64>,
     },
     /// Hold this archive against another one, block by block.
     Compare {
@@ -191,6 +279,19 @@ impl Node {
             }
         };
         Ok(dir.join(self.network.name()))
+    }
+
+    /// Who runs a transaction again: the node at `other`, or this one.
+    fn traces(&self, other: Option<&str>) -> Result<Box<dyn TraceSource>, Failure> {
+        let given = other.or(self.rpc.as_deref());
+        let url = given.unwrap_or(self.network.config().rpc_url);
+        if let Some(dir) = url.strip_prefix("fixture:") {
+            return Ok(Box::new(RecordedTraces::new(dir)));
+        }
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(OpenError::Url.into());
+        }
+        Ok(Box::new(TraceNode::new(url)))
     }
 
     /// The network with the blocks of a snapshot in front of the node. A
@@ -322,6 +423,12 @@ fn read(file: &Path) -> Result<Vec<u8>, Failure> {
     fs::read(file).map_err(|error| Failure::missing(format!("{}: {error}", file.display())))
 }
 
+/// A recorded block, before its checks.
+fn block_in(file: &Path) -> Result<RecordedBlock, Failure> {
+    RecordedBlock::read(&read(file)?)
+        .map_err(|error| Failure::usage(format!("{}: {error}", file.display())))
+}
+
 fn main() -> ExitCode {
     let Cli { tree: dir, command } = Cli::parse();
     match run(&dir, command) {
@@ -373,11 +480,7 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
                     "nothing to probe: give --contract, --plan or --worst",
                 ));
             }
-            let more = match signatures {
-                Some(file) => String::from_utf8(read(&file)?)
-                    .map_err(|_| Failure::usage("the signatures are not text"))?,
-                None => String::new(),
-            };
+            let more = signatures_in(signatures.as_deref())?;
             let state = node.state(pinned(dir)?.as_ref())?;
             let rules = tree.rules()?;
             let header = state.find(block.map_or(BlockId::Latest, BlockId::Number))?;
@@ -411,6 +514,185 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
             to,
             once,
         } => archive(&tree, &node, fallback_bal_rpc, from, to, once),
+        Command::CollectHints {
+            node,
+            trace_rpc,
+            block,
+            block_file,
+        } => {
+            let source = node.traces(trace_rpc.as_deref())?;
+            let registry = pinned(dir)?;
+            let mut blocks: Vec<(BlockInput, Vec<B256>)> = Vec::new();
+            for file in &block_file {
+                let (input, transactions) = block_in(file)?.check()?;
+                let hashes = transactions.txs().iter().map(|tx| tx.hash).collect();
+                blocks.push((input, hashes));
+            }
+            if block_file.is_empty() {
+                let state = node.state(registry.as_ref())?;
+                for id in ids(&block) {
+                    let block = state.block(state.find(id)?.hash())?;
+                    blocks.push((block.input.clone(), block.transactions.clone()));
+                }
+            }
+            let mut missing = 0;
+            for (input, transactions) in &blocks {
+                let done =
+                    collect_hints(&tree, registry.as_deref(), &*source, input, transactions)?;
+                println!(
+                    "block {} {}: {} of {} slots found in {} runs from {}",
+                    input.number(),
+                    input.hash(),
+                    done.found,
+                    done.open,
+                    done.runs - done.missing.len(),
+                    source.name()
+                );
+                for why in &done.missing {
+                    println!("  not run: {}", escaped(why));
+                }
+                missing += done.missing.len();
+            }
+            match missing {
+                0 => Ok(()),
+                count => Err(Failure::missing(format!(
+                    "{count} transactions were not run again: --trace-rpc names a node that \
+                     answers debug_traceTransaction with a JavaScript tracer"
+                ))),
+            }
+        }
+        Command::Gate {
+            node,
+            layout,
+            envelope,
+            contract,
+            from,
+            to,
+            block,
+            block_file,
+            codes,
+            signatures,
+            check,
+        } => {
+            let envelope = envelope.map(|file| read(&file)).transpose()?;
+            let proposal = Proposal::read(&read(&layout)?, envelope.as_deref())
+                .map_err(|reason| rejected(&[reason]))?;
+            let registry = pinned(dir)?;
+            let mut gate = Gate::new(&proposal, registry.as_deref());
+            if let Some(codes) = codes {
+                let codes = code_file(&codes)?;
+                for file in &block_file {
+                    let block = block_in(file)?;
+                    let (input, _) = block.check()?;
+                    let header = ethm_core::verify::header(&block.served.header_rlp, block.hash)
+                        .map_err(Failure::check)?;
+                    gate.alone(&input, Some(header.parent_hash()), &codes)?;
+                }
+            } else {
+                let mut blocks = block;
+                blocks.extend(from.zip(to).into_iter().flat_map(|(from, to)| from..=to));
+                // The getters are asked at the newest one.
+                blocks.sort_unstable();
+                blocks.dedup();
+                if blocks.is_empty() {
+                    return Err(Failure::usage(
+                        "nothing to test on: give --from and --to, --block or --block-file",
+                    ));
+                }
+                let more = signatures_in(signatures.as_deref())?;
+                let state = node.state(registry.as_ref())?;
+                named_in(
+                    &state,
+                    &mut gate,
+                    &proposal,
+                    registry.clone(),
+                    &blocks,
+                    &contract,
+                    &more,
+                )?;
+            }
+            let judged = gate.judge(&tree)?;
+            print_judged(&proposal, &judged);
+            if !judged.passes() {
+                return Err(rejected(&judged.reasons));
+            }
+            if !check && judged.keep(&tree, &proposal)? {
+                println!("added to the tree: `snapshot` publishes it");
+            }
+            Ok(())
+        }
+        Command::CheckNames {
+            node,
+            contract,
+            plan: file,
+            layout,
+            signatures,
+            block,
+        } => {
+            let contracts = match file {
+                Some(file) => plan(&read(&file)?)?,
+                None => contract.into_iter().map(|one| (one, Vec::new())).collect(),
+            };
+            if contracts.is_empty() {
+                return Err(Failure::usage(
+                    "nothing to check: give --contract or --plan",
+                ));
+            }
+            let given = match layout {
+                Some(file) => Some(Layout::parse(&read(&file)?).map_err(Failure::check)?),
+                None => None,
+            };
+            let more = signatures_in(signatures.as_deref())?;
+            let state = node.state(pinned(dir)?.as_ref())?;
+            let rules = tree.rules()?;
+            let header = state.find(block.map_or(BlockId::Latest, BlockId::Number))?;
+            println!("{} at block {}", node.network, header.number());
+            let (mut wrong, mut found) = (0, false);
+            for (contract, calls) in contracts {
+                let identity =
+                    state.code_identity(contract, StatePoint::end(header.hash()), &rules)?;
+                let running = identity.running().map(|(_, code_hash)| code_hash);
+                let layouts: Vec<Layout> = match (&given, running) {
+                    // A plan can have contracts the file is not for.
+                    (Some(given), _)
+                        if given.applies(node.network.chain_id(), contract, running, None) =>
+                    {
+                        vec![given.clone()]
+                    }
+                    (Some(_), _) => continue,
+                    (None, Some(code_hash)) => {
+                        let all = tree.candidates(code_hash)?.into_iter();
+                        all.map(|one| one.layout).collect()
+                    }
+                    (None, None) => Vec::new(),
+                };
+                if layouts.is_empty() {
+                    println!("{contract}  the tree has no layout for its code");
+                }
+                for layout in &layouts {
+                    found = true;
+                    println!("{contract}  layout {}", layout.id().0);
+                    let checks = check_names(&state, &header, &identity, layout, &calls, &more)?;
+                    let noted = match running.filter(|_| given.is_none()) {
+                        Some(code) => {
+                            let at = (node.network.chain_id(), &header, contract);
+                            note_names(&tree, at, code, layout, &checks)?
+                        }
+                        None => Vec::new(),
+                    };
+                    wrong += print_names(&checks, &noted);
+                }
+            }
+            if !found {
+                return Err(Failure::missing("no layout is for the code of a contract"));
+            }
+            match wrong {
+                0 => Ok(()),
+                count => Err(Failure::check(format!(
+                    "{count} names are not what the contract calls these slots"
+                ))),
+            }
+        }
         Command::Compare {
             other,
             network,
@@ -432,10 +714,7 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
                 let codes = codes.map(|file| code_file(&file)).transpose()?;
                 let mut rows = Vec::new();
                 for file in block_file {
-                    let name = file.display();
-                    let (input, _) = RecordedBlock::read(&read(&file)?)
-                        .map_err(|error| Failure::usage(format!("{name}: {error}")))?
-                        .check()?;
+                    let (input, _) = block_in(&file)?.check()?;
                     rows.push(score_alone(&input, codes.as_ref(), registry.as_ref())?);
                 }
                 rows
@@ -476,6 +755,121 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
             Ok(())
         }
     }
+}
+
+/// More signatures to try, one on a line.
+fn signatures_in(file: Option<&Path>) -> Result<String, Failure> {
+    let Some(file) = file else {
+        return Ok(String::new());
+    };
+    String::from_utf8(read(file)?).map_err(|_| Failure::usage("the signatures are not text"))
+}
+
+/// Holds a layout against blocks of the network, and then against the getters
+/// of one contract that runs its code.
+fn named_in(
+    state: &State,
+    gate: &mut Gate<'_>,
+    proposal: &Proposal,
+    registry: Option<Arc<Pinned>>,
+    blocks: &[u64],
+    contracts: &[Address],
+    more: &str,
+) -> Result<(), Failure> {
+    let given = Given {
+        layout: proposal.layout().clone(),
+        envelope: None,
+    };
+    let chooser = Layouts::new(state, vec![given], registry);
+    let mut last = None;
+    for number in blocks {
+        let block = state.block(state.find(BlockId::Number(*number))?.hash())?;
+        let accounts = match contracts {
+            [] => chooser.given_in(&block)?,
+            given => given.to_vec(),
+        };
+        gate.block(state, &block, &accounts)?;
+        last = Some(block);
+    }
+    let Some(block) = last else { return Ok(()) };
+    let at = StatePoint::end(block.header.hash());
+    let ran: Vec<Address> = gate.ran().collect();
+    for account in ran {
+        let identity = chooser.identity(account, at)?;
+        // It can have been upgraded since.
+        if identity.running().map(|(_, code)| code) == Some(proposal.code_hash()) {
+            let checks = check_names(
+                state,
+                &block.header,
+                &identity,
+                proposal.layout(),
+                &[],
+                more,
+            )?;
+            gate.names(&checks);
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn rejected(reasons: &[Reason]) -> Failure {
+    for reason in reasons {
+        println!("  rejected: {}", escaped(&reason.to_string()));
+    }
+    Failure::check(match reasons.len() {
+        1 => "the layout does not pass, for 1 reason".into(),
+        count => format!("the layout does not pass, for {count} reasons"),
+    })
+}
+
+fn print_judged(proposal: &Proposal, judged: &Judged) {
+    println!(
+        "layout {} for code {}",
+        proposal.layout().id().0,
+        proposal.code_hash()
+    );
+    if !judged.tested.is_empty() {
+        println!("  tested: {}", names(&judged.tested));
+    }
+    for one in &judged.untested {
+        println!(
+            "  no grade: {}, {} of {} writes could have shown it wrong",
+            escaped(&one.entry),
+            one.telling,
+            one.writes
+        );
+    }
+}
+
+/// Prints what the getters said, and gives how many names are wrong.
+fn print_names(checks: &[NameCheck], noted: &[String]) -> usize {
+    let mut wrong = 0;
+    for check in checks {
+        let (entry, function) = (escaped(&check.entry), escaped(&check.function));
+        match &check.said {
+            Said::Agrees => println!("  {entry}: what {function} returns"),
+            Said::Nothing(why) => println!("  {entry}: {function} says nothing: {}", escaped(why)),
+            Said::Differs(getter) => {
+                println!(
+                    "  {entry}: WRONG, {function} returns slot {:#x}, bits {} to {}{}",
+                    getter.slot,
+                    getter.lo,
+                    getter.lo + getter.bits - 1,
+                    if noted.contains(&check.entry) {
+                        "; noted in the tree"
+                    } else {
+                        ""
+                    }
+                );
+                wrong += 1;
+            }
+        }
+    }
+    if checks.is_empty() {
+        println!("  no function of its code has the name of an entry");
+    }
+    wrong
 }
 
 /// The newest snapshot of the tree, when it has one.
@@ -665,18 +1059,22 @@ fn compared(compared: &Compared) -> Result<(), Failure> {
     }
 }
 
+/// The blocks with these numbers, or the newest one.
+fn ids(numbers: &[u64]) -> Vec<BlockId> {
+    if numbers.is_empty() {
+        return vec![BlockId::Latest];
+    }
+    numbers.iter().copied().map(BlockId::Number).collect()
+}
+
 fn scored(
     node: &Node,
     registry: Option<&Arc<Pinned>>,
     blocks: &[u64],
 ) -> Result<Vec<Row>, Failure> {
     let state = node.state(registry)?;
-    let mut ids: Vec<BlockId> = blocks.iter().copied().map(BlockId::Number).collect();
-    if ids.is_empty() {
-        ids.push(BlockId::Latest);
-    }
     let mut rows = Vec::new();
-    for id in ids {
+    for id in ids(blocks) {
         let block = state.block(state.find(id)?.hash())?;
         rows.push(score(&state, registry, &block)?);
     }

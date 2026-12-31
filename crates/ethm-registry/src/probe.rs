@@ -115,30 +115,12 @@ pub fn probe(
             return Ok(Probed::Known(one.layout.id()));
         }
     }
-    let mut views = Vec::new();
-    for call in calls {
-        let mut words = call.split_whitespace();
-        let signature = words.next().unwrap_or_default();
-        let args: Vec<String> = words.map(str::to_owned).collect();
-        let function = function(signature, args.len(), None)?;
-        views.push(ViewCall::new(contract, function, &args)?);
-    }
-    if calls.is_empty() {
+    let views = if calls.is_empty() {
         let running = identity.running().map_or(contract, |(address, _)| address);
-        let selectors = selectors(&state.code(running, at)?);
-        let signatures: BTreeSet<&str> =
-            GETTERS.lines().chain(more.lines()).map(str::trim).collect();
-        for signature in signatures.into_iter().filter(|one| !one.is_empty()) {
-            // The number of arguments is only asked for a bare name.
-            let function = function(signature, 0, None)?;
-            let types: Vec<&str> = function.inputs.iter().map(|input| &*input.ty).collect();
-            if selectors.contains(&function.selector())
-                && let Some(args) = arguments(&types)
-            {
-                views.push(ViewCall::new(contract, function, &args)?);
-            }
-        }
-    }
+        in_code(contract, &state.code(running, at)?, &known(more))?
+    } else {
+        given(contract, calls)?
+    };
     if views.is_empty() {
         return Ok(Probed::Nothing);
     }
@@ -161,6 +143,47 @@ pub fn probe(
         named,
         left_out: probed.left_out,
     })
+}
+
+/// The signatures of functions many contracts have, and those in `more`.
+pub(crate) fn known(more: &str) -> BTreeSet<String> {
+    let lines = GETTERS.lines().chain(more.lines()).map(str::trim);
+    let lines = lines.filter(|line| !line.is_empty());
+    lines.map(str::to_owned).collect()
+}
+
+/// Calls written as signatures with their arguments after a space each.
+pub(crate) fn given(contract: Address, calls: &[String]) -> Result<Vec<ViewCall>, CallError> {
+    let one = |call: &String| {
+        let mut words = call.split_whitespace();
+        let signature = words.next().unwrap_or_default();
+        let args: Vec<String> = words.map(str::to_owned).collect();
+        let function = function(signature, args.len(), None)?;
+        ViewCall::new(contract, function, &args)
+    };
+    calls.iter().map(one).collect()
+}
+
+/// Calls of the functions among `signatures` whose selectors are in `code`,
+/// with made-up arguments.
+pub(crate) fn in_code(
+    contract: Address,
+    code: &[u8],
+    signatures: &BTreeSet<String>,
+) -> Result<Vec<ViewCall>, CallError> {
+    let selectors = selectors(code);
+    let mut views = Vec::new();
+    for signature in signatures {
+        // The number of arguments is only asked for a bare name.
+        let function = function(signature, 0, None)?;
+        let types: Vec<&str> = function.inputs.iter().map(|input| &*input.ty).collect();
+        if selectors.contains(&function.selector())
+            && let Some(args) = arguments(&types)
+        {
+            views.push(ViewCall::new(contract, function, &args)?);
+        }
+    }
+    Ok(views)
 }
 
 /// Every selector code compares with: what it pushes in four bytes or fewer.

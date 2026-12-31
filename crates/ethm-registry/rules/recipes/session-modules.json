@@ -1,0 +1,33 @@
+{
+  "recipe": 1,
+  "name": "session-modules",
+  "about": "entries of two unverified modules that hash one constant of 36 bytes, as their own traces show",
+  "source": "https://etherscan.io/address/0xf7100640f366dc8fb9d1909b5170b4738d5a26b2",
+  "accounts": [
+    "0xf7100640f366dc8fb9d1909b5170b4738d5a26b2",
+    "0x4082e154a3df9afd99069f9eefe8de2fb32baea5"
+  ],
+  "slots": [
+    {
+      "from": {
+        "preimage": {
+          "bytes": "0x653ff6dcbda533c3c7d8ffb646da3e510d0de40f237170c4da3f874472aecb0018fb5864"
+        }
+      }
+    },
+    {
+      "from": {
+        "preimage": {
+          "bytes": "0x653ff6dcbda533c3c7d8ffb646da3e510d0de40f237170c4da3f874472aecb0018fb5864"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "words"
+          }
+        }
+      ]
+    }
+  ]
+}

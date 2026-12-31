@@ -27,7 +27,7 @@ pub struct Added {
 
 impl LocalTree {
     /// Every layout the tree has now for the code with this hash.
-    pub(crate) fn candidates(&self, code_hash: B256) -> Result<Vec<Candidate>, RegistryError> {
+    pub fn candidates(&self, code_hash: B256) -> Result<Vec<Candidate>, RegistryError> {
         let file = path::envelopes(code_hash);
         match self.read(&file)? {
             Some(bytes) => {
@@ -77,19 +77,55 @@ impl LocalTree {
                 partial
             },
         };
-        let list: Vec<Vec<u8>> = all.iter().map(|one| one.envelope.to_json()).collect();
-        let list = [b"[".as_slice(), &list.join(&b","[..]), b"]"].concat();
-        for (file, bytes) in [
-            (path::layout(id), &new.file),
-            (path::envelopes(code_hash), &list),
-        ] {
-            if self.read(&file)?.as_ref() != Some(bytes) {
-                self.write(&file, bytes)?;
-                added.changed = true;
-            }
-        }
+        added.changed = self.put(&path::layout(id), &new.file)?;
+        added.changed |= self.put(&path::envelopes(code_hash), &listed(&all))?;
         Ok(added)
     }
+
+    /// Puts a layout with exactly this evidence in place of what the tree had
+    /// for that file. Gives whether anything changed.
+    pub(crate) fn replace(
+        &self,
+        file: &[u8],
+        layout: &Layout,
+        envelope: &LayoutEnvelope,
+    ) -> Result<bool, RegistryError> {
+        let mut all = self.candidates(envelope.code_hash())?;
+        all.retain(|one| one.layout.id() != layout.id());
+        all.push(Candidate {
+            layout: layout.clone(),
+            envelope: envelope.clone(),
+        });
+        all.sort_by_key(|one| one.layout.id());
+        let changed = self.put(&path::layout(layout.id()), file)?;
+        Ok(self.put(&path::envelopes(envelope.code_hash()), &listed(&all))? || changed)
+    }
+
+    /// Puts evidence in place of what the tree had for the same layout.
+    pub(crate) fn note(&self, envelope: &LayoutEnvelope) -> Result<bool, RegistryError> {
+        let mut all = self.candidates(envelope.code_hash())?;
+        for one in &mut all {
+            if one.layout.id() == envelope.layout() {
+                one.envelope = envelope.clone();
+            }
+        }
+        self.put(&path::envelopes(envelope.code_hash()), &listed(&all))
+    }
+
+    /// Writes a file that is not there with these bytes yet.
+    fn put(&self, file: &str, bytes: &[u8]) -> Result<bool, RegistryError> {
+        let is_new = self.read(file)?.as_deref() != Some(bytes);
+        if is_new {
+            self.write(file, bytes)?;
+        }
+        Ok(is_new)
+    }
+}
+
+/// The file with the evidence of every layout for one code.
+fn listed(all: &[Candidate]) -> Vec<u8> {
+    let list: Vec<Vec<u8>> = all.iter().map(|one| one.envelope.to_json()).collect();
+    [b"[".as_slice(), &list.join(&b","[..]), b"]"].concat()
 }
 
 /// Tells each layout of source that matches with this quality of the others.

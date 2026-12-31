@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 
 use alloy_primitives::{B256, keccak256};
-use ethm_core::{BlockInput, HintSet};
+use ethm_core::{BlockInput, HintSet, Recipe, Recipes};
 use ethm_eip8317::{Layout, LayoutId};
 use ethm_state::{DelegationRules, HeaderFrom, RecordedBlock};
 use serde::Serialize;
 
 use crate::{
+    recipes::BUILT_IN,
     registry::envelopes_of,
     snapshot::{File, Snapshot, SnapshotId, TreeRoot, lines, shard},
     tree::{LocalTree, RegistryError, RegistrySource, checked, path},
@@ -17,7 +18,15 @@ use crate::{
 /// The directories a snapshot covers. The envelopes are listed before the
 /// layouts, and a job writes them the other way round: so a job that runs
 /// meanwhile leaves no envelope without its layout.
-const TREES: [&str; 6] = ["envelopes", "layouts", "rules", "hints", "blocks", "scores"];
+const TREES: [&str; 7] = [
+    "envelopes",
+    "layouts",
+    "rules",
+    path::RECIPES,
+    "hints",
+    "blocks",
+    "scores",
+];
 
 /// The path of every file with its hash.
 type Files = BTreeMap<String, B256>;
@@ -150,6 +159,12 @@ fn audit(
         "rules" => {
             DelegationRules::parse(bytes).map_err(|error| invalid(error.to_string()))?;
         }
+        path::RECIPES => {
+            let recipe = Recipe::parse(bytes).map_err(|error| invalid(error.to_string()))?;
+            if path::recipe(recipe.name()) != file {
+                return Err(invalid(format!("it is the recipe {:?}", recipe.name())));
+            }
+        }
         "hints" => {
             let set = HintSet::decode(bytes).map_err(|error| invalid(error.to_string()))?;
             let mut slots = set.hints().iter().map(|hint| hint.slot());
@@ -164,6 +179,17 @@ fn audit(
             serde_json::from_slice::<serde_json::Value>(bytes)
                 .map_err(|error| invalid(error.to_string()))?;
         }
+    }
+    Ok(())
+}
+
+/// Whether a reader takes as many recipes as these files have.
+fn count_recipes(files: &Files) -> Result<(), RegistryError> {
+    let recipes = files.keys().filter(|file| file.starts_with("recipes/"));
+    let recipes = recipes.count();
+    if recipes > Recipes::MOST {
+        let problem = format!("{recipes} recipes, and a reader takes {}", Recipes::MOST);
+        return Err(RegistryError::invalid(path::RECIPES, problem));
     }
     Ok(())
 }
@@ -188,10 +214,16 @@ fn layouts_of<'a>(
 /// snapshot, so one whose layout went away stops it too. A tree with no
 /// delegation rules gets those of this build: they decide which layout an
 /// account is read with, so a snapshot that did not name them would not say
-/// how a row was made.
+/// how a row was made. For the same reason one with no directory of recipes
+/// gets those of this build, and one where it is empty has none.
 pub fn seal(tree: &LocalTree) -> Result<Snapshot, RegistryError> {
     if !tree.has(path::RULES)? {
         tree.write(path::RULES, DelegationRules::built_in())?;
+    }
+    if !tree.has_dir(path::RECIPES)? {
+        for (name, recipe) in BUILT_IN {
+            tree.write(&path::recipe(name), recipe)?;
+        }
     }
     let last = newest(tree)?;
     let known = match &last {
@@ -213,6 +245,7 @@ pub fn seal(tree: &LocalTree) -> Result<Snapshot, RegistryError> {
         }
         files.insert(file, hash);
     }
+    count_recipes(&files)?;
     let is_gone = |file: &String| file.starts_with("layouts/") && !files.contains_key(file);
     let layout_gone = known.keys().any(is_gone);
     for (file, hash) in &files {
@@ -296,6 +329,7 @@ pub fn verify(tree: &LocalTree, number: Option<u64>) -> Result<(Snapshot, usize)
         RegistryError::invalid(path::LATEST, "there is no snapshot with that number")
     })?;
     let files = files_of(tree, &wanted)?;
+    count_recipes(&files)?;
     // Every hash first: a file is only looked into when the ones it refers to
     // are the published ones.
     for (file, hash) in &files {

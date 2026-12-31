@@ -13,6 +13,8 @@
 //! says which prior values it could use and decodes into a [`FactStream`].
 //! [`prepare_for`] does the same for a few accounts of the block.
 //! [`json`] shows one to a reader.
+//! What the search leaves without a place, [`Recipes`] and [`KeyHint`]s from
+//! elsewhere can still place.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -29,6 +31,7 @@ mod input;
 pub mod json;
 mod keys;
 mod profile;
+mod recipe;
 mod search;
 mod sets;
 mod standards;
@@ -39,7 +42,7 @@ pub mod wire;
 pub use canon::CanonError;
 pub use change_list::{ChangeList, ValueGrade};
 pub use decode::{
-    AccountFacts, NeedSet, PreparedAccounts, PreparedBlock, decode, prepare, prepare_for,
+    AccountFacts, NeedSet, PreparedAccounts, PreparedBlock, Unplaced, decode, prepare, prepare_for,
 };
 pub use fact::{
     Class, Coord, Coverage, CrossCheck, Event, FORMAT, Fact, FactKind, FactStream, KeyOrigin,
@@ -48,5 +51,6 @@ pub use fact::{
 pub use hints::{HintError, HintSet, KeyHint};
 pub use input::{BlockError, BlockInput, InputError, RawBlock, TxView};
 pub use profile::FIXED_BELOW;
+pub use recipe::{Recipe, RecipeError, Recipes};
 pub use sets::{AssignError, LayoutSet, Prestate};
 pub use verify::{Header, VerifyError};

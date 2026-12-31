@@ -258,8 +258,9 @@ pub(crate) struct Globals {
     /// The beacon block root to start the light client from.
     #[arg(long, global = true, value_name = "ROOT")]
     pub(crate) checkpoint: Option<B256>,
-    /// A registry to look layouts up in first: a directory or an `http(s)://`
-    /// URL. [env: ETHM_REGISTRY]
+    /// A registry of layouts, recipes and Key Hints: a directory or an
+    /// `http(s)://` URL. It is asked before anything else.
+    /// [env: ETHM_REGISTRY, not for a recorded block]
     #[arg(long, global = true, value_name = "PATH|URL")]
     pub(crate) registry: Option<String>,
     /// The snapshot of the registry to read, by the hash `ethm-registry

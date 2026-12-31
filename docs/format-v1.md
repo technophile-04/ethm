@@ -12,8 +12,10 @@ Names of values come from [EIP-8317](https://eips.ethereum.org/EIPS/eip-8317) La
 | --- | --- |
 | Block | The header, the Change List ([EIP-7928](https://eips.ethereum.org/EIPS/eip-7928)), the transactions and the receipts of one block |
 | Layouts | Layout Files, each assigned to an account from a block access index on, with their evidence |
-| Hints | Pairs of a slot and a Slot Path that hashes to it. One hint per slot |
+| Hints | Pairs of a slot and a Slot Path that hashes to it. One hint per slot. A path whose `Add` step moves 2^32 slots or more, forward or back, is refused: see below |
 | Prior values | Optional: the value of a slot, or the code of an account, before the block |
+
+The bound on a hint is a narrowing of this format, made before its first release and before any archive was published. A decoder from before it takes a hint with any distance. It is about supplied hints alone: no Stream made without them changes. From the first release on, such a change is a new format number.
 
 Transaction `n`, counted from 0, has block access index `n + 1`. Index 0 is what runs before the transactions, and an index past the last transaction is what runs after them. Neither belongs to a transaction. Lists of the block (accounts, slots, changes, logs) are read in the order the block holds them.
 

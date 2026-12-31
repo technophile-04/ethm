@@ -4,7 +4,10 @@
 //! layouts/<layout id>.json              an EIP-8317 file, verbatim
 //! envelopes/<code hash>.json            the evidence for every layout of that code
 //! rules/delegation.json                 proxies no standard slot tells
+//! recipes/<name>.json                   how one contract computes its slots
 //! hints/<chain id>/<block hash>.rlp     the Key Hints a block gave
+//! hints/traced/<chain id>/<block hash>.rlp   those a run of its transactions
+//!                                       gave, for what nothing else places
 //! hints/by-slot/<xxxx>.rlp              one Key Hint per slot ever seen, by the
 //!                                       first two bytes of the slot
 //! blocks/<chain id>/<number>-<hash>.json   a block as a node served it
@@ -17,8 +20,8 @@
 //! archive/<chain id>.json               how far the archive got, for itself
 //! ```
 //!
-//! Envelopes, rules, rows and the hints by slot change in place, while a
-//! reader still has the last snapshot. So it falls back to `published` when
+//! Envelopes, rules, recipes, rows and the hints that are traced or by slot
+//! change in place, while a reader still has the last snapshot. So it falls back to `published` when
 //! the file at the path is a newer one. Every other file is only ever added.
 //!
 //! No path leads out of the directory: one with `..` in it is refused, and so
@@ -100,6 +103,7 @@ pub(crate) mod path {
 
     pub(crate) const LATEST: &str = "snapshots/latest.json";
     pub(crate) const RULES: &str = "rules/delegation.json";
+    pub(crate) const RECIPES: &str = "recipes";
 
     pub(crate) fn layout(id: LayoutId) -> String {
         format!("layouts/{}.json", id.0)
@@ -109,8 +113,18 @@ pub(crate) mod path {
         format!("envelopes/{code_hash}.json")
     }
 
+    #[cfg(feature = "ops")]
+    pub(crate) fn recipe(name: &str) -> String {
+        format!("{RECIPES}/{name}.json")
+    }
+
     pub(crate) fn hints(chain_id: u64, block: B256) -> String {
         format!("hints/{chain_id}/{block}.rlp")
+    }
+
+    /// Apart from those the block gave itself, which two archives compare.
+    pub(crate) fn traced(chain_id: u64, block: B256) -> String {
+        format!("hints/traced/{chain_id}/{block}.rlp")
     }
 
     /// A file for each slot would be millions for a day of mainnet. With one
@@ -164,7 +178,13 @@ pub(crate) mod path {
 
     /// Whether a job may write over the file.
     pub(crate) fn changes(path: &str) -> bool {
-        ["envelopes/", "rules/", "scores/", "hints/by-slot/"]
+        let written = ["envelopes/", "scores/", "hints/traced/", "hints/by-slot/"];
+        written.iter().any(|dir| path.starts_with(dir)) || is_by_hand(path)
+    }
+
+    /// Whether people edit the file, with editors that may write in place.
+    pub(crate) fn is_by_hand(path: &str) -> bool {
+        ["rules/", "recipes/"]
             .iter()
             .any(|dir| path.starts_with(dir))
     }
@@ -284,8 +304,8 @@ impl LocalTree {
 
     /// Keeps a file that a job may write over as a snapshot has it. `write`
     /// puts a new file in the place of the old one, so this is another name
-    /// for the same bytes, and takes room only once they are written over. The
-    /// rules are copied: people edit them, and an editor can write in place.
+    /// for the same bytes, and takes room only once they are written over. What
+    /// people edit is copied.
     #[cfg(feature = "ops")]
     pub(crate) fn hold(&self, path: &str, bytes: &[u8], hash: B256) -> Result<(), RegistryError> {
         let held = path::published(hash);
@@ -293,7 +313,7 @@ impl LocalTree {
             return Ok(());
         }
         let (from, to) = (self.place(path)?, self.place(&held)?);
-        if path != path::RULES {
+        if !path::is_by_hand(path) {
             let linked = fs::create_dir_all(to.parent().unwrap_or(&self.dir))
                 .and_then(|()| fs::hard_link(from, &to));
             // A job may have written since the file was read.
@@ -302,6 +322,12 @@ impl LocalTree {
             }
         }
         self.write(&held, bytes)
+    }
+
+    /// Whether there is a directory at `path`, with or without files.
+    #[cfg(feature = "ops")]
+    pub(crate) fn has_dir(&self, path: &str) -> Result<bool, RegistryError> {
+        Ok(self.place(path)?.is_dir())
     }
 
     /// The path of every file under `dir`, sorted.

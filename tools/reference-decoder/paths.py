@@ -126,10 +126,11 @@ def hint_path(data):
                 n = int(delta, 0) if isinstance(delta, str) else delta
                 if (
                     not 0 < n < MOD
+                    or min(n, MOD - n) >= FIXED
                     or (not path[1] and tag == 0)
                     or (path[1] and path[1][-1][0] == 2)
                 ):
-                    raise ValueError("noncanonical hint offset")
+                    raise ValueError("invalid hint offset")
                 path[1].append((2, n))
             case _:
                 raise ValueError("invalid hint step")

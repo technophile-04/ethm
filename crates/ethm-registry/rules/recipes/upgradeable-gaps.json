@@ -1,0 +1,47 @@
+{
+  "recipe": 1,
+  "name": "upgradeable-gaps",
+  "about": "mappings behind the storage gaps of upgradeable contracts",
+  "source": "https://docs.openzeppelin.com/contracts/4.x/upgradeable#storage_gaps",
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "range": [
+            16,
+            320
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "own_topics"
+          }
+        },
+        {
+          "key": {
+            "any": "own_topics"
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            24,
+            320
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "any": "words"
+          }
+        }
+      ]
+    }
+  ]
+}

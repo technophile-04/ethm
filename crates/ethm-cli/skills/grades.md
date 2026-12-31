@@ -8,7 +8,7 @@ A grade is one claim about one line. Claims are listed side by side and never ad
 | `hash` | The slot is the hash of a key the block itself shows | That the key means what its position suggests |
 | `build` | The name comes from source that compiles to the code at the address | That the source is honest or safe |
 | `getter` | A public function of that name returns this slot | What the function is for |
-| `tested` | The type explained at least 20 writes in 5 blocks | That the name is right |
+| `tested` | The type explained at least 20 writes in 5 blocks that could have shown it wrong | That the name is right |
 | `view` | A function of the contract ran here and gave this. With `chain`: the header vouches for all it read | That the function does what its name says |
 | `dark` | Nothing explains this write | That it is suspicious |
 

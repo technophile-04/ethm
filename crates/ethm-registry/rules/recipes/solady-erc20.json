@@ -1,0 +1,58 @@
+{
+  "recipe": 1,
+  "name": "solady-erc20",
+  "about": "balances and allowances of a Solady ERC20: a slot seed is packed behind the owner",
+  "source": "https://github.com/Vectorized/solady/blob/main/src/tokens/ERC20.sol",
+  "events": [
+    "Transfer(address,address,uint256)",
+    "Approval(address,address,uint256)"
+  ],
+  "slots": [
+    {
+      "from": {
+        "preimage": {
+          "pack": [
+            {
+              "last": [
+                {
+                  "any": "words"
+                },
+                20
+              ]
+            },
+            {
+              "bytes": "0x000000000000000087a211a2"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "from": {
+        "preimage": {
+          "pack": [
+            {
+              "last": [
+                {
+                  "any": "own"
+                },
+                20
+              ]
+            },
+            {
+              "bytes": "0x00000000000000007f5e9f20"
+            },
+            {
+              "last": [
+                {
+                  "any": "words"
+                },
+                20
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

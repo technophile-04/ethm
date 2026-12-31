@@ -182,6 +182,8 @@ fn what_fails_a_check_is_told_from_what_is_missing() {
         "error: block 4219717 is after the hoodi fork, and its header commits to no change list\n"
     );
 
+    // With no recipes, so that a new one does not change the snapshot.
+    fs::create_dir_all(me.0.0.join("tree/recipes")).unwrap();
     me.text("ingest --answers fixtures/chains/hoodi-fork/sources");
     me.text("snapshot");
     me.text("snapshot --verify");
@@ -352,14 +354,18 @@ fn a_head_below_the_range_is_no_error() {
 fn the_examples_in_the_readme_are_what_is_printed() {
     let readme = fs::read_to_string(fixtures().join("../README.md")).unwrap();
     let me = Operator::new();
-    let mut count = 0;
+    let (mut count, mut refused) = (0, 0);
     for block in readme.split("```console\n").skip(1) {
         let block = block.split("```").next().unwrap();
         for example in block.split("$ ethm-registry ").skip(1) {
             let (line, wanted) = example.split_once('\n').unwrap();
-            assert_eq!(me.text(line), wanted, "{line}");
+            // One of them shows a layout being refused.
+            let (code, out, error) = me.run(line);
+            assert_eq!(out + &error, wanted, "{line}");
+            refused += usize::from(code == 4);
+            assert!(code == 0 || code == 4, "{line}: exit {code}");
             count += 1;
         }
     }
-    assert_eq!(count, 5);
+    assert_eq!((count, refused), (9, 1));
 }

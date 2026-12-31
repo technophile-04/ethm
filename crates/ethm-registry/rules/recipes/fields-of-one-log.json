@@ -1,0 +1,227 @@
+{
+  "recipe": 1,
+  "name": "fields-of-one-log",
+  "about": "mappings of one to three levels whose keys stand together in one log",
+  "source": "https://docs.soliditylang.org/en/latest/internals/layout_in_storage.html",
+  "events": [
+    "*"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            24
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "topic": 3
+              },
+              {
+                "data": 0
+              },
+              {
+                "data": 1
+              },
+              {
+                "data": 2
+              },
+              {
+                "data": 3
+              },
+              {
+                "data": 4
+              },
+              {
+                "data": 5
+              },
+              {
+                "data": 6
+              },
+              {
+                "data": 7
+              }
+            ]
+          }
+        },
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "topic": 3
+              },
+              {
+                "data": 0
+              },
+              {
+                "data": 1
+              },
+              {
+                "data": 2
+              },
+              {
+                "data": 3
+              },
+              {
+                "data": 4
+              },
+              {
+                "data": 5
+              },
+              {
+                "data": 6
+              },
+              {
+                "data": 7
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            0,
+            6
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "topic": 3
+              },
+              {
+                "data": 0
+              },
+              {
+                "data": 1
+              }
+            ]
+          }
+        },
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "topic": 3
+              },
+              {
+                "data": 0
+              },
+              {
+                "data": 1
+              }
+            ]
+          }
+        },
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "topic": 3
+              },
+              {
+                "data": 0
+              },
+              {
+                "data": 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "from": {
+        "slot": {
+          "range": [
+            320,
+            1100
+          ]
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "one_of": [
+              {
+                "topic": 1
+              },
+              {
+                "topic": 2
+              },
+              {
+                "topic": 3
+              },
+              {
+                "data": 0
+              },
+              {
+                "data": 1
+              },
+              {
+                "data": 2
+              },
+              {
+                "data": 3
+              },
+              {
+                "data": 4
+              },
+              {
+                "data": 5
+              },
+              {
+                "data": 6
+              },
+              {
+                "data": 7
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

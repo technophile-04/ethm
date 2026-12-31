@@ -5,11 +5,11 @@ mod common;
 use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path};
 
 use alloy_primitives::{Address, B256, U256, keccak256};
-use common::{Scratch, fixtures, hash, mirror::serve};
-use ethm_core::{HintSet, KeyHint};
-use ethm_eip8317::{HashOrder, Layout, LayoutEnvelope, SlotPath};
+use common::{Scratch, fixtures, hash, mirror::serve, wrote};
+use ethm_core::{HintSet, KeyHint, LayoutSet, Recipes, prepare};
+use ethm_eip8317::{HashOrder, Layout, LayoutEnvelope, Root, SlotPath};
 use ethm_registry::{
-    Candidate, LocalTree, Registry, RegistryError, ingest_export, seal, select, verify,
+    Candidate, LocalTree, Pinned, Registry, RegistryError, ingest_export, seal, select, verify,
 };
 use serde_json::{Value, json};
 
@@ -18,9 +18,17 @@ const HOOK: &str = "0x5be8915265e76b37aff3bc974d915283120f048e4ce378bd32fab55e7c
 /// An account with some code. No layout here is bound to one.
 const HOLDER: Address = Address::repeat_byte(0x11);
 
+/// Balances of a token that packs them itself.
+const RECIPE: &str = "recipes/solady-erc20.json";
+
 fn published() -> (Scratch, LocalTree) {
     let scratch = Scratch::new();
     let tree = LocalTree::new(&scratch.0);
+    fs::create_dir(scratch.0.join("recipes")).unwrap();
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("rules")
+        .join(RECIPE);
+    fs::copy(recipe, scratch.0.join(RECIPE)).unwrap();
     ingest_export(&fixtures().join("sourcify-export"), &tree).unwrap();
     seal(&tree).unwrap();
     (scratch, tree)
@@ -60,10 +68,10 @@ fn a_snapshot_changes_when_a_file_does_and_only_then() {
 
     let (checked, files) = verify(&tree, None).unwrap();
     assert_eq!(checked, second);
-    // 8 layouts, 6 code hashes and the rules.
-    assert_eq!(files, 15);
+    // 8 layouts, 6 code hashes, the rules and a recipe.
+    assert_eq!(files, 16);
     // The snapshot before it can still be read whole.
-    assert_eq!(verify(&tree, Some(1)).unwrap(), (first, 15));
+    assert_eq!(verify(&tree, Some(1)).unwrap(), (first, 16));
 }
 
 /// Each kind of file with one byte changed. The change is found when the file
@@ -74,9 +82,10 @@ fn a_changed_byte_in_any_file_is_refused() {
     let layout = layout_file(&scratch);
     let files = scratch.files();
     let snapshot = "snapshots/1.json".to_owned();
-    let rules = "rules/delegation.json".to_owned();
-    let bytes = fs::read(scratch.0.join(&rules)).unwrap();
-    let rules = [rules, format!("published/{}", keccak256(bytes))];
+    let by_hand = ["rules/delegation.json", RECIPE].map(|file| {
+        let bytes = fs::read(scratch.0.join(file)).unwrap();
+        [file.to_owned(), format!("published/{}", keccak256(bytes))]
+    });
     for (file, bytes) in &files {
         if file == "snapshots/latest.json" {
             continue;
@@ -85,12 +94,12 @@ fn a_changed_byte_in_any_file_is_refused() {
         let last = changed.len() - 3;
         changed[last] ^= 1;
         fs::write(scratch.0.join(file), &changed).unwrap();
-        // People edit the rules in place, so the snapshot has a copy. One of
-        // the two is enough.
-        let is_rules = rules.contains(file);
-        if is_rules {
+        // People edit these in place, so the snapshot has a copy. One of the
+        // two is enough.
+        let copies = by_hand.iter().find(|copies| copies.contains(file));
+        if let Some(copies) = copies {
             verify(&tree, None).unwrap();
-            for copy in &rules {
+            for copy in copies {
                 fs::write(scratch.0.join(copy), &changed).unwrap();
             }
         }
@@ -112,8 +121,8 @@ fn a_changed_byte_in_any_file_is_refused() {
             );
         }
         fs::write(scratch.0.join(file), bytes).unwrap();
-        if is_rules {
-            for copy in &rules {
+        if let Some(copies) = copies {
+            for copy in copies {
                 fs::write(scratch.0.join(copy), bytes).unwrap();
             }
         }
@@ -239,7 +248,7 @@ impl Forged {
 #[test]
 fn a_snapshot_with_the_right_hashes_and_the_wrong_lists_is_refused() {
     type Change = fn(&mut Forged, &str);
-    let changes: [(&str, Change, &str); 9] = [
+    let changes: [(&str, Change, &str); 10] = [
         ("nothing", |_, _| {}, ""),
         (
             "a layout that is on disk alone",
@@ -284,6 +293,19 @@ fn a_snapshot_with_the_right_hashes_and_the_wrong_lists_is_refused() {
                 parts.insert(part_of(&out), vec![(out, B256::ZERO)]);
             },
             "is not a file of its place",
+        ),
+        (
+            "more recipes than a reader takes",
+            |forged, _| {
+                let parts = forged.lists.get_mut("recipes").unwrap();
+                parts.clear();
+                for n in 0..=Recipes::MOST {
+                    let file = format!("recipes/r{n:03}.json");
+                    let part = parts.entry(part_of(&file)).or_default();
+                    part.push((file, B256::ZERO));
+                }
+            },
+            "257 recipes, and a reader takes 256",
         ),
         (
             "a later one with none before it",
@@ -500,7 +522,8 @@ fn the_strongest_evidence_is_chosen() {
 /// published.
 #[test]
 fn a_key_hint_is_checked_against_its_slot() {
-    let path = SlotPath::slot(U256::from(3)).word_key(U256::from(0x77), HashOrder::KeySlot);
+    let path =
+        SlotPath::slot(U256::from(3)).word_key(U256::from_be_bytes([0x77; 32]), HashOrder::KeySlot);
     let slot = path.eval();
     let hint = KeyHint::new(slot, path).unwrap();
     let set = HintSet::new(vec![hint]);
@@ -514,9 +537,15 @@ fn a_key_hint_is_checked_against_its_slot() {
     let tree = LocalTree::new(&scratch.0);
     seal(&tree).unwrap();
     let pinned = scratch.read().unwrap();
-    let found = |slots: &[U256]| pinned.hints(1, B256::ZERO, slots).unwrap();
-    assert_eq!(found(&[slot, U256::from(5)]), set);
-    assert!(found(&[U256::from(5)]).hints().is_empty());
+    let (layouts, none) = (LayoutSet::empty(), HintSet::default());
+    let found = |slots: &[U256]| {
+        let input = wrote(HOLDER, slots);
+        pinned
+            .hints(&prepare(&input, &layouts, &none).unplaced())
+            .unwrap()
+    };
+    assert_eq!(found(&[slot, slot + U256::from(1)]), set);
+    assert!(found(&[slot + U256::from(1)]).hints().is_empty());
 
     let mut wrong = set.encode();
     let key = wrong.iter().position(|byte| *byte == 0x77).unwrap();
@@ -524,4 +553,103 @@ fn a_key_hint_is_checked_against_its_slot() {
     fs::write(&file, wrong).unwrap();
     let error = seal(&tree).unwrap_err();
     assert!(matches!(error, RegistryError::Invalid { .. }), "{error}");
+}
+
+/// Recipes are part of the snapshot, and what they find is checked by its
+/// hash. So they are used from a snapshot nobody vouches for as well.
+#[test]
+fn a_recipe_of_a_snapshot_places_a_write() {
+    let scratch = Scratch::new();
+    let tree = LocalTree::new(&scratch.0);
+    // `my.space` as an ERC-7201 namespace, which no block shows.
+    let path = SlotPath::at(Root::Erc7201("my.space".into())).plus(U256::from(2));
+    let input = wrote(HOLDER, &[path.eval()]);
+    let (layouts, none) = (LayoutSet::empty(), HintSet::default());
+    let placed = |pinned: &Pinned| {
+        let block = prepare(&input, &layouts, &none);
+        let supplied = pinned.supplied(&block.unplaced()).unwrap();
+        block.hinted(supplied).unplaced().slots().is_empty()
+    };
+
+    let built_in = seal(&tree).unwrap();
+    let recipes = built_in.tree("recipes").unwrap().files;
+    assert!(recipes > 20, "{recipes} recipes come with this build");
+    assert!(!placed(&scratch.read().unwrap()));
+
+    let recipe = json!({"recipe": 1, "name": "my-space", "about": "a namespace of mine",
+        "source": "https://eips.ethereum.org/EIPS/eip-7201", "accounts": [HOLDER],
+        "slots": [{"from": {"erc7201": ["my.space"]}}]});
+    let file = scratch.0.join("recipes/my-space.json");
+    fs::write(&file, recipe.to_string()).unwrap();
+    let with = seal(&tree).unwrap();
+    assert_eq!(with.tree("recipes").unwrap().files, recipes + 1);
+    assert!(placed(&scratch.read().unwrap()));
+    let (url, _) = serve(&scratch.0);
+    let cache = Scratch::new();
+    let mirror = Registry::open(&url, None, &cache.0).unwrap();
+    let pinned = mirror.pinned().unwrap();
+    assert!(!pinned.is_vouched());
+    assert!(placed(&pinned));
+
+    // Another name than its file, no recipe at all, and none.
+    fs::rename(&file, scratch.0.join("recipes/other.json")).unwrap();
+    let error = seal(&tree).unwrap_err().to_string();
+    assert!(error.contains("it is the recipe \"my-space\""), "{error}");
+    fs::write(scratch.0.join("recipes/other.json"), "{}").unwrap();
+    assert!(
+        seal(&tree)
+            .unwrap_err()
+            .to_string()
+            .contains("not a recipe")
+    );
+    fs::remove_dir_all(scratch.0.join("recipes")).unwrap();
+    fs::create_dir(scratch.0.join("recipes")).unwrap();
+    assert_eq!(seal(&tree).unwrap().tree("recipes"), None);
+    assert!(!placed(&scratch.read().unwrap()));
+}
+
+/// Whoever makes a snapshot can give every file its right hash. The hint in
+/// it still has to hash to its slot, for a reader who vouches for nobody.
+#[test]
+fn a_forged_hint_in_a_sound_snapshot_is_refused() {
+    let key = U256::from_be_bytes([0x77; 32]);
+    let slot = SlotPath::slot(U256::from(3))
+        .word_key(key, HashOrder::KeySlot)
+        .eval();
+    let path = SlotPath::slot(U256::from(3)).word_key(key, HashOrder::KeySlot);
+    let set = HintSet::new(vec![KeyHint::new(slot, path).unwrap()]);
+    let input = wrote(HOLDER, &[slot]);
+    let word = B256::from(slot);
+    let file = format!("hints/by-slot/{:02x}{:02x}.rlp", word[0], word[1]);
+    for forged in [false, true] {
+        let (scratch, tree) = published();
+        fs::create_dir_all(scratch.0.join("hints/by-slot")).unwrap();
+        fs::write(scratch.0.join(&file), set.encode()).unwrap();
+        fs::remove_dir_all(scratch.0.join("snapshots")).unwrap();
+        seal(&tree).unwrap();
+        if forged {
+            let mut bytes = set.encode();
+            let key = bytes.iter().position(|byte| *byte == 0x77).unwrap();
+            bytes[key] = 0x78;
+            fs::write(scratch.0.join(&file), &bytes).unwrap();
+            let mut snapshot = Forged::of(&scratch);
+            let (name, _) = snapshot.take(&file);
+            let parts = snapshot.lists.get_mut("hints").unwrap();
+            let list = parts.get_mut(&part_of(&file)).unwrap();
+            list.push((name, keccak256(&bytes)));
+            snapshot.publish(&scratch);
+        }
+        let (layouts, none) = (LayoutSet::empty(), HintSet::default());
+        let supplied = scratch
+            .read()
+            .unwrap()
+            .supplied(&prepare(&input, &layouts, &none).unplaced());
+        if forged {
+            let error = supplied.unwrap_err();
+            assert!(matches!(&error, RegistryError::Invalid { path, .. } if *path == file));
+            assert!(verify(&tree, None).is_err());
+        } else {
+            assert_eq!(supplied.unwrap(), set);
+        }
+    }
 }

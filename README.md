@@ -344,6 +344,42 @@ mainnet at block 26745932
   not sharesOf: it gives no answer after any change of another slot it reads
 ```
 
+`check-names` holds the layouts of the tree against those getters. Two mappings of balances look the same from outside, so a wrong name can agree with every write. The contract's own function of that name says which slot it is. When it is another one, the entry loses its grade and the job exits 4:
+
+```console
+$ ethm-registry check-names --rpc fixture:fixtures/chains/mainnet-legacy --plan fixtures/chains/mainnet-legacy/recording.json
+mainnet at block 26745932
+0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2  layout 0x0f40584710b829c2afa1cd88537cf59e4e681d2e29919416969c8c4c183712c5
+  balanceOf: what balanceOf(address) returns
+  allowance: what allowance(address,address) returns
+  decimals: what decimals() returns
+0xdAC17F958D2ee523a2206206994597C13D831ec7  layout 0xa7bb7bac8e3d05eaf970f6864fdf1d1cf825c932af4a41648fcddb5d5cd85bb0
+  balanceOf: what balanceOf(address) returns
+  totalSupply: what totalSupply() returns
+  owner: what owner() returns
+  decimals: what decimals() returns
+0x6B175474E89094C44Da98b954EedeAC495271d0F  layout 0x1c5f101e2fec7c736e8231be31b2303ea872e76ebccc22c281625aa80684f4f9
+  balanceOf: what balanceOf(address) returns
+  totalSupply: what totalSupply() returns
+  nonces: what nonces(address) returns
+0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84  the tree has no layout for its code
+```
+
+`gate` tests a layout that somebody wrote by hand, or a program did, on real writes. When it passes, it is added with the grade `tested`. Nothing the file says of itself counts, and a plain number or an address counts for nothing: it agrees with nearly every write, so a file of one number for each slot would explain all of them. A block counts once, however often it is given. An entry needs 20 writes in 5 blocks that could have shown it wrong. This layout was made to pass:
+
+```console
+$ ethm-registry gate --network hoodi --rpc fixture:fixtures/chains/hoodi-upgrade --contract 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --from 4317225 --to 4317229 --layout fixtures/mutants/registry/hoodi-proxy-every-slot-a-number.json
+layout 0xb6f0fd5dab6decb68c3f613f37795c711ec8328e76fd243a5f68b40b48cf813e for code 0x51be04d40ea26d4583bdf6c997b24bcac3ed87526643a1c097adedd871a954a6
+  no grade: config, 0 of 1 writes could have shown it wrong
+  no grade: flags, 0 of 1 writes could have shown it wrong
+  no grade: slot51, 0 of 1 writes could have shown it wrong
+  rejected: `slot51` is no name: say what the slot is for, or leave it out
+  rejected: none of the 3 writes it explains could have shown it wrong: plain numbers, raw bytes and addresses agree with nearly every write
+error: the layout does not pass, for 2 reasons
+```
+
+In a pull request, run it with `--check`, which writes nothing. It exits 0 or 4. [ADR 0012](docs/adr/0012-a-layout-earns-tested-only-from-writes-that-could-have-shown-it-wrong.md) has the rule.
+
 `archive` keeps each block with its Change List, which nodes drop after about a day and a half. It runs until it is stopped, and asks again for every block it misses. `--fallback-bal-rpc` names a second node for those. `compare` holds two archives that were filled apart against each other. These are the blocks around the fork on Hoodi. The first of them commits to nothing:
 
 ```console
@@ -354,38 +390,66 @@ $ ethm-registry archive --network hoodi --rpc fixture:fixtures/chains/hoodi-fork
 hoodi 4219716-4219718: 3 of 3 blocks, 0 behind the head, headers checked
 ```
 
-`snapshot` puts all of it under one hash, and `score` counts how much of a block can be read with that snapshot. **Dark Writes** come first: with all of the help, nothing proven explains them. Then each share of writes with a place has the help of those before it. A write to a small slot number has a place there and is still dark, for a small number proves nothing. No recipes exist yet:
+`collect-hints` runs the transactions of a block again for the keys that are in no log and no calldata. It needs a node that answers `debug_traceTransaction` with a JavaScript tracer, and `--trace-rpc` names one. The node only says what was hashed. Each hash is made again here, and one that does not give a written slot is dropped:
+
+```console
+$ ethm-registry collect-hints --network hoodi --rpc fixture:fixtures/chains/hoodi-upgrade --block 4317227
+block 4317227 0x8e95616529b9940f134b2f9e2a87a88a7c408b6e4137819619f915b67438333c: 9 of 12 slots found in 6 runs from recording hoodi-upgrade
+```
+
+`snapshot` puts all of it under one hash. That includes the **Recipes**: 32 files that say how a protocol or a library makes its slots, such as a position of a Uniswap pool. `snapshot` adds those of the build when the tree has no `recipes` directory. `score` then counts how much of a block can be read with that snapshot. **Dark Writes** come first: with all of the help, nothing proven explains them. Then each share of writes with a place has the help of those before it. A write to a small slot number has a place there and is still dark, for a small number proves nothing:
 
 ```console
 $ ethm-registry snapshot
-snapshot 1 0xd22c0584e63d4f274748c0e6cd407fade81f9a9b728f04ae02e675039bb5cecf
+snapshot 1 0x98acec26df6acbd15a3b98447819f61e20f8f0467ed345d358ab59088f940616
   blocks           3 files  0xed6dd917b97b68db23bb6e7694ff7419693f8b57b02e23514310c660b9255eba
   envelopes       11 files  0xbbde4bc0f8f15e6ba4bbb020f989600103cefe7e6bc8e86272022eb1ae60297a
-  hints           13 files  0x7d5a6e243aa9add355185dc443dff4fb128d6793dc58c1ba58a6836764ccb015
+  hints           18 files  0xbaf43ed494efc6d2adde31fb8cee94e34687b457ca012d710b696bbf9920376d
   layouts         13 files  0x3925e1f9790ce01bb9d30cd366f0d0334ab56013dc477e7030435657b852ba0c
+  recipes         32 files  0xe9a5bd47217975fde6c287388c31a4d3f0c5458e29e93196e555cdc805196600
   rules            1 files  0x3e6abacd206a589ea097200d3dac812a01f1e6dbad3d38cb127dfdcb19976fd1
 $ ethm-registry score --network hoodi --rpc fixture:fixtures/chains/hoodi-fork --block 4219716 --block 4219718
 chain 560048 block 4219716 0x553c36f941bb091b72634d1bdb723ab0ce5e22e8d6c49c0a03268441e45936a8
-  12 writes  dark 4 (33.3%)  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
+  12 writes  dark 4 (33.3%)  generic 100.0%  +bytecode 100.0%  +recipes 100.0%  +hints 100.0%
   named (unverified) 33.3% (build 4, getter 0, tested 0)
-  snapshot 1 0xd22c0584e63d4f274748c0e6cd407fade81f9a9b728f04ae02e675039bb5cecf
+  snapshot 1 0x98acec26df6acbd15a3b98447819f61e20f8f0467ed345d358ab59088f940616
   stream 0x55255c71b47605bd01971014ce007f3ead221be31f19ac90df0e5cdeff90f3b8
 chain 560048 block 4219718 0x52b367e664936854347091aee7660d38a899b0e8ef91cd6436c46ae44e66a854
-  5 writes  dark 3 (60.0%)  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
+  5 writes  dark 3 (60.0%)  generic 100.0%  +bytecode 100.0%  +recipes 100.0%  +hints 100.0%
   named and checked 40.0% (build 2, getter 0, tested 0)
-  snapshot 1 0xd22c0584e63d4f274748c0e6cd407fade81f9a9b728f04ae02e675039bb5cecf
+  snapshot 1 0x98acec26df6acbd15a3b98447819f61e20f8f0467ed345d358ab59088f940616
   stream 0x3b86be323980bd770e6f5108f036e3374b22b1992c689a55e2788ef8072422bb
 all 2 blocks
-  17 writes  dark 7 (41.2%)  generic 100.0%  +bytecode 100.0%  +recipes -  +hints 100.0%
+  17 writes  dark 7 (41.2%)  generic 100.0%  +bytecode 100.0%  +recipes 100.0%  +hints 100.0%
 most unnamed writes, 5 of 5
       4  0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02  code 0xf57acd40259872606d76197ef052f3d35588dadf919ee1f0e3cb9b62d3f4b02c
       3  0x55555555555556AcFf9C332Ed151758858bd7a26  code 0xc3ea4e65862db12437562713bbbe065d269a209df83b99cdeed9b52e79ca3f54
       2  0x0000F90827F1C53a10cb7A02335B175320002935  code 0x6e49e66782037c0555897870e29fa5e552daf4719552131a0abce779daec0a5d
       1  0xfD191445EF1a3491Df1943bd08306d856a316143  code 0x31d8566db9d714688f3f0d3b02664ec44d04947fbfcceea9d4fa936ae4808dd3
       1  0x970655D215d16B5f1be23B805Ee49649f85A5A49  code 0x90e6f374551a5549413d9724531299110e55ecf3bd1dfcbd49d63c903125ed10
+$ ethm-registry score --network hoodi --rpc fixture:fixtures/chains/hoodi-upgrade --block 4317227
+chain 560048 block 4317227 0x8e95616529b9940f134b2f9e2a87a88a7c408b6e4137819619f915b67438333c
+  34 writes  dark 13 (38.2%)  generic 64.7%  +bytecode 64.7%  +recipes 82.4%  +hints 100.0%
+  named and checked 0.0% (build 0, getter 0, tested 0)
+  10 accounts could not be read
+  snapshot 1 0x98acec26df6acbd15a3b98447819f61e20f8f0467ed345d358ab59088f940616
+  stream 0x9c278ffca2f21c6eca5ff076cb411995446ee42980be764c24c75d091623a5c1
+most unnamed writes, 10 of 10
+      9  0x2B8Be56d335A03aDedE334aFC42e7A1Cb4Ed1C70  code not read
+      9  0x1C87Bd84A7bfF6912e400F9dd30F978559cD9804  code 0x2df7767cb1a38c9d419d4bf7ec3f4fcfb3d5c1822a5740a7fd4521f15a8b1fa5
+      4  0x3cbb0D8A74Ed7f677C3Ef3D22e4001E84e33137f  code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
+      2  0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02  code not read
+      2  0x219d33E6FCD0c8cdbc12b10205592F286D458a33  code not read
+      2  0x55555555555556AcFf9C332Ed151758858bd7a26  code not read
+      2  0x5572728E36b5510010Ade1DB6bBAEa1c402411cc  code not read
+      2  0xed9E025fC3fd4Ab704378FF5486b596F00dbef1B  code not read
+      1  0x0000F90827F1C53a10cb7A02335B175320002935  code not read
+      1  0x9f26DbA920A03F04359D96445e8189ee641Db7F5  code not read
 ```
 
-`score --keep` puts the rows into the tree, and `probe --worst 20` starts with the contracts that would name the most. `snapshot --verify` checks a whole tree with no network. All of them exit 4 when a check fails and 5 when something is not available. [ADR 0009](docs/adr/0009-a-registry-is-a-tree-of-files-under-one-hash.md) has the reasons.
+`ethm show`, `tail` and `diff` use the recipes and the hints of the registry you give them, and mark a place that comes from one with `(hint)`.
+
+`score --keep` puts the rows into the tree, and `probe --worst 20` starts with the contracts that would name the most. `snapshot --verify` checks a whole tree with no network. All of them exit 4 when a check fails and 5 when something is not available. [ADR 0009](docs/adr/0009-a-registry-is-a-tree-of-files-under-one-hash.md) has the reasons, and [ADR 0011](docs/adr/0011-a-recipe-is-data-that-makes-key-hints.md) those for recipes and traces.
 
 ## Crates
 
@@ -395,7 +459,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two.
 | --- | --- | --- |
 | `ethm-cli` | The `ethm` binary: arguments, text, JSON, skills, MCP | `show`, `tail`, `diff`, `why`, `inspect`, `source`, `skills`, `daemon`, `mcp` |
 | `ethm-daemon` | Sessions, handles, baselines, the head and reorg feed | All of it, on a Unix socket |
-| `ethm-registry` | The registry of layouts, envelopes, hints, blocks and rows, and the `ethm-registry` binary that makes it | All of it but recipes. The daemon does not use its Key Hints yet |
+| `ethm-registry` | The registry of layouts, envelopes, recipes, hints, blocks and rows, and the `ethm-registry` binary that makes it | All of it |
 | `ethm-views` | Local runs of read functions, Read Sets, attribution | All of it, and layouts made from getters |
 | `ethm-state` | Backends, trusted headers, the slot journal, code identity | A live and a recorded backend, a light client, six proxy patterns |
 | `ethm-core` | Input checks, key search, Facts, canonical bytes | Checks, key search (profile 1), Facts, canonical bytes, log cross-check |

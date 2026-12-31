@@ -33,6 +33,8 @@ use crate::{
     },
     hints::HintSet,
     input::BlockInput,
+    keys::Keys,
+    recipe::Recipes,
     search::{Found, Scope, Search},
     sets::{Assignment, LayoutSet, Prestate},
     standards::cross_check,
@@ -54,7 +56,7 @@ pub struct NeedSet {
 pub struct PreparedBlock<'a> {
     input: &'a BlockInput,
     layouts: &'a LayoutSet,
-    hints: &'a HintSet,
+    hints: Cow<'a, HintSet>,
     search: Search<'a>,
     found: Found,
 }
@@ -103,7 +105,7 @@ fn search<'a>(
     PreparedBlock {
         input,
         layouts,
-        hints,
+        hints: Cow::Borrowed(hints),
         search,
         found,
     }
@@ -128,7 +130,50 @@ pub struct AccountFacts {
     pub checks: Vec<CrossCheck>,
 }
 
+/// The writes of a block that nothing gave a place. [`hinted`] takes the
+/// hints that do.
+///
+/// [`hinted`]: PreparedBlock::hinted
+pub struct Unplaced<'a> {
+    input: &'a BlockInput,
+    keys: &'a Keys<'a>,
+    slots: Vec<(Address, U256)>,
+}
+
+impl Unplaced<'_> {
+    /// The block.
+    pub fn input(&self) -> &BlockInput {
+        self.input
+    }
+
+    /// The written slots, with who wrote them.
+    pub fn slots(&self) -> &[(Address, U256)] {
+        &self.slots
+    }
+
+    /// The places `recipes` find for them, each checked by its own hash.
+    pub fn recipe_hints(&self, recipes: &Recipes) -> HintSet {
+        recipes.hints(self.input, self.keys, &self.slots)
+    }
+}
+
 impl PreparedAccounts<'_> {
+    /// The writes of the whole block that have no place yet, or none when
+    /// those of these accounts all have one. So the hints for them are those
+    /// for the block, whichever of its accounts somebody asks about.
+    pub fn unplaced(&self) -> Unplaced<'_> {
+        self.block.unplaced()
+    }
+
+    /// See [`PreparedBlock::hinted`].
+    #[must_use]
+    pub fn hinted(self, hints: HintSet) -> Self {
+        Self {
+            block: self.block.hinted(hints),
+            ..self
+        }
+    }
+
     /// The part of [`PreparedBlock::needs`] that is about these accounts.
     pub fn needs(&self) -> NeedSet {
         let mut needs = self.block.needs();
@@ -183,7 +228,7 @@ struct Reading<'a> {
     place: Option<(&'a SlotPath, KeyOrigin)>,
 }
 
-impl PreparedBlock<'_> {
+impl<'a> PreparedBlock<'a> {
     /// What the Change List has of the accounts in scope.
     fn accounts(&self) -> impl Iterator<Item = &AccountChanges> {
         let accounts = self.input.change_list().accounts().iter();
@@ -211,8 +256,35 @@ impl PreparedBlock<'_> {
         }
         NeedSet {
             slots: slots.into_iter().collect(),
-            codes: self.search.unplaced(&self.found),
+            codes: self.search.unplaced_accounts(&self.found),
         }
+    }
+
+    /// The block.
+    pub fn input(&self) -> &'a BlockInput {
+        self.input
+    }
+
+    /// The writes that have no place yet.
+    pub fn unplaced(&self) -> Unplaced<'_> {
+        Unplaced {
+            input: self.input,
+            keys: self.search.keys(),
+            slots: self.search.unplaced(&self.found),
+        }
+    }
+
+    /// Adds hints to those the block was prepared with, without a second
+    /// search. It is the same as [`prepare`] with all of them: of two for one
+    /// slot the one it was prepared with stays.
+    #[must_use]
+    pub fn hinted(mut self, hints: HintSet) -> Self {
+        if hints.hints().is_empty() {
+            return self;
+        }
+        self.search.give(&hints, &mut self.found);
+        self.hints = Cow::Owned(self.hints.with(hints));
+        self
     }
 
     /// Turns the block into its Facts: one per entry of the Change List.
@@ -291,7 +363,7 @@ impl PreparedBlock<'_> {
                             ..
                         } = &readings[at];
                         let decoded = assignment.layout.decode(located, change.new_value, old);
-                        if decoded.contradiction().is_some() {
+                        if let Some((kind, mask)) = decoded.contradiction() {
                             let seen = Seen {
                                 chain_id: self.input.chain_id(),
                                 block: self.input.number(),
@@ -303,7 +375,7 @@ impl PreparedBlock<'_> {
                             for (file, of_file) in by_file(located) {
                                 wrong.push((
                                     (file, index(idx), address, slot.slot),
-                                    Observation::of_write(seen, &of_file, &decoded, old.is_some()),
+                                    Observation::wrong(seen, kind, mask, &of_file),
                                 ));
                             }
                         }

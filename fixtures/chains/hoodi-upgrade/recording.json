@@ -12,6 +12,10 @@
     4317229,
     4317230
   ],
+  "traces": [
+    4317227
+  ],
+  "trace_rpc": "https://rpc.hoodi.ethpandaops.io",
   "commands": [
     "show 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --block 4317224",
     "show 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --block 4317225",
@@ -24,6 +28,7 @@
     "tail 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --from 4317225 --block 4317230",
     "diff 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d 4317224..4317230",
     "diff 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d 4317226..4317230",
+    "tail 0x1c87bd84a7bff6912e400f9dd30f978559cd9804 --from 4317227 --block 4317227",
     "show 0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82",
     "show 0xe131869c9431b238bf53ebb99a76d6b888d30eb1d38181bb3845b3d2896674da",
     "show 0x33bea512f3cecd1327fbfdc95e1b96449cbaac66 --block 4317230",

@@ -57,7 +57,7 @@ use crate::{
         PLAIN_NAMESPACES, STAGES, Stage,
     },
     sets::{LayoutSet, Prestate},
-    touched::{Touched, is_hashed},
+    touched::{Target, Touched, is_hashed},
 };
 
 /// What the search reads: one block, sorted by what it is asked for.
@@ -391,8 +391,21 @@ impl<'a> Search<'a> {
             keys: Keys::collect(input, is_hashed),
             scope,
         };
-        let mut given = search.follow_layouts(layouts);
-        for (target, given) in search.touched.targets.iter().zip(&mut given) {
+        let given = search.follow_layouts(layouts);
+        let mut found = Found {
+            places: vec![None; given.len()],
+            given,
+            inside: BTreeMap::new(),
+        };
+        search.give(hints, &mut found);
+        search.stages(STAGES, &Prestate::empty(), &mut found);
+        (search, found)
+    }
+
+    /// Gives every target the place its hint has for it, unless a layout or
+    /// an earlier hint gave it one.
+    pub(crate) fn give(&self, hints: &HintSet, found: &mut Found) {
+        for (target, given) in self.touched.targets.iter().zip(&mut found.given) {
             if given.is_none()
                 && let Some(path) = hints.path(target.slot)
             {
@@ -402,13 +415,11 @@ impl<'a> Search<'a> {
                 });
             }
         }
-        let mut found = Found {
-            places: vec![None; given.len()],
-            given,
-            inside: BTreeMap::new(),
-        };
-        search.stages(STAGES, &Prestate::empty(), &mut found);
-        (search, found)
+    }
+
+    /// The keys the block shows.
+    pub(crate) fn keys(&self) -> &Keys<'_> {
+        &self.keys
     }
 
     /// Whose writes the search is for.
@@ -443,19 +454,36 @@ impl<'a> Search<'a> {
         self.touched.target(account, slot)
     }
 
-    /// The accounts of the targets in scope with no place from anywhere.
-    fn wanted(&self, found: &Found) -> impl Iterator<Item = u32> {
+    /// The targets in scope with no place from anywhere.
+    fn wanted(&self, found: &Found) -> impl Iterator<Item = &Target> {
         let accounts = self.input.change_list().accounts();
         found
             .wanted()
-            .map(|target| self.touched.targets[target].account)
-            .filter(|account| self.scope.holds(accounts[*account as usize].address))
+            .map(|target| &self.touched.targets[target])
+            .filter(|target| self.scope.holds(accounts[target.account as usize].address))
     }
 
-    /// The accounts in scope with a write that has no place yet.
-    pub(crate) fn unplaced(&self, found: &Found) -> Vec<Address> {
+    /// The written slots of the block that have no place yet, with who wrote
+    /// them. None when every write in scope has one.
+    ///
+    /// Those out of scope are in it, for what is supplied for a block must
+    /// not depend on who asks. All of them are known by then: with a write in
+    /// scope left over, no stage was left out.
+    pub(crate) fn unplaced(&self, found: &Found) -> Vec<(Address, U256)> {
+        if self.wanted(found).next().is_none() {
+            return Vec::new();
+        }
         let accounts = self.input.change_list().accounts();
-        let wanted: BTreeSet<u32> = self.wanted(found).collect();
+        let wanted = found.wanted().map(|target| &self.touched.targets[target]);
+        wanted
+            .map(|target| (accounts[target.account as usize].address, target.slot))
+            .collect()
+    }
+
+    /// The accounts in scope with a write that has no place yet, each once.
+    pub(crate) fn unplaced_accounts(&self, found: &Found) -> Vec<Address> {
+        let accounts = self.input.change_list().accounts();
+        let wanted: BTreeSet<u32> = self.wanted(found).map(|target| target.account).collect();
         wanted
             .into_iter()
             .map(|account| accounts[account as usize].address)

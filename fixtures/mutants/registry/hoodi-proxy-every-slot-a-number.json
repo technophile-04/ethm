@@ -1,0 +1,15 @@
+{
+  "$comment": "A layout made to pass and not to say anything: one plain number for each slot the contract wrote in blocks 4317225 to 4317229 of Hoodi. It explains every bit. `ethm-registry gate` must refuse it.",
+  "compiler": { "language": "Solidity", "version": "0.8.30" },
+  "context": { "codeHashes": ["0x51be04d40ea26d4583bdf6c997b24bcac3ed87526643a1c097adedd871a954a6"] },
+  "storage": [
+    { "label": "config", "slot": "0", "type": "t_uint256" },
+    { "label": "slot51", "slot": "51", "type": "t_uint256" },
+    { "label": "settings", "slot": "101", "type": "t_uint256" },
+    { "label": "state", "slot": "151", "type": "t_uint256" },
+    { "label": "flags", "slot": "201", "type": "t_uint256" }
+  ],
+  "types": {
+    "t_uint256": { "encoding": "inplace", "decodeAs": "uint", "label": "uint256", "numberOfBytes": "32" }
+  }
+}

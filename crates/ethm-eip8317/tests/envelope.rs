@@ -6,8 +6,9 @@ mod common;
 use alloy_primitives::{Address, B256, U256, address};
 use common::{parse, solidity};
 use ethm_eip8317::{
-    ContradictionKind, Decoded, EntryPath, EnvelopeError, Layout, LayoutEnvelope, NameGrade,
-    NameGrades, Observation, PartRole, Seen, Status, Strength, TESTED_BLOCKS, TESTED_WRITES,
+    ContradictionKind, Decoded, EntryPath, EnvelopeError, Finding, HashOrder, Layout,
+    LayoutEnvelope, NameGrade, NameGrades, Observation, PartRole, Seen, SlotPath, Status, Strength,
+    TESTED_BLOCKS, TESTED_WRITES,
 };
 use serde_json::{Value, json};
 
@@ -134,31 +135,110 @@ fn a_getter_that_returns_the_slot_gives_getter() {
 fn tested_takes_twenty_explained_writes_with_known_old_values_from_five_blocks() {
     let layout = layout();
     let start = LayoutEnvelope::empty(layout.id(), B256::ZERO, PartRole::Account);
-    let run = |writes: u64, blocks: u64, old_known: bool| {
+    // `paused` goes on and off beside an owner that stays.
+    let run = |slot: u64, writes: u64, blocks: u64, old_known: bool| {
         (0..writes).fold(start.clone(), |envelope, n| {
-            let old = old_known.then(|| U256::from(n));
-            envelope.record(&write(
-                &layout,
-                100 + n * blocks / writes,
-                1,
-                U256::from(n + 1),
-                old,
-            ))
+            let block = 100 + n * blocks / writes;
+            let (new, old) = match slot {
+                0 => (U256::from((n + 1) % 2), U256::from(n % 2)),
+                _ => (U256::from(n + 1), U256::from(n)),
+            };
+            envelope.record(&write(&layout, block, slot, new, old_known.then_some(old)))
         })
     };
 
     assert_eq!((TESTED_WRITES, TESTED_BLOCKS), (20, 5));
     assert_eq!(
-        grades(&run(20, 5, true), "supply"),
+        grades(&run(0, 20, 5, true), "paused"),
         NameGrades::of(&[NameGrade::Tested])
     );
-    assert!(grades(&run(19, 5, true), "supply").is_empty());
-    assert!(grades(&run(20, 4, true), "supply").is_empty());
+    assert!(grades(&run(0, 19, 5, true), "paused").is_empty());
+    assert!(grades(&run(0, 20, 4, true), "paused").is_empty());
     // A write whose old value is unknown cannot show that the layout
     // explains the change, so it does not count.
-    assert!(grades(&run(40, 10, false), "supply").is_empty());
-    // Evidence for one entry says nothing about another.
-    assert!(grades(&run(20, 5, true), "owner").is_empty());
+    assert!(grades(&run(0, 40, 10, false), "paused").is_empty());
+    // Evidence for one entry says nothing about another in the same slot.
+    assert!(grades(&run(0, 20, 5, true), "owner").is_empty());
+    // A plain number agrees with whatever is written.
+    assert!(grades(&run(1, 1_000, 100, true), "supply").is_empty());
+}
+
+#[test]
+fn only_a_write_that_could_have_shown_a_value_wrong_tells() {
+    let map = |key: &str, value: &str| json!({ "encoding": "mapping", "label": "m", "numberOfBytes": "32", "key": key, "value": value });
+    let layout = parse(&solidity(
+        json!([
+            { "label": "paused", "slot": "0", "type": "t_bool" },
+            { "label": "owner", "slot": "0", "offset": 1, "type": "t_address" },
+            { "label": "supply", "slot": "1", "type": "t_uint256" },
+            { "label": "balances", "slot": "2", "type": "t_balances" },
+            { "label": "blobs", "slot": "3", "type": "t_blobs" },
+            { "label": "name", "slot": "4", "type": "t_string" },
+            { "label": "delegates", "slot": "5", "type": "t_delegates" },
+        ]),
+        json!({
+            "t_balances": map("t_address", "t_uint256"),
+            "t_blobs": map("t_uint256", "t_uint256"),
+            "t_delegates": map("t_address", "t_address"),
+        }),
+    ));
+    let who = U256::from_be_slice(TOKEN.as_slice());
+    let telling = |path: SlotPath, new: U256, old: U256| {
+        let slot = path.eval();
+        let located = layout.locate(slot, Some(&path));
+        let decoded = layout.decode(&located, new, Some(old));
+        match Observation::of_write(Seen::default(), &located, &decoded, true).finding {
+            Finding::Explained { telling, .. } => telling,
+            other => panic!("{other:?}"),
+        }
+    };
+    let at = |slot: u64| SlotPath::slot(U256::from(slot));
+    let keyed = |slot: u64, key: U256| at(slot).word_key(key, HashOrder::KeySlot);
+    let (zero, one) = (U256::ZERO, U256::from(1));
+
+    assert_eq!(telling(at(0), one, zero), ["paused"]);
+    // Every number of up to 160 bits passes for an address, so one never tells,
+    // and the key before it says nothing of it.
+    let amount = U256::from(12_345) * U256::from(10).pow(U256::from(18));
+    for value in [who, amount, U256::from(7)] {
+        assert!(telling(at(0), value << 8, zero).is_empty());
+        assert!(telling(at(0), zero, value << 8).is_empty());
+        assert!(telling(keyed(5, who), value, zero).is_empty());
+    }
+    assert!(telling(at(1), who, zero).is_empty());
+    assert_eq!(telling(keyed(2, who), one, zero), ["balances"]);
+    // The most an amount or an id used as a key is expected to be.
+    let widest = (one << 128) - one;
+    for number in [one, amount, widest] {
+        assert!(telling(keyed(2, number), one, zero).is_empty());
+    }
+    assert_eq!(telling(keyed(2, widest + one), one, zero), ["balances"]);
+    assert!(telling(keyed(3, who), one, zero).is_empty());
+    let mut text = [0u8; 32];
+    text[..10].copy_from_slice(b"Tether USD");
+    text[31] = 20;
+    assert_eq!(telling(at(4), U256::from_be_bytes(text), zero), ["name"]);
+    // One that says it is long can be any odd number.
+    assert!(telling(at(4), U256::from(101), zero).is_empty());
+}
+
+#[test]
+fn a_new_run_replaces_the_counts_and_forgets_no_contradiction() {
+    let layout = layout();
+    let start = LayoutEnvelope::empty(layout.id(), B256::ZERO, PartRole::Account);
+    let on = |block| write(&layout, block, 0, U256::from(1), Some(U256::ZERO));
+    let wrong = write(&layout, 100, 0, U256::from(2), Some(U256::ZERO));
+    let old = build(&layout, "exact").record(&on(99)).record(&wrong);
+    let run = start.record(&on(99)).record(&on(101));
+
+    let both = old.clone().retested(&run);
+    assert_eq!(both.contradictions(), old.contradictions());
+    assert_eq!(both.build_match(), Some("exact"));
+    let file: Value = serde_json::from_slice(&both.to_json()).unwrap();
+    assert_eq!(file["entries"]["paused"]["live"]["writes"], 2);
+    assert_eq!(file["live"]["from"], 99);
+    // The same run again changes nothing.
+    assert_eq!(both.clone().retested(&run), both);
 }
 
 #[test]

@@ -19,10 +19,12 @@ use serde_json::{Value, json};
 use crate::{
     jcs,
     layout::{Layout, LayoutId, PartRole},
-    locate::{Decoded, EntryPath, Located, ones},
+    locate::{Decoded, EntryPath, Hit, Located, ValueKind, ones},
+    path::Step,
 };
 
-/// Writes with a known old value that an entry must explain to earn `tested`.
+/// Telling writes with a known old value that an entry must explain to earn
+/// `tested`: see [`Finding::Explained`].
 pub const TESTED_WRITES: u64 = 20;
 /// Distinct blocks those writes must come from.
 pub const TESTED_BLOCKS: u64 = 5;
@@ -34,7 +36,8 @@ pub enum NameGrade {
     Build,
     /// Name from a public read function that returns this one slot.
     Getter,
-    /// Structure that agrees with every live write seen.
+    /// Structure that agrees with every live write seen, among them enough
+    /// that could have shown it wrong.
     Tested,
 }
 
@@ -184,8 +187,12 @@ pub enum Finding {
     Explained {
         /// The names of the values at the slot.
         entries: Vec<String>,
-        /// Whether the old slot value was known. Only such writes count
-        /// toward `tested`.
+        /// Those among them that another write of this kind could have shown
+        /// wrong. A plain number, raw bytes or an address agree with nearly
+        /// whatever is written, so a file of nothing else would explain every bit and say nothing.
+        telling: Vec<String>,
+        /// Whether the old slot value was known. Only telling writes with one
+        /// count toward `tested`.
         old_known: bool,
     },
     /// The layout is wrong about the slot.
@@ -215,6 +222,70 @@ impl Decoded {
     }
 }
 
+impl Decoded {
+    /// The names whose type the write could have shown wrong and did not.
+    ///
+    /// Either an address or text is the key of the value, or the value has a
+    /// form that few words have and it changed: a `bool`, or text.
+    ///
+    /// A value that is said to be an address never tells, under any key. Every
+    /// number below 2^160 is one, and the amounts of most tokens are below
+    /// that. As a key a number has to be above 2^128 to pass for an address,
+    /// for the slot is hashed from it and few numbers used as keys are.
+    fn telling(&self, located: &Located) -> Vec<String> {
+        let keys: Vec<&[u8]> = located
+            .path
+            .iter()
+            .flat_map(|path| path.steps())
+            .filter_map(|step| match step {
+                Step::Key { key, .. } => Some(&key[..]),
+                _ => None,
+            })
+            .collect();
+        let tells = |hit: &&Hit| {
+            if hit.kind == ValueKind::Address {
+                return false;
+            }
+            let keyed = hit.keys.iter().zip(&keys).any(|(kind, key)| match kind {
+                ValueKind::Address => is_wide(key),
+                ValueKind::String | ValueKind::Bytes => key.len() != 32,
+                _ => false,
+            });
+            let value = self
+                .values
+                .iter()
+                .find(|value| value.lo == hit.lo && value.label == hit.label);
+            keyed
+                || value.is_some_and(|value| {
+                    let either = |of: fn(&[u8]) -> bool| {
+                        of(&value.new) || value.old.as_ref().is_some_and(|old| of(old))
+                    };
+                    value.changed == Some(true)
+                        && match value.kind {
+                            ValueKind::Bool => true,
+                            ValueKind::String | ValueKind::Bytes => {
+                                hit.is_text() && either(|text| text.len() > 8)
+                            }
+                            _ => false,
+                        }
+                })
+        };
+        let hits = located.hits.iter().filter(tells);
+        hits.map(Hit::name).collect()
+    }
+}
+
+/// The names of the values at a slot.
+fn names(located: &Located) -> Vec<String> {
+    located.hits.iter().map(Hit::name).collect()
+}
+
+/// Whether a big-endian number needs more than 128 bits.
+fn is_wide(bytes: &[u8]) -> bool {
+    let end = bytes.len().saturating_sub(16);
+    bytes[..end].iter().any(|byte| *byte != 0)
+}
+
 impl Observation {
     /// Holds a layout's reading of one write against the write itself.
     ///
@@ -222,17 +293,29 @@ impl Observation {
     /// new value, so a set bit that the layout leaves unnamed in a slot it
     /// claims to describe is a contradiction either way.
     pub fn of_write(at: Seen, located: &Located, decoded: &Decoded, old_known: bool) -> Self {
-        let entries: Vec<String> = located.hits.iter().map(|hit| hit.name()).collect();
         let finding = match decoded.contradiction() {
-            _ if entries.is_empty() => Finding::Uncovered,
-            Some((kind, mask)) => Finding::Contradicted {
-                kind,
-                entries,
-                mask,
+            _ if located.hits.is_empty() => Finding::Uncovered,
+            Some((kind, mask)) => return Self::wrong(at, kind, mask, located),
+            None => Finding::Explained {
+                entries: names(located),
+                telling: decoded.telling(located),
+                old_known,
             },
-            None => Finding::Explained { entries, old_known },
         };
         Self { at, finding }
+    }
+
+    /// A write showed every value at a slot wrong, in the way
+    /// [`Decoded::contradiction`] says.
+    pub fn wrong(at: Seen, kind: ContradictionKind, mask: U256, located: &Located) -> Self {
+        Self {
+            at,
+            finding: Finding::Contradicted {
+                kind,
+                entries: names(located),
+                mask,
+            },
+        }
     }
 
     /// A getter the entry is named after did not return the entry's slot.
@@ -383,6 +466,12 @@ impl LayoutEnvelope {
         Self::empty(self.layout, self.code_hash, self.part)
     }
 
+    /// The same evidence, for this part of an account.
+    #[must_use]
+    pub fn with_part(self, part: PartRole) -> Self {
+        Self { part, ..self }
+    }
+
     /// Parses an envelope file.
     pub fn parse(json: &[u8]) -> Result<Self, EnvelopeError> {
         let raw: RawEnvelope =
@@ -468,6 +557,34 @@ impl LayoutEnvelope {
         })
     }
 
+    /// The same evidence with the live writes of `run` in place of those it
+    /// had, for they can be the same writes. What was ever shown wrong stays.
+    pub fn retested(mut self, run: &Self) -> Self {
+        for evidence in self.entries.values_mut() {
+            *evidence = EntryEvidence {
+                getter: evidence.getter.take(),
+                contradictions: evidence.contradictions,
+                ..EntryEvidence::default()
+            };
+        }
+        for (name, new) in &run.entries {
+            let evidence = self.entries.entry(name.clone()).or_default();
+            evidence.writes = new.writes;
+            evidence.blocks = new.blocks;
+            evidence.last_block = new.last_block;
+            evidence.contradictions = evidence.contradictions.max(new.contradictions);
+        }
+        self.live = run.live;
+        for new in &run.contradictions {
+            let is_known =
+                |known: &Contradiction| known.kind == new.kind && known.entry == new.entry;
+            if !self.contradictions.iter().any(is_known) {
+                self.contradictions.push(new.clone());
+            }
+        }
+        self
+    }
+
     /// Checks that the envelope belongs to `layout`, or to one of the files
     /// it was joined from, and claims nothing that file rules out.
     pub fn check(&self, layout: &Layout) -> Result<(), EnvelopeError> {
@@ -490,6 +607,14 @@ impl LayoutEnvelope {
         Ok(())
     }
 
+    /// Whether an exact build gave the top-level entry with this label. It
+    /// can still have no grade: see [`Self::name_grades`].
+    pub fn is_built(&self, label: &str) -> bool {
+        self.build.as_ref().is_some_and(|build| {
+            build.quality == "exact" && !build.hand_written.iter().any(|listed| listed == label)
+        })
+    }
+
     /// The name grades a value has earned, by its labels joined with `.`. One
     /// contradiction against its top-level entry clears all of them.
     pub fn name_grades(&self, name: &str) -> NameGrades {
@@ -502,10 +627,7 @@ impl LayoutEnvelope {
             return NameGrades::none();
         }
         let mut grades = NameGrades::none();
-        if let Some(build) = &self.build
-            && build.quality == "exact"
-            && !build.hand_written.iter().any(|listed| listed == top)
-        {
+        if self.is_built(top) {
             grades = grades.with(NameGrade::Build);
         }
         if let Some(evidence) = self.entries.get(name) {
@@ -560,8 +682,10 @@ impl LayoutEnvelope {
         }
         match &seen.finding {
             Finding::Uncovered => {}
-            Finding::Explained { entries, old_known } => {
-                for entry in entries.iter().filter(|_| *old_known) {
+            Finding::Explained {
+                telling, old_known, ..
+            } => {
+                for entry in telling.iter().filter(|_| *old_known) {
                     let evidence = self.entries.entry(entry.clone()).or_default();
                     evidence.writes += 1;
                     if evidence.last_block != Some(at.block) {

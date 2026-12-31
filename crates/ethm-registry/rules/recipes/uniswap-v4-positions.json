@@ -1,0 +1,63 @@
+{
+  "recipe": 1,
+  "name": "uniswap-v4-positions",
+  "about": "positions of a pool in the Uniswap v4 PoolManager, keyed by keccak256(abi.encodePacked(owner, tickLower, tickUpper, salt))",
+  "source": "https://github.com/Uniswap/v4-core/blob/main/src/libraries/Position.sol",
+  "events": [
+    "ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)"
+  ],
+  "slots": [
+    {
+      "from": {
+        "slot": {
+          "word": "0x6"
+        }
+      },
+      "then": [
+        {
+          "key": {
+            "topic": 1
+          }
+        },
+        {
+          "add": 6
+        },
+        {
+          "key": {
+            "keccak": {
+              "pack": [
+                {
+                  "last": [
+                    {
+                      "topic": 2
+                    },
+                    20
+                  ]
+                },
+                {
+                  "last": [
+                    {
+                      "data": 0
+                    },
+                    3
+                  ]
+                },
+                {
+                  "last": [
+                    {
+                      "data": 1
+                    },
+                    3
+                  ]
+                },
+                {
+                  "data": 3
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

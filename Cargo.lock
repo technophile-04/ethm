@@ -2158,6 +2158,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethm-query"
+version = "0.0.0"
+dependencies = [
+ "alloy-json-abi",
+ "alloy-primitives",
+ "alloy-sol-types",
+ "ethm-providers",
+ "ethm-state",
+ "ethm-views",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "ethm-registry"
 version = "0.0.0"
 dependencies = [
@@ -5463,6 +5478,7 @@ dependencies = [
  "ethm-core",
  "ethm-eip8317",
  "ethm-providers",
+ "ethm-query",
  "ethm-registry",
  "ethm-state",
  "ethm-views",

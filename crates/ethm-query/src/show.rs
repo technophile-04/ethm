@@ -1,0 +1,56 @@
+//! `show`: what is this?
+
+mod block;
+mod contract;
+mod transaction;
+mod wallet;
+
+use crate::{
+    answer::{Answer, Data},
+    engine::{Command, Meant, QueryError},
+    target::Target,
+};
+
+impl Command<'_> {
+    pub(crate) fn show(mut self, target: &Target) -> Result<Answer, QueryError> {
+        match target {
+            Target::Block(at) => {
+                // A block that is named is the block to answer at.
+                self.at = *at;
+                self.block()
+            }
+            Target::Transaction(hash) => self.transaction(*hash),
+            Target::Handle(handle) => match self.handles.resolve(handle)? {
+                Meant::Transaction(hash) => self.transaction(hash),
+                Meant::Account(_) => self.shown_account(target),
+                Meant::View(_) => Err(QueryError::Usage(format!(
+                    "{handle} is a View: `ethm call {handle}` runs it again"
+                ))),
+            },
+            _ => self.shown_account(target),
+        }
+    }
+
+    fn shown_account(mut self, target: &Target) -> Result<Answer, QueryError> {
+        let resolved = self.account(target)?;
+        let address = resolved.address;
+        // What is known of a contract is enough to ask for the rest at once. A
+        // name mostly stands for a wallet, and its block is known already. So
+        // then what is at the address is asked for with what a wallet has.
+        if self.recall(address).is_none() && self.head.is_none() {
+            self.learn(&[address])?;
+        }
+        if self.met(address).is_none()
+            && let Some(card) = self.wallet_card(&resolved)?
+        {
+            let names = card.names();
+            return Ok(self.finish(Data::Wallet(Box::new(card)), names));
+        }
+        let card = self.settled(|command| {
+            command.learn(&[address])?;
+            command.contract_card(&resolved)
+        })?;
+        let names = card.names();
+        Ok(self.finish(Data::Contract(Box::new(card)), names))
+    }
+}

@@ -568,6 +568,10 @@ fn view_value(value: &ethm_views::Value) -> Value {
         V::Bytes(value) => json!({ "bytes": value }),
         V::String(value) => json!({ "string": untrusted(value) }),
         V::List(values) => json!({ "list": values.iter().map(view_value).collect::<Vec<_>>() }),
+        V::Tuple(fields) => {
+            let values = fields.iter().map(|field| view_value(&field.value));
+            json!({ "list": values.collect::<Vec<_>>() })
+        }
     }
 }
 

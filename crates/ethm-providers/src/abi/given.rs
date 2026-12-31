@@ -46,22 +46,26 @@ struct Artifact {
 impl GivenAbi {
     /// Reads a list of ABI entries, or an artifact of Foundry or Hardhat.
     pub fn open(file: &Path) -> Result<Self, GivenAbiError> {
-        let name = || file.display().to_string();
-        let bytes = fs::read(file).map_err(|source| GivenAbiError::File {
-            file: name(),
-            source,
-        })?;
+        let name = file.display().to_string();
+        match fs::read(file) {
+            Ok(bytes) => Self::read(&name, &bytes),
+            Err(source) => Err(GivenAbiError::File { file: name, source }),
+        }
+    }
+
+    /// The same from the bytes of a file that is called `name`.
+    pub fn read(name: &str, bytes: &[u8]) -> Result<Self, GivenAbiError> {
         let is_list = bytes.trim_ascii_start().starts_with(b"[");
         let artifact = if is_list {
-            serde_json::from_slice(&bytes).map(|abi| Artifact {
+            serde_json::from_slice(bytes).map(|abi| Artifact {
                 abi,
                 contract_name: String::new(),
             })
         } else {
-            serde_json::from_slice(&bytes)
+            serde_json::from_slice(bytes)
         };
         let artifact = artifact.map_err(|source| GivenAbiError::Json {
-            file: name(),
+            file: name.into(),
             source,
         })?;
         Ok(Self(Described {

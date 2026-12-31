@@ -1,0 +1,227 @@
+//! The Trust Badge: where the values and the names of an answer came from.
+//! These are two claims and are never added up, see ADR 0015.
+
+use ethm_providers::NameOrigin;
+use serde::{Deserialize, Serialize};
+
+use crate::answer::{Called, ContractCard, Party, Returned, TransactionCard, WalletCard};
+
+/// Where values came from, the weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueWord {
+    /// A node said so, and nothing checked it.
+    Rpc,
+    /// A run that was never sent gave it.
+    Simulated,
+    /// A trusted header commits to it.
+    Proven,
+}
+
+impl ValueWord {
+    /// The word on the badge.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Rpc => "rpc",
+            Self::Simulated => "simulated",
+            Self::Proven => "proven",
+        }
+    }
+}
+
+/// Where names came from, the strongest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameWord {
+    /// A build artifact on this machine with the same deployed bytecode.
+    LocalAbi,
+    /// A file the user gave.
+    GivenAbi,
+    /// Source that matches all but its metadata.
+    PartialAbi,
+    /// The rules or a user's own files.
+    Label,
+    /// A signature database.
+    #[serde(rename = "4byte")]
+    FourByte,
+    /// Nothing describes it.
+    NoAbi,
+}
+
+impl NameWord {
+    /// The word for a name from there. Exact source has none.
+    pub fn of(origin: NameOrigin) -> Option<Self> {
+        match origin {
+            NameOrigin::Exact => None,
+            NameOrigin::LocalAbi => Some(Self::LocalAbi),
+            NameOrigin::GivenAbi => Some(Self::GivenAbi),
+            NameOrigin::PartialAbi => Some(Self::PartialAbi),
+            NameOrigin::Label => Some(Self::Label),
+            NameOrigin::FourByte => Some(Self::FourByte),
+        }
+    }
+
+    /// The word on the badge.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::LocalAbi => "local abi",
+            Self::GivenAbi => "given abi",
+            Self::PartialAbi => "partial abi",
+            Self::Label => "label",
+            Self::FourByte => "4byte",
+            Self::NoAbi => "no abi",
+        }
+    }
+}
+
+impl NameWord {
+    /// The word for the name of an account. One without a name claims
+    /// nothing.
+    pub(crate) fn of_party(party: &Party) -> Option<Self> {
+        Self::of(party.name.as_ref()?.origin)
+    }
+}
+
+impl ContractCard {
+    /// The words for its names. Code that nothing describes has none to show.
+    pub(crate) fn names(&self) -> Vec<Option<NameWord>> {
+        let of_code = match &self.source {
+            Some(source) => NameWord::of(source.origin),
+            None => Some(NameWord::NoAbi),
+        };
+        vec![of_code, NameWord::of_party(&self.account)]
+    }
+}
+
+impl WalletCard {
+    /// The words for its names.
+    pub(crate) fn names(&self) -> Vec<Option<NameWord>> {
+        let named = [Some(&self.account), self.delegate.as_ref()];
+        named
+            .into_iter()
+            .flatten()
+            .map(NameWord::of_party)
+            .collect()
+    }
+}
+
+impl Called {
+    /// The words for the names around a call.
+    pub(crate) fn names(&self) -> Vec<Option<NameWord>> {
+        let of_result = match &self.returned {
+            Returned::Bytes(bytes) if !bytes.is_empty() => Some(NameWord::NoAbi),
+            Returned::Reverted {
+                error: Some(error), ..
+            } => error.origin.and_then(NameWord::of),
+            _ => None,
+        };
+        let of_function = self.names.and_then(NameWord::of);
+        let of_contract = self.contract.as_ref().and_then(NameWord::of_party);
+        vec![of_result, of_function, of_contract]
+    }
+}
+
+impl TransactionCard {
+    /// The words for its names. An event that nobody names is counted and not
+    /// named, so it claims nothing.
+    pub(crate) fn names(&self) -> Vec<Option<NameWord>> {
+        let of_call = self.call.as_ref().and_then(|call| match &call.function {
+            Some(function) => NameWord::of(function.origin),
+            None => Some(NameWord::NoAbi),
+        });
+        let of_events = self
+            .events
+            .iter()
+            .map(|it| it.origin.and_then(NameWord::of));
+        let parties = [Some(&self.from), self.to.as_ref(), self.created.as_ref()];
+        let parties = parties.into_iter().flatten();
+        let parties = parties
+            .chain(self.moved.iter().map(|it| &it.account))
+            .chain(self.events.iter().map(|it| &it.emitter));
+        let mut names = vec![of_call];
+        names.extend(of_events);
+        names.extend(parties.map(NameWord::of_party));
+        names
+    }
+}
+
+/// What stands behind an answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trust {
+    /// The weakest word among the values.
+    pub values: ValueWord,
+    /// The weakest word among the names. None when all come from exact source,
+    /// or when there are none.
+    pub names: Option<NameWord>,
+    /// The node that was asked, by its scheme and host.
+    pub node: String,
+    /// What the answer goes without, and why.
+    pub notes: Vec<String>,
+}
+
+impl Trust {
+    /// The badge of values and names that have these words.
+    pub fn of(
+        node: String,
+        values: impl IntoIterator<Item = ValueWord>,
+        names: impl IntoIterator<Item = Option<NameWord>>,
+    ) -> Self {
+        Self {
+            // An answer that shows no value was still a node's to give.
+            values: values.into_iter().min().unwrap_or(ValueWord::Rpc),
+            names: names.into_iter().flatten().max(),
+            node,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Whether the answer passes `--strict`. Every policy asks for proof, so
+    /// no answer with a value that was told passes any.
+    pub fn is_strict(&self) -> bool {
+        self.values == ValueWord::Proven
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn badge(values: &[ValueWord], names: &[NameOrigin]) -> Trust {
+        let names = names.iter().map(|it| NameWord::of(*it));
+        Trust::of("node".into(), values.iter().copied(), names)
+    }
+
+    #[test]
+    fn the_weakest_value_word_wins() {
+        use ValueWord::{Proven, Rpc, Simulated};
+        for (values, word) in [
+            (&[Proven, Proven][..], "proven"),
+            (&[Proven, Rpc], "rpc"),
+            (&[Proven, Simulated], "simulated"),
+            (&[Simulated, Rpc, Proven], "rpc"),
+            (&[], "rpc"),
+        ] {
+            let trust = badge(values, &[]);
+            assert_eq!(trust.values.word(), word, "{values:?}");
+            assert_eq!(trust.is_strict(), word == "proven", "{values:?}");
+        }
+    }
+
+    #[test]
+    fn the_weakest_name_word_wins_and_exact_source_has_none() {
+        use NameOrigin::{Exact, FourByte, Label, LocalAbi, PartialAbi};
+        for (names, word) in [
+            (&[][..], None),
+            (&[Exact, Exact], None),
+            (&[Exact, PartialAbi], Some("partial abi")),
+            (&[LocalAbi, PartialAbi, Label], Some("label")),
+            (&[FourByte, Label], Some("4byte")),
+        ] {
+            let trust = badge(&[], names);
+            assert_eq!(trust.names.map(NameWord::word), word, "{names:?}");
+        }
+        // One claim takes nothing from the other.
+        let trust = badge(&[ValueWord::Proven], &[FourByte]);
+        assert_eq!(trust.values, ValueWord::Proven);
+    }
+}

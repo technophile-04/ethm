@@ -39,6 +39,10 @@ fn value(value: &Value) -> String {
             }
             format!("[{}]", shown.join(", "))
         }
+        Value::Tuple(fields) => {
+            let fields: Vec<Value> = fields.iter().map(|it| it.value.clone()).collect();
+            self::value(&Value::List(fields))
+        }
     }
 }
 

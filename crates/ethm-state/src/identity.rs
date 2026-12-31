@@ -178,19 +178,40 @@ impl DelegationRules {
         Ok(Self(rules))
     }
 
+    /// The slots that can say whose code runs behind code with this hash, in
+    /// the order they are looked at.
+    pub fn pointers(&self, code_hash: B256) -> Vec<(ProxyPattern, U256)> {
+        proxy_slots()
+            .into_iter()
+            .chain(self.of(code_hash))
+            .collect()
+    }
+
     /// How the code with this hash names the code it runs, and the slot.
-    pub(crate) fn of(&self, code_hash: B256) -> Option<(ProxyPattern, U256)> {
+    fn of(&self, code_hash: B256) -> Option<(ProxyPattern, U256)> {
         self.0.get(&code_hash).copied()
     }
 
-    /// Every slot in the rules.
-    pub(crate) fn slots(&self) -> impl Iterator<Item = U256> {
+    /// Every slot in the rules. With the standards' own these are all slots
+    /// that can say whose code runs.
+    pub fn slots(&self) -> impl Iterator<Item = U256> {
         self.0.values().map(|(_, slot)| *slot)
     }
 }
 
-/// The slots that can name an implementation, in the order they are looked
-/// at. The first with an address in it decides.
+/// Whose code runs, by the values of the slots of
+/// [`DelegationRules::pointers`]. The first with an address in it decides.
+pub fn pointed(
+    pointers: &[(ProxyPattern, U256)],
+    values: &[U256],
+) -> Option<(ProxyPattern, Address)> {
+    pointers
+        .iter()
+        .zip(values)
+        .find_map(|((pattern, _), value)| Some((*pattern, as_address(*value)?)))
+}
+
+/// The slots of the standards.
 pub(crate) fn proxy_slots() -> [(ProxyPattern, U256); 3] {
     [
         (
@@ -207,7 +228,7 @@ pub(crate) fn proxy_slots() -> [(ProxyPattern, U256); 3] {
 
 /// The address in the code itself: an EIP-7702 designator or a minimal
 /// proxy, in the EIP-1167 form or the shorter one with `PUSH0`.
-pub(crate) fn in_code(code: &[u8]) -> Option<(ProxyPattern, Address)> {
+pub fn in_code(code: &[u8]) -> Option<(ProxyPattern, Address)> {
     const FORMS: [(&[u8], &[u8], ProxyPattern); 3] = [
         (&hex!("ef0100"), &[], ProxyPattern::Delegation),
         (

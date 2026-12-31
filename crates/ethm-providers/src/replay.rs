@@ -71,7 +71,7 @@ pub struct Fetched {
 }
 
 /// A recording cannot be read.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the recording {file} cannot be read: {problem}")]
 pub struct RecordingError {
     file: String,

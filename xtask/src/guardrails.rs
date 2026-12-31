@@ -13,9 +13,10 @@ use crate::{Result, root};
 
 /// The layered crates, top to bottom. A crate may depend only on crates
 /// listed after it.
-const LAYERS: [&str; 8] = [
+const LAYERS: [&str; 9] = [
     "ethm-cli",
     "ethm-daemon",
+    "ethm-query",
     "ethm-registry",
     "ethm-views",
     "ethm-state",
@@ -359,8 +360,11 @@ mod tests {
     }
 
     /// Edges the layer rule allows, used as the base that every mutant changes.
-    const SOUND: [(&str, &str); 10] = [
+    const SOUND: [(&str, &str); 13] = [
         ("ethm-cli", "ethm-daemon"),
+        ("ethm-daemon", "ethm-query"),
+        ("ethm-query", "ethm-providers"),
+        ("ethm-query", "ethm-views"),
         ("ethm-daemon", "serde_json"),
         ("ethm-views", "revm"),
         ("ethm-views", "ethm-state"),
@@ -386,6 +390,18 @@ mod tests {
         assert_eq!(
             layer_violations_with(&[("ethm-state", "ethm-views")]),
             ["ethm-state depends on ethm-views, which is not below it"]
+        );
+    }
+
+    #[test]
+    fn an_answer_asking_the_daemon_is_caught() {
+        assert_eq!(
+            layer_violations_with(&[("ethm-query", "ethm-daemon")]),
+            ["ethm-query depends on ethm-daemon, which is not below it"]
+        );
+        assert_eq!(
+            layer_violations_with(&[("ethm-registry", "ethm-query")]),
+            ["ethm-registry depends on ethm-query, which is not below it"]
         );
     }
 

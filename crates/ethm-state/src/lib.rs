@@ -44,7 +44,9 @@ pub use chain::{Chain, ChainConfig, UnknownChain};
 pub use endpoints::{Endpoints, OpenError, Opened};
 pub use ethm_providers::{private_dir, write_private};
 pub use fixture::FixtureBackend;
-pub use identity::{CodeIdentity, Delegate, DelegationRules, ProxyPattern, RulesError, Target};
+pub use identity::{
+    CodeIdentity, Delegate, DelegationRules, ProxyPattern, RulesError, Target, in_code, pointed,
+};
 pub use journal::{Advance, Field, Journal};
 pub use reader::StateReader;
 pub use recorded::{HeaderFrom, RecordedBlock, RecordedError};

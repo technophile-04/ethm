@@ -3,13 +3,18 @@
 mod common;
 mod questions;
 
-use alloy_primitives::{Address, Bytes, U256, b256, hex};
+use std::sync::Arc;
+
+use alloy_primitives::{Address, B256, Bytes, U256, b256, hex};
 use common::{replay, rpc};
 use ethm_providers::{
     BlockRange, BlockRef, Called, ChainRpc, ContractCall, ETH, Failure, LogFilter, MULTICALL3,
-    Pinned, Rpc, RpcCall, RpcError,
+    Pinned, ReplayRpc, Rpc, RpcCall, RpcError, StateQuery,
 };
-use serde_json::value::RawValue;
+use serde_json::{
+    json,
+    value::{RawValue, to_raw_value},
+};
 
 fn returned(called: &Called) -> &Bytes {
     match called {
@@ -330,4 +335,96 @@ fn a_busy_contract_does_not_narrow_the_question_about_a_quiet_one() {
     let (said, asked) = logs(questions::WETH, 100_000);
     assert_eq!(said, Err(Failure::RangeTooWide));
     assert!(asked < 20, "{asked}");
+}
+
+/// A recorded node whose newest block is one that nothing else was asked at,
+/// as when a block comes in between two answers. What is asked at that block
+/// is answered from another recording.
+struct Later {
+    before: Arc<ReplayRpc>,
+    after: Arc<ReplayRpc>,
+}
+
+const LATER: B256 = B256::repeat_byte(0x1a);
+
+impl ChainRpc for Later {
+    fn name(&self) -> String {
+        self.before.name()
+    }
+
+    fn is_public(&self) -> bool {
+        self.before.is_public()
+    }
+
+    fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
+        if let [call] = calls
+            && call.params[1] == json!({ "blockHash": LATER })
+        {
+            let at = json!({ "blockHash": self.after.recording().block_hash });
+            let params = json!([call.params[0], at]);
+            return self.after.send(&[RpcCall { params, ..*call }]);
+        }
+        let mut answers = self.before.send(calls);
+        for (call, answer) in calls.iter().zip(&mut answers) {
+            if call.method == "eth_getBlockByNumber" {
+                let head = answer.as_ref().unwrap();
+                let mut later: serde_json::Value = serde_json::from_str(head.get()).unwrap();
+                later["parentHash"] = later["hash"].clone();
+                later["hash"] = json!(LATER);
+                *answer = Ok(to_raw_value(&later).unwrap());
+            }
+        }
+        answers
+    }
+}
+
+/// Calls of the newest block take one round trip, since the fold says itself
+/// which block it runs in. When that is not the block of the head beside it,
+/// what it returned is thrown away and asked again by hash.
+#[test]
+fn a_fold_is_held_to_the_head_that_came_beside_it() {
+    let (before, at) = replay("mainnet-commands");
+    let (after, _) = replay("mainnet-calls");
+    let query = StateQuery {
+        calls: vec![ContractCall::new(questions::USDC, questions::DECIMALS)],
+        ..StateQuery::default()
+    };
+    let rpc = Rpc::new(before.clone(), None);
+    let answer = rpc.read(BlockRef::Latest, &query).unwrap();
+    assert_eq!(rpc.round_trips(), 1);
+    assert_eq!(answer.head.pinned(), at);
+    assert_eq!(number(answer.calls[0].as_ref().unwrap()), 6);
+
+    let rpc = Rpc::new(Arc::new(Later { before, after }), None);
+    let answer = rpc.read(BlockRef::Latest, &query).unwrap();
+    assert_eq!(answer.head.hash, LATER);
+    assert_eq!(number(answer.calls[0].as_ref().unwrap()), 6);
+    assert_eq!(rpc.round_trips(), 2, "it is asked again by hash");
+}
+
+/// The head, the transactions, the receipts and how far the chain is final.
+#[test]
+fn a_whole_block_is_one_question() {
+    let (rpc, replay, at) = rpc("hoodi-show");
+    let whole = rpc.whole_block(BlockRef::Latest).unwrap();
+    assert_eq!(rpc.round_trips(), 1);
+    assert_eq!(replay.asked()[0].len(), 3);
+    assert_eq!((whole.block.number, whole.block.hash), (at.number, at.hash));
+    assert_eq!(whole.is_final, Some(false));
+    let receipts = whole.receipts.unwrap();
+    assert_eq!(receipts.len(), whole.block.transactions.len());
+}
+
+#[test]
+fn a_transaction_comes_with_its_receipt() {
+    let (rpc, replay, _) = rpc("mainnet-commands");
+    let mut asked = replay.recording().exchanges.iter();
+    let asked = asked.find(|it| it.method == "eth_getTransactionByHash");
+    let hash: B256 = asked.unwrap().params[0].as_str().unwrap().parse().unwrap();
+    let sent = rpc.transaction(hash).unwrap();
+    assert_eq!(rpc.round_trips(), 1);
+    assert_eq!(sent.transaction.hash, hash);
+    let receipt = sent.receipt.unwrap();
+    assert_eq!(receipt.transaction_hash, hash);
+    assert_eq!(receipt.from, sent.transaction.from);
 }

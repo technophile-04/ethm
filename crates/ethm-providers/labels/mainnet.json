@@ -39,6 +39,8 @@
     { "name": "UniswapV3QuoterV2", "address": "0x61fFE014bA17989E743c5F6cB21bF9697530B21e", "kind": "contract" },
     { "name": "UniswapV2Factory", "address": "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f", "kind": "contract" },
     { "name": "UniswapV2Router02", "address": "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D", "kind": "contract" },
+    { "name": "UniswapV4PositionManager", "address": "0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e", "kind": "contract" },
+    { "name": "UniswapV4StateView", "address": "0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227", "kind": "contract" },
     { "name": "UniversalRouter", "address": "0x66a9893cC07D91D95644AEDD05D03f95e1dBA8Af", "kind": "contract" },
     { "name": "Permit2", "address": "0x000000000022D473030F116dDEE9F6B43aC78BA3", "kind": "contract" },
     { "name": "AaveV3Pool", "address": "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2", "kind": "contract" },

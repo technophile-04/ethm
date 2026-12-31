@@ -80,6 +80,11 @@ impl Chain {
         header.change_list_hash().is_none() && self.requires_commitment(header.timestamp())
     }
 
+    /// The chain with this id, when its state can be proven here.
+    pub fn of(chain: profile::ChainId) -> Option<Self> {
+        Self::ALL.into_iter().find(|it| it.chain_id() == chain.0)
+    }
+
     /// The chain's constants.
     pub fn config(self) -> &'static ChainConfig {
         match self {
@@ -87,6 +92,12 @@ impl Chain {
             Self::Sepolia => &SEPOLIA,
             Self::Hoodi => &HOODI,
         }
+    }
+}
+
+impl From<Chain> for profile::ChainId {
+    fn from(chain: Chain) -> Self {
+        Self(chain.chain_id())
     }
 }
 

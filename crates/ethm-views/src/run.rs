@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use alloy_dyn_abi::DynSolType;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use ethm_core::{Header, ValueGrade};
-use ethm_state::{State, StateError, StatePoint, StateReader};
+use ethm_providers::RpcFailure;
+use ethm_state::{Expected, State, StateError, StatePoint, StateReader};
 use revm::{
     Context, MainBuilder, MainContext,
     context::{TxEnv, result::EVMError, result::ExecutionResult},
@@ -18,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     env::BlockEnv,
     reads::ReadSet,
-    record::{Recorded, Unread, Watch},
+    record::{Recorded, Watch},
+    source::{Source, ToldState, Unread, fetch_for},
 };
 
 /// Who every View is called by. Code can read it, so it is part of what a
@@ -120,6 +122,28 @@ pub enum ViewError {
     Evm(String),
 }
 
+/// Why a run that can be on told state has no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    /// What a run on proven state can fail with.
+    #[error(transparent)]
+    View(#[from] ViewError),
+    /// The node did not say something it reads.
+    #[error(transparent)]
+    Node(RpcFailure),
+}
+
+impl RunError {
+    /// The error of a run on proven state. No node is asked for its word
+    /// there.
+    pub(crate) fn proven(self) -> ViewError {
+        match self {
+            Self::View(error) => error,
+            Self::Node(error) => ViewError::Evm(error.to_string()),
+        }
+    }
+}
+
 /// Runs a View on the state at one point, as a call in the block of `env`.
 ///
 /// For the answer `eth_call` gives at a block, the point is the block's end
@@ -129,17 +153,34 @@ pub fn eval(
     env: &BlockEnv,
     spec: &ViewSpec,
 ) -> Result<ViewEval, ViewError> {
-    Ok(run(state, env, spec)?)
+    run(&state, env, spec).map_err(RunError::proven)
 }
 
-impl From<EVMError<Unread>> for ViewError {
+/// The same on what a node says, in as few round trips as there can be.
+pub fn eval_told(
+    state: &ToldState,
+    env: &BlockEnv,
+    spec: &ViewSpec,
+) -> Result<ViewEval, RunError> {
+    run_ahead(state, env, spec)
+}
+
+impl From<Unread> for RunError {
+    fn from(error: Unread) -> Self {
+        Self::View(match error {
+            Unread::Told(error) => return Self::Node(error),
+            Unread::State(error) => error.into(),
+            Unread::Code { code_hash, problem } => ViewError::Code { code_hash, problem },
+            Unread::Outside => ViewError::Evm(error.to_string()),
+        })
+    }
+}
+
+impl From<EVMError<Unread>> for RunError {
     fn from(error: EVMError<Unread>) -> Self {
         match error {
-            EVMError::Database(Unread::State(error)) => error.into(),
-            EVMError::Database(Unread::Code { code_hash, problem }) => {
-                Self::Code { code_hash, problem }
-            }
-            other => Self::Evm(other.to_string()),
+            EVMError::Database(error) => error.into(),
+            other => ViewError::Evm(other.to_string()).into(),
         }
     }
 }
@@ -166,13 +207,46 @@ pub(crate) fn transaction(spec: &ViewSpec) -> TxEnv {
     }
 }
 
-fn run(
-    state: StateReader<'_>,
+/// A run after everything it is expected to read was asked for at once.
+pub(crate) fn run_ahead(
+    state: &impl Source,
     env: &BlockEnv,
     spec: &ViewSpec,
-) -> Result<ViewEval, EVMError<Unread>> {
+) -> Result<ViewEval, RunError> {
+    let expected = Expected {
+        from: FROM,
+        to: Some(spec.target),
+        value: U256::ZERO,
+        data: spec.call.clone(),
+    };
+    fetch_for(state, &[expected], &[], || {
+        let (_, recorded, _) = run_on(Recorded::attempt(state, &env.past), env, spec);
+        recorded.missed()
+    });
+    run(state, env, spec)
+}
+
+/// A result is worth no more than the weakest of what it was made from.
+pub(crate) fn weakest(one: ValueGrade, other: ValueGrade) -> ValueGrade {
+    match (one, other) {
+        (ValueGrade::Chain, ValueGrade::Chain) => ValueGrade::Chain,
+        _ => ValueGrade::Unverified,
+    }
+}
+
+type Ran<S> = (
+    Result<Outcome, EVMError<Unread>>,
+    S,
+    Watch,
+);
+
+fn run_on<'a, S: Source>(
+    recorded: Recorded<'a, S>,
+    env: &BlockEnv,
+    spec: &ViewSpec,
+) -> Ran<Recorded<'a, S>> {
     let mut evm = Context::mainnet()
-        .with_db(Recorded::new(state, env))
+        .with_db(recorded)
         .with_block(env.evm.block_env.clone())
         .with_cfg(env.evm.cfg_env.clone())
         .with_tx(transaction(spec))
@@ -181,32 +255,37 @@ fn run(
     // block's beneficiary. A View is only the call, so it takes the way of a
     // system call and reads nothing that its code does not ask for.
     let ran = MainnetHandler::<_, EVMError<Unread>, _>::default().inspect_run_system_call(&mut evm);
-    let outcome = ran?.into();
-    let watch = evm.inspector;
-    let reads = evm.ctx.journaled_state.database.reads(&watch);
+    (
+        ran.map(Outcome::from),
+        evm.ctx.journaled_state.database,
+        evm.inspector,
+    )
+}
+
+fn run(state: &impl Source, env: &BlockEnv, spec: &ViewSpec) -> Result<ViewEval, RunError> {
+    let (outcome, recorded, watch) = run_on(Recorded::new(state, &env.past), env, spec);
+    let outcome = outcome?;
+    let reads = recorded.reads(&watch);
     // The block's own facts only count when the run asked for one.
     let block = if reads.env.is_empty() {
         ValueGrade::Chain
     } else {
         env.grade()
     };
-    let checked = state.grade() == ValueGrade::Chain && block == ValueGrade::Chain;
     Ok(ViewEval {
         at: state.point(),
         outcome,
         reads,
-        inputs: if checked {
-            ValueGrade::Chain
-        } else {
-            ValueGrade::Unverified
-        },
+        inputs: weakest(state.grade(), block),
         preimages: watch.preimages,
     })
 }
 
 /// Runs a View at the end of a block, which is what `eth_call` answers
-/// there.
+/// there. A node far away is asked for what the run is expected to read at
+/// once, see ADR 0018.
 pub fn eval_at(state: &State, header: &Header, spec: &ViewSpec) -> Result<ViewEval, ViewError> {
     let env = BlockEnv::of(state, header)?;
-    eval(state.at(StatePoint::end(header.hash()))?, &env, spec)
+    let at = state.at(StatePoint::end(header.hash()))?;
+    run_ahead(&at, &env, spec).map_err(RunError::proven)
 }

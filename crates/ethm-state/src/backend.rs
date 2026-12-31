@@ -1,6 +1,9 @@
 //! The backend seam: raw bytes in, nothing trusted.
 
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{BlockError, BlockInput, RawBlock, verify::Transactions};
@@ -45,6 +48,23 @@ pub enum Want {
         at: B256,
     },
 }
+
+/// A run of code at the end of a block, for a backend to say what it expects
+/// that to read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expected {
+    /// Who calls.
+    pub from: Address,
+    /// Whom. None makes a contract.
+    pub to: Option<Address>,
+    /// The ETH that is sent, in wei.
+    pub value: U256,
+    /// The calldata.
+    pub data: Bytes,
+}
+
+/// Accounts, each with slots of it.
+pub type Places = BTreeMap<Address, BTreeSet<U256>>;
 
 /// What a backend can do, for `ethm daemon status` and for the caller that
 /// decides what to keep.
@@ -201,6 +221,16 @@ pub trait StateBackend: Send + Sync {
     /// Waits until the head is another block than `after`, for at most
     /// `wait`, and gives the head then.
     fn subscribe(&self, after: B256, wait: Duration) -> Result<B256, BackendError>;
+
+    /// What each of these runs is expected to read when it starts at the end of
+    /// a block, or `None` where nobody says.
+    ///
+    /// It says what to ask for first, and nothing else (ADR 0018). Nothing
+    /// checks it, so no value and no Read Set is taken from it, and a run that
+    /// reads more asks for that itself.
+    fn access_hint(&self, runs: &[Expected], _at: B256) -> Vec<Option<Places>> {
+        vec![None; runs.len()]
+    }
 
     /// How long to wait for one request for old state, which some nodes can
     /// only answer by undoing every block since. `None` is as long as it

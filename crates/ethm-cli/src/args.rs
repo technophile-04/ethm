@@ -114,7 +114,8 @@ pub(crate) enum Reading {
         /// `Transfer`, or `name(types)`. Without a contract, those of all.
         #[arg(value_name = "TARGET|EVENT")]
         what: Vec<String>,
-        /// The last blocks: how many, or the time they took, such as `10m`.
+        /// The last blocks: how many, or the time they took, such as `10m`
+        /// or `7d`.
         /// [default: 50]
         #[arg(long, value_name = "N|TIME", value_parser = last, conflicts_with = "from")]
         last: Option<Last>,
@@ -501,7 +502,7 @@ fn last(text: &str) -> Result<Last, String> {
         Ok(blocks) => Ok(Last::Blocks(blocks)),
         Err(_) => match duration(text) {
             Ok(time) if time.as_secs() > 0 => Ok(Last::Seconds(time.as_secs())),
-            _ => Err("give a number of blocks, or a time such as 90s, 10m or 2h".into()),
+            _ => Err("give a number of blocks, or a time such as 90s, 10m, 2h or 7d".into()),
         },
     }
 }
@@ -510,14 +511,15 @@ fn duration(text: &str) -> Result<Duration, String> {
     let digits = text.trim_end_matches(|letter: char| letter.is_ascii_alphabetic());
     let number: u64 = digits
         .parse()
-        .map_err(|_| "a time is a number with a unit, such as 90s, 60m or 2h")?;
+        .map_err(|_| "a time is a number with a unit, such as 90s, 60m, 2h or 7d")?;
     let ms = match &text[digits.len()..] {
         "" if number == 0 => 0,
         "ms" => 1,
         "s" => 1_000,
         "m" => 60_000,
         "h" => 3_600_000,
-        _ => return Err("a time has the unit ms, s, m or h".into()),
+        "d" => 86_400_000,
+        _ => return Err("a time has the unit ms, s, m, h or d".into()),
     };
     number
         .checked_mul(ms)
@@ -639,17 +641,21 @@ mod tests {
         assert!(unit("amountOut").is_err() && unit("=USDC").is_err() && unit("a=").is_err());
         assert_eq!(duration("90s"), Ok(Duration::from_secs(90)));
         assert_eq!(duration("0"), Ok(Duration::ZERO));
-        for bad in ["90", "s", "1d", "18446744073709551615h"] {
+        assert_eq!(duration("1d"), Ok(Duration::from_secs(86_400)));
+        for bad in ["90", "s", "1w", "d", "18446744073709551615h"] {
             assert!(duration(bad).is_err(), "{bad}");
         }
         for (text, blocks) in [
             ("50", Last::Blocks(50)),
             ("1,000", Last::Blocks(1_000)),
             ("10m", Last::Seconds(600)),
+            ("1d", Last::Seconds(86_400)),
+            ("7d", Last::Seconds(604_800)),
+            ("30d", Last::Seconds(2_592_000)),
         ] {
             assert_eq!(last(text), Ok(blocks), "{text}");
         }
-        assert!(last("0").is_err() && last("1d").is_err() && last("500ms").is_err());
+        assert!(last("0").is_err() && last("0d").is_err() && last("500ms").is_err());
         assert_eq!(field("to=a=b"), Ok(("to".into(), "a=b".into())));
         assert!(field("to").is_err() && field("=1").is_err() && field("to=").is_err());
         assert_eq!(lines("10-60"), Ok((10, 60)));

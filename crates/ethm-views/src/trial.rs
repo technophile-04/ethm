@@ -9,7 +9,6 @@
 use std::collections::{BTreeSet, HashMap};
 
 use alloy_primitives::{Address, B256, U256, keccak256};
-use ethm_state::StateReader;
 use revm::{
     Context, Database, ExecuteEvm, MainBuilder, MainContext,
     bytecode::Bytecode,
@@ -21,30 +20,30 @@ use revm::{
 use crate::{
     env::BlockEnv,
     reads::ReadSet,
-    record::{Unread, account, ancestor, code},
-    run::{Outcome, ViewError, ViewSpec, transaction},
+    run::{Outcome, RunError, ViewSpec, transaction},
+    source::{Past, Source, Unread, code},
 };
 
 /// A slot of an account.
 pub(crate) type Place = (Address, U256);
 
 /// One View, ready to be run many times.
-pub(crate) struct Trials<'a> {
-    evm: MainnetEvm<MainnetContext<Told<'a>>>,
+pub(crate) struct Trials<'a, S: Source> {
+    evm: MainnetEvm<MainnetContext<Assumed<'a, S>>>,
 }
 
-impl<'a> Trials<'a> {
+impl<'a, S: Source> Trials<'a, S> {
     /// `reads` is what a run on the true values read. A made-up value can
     /// lead a run anywhere, and nothing is fetched for that.
     pub(crate) fn new(
-        state: StateReader<'a>,
+        state: S,
         env: &'a BlockEnv,
         spec: &ViewSpec,
         reads: &'a ReadSet,
     ) -> Self {
-        let told = Told {
+        let assumed = Assumed {
             state,
-            env,
+            past: &env.past,
             within: reads.accounts(),
             reads,
             assumed: Vec::new(),
@@ -53,7 +52,7 @@ impl<'a> Trials<'a> {
         };
         Self {
             evm: Context::mainnet()
-                .with_db(told)
+                .with_db(assumed)
                 .with_block(env.evm.block_env.clone())
                 .with_cfg(env.evm.cfg_env.clone())
                 .with_tx(transaction(spec))
@@ -63,10 +62,10 @@ impl<'a> Trials<'a> {
 
     /// How the View ends with these slots read as these values, or `None`
     /// when that sends it to an account that it does not read.
-    pub(crate) fn run(&mut self, assumed: &[(Place, U256)]) -> Result<Option<Outcome>, ViewError> {
-        let told = &mut self.evm.ctx.journaled_state.database;
-        told.assumed.clear();
-        told.assumed.extend_from_slice(assumed);
+    pub(crate) fn run(&mut self, assumed: &[(Place, U256)]) -> Result<Option<Outcome>, RunError> {
+        let database = &mut self.evm.ctx.journaled_state.database;
+        database.assumed.clear();
+        database.assumed.extend_from_slice(assumed);
         let ran =
             MainnetHandler::<_, EVMError<Unread>, _>::default().run_system_call(&mut self.evm);
         // What this run did to the state is no other run's.
@@ -80,10 +79,10 @@ impl<'a> Trials<'a> {
     }
 }
 
-/// State as the trials are told it.
-struct Told<'a> {
-    state: StateReader<'a>,
-    env: &'a BlockEnv,
+/// State with some of it assumed.
+struct Assumed<'a, S> {
+    state: S,
+    past: &'a Past,
     /// A run that loads another account ends there.
     within: BTreeSet<Address>,
     /// Another slot than these holds a made-up value too, so an answer that is
@@ -96,7 +95,7 @@ struct Told<'a> {
     slots: HashMap<Place, U256>,
 }
 
-impl Database for Told<'_> {
+impl<S: Source> Database for Assumed<'_, S> {
     type Error = Unread;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Unread> {
@@ -106,7 +105,7 @@ impl Database for Told<'_> {
         if !self.within.contains(&address) {
             return Err(Unread::Outside);
         }
-        let info = account(&self.state, address)?;
+        let info = self.state.account(address)?;
         self.accounts.insert(address, info.clone());
         Ok(info)
     }
@@ -146,6 +145,6 @@ impl Database for Told<'_> {
     }
 
     fn block_hash(&mut self, number: u64) -> Result<B256, Unread> {
-        ancestor(&self.state, self.env, number)
+        self.state.ancestor(self.past, number)
     }
 }

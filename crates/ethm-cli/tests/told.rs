@@ -284,6 +284,27 @@ fn the_text_is_what_the_stored_snapshots_say() {
     assert!(tokens.iter().all(|it| *it <= 400), "{tokens:?}");
 }
 
+/// Who asks for all of it can copy each address and hash that it names.
+#[test]
+fn a_whole_card_has_whole_addresses_and_hashes() {
+    let word = |text: &str| text.starts_with("0x") && text.contains('…');
+    for ((name, _, _, code), ran) in run_all(&["--all"]) {
+        assert_eq!(ran.code, *code, "{name}: {}", ran.shown());
+        let cut = ran
+            .stdout
+            .split(|it: char| !it.is_alphanumeric() && it != '…');
+        // Bytes of any other length are cut, and those of an account or a
+        // transaction that stands by itself are not.
+        let cut: Vec<&str> = cut.filter(|it| word(it)).collect();
+        let is_data = |line: &str| line.starts_with("call ") || line.contains(" bytes)");
+        let lines = ran.stdout.lines();
+        let bad: Vec<&str> = lines
+            .filter(|line| cut.iter().any(|it| line.contains(it)) && !is_data(line))
+            .collect();
+        assert_eq!(bad, Vec::<&str>::new(), "{name}");
+    }
+}
+
 /// A program finds the same members in every answer.
 #[test]
 fn every_answer_has_one_envelope() {

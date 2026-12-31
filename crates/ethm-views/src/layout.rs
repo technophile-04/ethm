@@ -82,7 +82,7 @@ pub fn probe_layout(
     let mut left_out = Vec::new();
     // The bits of each root slot that are taken, and whether by a mapping.
     let mut taken: BTreeSet<(U256, u16)> = BTreeSet::new();
-    let block = env.header.number();
+    let block = env.number();
     let target = identity.account;
     let (running, code_hash) = identity
         .running()

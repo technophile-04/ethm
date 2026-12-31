@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::ValueGrade;
 
-use crate::state::{State, StateError, StatePoint};
+use crate::{
+    backend::{Expected, Places},
+    state::{State, StateError, StatePoint},
+};
 
 /// Reads the state at one point of the chain.
 ///
@@ -88,6 +91,31 @@ impl<'a> StateReader<'a> {
     /// The code.
     pub fn code(&self, account: Address) -> Result<Bytes, StateError> {
         self.state.code(account, self.at)
+    }
+
+    /// Whether what was not read yet takes a round trip, so that it is worth
+    /// asking for many things at once. Only the state at the end of a block
+    /// can be asked for.
+    pub fn is_far(&self) -> bool {
+        self.at.after == u32::MAX && self.state.is_far()
+    }
+
+    /// Whether an account with its code, or a slot of it, can be read without
+    /// a round trip.
+    pub fn has(&self, account: Address, slot: Option<U256>) -> bool {
+        self.state.has(account, slot, self.at)
+    }
+
+    /// What the backend expects each of these runs to read here. It only says
+    /// what to ask for first.
+    pub fn access_hint(&self, runs: &[Expected]) -> Vec<Option<Places>> {
+        self.state.access_hint(runs, self.at)
+    }
+
+    /// Fetches these places and the code of their accounts in one round trip.
+    /// A problem comes back when one is read.
+    pub fn fetch_with_code(&self, places: &Places) {
+        self.state.fetch_with_code(places, self.at);
     }
 
     /// Fetches these places at the same time, so that reading them after

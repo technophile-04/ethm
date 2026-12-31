@@ -14,12 +14,11 @@ use ethm_query::{
 use ethm_state::Chain;
 use ethm_views::{Output, Value, ViewCall};
 
-use super::{Extra, Room, amount, money, named, native, party, value, values};
+use super::{Extra, Room, amount, joined, money, named, native, output, party, value, values};
 use crate::{
     cards::label_of_name,
     line::{self, Line, Page, Style},
-    text::{RERUN, plural, short},
-    why,
+    text::{RERUN, plural},
     words::{escaped, grouped, label, quoted, raw},
 };
 
@@ -71,7 +70,14 @@ pub(crate) fn card(answer: &Answer, extra: Extra<'_>, cap: Option<usize>) -> Vec
         ),
         Data::Diff(it) => card.diff(answer, it, writes(it.has_change_lists)),
     }
-    card.end(answer)
+    let lines = card.end(answer).into_iter();
+    // Who asks for all of it wants to copy what it names.
+    lines
+        .map(|line| match cap {
+            None => line.in_full(),
+            Some(_) => line,
+        })
+        .collect()
 }
 
 /// The View of a call. One that somebody else makes is none.
@@ -302,8 +308,10 @@ fn size(bytes: usize) -> String {
     format!("{kilobytes:.1} KB")
 }
 
-fn code(it: &CodeCard) -> String {
-    format!("{} · {}", short(it.hash), size(it.size))
+fn code(it: &CodeCard) -> Line {
+    Line::new()
+        .hash(it.hash)
+        .text(format!(" · {}", size(it.size)))
 }
 
 fn gas(gas: u64) -> String {
@@ -492,14 +500,20 @@ impl Card {
         self.page.push(badge(header.text(place(answer.at)), answer));
         let line = title("code");
         self.page.push(match &it.proxy {
-            None => line.text(format!("its own · {} · no proxy", code(&it.code))),
+            None => line
+                .text("its own · ")
+                .then(code(&it.code))
+                .text(" · no proxy"),
             Some(proxy) => {
                 let line = line.text(format!("{} proxy → ", proxy.pattern.name()));
                 match (&proxy.implementation, &proxy.beacon) {
-                    (Some(to), _) => party(chain, line, to).text(match &proxy.code {
-                        Some(behind) => format!(" · {}", code(behind)),
-                        None => " · no code there".into(),
-                    }),
+                    (Some(to), _) => {
+                        let line = party(chain, line, to);
+                        match &proxy.code {
+                            Some(behind) => line.text(" · ").then(code(behind)),
+                            None => line.text(" · no code there"),
+                        }
+                    }
                     (None, Some(beacon)) => {
                         let line = party(chain, line.text("unresolved: the beacon "), beacon);
                         line.text(" names no code")
@@ -680,11 +694,8 @@ impl Card {
             header = header.text(format!(" · {} ago", duration(ago)));
         }
         self.page.push(is_final(badge(header, answer), answer.at));
-        self.page.push(title("hash").text(format!(
-            "{} · parent {}",
-            short(hash),
-            short(it.parent)
-        )));
+        let line = title("hash").hash(hash).text(" · parent ");
+        self.page.push(line.hash(it.parent));
         let used = it.gas_used.saturating_mul(100) / it.gas_limit.max(1);
         let mut txs = grouped(&it.transactions.to_string());
         let outcome = it.outcome.as_ref();
@@ -736,9 +747,7 @@ impl Card {
 
     fn transaction(&mut self, answer: &Answer, it: &TransactionCard) {
         let chain = self.chain;
-        let mut header =
-            self.header()
-                .transaction(chain, format!("tx {}", short(it.hash)), it.hash);
+        let mut header = self.header().tx(chain, it.hash);
         header = match (answer.at, it.index) {
             (Some(at), Some(index)) => header.text(format!(
                 " · block {} index {index}",
@@ -858,7 +867,10 @@ impl Card {
                 None => line,
             };
             let line = match &call.view {
-                Some(view) => line.text(format!("{}({arguments})  ", label(&view.function.name))),
+                Some(view) => {
+                    let line = line.text(format!("{}(", label(&view.function.name)));
+                    line.then(arguments).text(")  ")
+                }
                 None => line,
             };
             self.rows.push(self.returned(line, &call.returned));
@@ -875,12 +887,9 @@ impl Card {
         self.page.push(badge(header.text(place(answer.at)), answer));
         if let Some(view) = &call.view {
             let args = view.args().unwrap_or_default();
-            let args: Vec<String> = args.iter().map(argument).collect();
-            let mut line = Line::from(format!(
-                "{}({})",
-                label(&view.function.name),
-                args.join(", ")
-            ));
+            let args = args.iter().map(|it| output(it, Room::Ends)).collect();
+            let line = Line::from(format!("{}(", label(&view.function.name)));
+            let mut line = line.then(joined(args, ", ")).text(")");
             line = match (view_of(call), call.from) {
                 (Some(view), _) => line.handle(view),
                 (None, Some(from)) => line.text(" from ").account(chain, from, true),
@@ -1022,25 +1031,18 @@ fn event(chain: ChainId, it: &DecodedEvent) -> Line {
         }
         (Some(name), None) => line.text(format!("{}(…)", named(name, it.origin))),
         (None, _) => match it.topics.first() {
-            Some(topic) => line.text(format!("topic {}", short(*topic))),
+            Some(topic) => line.text("topic ").hash(*topic),
             None => line.text(format!("no topic, {} bytes", it.data.len())),
         },
     }
 }
 
-fn argument(it: &Output) -> String {
-    match it.name.as_str() {
-        "" => why::value(&it.value),
-        name => format!("{} {}", label(name), why::value(&it.value)),
-    }
-}
-
 /// The arguments of a call with the fields of its tuples among them.
-fn leaves(view: &ViewCall) -> Vec<String> {
-    fn add(it: &Output, all: &mut Vec<String>) {
+fn leaves(view: &ViewCall) -> Vec<Line> {
+    fn add(it: &Output, all: &mut Vec<Line>) {
         match &it.value {
             Value::Tuple(fields) => fields.iter().for_each(|it| add(it, all)),
-            _ => all.push(argument(it)),
+            _ => all.push(output(it, Room::Ends)),
         }
     }
     let mut all = Vec::new();
@@ -1052,7 +1054,7 @@ fn leaves(view: &ViewCall) -> Vec<String> {
 
 /// The arguments of each call. Of several calls of one function only those are
 /// given that are not the same in all of them.
-fn told_apart(calls: &[Called]) -> Vec<String> {
+fn told_apart(calls: &[Called]) -> Vec<Line> {
     let signature = |it: &Called| {
         let function = &it.view.as_ref()?.function;
         Some((function.name.clone(), function.selector()))
@@ -1068,28 +1070,28 @@ fn told_apart(calls: &[Called]) -> Vec<String> {
         .collect();
     all.iter()
         .map(|(function, mine)| {
-            let others: Vec<&Vec<String>> = all
+            let others: Vec<&Vec<Line>> = all
                 .iter()
                 .filter(|it| it.0 == *function && it.1.len() == mine.len())
                 .map(|it| &it.1)
                 .collect();
             let differs = |at: usize| others.iter().any(|it| it[at] != mine[at]);
             let is_alone = others.len() == 1;
-            let mut shown = String::new();
+            let mut shown = Line::new();
             let mut left_out = false;
             for (at, it) in mine.iter().enumerate() {
-                if !is_alone && !differs(at) || shown.len() + it.len() > ARGUMENTS {
+                if !is_alone && !differs(at) || shown.width() + it.width() > ARGUMENTS {
                     left_out = true;
                     continue;
                 }
-                if !shown.is_empty() {
-                    shown += ", ";
+                if shown.width() > 0 {
+                    shown = shown.text(", ");
                 }
-                shown += it;
+                shown = shown.then(it.clone());
             }
-            match (left_out, shown.as_str()) {
-                (true, "") => "…".into(),
-                (true, _) => format!("{shown}, …"),
+            match (left_out, shown.width()) {
+                (true, 0) => "…".into(),
+                (true, _) => shown.text(", …"),
                 _ => shown,
             }
         })

@@ -39,7 +39,8 @@ mod store;
 mod trust;
 
 pub use backend::{
-    BackendError, BlockId, Capabilities, ServedBlock, ServedReceipts, StateBackend, Want,
+    BackendError, BlockId, Capabilities, Expected, Places, ServedBlock, ServedReceipts,
+    StateBackend, Want,
 };
 pub use beacon::BeaconLightClient;
 pub use chain::{Chain, ChainConfig, UnknownChain};

@@ -48,7 +48,9 @@ impl RpcFailure {
             Failure::TooOld => {
                 "ask about a newer block, or name a node that keeps all state with --rpc <url>"
             }
-            Failure::RangeTooWide => "name a contract, or ask for fewer blocks",
+            Failure::RangeTooWide => {
+                "name a contract, ask for fewer blocks, or name a node that searches more with --rpc <url>"
+            }
             Failure::RateLimited => "wait a moment, or name a node of your own with --rpc <url>",
             Failure::Unreachable(_) => "try again, or name another node with --rpc <url>",
             Failure::Refused(_) => "check the question, or name another node with --rpc <url>",
@@ -183,10 +185,12 @@ const TOO_OFTEN: [&str; 4] = [
 ];
 
 /// Of logs alone.
-const TOO_WIDE: [&str; 10] = [
+const TOO_WIDE: [&str; 12] = [
     NAME_A_CONTRACT,
     "block range",
     "range is too",
+    "ranges over",
+    "exceeds limit",
     "too many blocks",
     "more than",
     "too large",
@@ -250,6 +254,18 @@ mod tests {
                 "eth_getLogs",
                 -32602,
                 "query exceeds max block range 100000",
+                RangeTooWide,
+            ),
+            (
+                "eth_getLogs",
+                -32602,
+                "range 50400 exceeds limit of 10000",
+                RangeTooWide,
+            ),
+            (
+                "eth_getLogs",
+                35,
+                "ranges over 100 blocks are not supported",
                 RangeTooWide,
             ),
             (

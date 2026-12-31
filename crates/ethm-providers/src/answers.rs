@@ -215,7 +215,7 @@ fn is_false(it: &bool) -> bool {
     !it
 }
 
-fn quantity<'de, D: Deserializer<'de>>(from: D) -> Result<u64, D::Error> {
+pub(crate) fn quantity<'de, D: Deserializer<'de>>(from: D) -> Result<u64, D::Error> {
     U64::deserialize(from).map(|quantity| quantity.to())
 }
 

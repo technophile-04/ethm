@@ -16,7 +16,7 @@ use crate::{
 
 /// The most values of a list, and the most changed values of a step, that go
 /// on one line.
-const IN_LINE: usize = 3;
+pub(crate) const IN_LINE: usize = 3;
 
 fn block_number(number: u64) -> String {
     grouped(&number.to_string())

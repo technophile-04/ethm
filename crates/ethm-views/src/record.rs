@@ -5,17 +5,13 @@
 //! sees each instruction, so it knows what of an account was asked for, what
 //! was asked of the block, and what was hashed.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{Mutex, PoisonError},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
-use ethm_state::{StateError, StateReader};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use ethm_state::Places;
 use revm::{
     Database, Inspector,
     bytecode::{Bytecode, opcode},
-    database_interface::DBErrorMarker,
     interpreter::{
         CallInputs, CallOutcome, CreateInputs, CreateOutcome, Interpreter,
         interpreter::EthInterpreter, interpreter_types::Jumps,
@@ -24,8 +20,8 @@ use revm::{
 };
 
 use crate::{
-    env::BlockEnv,
     reads::{EnvReads, ReadSet},
+    source::{Past, Source, Unread, code},
 };
 
 /// The longest input of a hash that is kept. A mapping key and its slot are
@@ -33,86 +29,15 @@ use crate::{
 const PREIMAGE: usize = 1_024;
 /// The most hashes kept of one run.
 const PREIMAGES: usize = 10_000;
-/// Codes kept ready to run. One is at most 64 KiB, and an eighth of that says
-/// where it can jump to.
-const CODES: usize = 256;
-
-/// A failed read, on its way through the EVM.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum Unread {
-    #[error(transparent)]
-    State(#[from] StateError),
-    /// Code that cannot be run.
-    #[error("the code {code_hash} cannot be run: {problem}")]
-    Code { code_hash: B256, problem: String },
-    /// The run went to an account it may not go to.
-    #[error("the run left the accounts it may read")]
-    Outside,
-}
-
-impl DBErrorMarker for Unread {}
-
-/// An account as the EVM takes it, without its code.
-pub(crate) fn account(
-    state: &StateReader<'_>,
-    address: Address,
-) -> Result<Option<AccountInfo>, Unread> {
-    let info = AccountInfo {
-        balance: state.balance(address)?,
-        nonce: state.nonce(address)?,
-        code_hash: state.code_hash(address)?,
-        code: None,
-        account_id: None,
-    };
-    // Since EIP-161 an account with nothing in it is not there.
-    Ok((!info.is_empty()).then_some(info))
-}
-
-/// The hash of an ancestor of the block that a run is in.
-pub(crate) fn ancestor(
-    state: &StateReader<'_>,
-    env: &BlockEnv,
-    number: u64,
-) -> Result<B256, Unread> {
-    Ok(state.state().ancestor(&env.header, number)?)
-}
-
-/// The code with this hash, ready to run. Only code of an account that the
-/// run has loaded is asked for, and `holder` is that account.
-///
-/// To find where code can jump to takes longer than most runs, and it is a
-/// fact about the bytes alone, so it is kept by their hash.
-pub(crate) fn code(
-    state: &StateReader<'_>,
-    code_hash: B256,
-    holder: Option<Address>,
-) -> Result<Bytecode, Unread> {
-    static READY: Mutex<BTreeMap<B256, Bytecode>> = Mutex::new(BTreeMap::new());
-    let ready = || READY.lock().unwrap_or_else(PoisonError::into_inner);
-
-    if code_hash == KECCAK256_EMPTY {
-        return Ok(Bytecode::default());
-    }
-    let unusable = |problem: String| Unread::Code { code_hash, problem };
-    let holder = holder.ok_or_else(|| unusable("no account that was read has it".into()))?;
-    if let Some(known) = ready().get(&code_hash) {
-        return Ok(known.clone());
-    }
-    let code = Bytecode::new_raw_checked(state.code(holder)?)
-        .map_err(|error| unusable(error.to_string()))?;
-    let mut ready = ready();
-    if ready.len() >= CODES {
-        ready.clear();
-    }
-    ready.insert(code_hash, code.clone());
-    Ok(code)
-}
-
 /// State for one run.
-pub(crate) struct Recorded<'a> {
-    state: StateReader<'a>,
-    env: &'a BlockEnv,
-    slots: BTreeSet<(Address, U256)>,
+pub(crate) struct Recorded<'a, S> {
+    state: S,
+    past: &'a Past,
+    /// What the run took to be nothing because it is not here yet. `None` for
+    /// a run that counts, which asks for it.
+    missed: Option<Places>,
+    /// Each slot that was read, with its value.
+    pub(crate) slots: BTreeMap<(Address, U256), U256>,
     /// Each account that was loaded, with its code hash, or `None` when it
     /// was not there.
     accounts: BTreeMap<Address, Option<B256>>,
@@ -120,21 +45,47 @@ pub(crate) struct Recorded<'a> {
     delegates: BTreeMap<B256, Address>,
 }
 
-impl<'a> Recorded<'a> {
-    pub(crate) fn new(state: StateReader<'a>, env: &'a BlockEnv) -> Self {
+impl<'a, S: Source> Recorded<'a, S> {
+    pub(crate) fn new(state: S, past: &'a Past) -> Self {
         Self {
             state,
-            env,
-            slots: BTreeSet::new(),
+            past,
+            missed: None,
+            slots: BTreeMap::new(),
             accounts: BTreeMap::new(),
             delegates: BTreeMap::new(),
         }
     }
 
+    /// The same for a run that only shows what to ask for.
+    pub(crate) fn attempt(state: S, past: &'a Past) -> Self {
+        Self {
+            missed: Some(Places::new()),
+            ..Self::new(state, past)
+        }
+    }
+
+    /// What was not here in such a run.
+    pub(crate) fn missed(self) -> Places {
+        self.missed.unwrap_or_default()
+    }
+
+    /// Whether a run that does not ask goes without this. It is noted then.
+    fn misses(&mut self, address: Address, slot: Option<U256>) -> bool {
+        let Some(missed) = &mut self.missed else {
+            return false;
+        };
+        if self.state.has(address, slot) {
+            return false;
+        }
+        missed.entry(address).or_default().extend(slot);
+        true
+    }
+
     /// Joins what both sides saw.
     pub(crate) fn reads(self, watch: &Watch) -> ReadSet {
         let mut reads = ReadSet {
-            slots: self.slots,
+            slots: self.slots.into_keys().collect(),
             balances: watch.balances.clone(),
             codes: watch.codes.clone(),
             absent: BTreeSet::new(),
@@ -163,11 +114,14 @@ impl<'a> Recorded<'a> {
     }
 }
 
-impl Database for Recorded<'_> {
+impl<S: Source> Database for Recorded<'_, S> {
     type Error = Unread;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Unread> {
-        let info = account(&self.state, address)?;
+        if self.misses(address, None) {
+            return Ok(None);
+        }
+        let info = self.state.account(address)?;
         let code_hash = info.as_ref().map(|info| info.code_hash);
         self.accounts.insert(address, code_hash);
         Ok(info)
@@ -184,12 +138,19 @@ impl Database for Recorded<'_> {
     }
 
     fn storage(&mut self, address: Address, slot: U256) -> Result<U256, Unread> {
-        self.slots.insert((address, slot));
-        Ok(self.state.slot(address, slot)?)
+        if self.misses(address, Some(slot)) {
+            return Ok(U256::ZERO);
+        }
+        let value = self.state.slot(address, slot)?;
+        self.slots.insert((address, slot), value);
+        Ok(value)
     }
 
     fn block_hash(&mut self, number: u64) -> Result<B256, Unread> {
-        ancestor(&self.state, self.env, number)
+        if self.missed.is_some() {
+            return Ok(B256::ZERO);
+        }
+        self.state.ancestor(self.past, number)
     }
 }
 
@@ -271,6 +232,7 @@ impl<CTX> Inspector<CTX, EthInterpreter> for Watch {
 mod tests {
     use std::{path::Path, sync::Arc};
 
+    use alloy_primitives::KECCAK256_EMPTY;
     use ethm_state::{BlockId, Chain, FixtureBackend, RecordedHead, State, StatePoint, Store};
 
     use super::*;
@@ -283,9 +245,9 @@ mod tests {
         let nowhere = Store::new("/nowhere");
         let state = State::new(Chain::Hoodi, chain.clone(), trust, chain, nowhere);
         let header = state.find(BlockId::Latest).unwrap();
-        let env = BlockEnv::of(&state, &header).unwrap();
         let at = state.at(StatePoint::end(header.hash())).unwrap();
-        let mut recorded = Recorded::new(at, &env);
+        let past = Past::In(header);
+        let mut recorded = Recorded::new(at, &past);
         let hash = keccak256([1]);
         let found = recorded.code_by_hash(hash);
         assert!(

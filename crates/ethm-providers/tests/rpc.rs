@@ -15,7 +15,7 @@ use alloy_primitives::{Address, B256, Bytes, U256, b256, hex};
 use common::{replay, rpc};
 use ethm_providers::{
     BlockRange, BlockRef, CallBlock, Called, ChainRpc, ContractCall, ETH, Failure, Hints,
-    LogFilter, MULTICALL3, Pinned, ReplayRpc, Rpc, RpcCall, RpcError, RpcFailure, StateAnswer,
+    LogFilter, MULTICALL3, Pinned, ReplayRpc, Rpc, RpcCall, RpcError, RpcFailure, StateAnswer, StateOverrides,
     StateQuery,
 };
 use serde_json::{
@@ -189,8 +189,8 @@ fn the_state_of_an_account_is_read_as_types() {
 #[test]
 fn an_access_list_has_the_proxy_and_the_code_behind_it() {
     let (rpc, _, at) = rpc("mainnet-state");
-    let call = ContractCall::new(questions::USDC, questions::DECIMALS);
-    let list = rpc.access_list(&call, at).unwrap();
+    let list = rpc.access_lists(&[questions::decimals()], at).remove(0);
+    let list = list.unwrap();
     let usdc = list
         .accounts
         .iter()
@@ -206,7 +206,7 @@ fn an_access_list_has_the_proxy_and_the_code_behind_it() {
 #[test]
 fn a_simulation_shows_eth_and_tokens_that_move() {
     let (rpc, _, at) = rpc("mainnet-state");
-    let ran = rpc.simulate(&questions::transactions(), at).unwrap();
+    let ran = rpc.simulate(&questions::transactions(), &StateOverrides::default(), None, at).unwrap();
     assert_eq!(ran.len(), 2);
     assert_eq!(ran[0].outcome, Called::Returned(Bytes::new()));
     let emitters: Vec<_> = ran[0].logs.iter().map(|log| log.address).collect();

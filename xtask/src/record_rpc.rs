@@ -22,7 +22,7 @@ use ethm_providers::{
     AbiProvider, BlockRange, BlockRef, Called, ChainRpc, Code, ContractCall, EndpointError,
     EnsUniversal, Exchange, Fetch, Fetched, Labels, LiveRpc, LiveWeb, NameOrigin, NameProvider,
     NodeChoice, Pinned, Receipt, Recording, Resolution, ResolvedBy, Rpc, RpcCall, RpcError,
-    Sourcify, Transaction, UNIVERSAL_RESOLVER, Web,
+    Sourcify, StateOverrides, Transaction, UNIVERSAL_RESOLVER, Web,
 };
 use ethm_query::{Answer, QueryError};
 use serde_json::{
@@ -247,10 +247,11 @@ fn state(asked: &Asked) -> Result {
     rpc.nonce(questions::VITALIK, at)?;
     rpc.storage(resolver, questions::IMPLEMENTATION, at)?;
     rpc.code(questions::EMPTY, at)?;
-    let read = ContractCall::new(questions::USDC, questions::DECIMALS);
-    asked.timed("an access list", || rpc.access_list(&read, at))?;
+    let read = [questions::decimals()];
+    asked.timed("an access list", || rpc.access_lists(&read, at).remove(0))?;
     let simulated = asked.timed("a simulation", || {
-        rpc.simulate(&questions::transactions(), at)
+        let as_it_is = StateOverrides::default();
+        rpc.simulate(&questions::transactions(), &as_it_is, None, at)
     })?;
     if simulated.len() != 2 || simulated[0].logs.len() != 2 {
         return Err("the simulation has no ETH transfer beside the deposit".into());

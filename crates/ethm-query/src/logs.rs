@@ -45,7 +45,7 @@ use crate::{
 
 /// The most logs of one answer.
 pub const MOST_EVENTS: usize = 50_000;
-/// The most blocks that are read when no contract is named.
+/// The most blocks that are read when nothing says which logs to look for.
 pub const MOST_WHOLE: u64 = 50;
 /// How many blocks are read when nobody says.
 pub const USUAL_BLOCKS: u64 = 50;
@@ -226,15 +226,17 @@ struct Limit {
 }
 
 impl Limit {
-    fn of(contracts: &[Address], is_checked: bool) -> Self {
-        let (most, of, advice) = match (contracts.is_empty(), is_checked) {
-            (true, _) => (
+    /// `is_narrow` says that a node can look for the logs: by a contract, or by
+    /// a topic. Without either it has to give all that its blocks have.
+    fn of(is_narrow: bool, is_checked: bool) -> Self {
+        let (most, of, advice) = match (is_narrow, is_checked) {
+            (false, _) => (
                 MOST_WHOLE,
-                "without a contract",
-                ": name a contract, or give a shorter range",
+                "without a contract, an event or --involving",
+                ": name one of them, or give a shorter range",
             ),
-            (false, true) => (MOST_PROVEN, "with --verify", ""),
-            (false, false) => (u64::MAX, "", ""),
+            (true, true) => (MOST_PROVEN, "with --verify", ""),
+            (true, false) => (u64::MAX, "", ""),
         };
         Self { most, of, advice }
     }
@@ -367,7 +369,8 @@ impl Command<'_> {
         };
         let (resolved, event) = self.contracts_and_event(&asked.what)?;
         let contracts: Vec<Address> = resolved.iter().map(|it| it.address).collect();
-        let limit = Limit::of(&contracts, proofs.is_some());
+        let has_topic = event.is_some() || asked.involving.is_some() || !asked.fields.is_empty();
+        let limit = Limit::of(has_topic || !contracts.is_empty(), proofs.is_some());
         let source = match &newest {
             Newest::Told(newest) => {
                 let range = self.range(&asked.blocks, USUAL_BLOCKS, *newest)?;

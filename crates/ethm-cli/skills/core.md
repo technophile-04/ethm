@@ -65,9 +65,9 @@ Prefer a function to a slot when you ask for a balance, a price or a share: the 
 
 **6. What code is that?** `source <contract>` lists the verified files of the code that runs. Then `--file <path>`, `--abi` or `--layout`.
 
-## Before you use a slot number from a repo
+## Checking a storage slot against live code
 
-A repo says where a variable is in the code you read. The chain may run another version. **Check the deployed layout before you trust a slot constant, a `vm.store` or a storage override:**
+Source code says where a variable is in the version you read. The chain may run another one. **Check the deployed layout before you trust a slot constant in a script, a test or a state override:**
 
 ```console
 $ ethm show 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --check-slot 51=_owner --max-chars 200

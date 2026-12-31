@@ -23,6 +23,7 @@ from wire import (
     digest,
     header,
     logs,
+    number,
     raw,
     receipt,
     transaction,
@@ -164,6 +165,15 @@ class Block:
         self.change_hash = digest(data)
         self.grade = [int(len(h) <= 21)]
         txs, receipts = d["transactions"], d["receipts"]
+        for tx in txs:
+            chain_id = tx.get("chainId")
+            if chain_id is not None and number(chain_id) != d["chain_id"]:
+                raise ValueError("transaction chain id")
+            # Protected legacy transactions encode the id in v even if
+            # the client omits the separate chainId field.
+            v = number(tx["v"]) if number(tx["type"]) == 0 else 0
+            if v >= 35 and (v - 35) // 2 != d["chain_id"]:
+                raise ValueError("transaction chain id")
         check_trie(list(map(transaction, txs)), h, "transactions")
         check_trie(list(map(receipt, receipts)), h, "receipts")
         if len(txs) != len(receipts):
@@ -199,6 +209,7 @@ class Block:
                             self.writers[i].append(a)
             for i in changed:
                 self.changed[i].append(addr)
+        self.untied.sort()
         self.account_words = [a.rjust(32, b"\0") for a in sorted(self.accounts)]
         self.keys = {i: Keys(self, i, t, self.events[i]) for i, t in enumerate(txs, 1)}
 

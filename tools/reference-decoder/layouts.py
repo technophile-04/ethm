@@ -27,15 +27,46 @@ def identity(document):
 def envelope_digest(evidence):
     if not evidence:
         return b""
-    normalized = {"entries": {}, "contradictions": [], **evidence}
-    if "build" in evidence:
-        normalized["build"] = {"twins": [], "hand_written": [], **evidence["build"]}
+    # Hash the evidence record after resolving its defaults. Only hex fields
+    # change case. Labels and source strings must survive byte for byte.
+    normalized = deepcopy(evidence)
+    for field in ("layout", "code_hash"):
+        normalized[field] = normalized[field].lower()
+    for field in ("build", "live"):
+        if normalized.get(field) is None:
+            normalized.pop(field, None)
+    if "build" in normalized:
+        build = normalized["build"]
+        build.setdefault("hand_written", [])
+        build["twins"] = [t.lower() for t in build.get("twins", [])]
+    for entry in normalized.setdefault("entries", {}).values():
+        if entry.get("getter") is None:
+            entry.pop("getter", None)
+        else:
+            getter = entry["getter"]
+            getter["selector"] = getter["selector"].lower()
+        entry["live"] = {
+            "writes": 0,
+            "blocks": 0,
+            "contradictions": 0,
+            "last_block": None,
+            **(entry.get("live") or {}),
+        }
+    contradictions = normalized.setdefault("contradictions", [])
+    for record in contradictions:
+        record["account"] = record["account"].lower()
+        for field in ("slot", "mask"):
+            record[field] = hex(number(record[field]))
+    if normalized.get("status") != "superseded":
+        normalized["status"] = "contradicted" if contradictions else "active"
     return identity(normalized)
 
 
 def base(entry):
     derivation = entry.get("baseSlotDerivation")
-    if not derivation:
+    if not derivation or derivation["scheme"] == "custom":
+        if "slot" not in entry:
+            raise ValueError("layout entry requires an explicit slot")
         return fixed(number(entry["slot"]))
     scheme = derivation["scheme"]
     if scheme == "erc1967":
@@ -104,7 +135,7 @@ class Layout:
             # references so lexicographic order still gives the plan order.
             for name, t in deepcopy(file["types"]).items():
                 t.update(vyper=vyper, legacy=legacy)
-                for field in ("key", "value", "base"):
+                for field in ("key", "value"):
                     if field in t:
                         t[field] = (index, t[field])
                 for m in t.get("members", []) + t.get("bitranges", []):
@@ -153,17 +184,25 @@ class Layout:
             return 1, 1
         return (width(t) + 31) // 32, 1 if t["vyper"] else max(1, 32 // width(t))
 
+    def array_length(self, t):
+        if t["encoding"] == "inplace_array":
+            return t["length"]
+        if not t["vyper"]:
+            return MOD
+        stride, _ = self.stride(self.types[t["value"]])
+        return (width(t) // 32 - 1) // stride
+
     def children(self, t, delta, depth):
         for member in t.get("members", []):
             yield from self.walk(
                 member["type"], delta + number(member["slot"]), depth + 1
             )
-        if "base" in t:
-            stride, pack = self.stride(self.types[t["base"]])
+        if t["encoding"] in ("inplace_array", "dynamic_array"):
+            stride, pack = self.stride(self.types[t["value"]])
             start = int(t["vyper"] and t["encoding"] == "dynamic_array")
-            for i in range(min(16, int(t.get("length", 16)))):
+            for i in range(min(16, self.array_length(t))):
                 yield from self.walk(
-                    t["base"], delta + start + i // pack * stride, depth + 1
+                    t["value"], delta + start + i // pack * stride, depth + 1
                 )
 
     def walk(self, name, delta, depth):
@@ -242,9 +281,10 @@ class Layout:
                     return
                 distance, steps = split(steps[1:])
             elif enc in ("bytes", "dynamic_array"):
-                distance -= 1
-                if distance < 0:
+                # Modern Vyper reserves a bounded region including the length.
+                if distance == 0 or distance * 32 >= width(t):
                     return
+                distance -= 1
             if "members" in t:
                 for m in t["members"]:
                     yield from descend(
@@ -256,15 +296,13 @@ class Layout:
                         indices,
                         kinds,
                     )
-            elif "base" in t:
-                item = self.types[t["base"]]
+            elif enc in ("inplace_array", "dynamic_array"):
+                item = self.types[t["value"]]
                 stride, pack = self.stride(item)
                 first = distance // stride * pack
-                for j in range(pack):
-                    if first + j >= int(t.get("length", MOD)):
-                        break
+                for j in range(min(pack, self.array_length(t) - first)):
                     yield from descend(
-                        t["base"],
+                        t["value"],
                         distance % stride,
                         steps,
                         labels,
@@ -273,7 +311,7 @@ class Layout:
                         kinds,
                     )
             elif enc == "bytes" and not steps:
-                yield labels, 0, 256, {"decodeAs": "bytes"}, indices + [distance], kinds
+                yield labels, 0, 256, {"decodeAs": "bytes"}, indices, kinds
             elif not distance and not steps:
                 if enc == "bitfield":
                     for field in t["bitranges"]:
@@ -289,7 +327,10 @@ class Layout:
                             kinds,
                         )
                 else:
-                    yield labels, low, width(t) * 8, t, indices, kinds
+                    bits = width(t) * 8
+                    if t["vyper"] and kind(t) == 4:
+                        low = 256 - bits
+                    yield labels, low, bits, t, indices, kinds
 
         for e in self.entries:
             start = base(e)
@@ -313,7 +354,11 @@ class Layout:
         entries = set()
         for labels, low, bits, t, _, _, source, vyper in fields:
             entries.add((source, labels[0]))
-            mask = ((1 << bits) - 1) << low
+            mask = (
+                MOD - 1
+                if vyper and t.get("encoding") == "inplace"
+                else ((1 << bits) - 1) << low
+            )
             overlap |= mask & covered
             covered |= mask
             grades &= self.grades(source, labels)
@@ -323,7 +368,7 @@ class Layout:
                 previous, content, _ = read_value(t, low, bits, old, vyper)
                 if previous == tag:
                     before = [content]
-            enum = t.get("enumMembers", [])
+            enum = t.get("enumValues", [])
             n = int.from_bytes(data, "big")
             values.append(
                 [
@@ -335,7 +380,7 @@ class Layout:
                     before,
                     [] if old is None else [bool(changed & mask)],
                     valid,
-                    [enum[n]] if tag == 0 and n < len(enum) else [],
+                    [enum[n]] if tag == 0 and valid and n < len(enum) else [],
                 ]
             )
         _, _, _, _, indices, kinds, first, _ = fields[0]
@@ -362,7 +407,12 @@ def read_value(t, low, bits, value, vyper):
     tag = kind(t)
     n = value >> low & ((1 << bits) - 1)
     data = n.to_bytes((bits + 7) // 8, "big")
-    valid = (tag != 3 or n < 2) and (not vyper or value == n)
+    valid = tag != 3 or n < 2
+    if vyper and t.get("encoding") == "inplace":
+        padded = n << low
+        if tag == 1 and n & (1 << (bits - 1)):
+            padded |= MOD - (1 << bits)
+        valid = valid and value == padded
     if t.get("encoding") == "bytes":
         if n & 1:
             if n >> 1 >= 32:

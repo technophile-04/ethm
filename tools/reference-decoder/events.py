@@ -45,12 +45,12 @@ def keys(path):
 
 def checks(block, paths):
     templates = defaultdict(list)
-    for (a, _), path in paths.items():
+    for (_, a, _), path in paths.items():
         if keys(path):
             templates[a, len(keys(path))].append(path)
 
-    def answer(a, writes, options):
-        matched = {s for s in writes if keys(paths.get((a, s))) in options}
+    def answer(i, a, writes, options):
+        matched = {s for s in writes if keys(paths[i, a, s]) in options}
         if matched:
             return matched
         candidates = set()
@@ -101,10 +101,10 @@ def checks(block, paths):
                     places = [[(topics[3],)]]
                 matched = bool(places) or tag == 3
                 for options in places:
-                    found = answer(a, writes, options)
+                    found = answer(i, a, writes, options)
                     slots.update(found)
                     matched &= bool(found)
-                if not matched and any((a, s) not in paths for s in writes):
+                if not matched and any(paths[i, a, s] is None for s in writes):
                     continue
             result.append([i, a, [tag], [j], [int(not matched)], sorted(slots)])
     for (i, a), writes in block.writes.items():

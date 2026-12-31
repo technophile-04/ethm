@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 import mutants
 from decoder import stream
+from layouts import identity
 from paths import hashed, hint_path, position, word
 from recordings import local_blocks, read, recording
 from wire import check, decode, digest, header, raw, uint
@@ -205,6 +206,228 @@ def assisted(mainnet, sepolia, hoodi):
     require(storage(both) == storage(data), "a hint replaced the layout path")
 
 
+def sample(mainnet, types, entries, writes, *, vyper=False, evidence=None):
+    # Replace only the uncommitted Change List. The first receipt has a
+    # Transfer, which also tests the effect of fixed paths on the log check.
+    address = mainnet["receipts"][0]["logs"][0]["address"]
+    account = {
+        "address": address,
+        "storageReads": [],
+        "balanceChanges": [],
+        "codeChanges": [],
+        "nonceChanges": [],
+        "storageChanges": [
+            {"key": hex(slot), "changes": [{"index": "0x1", "value": hex(value)}]}
+            for slot, value in sorted(writes.items())
+        ],
+    }
+    layout = {
+        "compiler": {"language": "Vyper", "version": "0.4.0"}
+        if vyper
+        else {"language": "Solidity", "version": "0.8.26"},
+        "context": {"deployments": [{"chainId": 1, "address": address}]},
+        "types": types,
+        "storage": [
+            {"slot": str(slot), "label": name, "type": name}
+            for slot, name in entries.items()
+        ],
+    }
+    if evidence is not None:
+        evidence = {
+            "envelope": 1,
+            "layout": "0x" + identity(layout).hex().upper(),
+            "code_hash": "0x" + "aB" * 32,
+            "part": "account",
+            "status": "active",
+            **evidence,
+        }
+    return dict(
+        mainnet, change_list=[account], layouts=[[address, 0, [[layout, evidence]]]]
+    )
+
+
+def field(label, size, encoding="inplace", **attributes):
+    return {
+        "label": label,
+        "numberOfBytes": str(size),
+        "encoding": encoding,
+        **attributes,
+    }
+
+
+def layout_cases(mainnet):
+    u = field("uint128", 16, decodeAs="uint")
+    types = {
+        "u": u,
+        "packed": field("uint128[3]", 64, "inplace_array", value="u", length=3),
+        "dynamic": field("uint128[]", 32, "dynamic_array", value="u"),
+        "map": field("mapping(uint128 => uint128)", 32, "mapping", key="u", value="u"),
+        "maps": field("map[2]", 64, "inplace_array", length=2, value="map"),
+    }
+    # The mapping inside the second array element starts beyond Low(16,320).
+    slots = {
+        3: 1 + (2 << 128),
+        4: 3,
+        5: 4,
+        hashed(word(5)) + 1: 7 + (9 << 128),
+        hashed(word(7) + word(702)): 27,
+    }
+    data = compare(
+        "fixed, packed and dynamic arrays",
+        sample(mainnet, types, {3: "packed", 5: "dynamic", 701: "maps"}, slots),
+    )
+    require(all(k[4] for k in storage(data)), "missed an array element")
+
+    state = field("enum State", 1, decodeAs="uint", enumValues=["Off", "On"])
+    data = compare("enum", sample(mainnet, {"state": state}, {3: "state"}, {3: 1}))
+    require(storage(data)[0][4][0][4][0][-1] == [b"On"], "missing enum name")
+
+    types = {
+        name: field(name, 32, "bytes", decodeAs=name) for name in ("string", "bytes")
+    }
+    chunk = int.from_bytes(b"x" * 32, "big")
+    data = compare(
+        "long string and bytes",
+        sample(
+            mainnet,
+            types,
+            {3: "string", 4: "bytes"},
+            {
+                3: 65,
+                4: 129,
+                hashed(word(3)): chunk,
+                hashed(word(4)): chunk,
+                hashed(word(4)) + 1: chunk,
+            },
+        ),
+    )
+    require(
+        all(k[4] and not k[4][0][3] for k in storage(data)),
+        "data slot gained an array index",
+    )
+
+    types = {
+        "signed": field("int16", 2, decodeAs="int"),
+        "prefix": field("bytes4", 4, decodeAs="bytes"),
+        "text": field("String[32]", 64, "bytes", decodeAs="string"),
+        "payload": field("Bytes[32]", 64, "bytes", decodeAs="bytes"),
+        "items": field("DynArray[uint128, 2]", 96, "dynamic_array", value="u"),
+        "u": u,
+    }
+    d = sample(
+        mainnet,
+        types,
+        {1: "signed", 2: "prefix", 3: "text", 5: "payload", 7: "items", 10: "u"},
+        {
+            1: (1 << 256) - 2,
+            2: 0xABCDEF12 << 224,
+            3: 32,
+            4: chunk,
+            5: 32,
+            6: chunk,
+            7: 2,
+            8: 5,
+            9: 6,
+            10: 8,
+        },
+        vyper=True,
+    )
+    # The only changed bits are in the sign extension.
+    d["prior"] = [[d["change_list"][0]["address"], "0x1", "0xfffe"]]
+    data = compare("Vyper in-place values and DynArray", d)
+    require(
+        all(k[4] for k in storage(data)), "valid Vyper value contradicted its layout"
+    )
+    invalid = sample(
+        mainnet, types, {1: "signed", 2: "prefix"}, {1: 0xFFFE, 2: 1}, vyper=True
+    )
+    data = compare("invalid Vyper padding", invalid)
+    require(not any(k[4] for k in storage(data)), "invalid padding survived")
+
+    d = sample(mainnet, {"u": u}, {3: "u"}, {3: 1})
+    d["layouts"][0][2][0][0]["storage"][0]["baseSlotDerivation"] = {"scheme": "custom"}
+    data = compare("custom fixed slot and unanswered Transfer", d)
+    checks = decode(data)[0][-1]
+    require(
+        any(uint(c[0]) == 1 and uint(c[4][0]) == 1 for c in checks),
+        "missing log_without_write",
+    )
+
+    # Before the assignment, the very same slot has no path at index 1.
+    d["change_list"][0]["storageChanges"][0]["changes"].append(
+        {"index": "0x2", "value": "0x2"}
+    )
+    d["layouts"][0][1] = 2
+    data = compare("assignment between two writes", d)
+    require(
+        all(uint(c[0]) != 1 for c in decode(data)[0][-1]),
+        "fixed path applied before its assignment",
+    )
+
+
+def envelope_cases(mainnet):
+    getter = {"kind": "identity", "selector": "0x70A08231", "probed_at": 77}
+    live = {"writes": 20, "blocks": 5, "contradictions": 0}
+    contradiction = {
+        "kind": "unexplained_bits",
+        "entry": "u",
+        "block": 99,
+        "idx": 1,
+        "account": "0x" + "aB" * 20,
+        "slot": "0x03",
+        "mask": "0x0ABC",
+    }
+    for label, evidence in [
+        ("getter without live", {"entries": {"u": {"getter": getter}}}),
+        ("live without last_block", {"entries": {"u": {"live": live}}}),
+        ("null build", {"build": None}),
+        (
+            "null optional records",
+            {"live": None, "entries": {"u": {"live": None, "getter": None}}},
+        ),
+        (
+            "mixed-case twin",
+            {
+                "build": {
+                    "source": "sourcify",
+                    "match": "exact",
+                    "twins": ["0x" + "aB" * 32],
+                }
+            },
+        ),
+        (
+            "active contradiction with padded quantities",
+            {"contradictions": [contradiction]},
+        ),
+        (
+            "superseded with contradiction",
+            {"status": "superseded", "contradictions": [contradiction]},
+        ),
+    ]:
+        d = sample(
+            mainnet,
+            {"u": field("uint128", 16, decodeAs="uint")},
+            {3: "u"},
+            {3: 1},
+            evidence=evidence,
+        )
+        compare(label, d)
+
+
+def untied_case(mainnet):
+    # Only the lowest 512 untied addresses are tried. Put the lowest last.
+    first = mainnet["receipts"][0]["logs"][0]
+    slot = hashed(word(1000) + digest(raw(first["topics"][1]) + word(11)))
+    d = sample(mainnet, {}, {}, {slot: 1})
+    del d["layouts"]
+    d["change_list"].extend(
+        dict(d["change_list"][0], address=f"0x{i:040x}", storageChanges=[])
+        for i in range(1512, 999, -1)
+    )
+    data = compare("untied addresses in reverse order", d)
+    require(storage(data)[0][2], "lowest untied address was skipped")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -220,6 +443,19 @@ def main():
         blocks[d["network"]] = d
         streams[path.name] = compare(path.stem, d, [])
     mutants.verify(FIXTURES, streams)
+    for bad in mutants.wrong_chain(blocks["mainnet"]):
+        result = subprocess.run(
+            [BUILD / "examples/stream"],
+            input=json.dumps(bad).encode(),
+            capture_output=True,
+            check=False,
+        )
+        require(
+            result.returncode != 0
+            and not result.stdout
+            and b"chainid" in result.stderr.lower().replace(b" ", b""),
+            "Rust did not reject a wrong transaction chain id",
+        )
     for path in sorted((FIXTURES / "chains").glob("*/blocks/*.json")):
         d = recording(path)
         if "change_list" not in d:
@@ -232,6 +468,9 @@ def main():
         if supplied["code"] or supplied["prior"]:
             compare(label + " with prior state", supplied)
     assisted(**blocks)
+    layout_cases(blocks["mainnet"])
+    envelope_cases(blocks["mainnet"])
+    untied_case(blocks["mainnet"])
     if args.blocks:
         for d in local_blocks(args.blocks):
             compare(str(d["block_number"]), d, [])

@@ -34,7 +34,11 @@ code         [index, new code bytes]
 
 The address is 20 bytes. Every other scalar except code is an integer, including a slot or value received as padded hex. The RPC spellings `slot/slotChanges/blockAccessIndex` and `key/changes/index` give the same triple. `postValue`, `postBalance` and `postNonce` also appear as `value`, and `newCode` as `code`. Keep every empty list. Check the hash against field 21 before interpreting the list. A mismatch is an error. A match gives grade `chain`. An explicitly accepted list without a commitment gives grade `unverified` and still contributes its computed hash to the Stream.
 
-Check the two ordered Ethereum trie roots before using the transactions and logs. Each key is the RLP of the zero-based transaction number. Each value is the signed transaction or receipt in its block encoding, including the type byte for typed envelopes. Take the called account and input from the transaction (no called account for creation), and the emitter, topics and data from the receipt. RPC annotations such as `from` and `logIndex` do not enter the calculation.
+Check the two ordered Ethereum trie roots before using the transactions and logs. Each key is the RLP of the zero-based transaction number. Each value is the signed transaction or receipt in its block encoding, including the type byte for typed envelopes.
+
+A transaction that declares a chain id must agree with the caller's chain id. For a legacy transaction with `v >= 35`, check the chain id `floor((v - 35) / 2)` even when the RPC response omits `chainId`. Legacy signatures with `v` of 27 or 28 carry no chain id.
+
+Take the called account and input from the transaction (no called account for creation), and the emitter, topics and data from the receipt. RPC annotations such as `from` and `logIndex` do not enter the calculation.
 
 ## Finding the place of a write
 
@@ -247,6 +251,8 @@ A type is **hashed** when its contents sit behind a hash of its slot:
 
 From 0.2.13 on, Vyper keeps a dynamic array in place: its length, and its elements from the next slot on. Before 0.2.13 a variable, a struct member and an array element each take one slot.
 
+Both `inplace_array` and `dynamic_array` name the element type in `value`. A fixed array supplies `length`. Solidity packs consecutive small scalar elements into a slot, lowest bits first, without splitting an element across slots. Vyper gives each element at least one slot. For an in-place Vyper `DynArray`, `String` or `Bytes`, the region of `numberOfBytes` includes the length slot. The next entry beyond that region is outside the value. A `custom` base slot derivation uses the entry's explicit `slot`.
+
 A **walk** starts at a place and collects the hashed types it can get to with no hash. It enters a type, notes it when it is hashed, and then enters each struct member in file order, or each of the first `PLAN_ELEMENTS` elements of an array, fixed or dynamic. It never goes through a hash.
 
 - The **roots** of a layout are what the walks from its entries find, in file order. A root is the entry's own position and the distance walked.
@@ -337,7 +343,7 @@ The optional log position is zero-based within that transaction's receipt, count
 - **Upgrade events** name the ERC-1967 slot of their role. `Upgraded` and `AdminChanged` also name the ZeppelinOS slot, `org.zeppelinos.proxy.implementation` or `org.zeppelinos.proxy.admin`. The slots are those the emitter wrote in the transaction, and none is `log_without_write`.
 - **Token events** name places by their keys: each non-zero holder of an ERC-20 transfer, the pair (owner, spender) in either order of an ERC-20 approval, the token id of an ERC-721 event. An ERC-721 approval of the zero address names nothing and is matched. An ERC-20 transfer between two zero addresses is unanswered.
 - **A place is answered** by every slot the emitter wrote in the transaction whose path has exactly those keys, all of them words, and no deref. When there is none, it is answered by one slot the emitter touched in the block: the lowest that the keys lead to, from any of the slots 0 to 63 in either hash order, or by putting them in the path of any placed write of the emitter that takes that many keys.
-- **When a place has no answer** the event is `log_without_write`, unless the emitter wrote a slot with no path in the transaction. The event is then left out, because that slot may be the answer.
+- **When a place has no answer** use the final paths of the emitter’s storage Facts in the transaction, after naming and contradictions. Even a fixed slot below `FIXED_BELOW` can have a path. Leave out the event if any such Fact lacks a path, because that slot may be the answer. Otherwise the verdict is `log_without_write`.
 - **`write_without_log`.** An account that wrote the slot of an upgrade event and did not log that event in the transaction gets one check per event, with every such slot and no log position. It holds for index 0 and for what runs after the transactions too.
 
 Checks are sorted by index, log position with none last, account and event tag. Slots are sorted, each once.
@@ -387,10 +393,11 @@ The leading discriminants in `kind`, `root` and `step` are also plain integers. 
 - **A path is in normal form.** A word key is 32 bytes. An offset is not zero, two offsets never follow each other, and none follows a `[0, slot]` root: it is added to the slot.
 - **A path has a hashing step** when it has a key, a deref, or a root that is not a slot.
 - **The bytes of a value**, `new` and `old`, are fixed by its kind. A number, an address, a bool or raw bytes inside a slot take `bits / 8` bytes, rounded up, big-endian with their leading zeros. A length and a slot of string or bytes data take all 32 bytes. A Solidity string or bytes value of up to 31 bytes is its content alone, and a longer one shows its length, with the kind `length`.
-- **A value is not `valid`** when its bytes are no value of the type: a bool above 1, text that is not UTF-8, a set bit beside a Vyper value, which has its slot to itself, or a Solidity string slot no compiler writes. That is a short form with a set bit past its content or a length above 31, or a long form (lowest bit 1) with a length under 32. Such a string slot is shown as all 32 bytes under its declared kind.
+- **A value is not `valid`** when its bytes are no value of the type: a bool above 1, text that is not UTF-8, incorrect padding on an in-place Vyper scalar, or a Solidity string slot no compiler writes. That is a short form with a set bit past its content or a length above 31, or a long form (lowest bit 1) with a length under 32. Such a string slot is shown as all 32 bytes under its declared kind.
+- **Vyper scalar padding.** An in-place scalar covers its whole slot for `unexplained` and `changed?`. Report the declared width in bits. A fixed `bytesN` occupies the high N bytes with zeros below. A signed integer is sign-extended above its width. Other scalars are zero-extended.
 - **`old`** in a value is there when the old slot value is known and reads as the same kind. `changed?` is there when the old slot value is known. It says whether a bit the value covers changed.
-- **`enum name?`** is there for a valid uint whose type lists a name for that number.
-- **In a naming**, `key kind*` says how to show each key of the path. `index*` holds the array indices of the first value. Each later value with the same label is the next element of a packed array. Values are sorted by lowest bit.
+- **`enum name?`** is there for a valid uint whose type lists a name for that number in the zero-based `enumValues` array.
+- **In a naming**, `key kind*` says how to show each key of the path. `index*` holds the array indices of the first value. Slots of string or bytes data add no index. Each later value with the same label is the next element of a packed array. Values are sorted by lowest bit.
 - **The class counts** are over storage Facts: `named` when a name grade is held and nothing is unexplained, else `located` when the path has a hashing step, else `dark`.
 
 The roots of what the caller added:
@@ -403,6 +410,13 @@ prior value root  keccak256([[account, slot, value]*, [account, keccak256(code)]
 
 The entries of a root are sorted by their first fields, and an empty set is the hash of empty lists. A layout id is `keccak256` of the file as [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON, and for a layout joined from several files `keccak256` of their ids one after the other. The envelope digests are one string: `keccak256` of each envelope as canonical JSON, 32 bytes each, sorted by the id of the file it is for.
 
-Apply RFC 8785 to the Layout File as supplied, including comments. For an envelope, first restore the empty collections of the evidence record. Absent `entries` becomes `{}` and absent `contradictions` becomes `[]`. When `build` is present, absent `twins` and `hand_written` each become `[]` inside it. Absent optional records such as `live` stay absent. With no envelope, the digest string is empty. An empty layout or hint set hashes `c0` in hex. Empty prior values hash `c2c0c0`.
+Apply RFC 8785 to the Layout File as supplied, including `$comment`. For an envelope, first reconstruct the evidence record, then apply RFC 8785 and hash the result.
+
+- Absent `entries` becomes `{}` and absent `contradictions` becomes `[]`. Omit a missing or null top-level `build` or `live`, and a missing or null per-entry `getter`. Within a build, absent `twins` and `hand_written` each become `[]`.
+- Each entry has a `live` record. When missing or null it becomes `{"writes":0,"blocks":0,"contradictions":0,"last_block":null}`. A supplied record without `last_block` gets `"last_block":null`.
+- Keep `status` if it is `superseded`. Otherwise set it to `active` when the contradictions list is empty and `contradicted` when it has items.
+- Use lowercase hex for layout ids, code hashes, twins, getter selectors and account addresses, retaining their widths. Write each contradiction's `slot` and `mask` as minimal lowercase hex with a `0x` prefix, for example `0x0` and `0x3`.
+
+With no envelope, the digest string is empty. An empty layout or hint set hashes `c0` in hex. Empty prior values hash `c2c0c0`.
 
 For example, the [KenomicTestDollar envelope](../fixtures/layouts/sourcify/sepolia-kenomic-test-dollar.envelope.json) has digest `0x27361a329c71820c86cf42113a6b242983485a909c94e86b9834c5fcbcce1e6d` after restoring those four collections. The [independent decoder](../tools/reference-decoder/README.md) compares the full RLP including these roots.

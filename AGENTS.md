@@ -18,6 +18,10 @@ Finish gate, before calling work done. These are the remaining CI jobs:
 cargo build --locked -p ethm-eip8317 -p ethm-core --target thumbv7em-none-eabihf
 cargo xtask wasm-size      # builds ethm-wasm, prints the size in KB; --against <ref> adds the % change
 cargo xtask guardrails     # dependency rules, AGENTS.md size, stored mutants, token budget
+# Python environment as in tools/reference-decoder/README.md
+cargo build --locked -p ethm-cli --bin ethm
+cargo build --locked -p xtask --example stream
+python3 tools/reference-decoder/verify.py
 ```
 
 Snapshots in `crates/ethm-cli/tests/snapshots` hold the text, and a test runs the examples in `README.md` and `crates/ethm-cli/skills` again. After a change to the text, write both again and read the diff. `ethm-registry` examples are held by its `tests/jobs.rs` and edited by hand:
@@ -64,7 +68,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - **Naming anything** (types, tests, docs, output): use the terms in [GLOSSARY.md](GLOSSARY.md), and avoid the ones it lists under _Avoid_.
 - **Changing the crate layout, canonical bytes, the layout format, grades or the trust rule**: read the matching decision in [docs/adr/](docs/adr/). To depart from one, write a new ADR.
 - **Designing an interface, or reviewing a diff**: apply [CODING_STANDARDS.md](CODING_STANDARDS.md).
-- **Changing what the key search tries, or how anything is encoded**: format 1 is frozen in [docs/format-v1.md](docs/format-v1.md). A change to `ethm-core/src/profile.rs`, a tie-break or a tag is a new `FORMAT` and a new page. The stream hashes in `tests/guided.rs` and the plain decoder in `tests/second_decoder` fail when bytes change.
+- **Changing what the key search tries, or how anything is encoded**: format 1 is frozen in [docs/format-v1.md](docs/format-v1.md). A change to `ethm-core/src/profile.rs`, a tie-break or a tag is a new `FORMAT` and a new page. The stream hashes in `tests/guided.rs` and the decoders in `tests/second_decoder` and `tools/reference-decoder/` fail when bytes change.
 - **Adding a rule**: find its owner in the crate's top doc comment. Put the rule there, and call it from everywhere else.
 
 ## Invariants

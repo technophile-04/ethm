@@ -1,7 +1,11 @@
 """Reject the recorded inputs for the recorded reasons, with positive controls."""
 
+from pathlib import Path
+
+from decoder import stream
 from paths import word
 from recordings import read
+from search import Block
 from wire import (
     change_bytes,
     change_list,
@@ -86,7 +90,21 @@ def counts(data):
         raise ValueError("stream_counts")
 
 
+def wrong_chain(mainnet):
+    # Changing the caller's chain id leaves both trie roots intact. A legacy
+    # transaction's RPC chainId can also be changed without changing its v.
+    yield dict(mainnet, chain_id=mainnet["chain_id"] + 1)
+    txs = list(mainnet["transactions"])
+    i = next(
+        i for i, t in enumerate(txs) if number(t["type"]) == 0 and number(t["v"]) >= 35
+    )
+    txs[i] = dict(txs[i], chainId=hex(mainnet["chain_id"] + 1))
+    yield dict(mainnet, transactions=txs)
+
+
 def verify(fixtures, streams):
+    for d in wrong_chain(read(fixtures / "blocks/mainnet-26743249-reth.json")):
+        reject("transaction chain id", Block, d)
     mutants = fixtures / "mutants"
     for file in sorted(mutants.glob("*.json")):
         m = read(file)
@@ -111,9 +129,9 @@ def verify(fixtures, streams):
             items[m["item"]] = corrupt(items[m["item"]], m)
             reject(reason, check_trie, items, fields, kind + "s")
         elif kind == "stream":
-            stream = streams[m["block"]]
-            counts(stream)
-            h, facts = decode(stream)
+            data = streams[m["block"]]
+            counts(data)
+            h, facts = decode(data)
             dark = [j for j, f in enumerate(facts) if not f[5][0] and not f[5][2]]
             del facts[dark[m["drop_dark"]]]
             reject(reason, counts, rlp([h, facts]))
@@ -131,3 +149,11 @@ def verify(fixtures, streams):
         obj[last] = m["to"]
         fields = header(raw(d["header_rlp"]), raw(d["block_hash"]))
         reject("change_list_hash", change_list, change_bytes(d["change_list"]), fields)
+
+
+if __name__ == "__main__":
+    fixtures = Path(__file__).resolve().parents[2] / "fixtures"
+    verify(
+        fixtures,
+        {p.name: stream(read(p)) for p in (fixtures / "blocks").glob("*.json")},
+    )

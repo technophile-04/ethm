@@ -38,6 +38,7 @@ def stream(d):
         from layouts import decorate
 
         layouts, names = decorate(block, d["layouts"], paths, supplied, prior)
+    final_paths = {}
     facts = []
     counts = [0, 0, 0, 0]
     for a, slots, _, balances, nonces, codes in block.changes:
@@ -63,6 +64,7 @@ def stream(d):
                 path, origin, naming, unexplained = names.get(
                     (a, s, i), (path, origin, None, (old or 0) ^ new)
                 )
+                final_paths[i, a, s] = path
                 kind = [0, s, optional(path), [origin], optional(naming), unexplained]
                 facts.append(
                     [block.coord + [i], a, new, optional(old), block.grade, kind]
@@ -91,7 +93,7 @@ def stream(d):
                 block.change_hash,
                 *roots,
                 counts,
-                checks(block, paths),
+                checks(block, final_paths),
             ],
             facts,
         ]

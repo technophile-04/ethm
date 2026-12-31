@@ -8,7 +8,7 @@ use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
 use common::{BLOCKS, block};
 use ethm_core::{
     BlockInput, ChangeList, FIXED_BELOW, HintError, HintSet, KeyHint, KeyOrigin, LayoutSet,
-    Prestate, Recipe, RecipeError, Recipes, TxView, decode, prepare, verify::Log,
+    Prestate, Recipe, RecipeError, Recipes, TxView, decode, prepare, prepare_for, verify::Log,
 };
 use ethm_eip8317::{HashOrder, Root, SlotPath};
 use serde_json::{Value, json};
@@ -83,9 +83,11 @@ fn moved(writes: &[(Address, &[U256])]) -> BlockInput {
     BlockInput::simulated(1, ChangeList::unverified(&rlp).unwrap(), vec![tx])
 }
 
-fn cooked(input: &BlockInput, recipes: &Recipes) -> HintSet {
+fn computed(input: &BlockInput, recipes: &Recipes) -> HintSet {
     let (layouts, hints) = (LayoutSet::empty(), HintSet::default());
-    prepare(input, &layouts, &hints).cooked(recipes)
+    prepare(input, &layouts, &hints)
+        .unplaced()
+        .recipe_hints(recipes)
 }
 
 /// Every expression, start and step finds the slot it says.
@@ -201,8 +203,8 @@ fn each_form_gives_the_slot_it_says() {
     ];
     for (what, slots, slot) in cases {
         let input = moved(&[(HOLDER, &[slot])]);
-        assert_eq!(cooked(&input, &Recipes::default()), HintSet::default());
-        let found = cooked(&input, &recipes(vec![recipe("one", &slots)]));
+        assert_eq!(computed(&input, &Recipes::default()), HintSet::default());
+        let found = computed(&input, &recipes(vec![recipe("one", &slots)]));
         let path = found
             .path(slot)
             .unwrap_or_else(|| panic!("{what} finds nothing"));
@@ -232,10 +234,13 @@ fn a_block_with_recipes_is_that_block_with_their_hints() {
     let set = recipes(vec![recipe("solady", &balance_seed(json!({"topic": 1})))]);
 
     let prepared = prepare(&input, &layouts, &none);
-    assert_eq!(prepared.unplaced().len(), 2);
-    let hints = prepared.cooked(&set);
+    assert_eq!(prepared.unplaced().slots().len(), 2);
+    let hints = prepared.unplaced().recipe_hints(&set);
     let later = prepared.hinted(hints.clone());
-    assert_eq!(later.unplaced(), [(HOLDER, slot + U256::from(1_u64 << 40))]);
+    assert_eq!(
+        later.unplaced().slots(),
+        [(HOLDER, slot + U256::from(1_u64 << 40))]
+    );
     let later = later.decode(&Prestate::empty());
     assert_eq!(later, decode(&input, &layouts, &hints, &Prestate::empty()));
 
@@ -245,6 +250,38 @@ fn a_block_with_recipes_is_that_block_with_their_hints() {
         .find(|fact| fact.storage().is_some_and(|s| s.slot == slot));
     let storage = fact.unwrap().storage().unwrap();
     assert_eq!(storage.key_origin, KeyOrigin::Supplied);
+}
+
+/// Which places a block is given does not depend on who asks. So one account
+/// reads as it does in the whole block, and when it has no write left over
+/// nothing is looked for.
+#[test]
+fn some_accounts_get_the_places_the_block_gets() {
+    let slot = balance();
+    let known =
+        SlotPath::slot(U256::from(1)).word_key(OWNER.into_word().into(), HashOrder::KeySlot);
+    let third = Address::repeat_byte(0x77);
+    let input = moved(&[
+        (HOLDER, &[slot]),
+        (OTHER, &[slot]),
+        (third, &[known.eval()]),
+    ]);
+    let (layouts, none) = (LayoutSet::empty(), HintSet::default());
+    let set = recipes(vec![recipe("solady", &balance_seed(json!({"topic": 1})))]);
+    let whole = prepare(&input, &layouts, &none);
+    let hints = whole.unplaced().recipe_hints(&set);
+    assert_eq!(hints.hints().len(), 1);
+    let whole = whole.hinted(hints.clone()).decode(&Prestate::empty());
+
+    for asked in [HOLDER, OTHER, third] {
+        let scoped = prepare_for(&input, &layouts, &none, &[asked]);
+        let supplied = scoped.unplaced().recipe_hints(&set);
+        let expected = if asked == third { &none } else { &hints };
+        assert_eq!(&supplied, expected);
+        let said = scoped.hinted(supplied).decode(&Prestate::empty()).facts;
+        let of_block = whole.facts.iter().filter(|fact| fact.account == asked);
+        assert_eq!(said, of_block.cloned().collect::<Vec<_>>());
+    }
 }
 
 /// A recipe for the wrong seed, field or account finds nothing, and the
@@ -262,7 +299,7 @@ fn a_wrong_recipe_changes_nothing() {
     ]);
     let (layouts, none) = (LayoutSet::empty(), HintSet::default());
     let prepared = prepare(&input, &layouts, &none);
-    let hints = prepared.cooked(&wrong);
+    let hints = prepared.unplaced().recipe_hints(&wrong);
     assert_eq!(hints, HintSet::default());
     let bare = decode(&input, &layouts, &none, &Prestate::empty());
     assert_eq!(
@@ -272,7 +309,7 @@ fn a_wrong_recipe_changes_nothing() {
 
     elsewhere["accounts"] = json!([HOLDER]);
     assert_eq!(
-        cooked(&input, &recipes(vec![read(&elsewhere)]))
+        computed(&input, &recipes(vec![read(&elsewhere)]))
             .hints()
             .len(),
         1
@@ -296,7 +333,7 @@ fn recipes_give_the_same_hints_in_any_order() {
     let forward = recipes(all.to_vec());
     let back = recipes(all.iter().rev().cloned().collect());
     assert_eq!(forward, back);
-    assert_eq!(cooked(&input, &forward).hints().len(), 2);
+    assert_eq!(computed(&input, &forward).hints().len(), 2);
 }
 
 /// A recipe that asks for more than a block's share of the work stops at a
@@ -310,7 +347,7 @@ fn a_recipe_that_never_ends_does_not_take_the_place_of_others() {
         {"from": {"slot": wide}, "then": [{"key": wide}, {"key": wide}, {"key": wide}]},
         {"from": {"preimage": {"pack": [wide, wide, wide]}}},
     ]);
-    let found = cooked(
+    let found = computed(
         &input,
         &recipes(vec![
             recipe("a", &endless),
@@ -398,7 +435,7 @@ fn recorded_blocks_without_a_find_keep_their_bytes() {
         let input = block(name).input();
         let bare = decode(&input, &layouts, &none, &Prestate::empty());
         let prepared = prepare(&input, &layouts, &none);
-        let hints = prepared.cooked(&nothing);
+        let hints = prepared.unplaced().recipe_hints(&nothing);
         assert_eq!(
             prepared.hinted(hints).decode(&Prestate::empty()),
             bare,
@@ -412,7 +449,7 @@ fn bytes_of_a_recipe_are_hex() {
     let slots = json!([{"from": {"preimage": {"bytes": Bytes::from(vec![7; 32])}}}]);
     let slot = hash(&[&[7; 32]]);
     let input = moved(&[(HOLDER, &[slot])]);
-    let found = cooked(&input, &recipes(vec![recipe("bytes", &slots)]));
+    let found = computed(&input, &recipes(vec![recipe("bytes", &slots)]));
     let path = SlotPath::slot(U256::from_be_bytes([7; 32])).deref();
     assert_eq!(found.path(slot), Some(&path));
 }

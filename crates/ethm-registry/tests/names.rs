@@ -64,7 +64,7 @@ fn a_wrong_name_that_every_write_agrees_with_is_found_and_loses_its_grade() {
     });
     let envelope = LayoutEnvelope::parse(envelope.to_string().as_bytes()).unwrap();
     tree.add(&Converted {
-        file,
+        file: file.clone(),
         layout: layout.clone(),
         envelope,
     })
@@ -95,4 +95,38 @@ fn a_wrong_name_that_every_write_agrees_with_is_found_and_loses_its_grade() {
     assert!(kept.envelope.name_grades("_allowances").is_empty());
     let right = kept.envelope.name_grades("decimals");
     assert!(right.contains(NameGrade::Tested));
+
+    // What was shown before, in another way, is no reason to leave it out. A
+    // compiler's name stays, also while a twin takes the grade from it.
+    let shown = |kind: &str| {
+        json!([{ "kind": kind, "entry": "_allowances", "block": 1, "idx": 1,
+            "account": WETH, "slot": "0x3", "mask": "0x0" }])
+    };
+    let exact = json!({ "source": "sourcify", "match": "exact" });
+    for (build, before, noted) in [
+        (None, "unexplained_bits", &["_allowances"][..]),
+        (Some(&exact), "twin", &[]),
+    ] {
+        let scratch = Scratch::new();
+        let tree = LocalTree::new(&scratch.0);
+        let mut envelope = json!({
+            "envelope": 1, "layout": layout.id().0, "code_hash": identity.code_hash,
+            "part": "account", "status": "contradicted", "contradictions": shown(before),
+        });
+        if let Some(build) = build {
+            envelope["build"] = build.clone();
+        }
+        tree.add(&Converted {
+            file: file.clone(),
+            layout: layout.clone(),
+            envelope: LayoutEnvelope::parse(envelope.to_string().as_bytes()).unwrap(),
+        })
+        .unwrap();
+        let note = || {
+            let at = (1, &header, WETH);
+            note_names(&tree, at, identity.code_hash, &layout, &checks).unwrap()
+        };
+        assert_eq!(note(), noted, "{before}");
+        assert!(note().is_empty(), "{before}");
+    }
 }

@@ -10,9 +10,13 @@ Some writes get no place from the block alone, though everything their slot is h
 
 **Recipes are under the root.** They are the files in `recipes/`, and a Snapshot has a tree for them. The build has 32. `snapshot` puts them there when the directory does not exist, and an empty directory means none.
 
+**A question about one contract gives the places of the block.** The search for a few accounts can stop early, see [ADR 0010](0010-a-block-is-read-as-far-as-a-question-needs-it.md). When a write of theirs is left over, every stage has run, and then the recipes and the hints are tried for all writes of the block that are left. The bound on the work is one for the block, so to try them for some accounts alone could find more than the block does. When no write of theirs is left over, nothing is looked for.
+
 **What a recipe cannot reach, a trace can.** Some keys are only in memory: a hash of a struct that a contract builds, or an id it reads from another slot. `collect-hints` runs the transactions of a block again on a node with `debug_traceTransaction` and takes the inputs of each `keccak256`. The node is not believed: the paths are put together and hashed here. What is left goes to `hints/`, where a Snapshot covers it. A node that does not trace gives exit 5 and says what is needed.
 
 **A step from a hash is short.** A hint can say `+ n` after a hash. With any `n` each slot is some distance from each hash, so such a path would prove nothing. `n` must be under 2^32, forward or back, or the hint is refused.
+
+**That bound narrows format 1.** Before it, a decoder took a supplied hint with any `n`. It is added to format 1 in place and is no format 2, because no release is out and no archive is published: nobody has a Stream that it makes invalid. It is about supplied hints alone, so no Stream without them changes by a byte. After the first release a change like this one is a new format number.
 
 ## Considered Options
 

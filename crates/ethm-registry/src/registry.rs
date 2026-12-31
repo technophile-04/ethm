@@ -9,9 +9,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, U256};
-#[cfg(feature = "ops")]
-use ethm_core::BlockInput;
-use ethm_core::{HintSet, KeyHint, PreparedBlock, Recipe, Recipes};
+use ethm_core::{BlockInput, HintSet, KeyHint, Recipe, Recipes, Unplaced};
 use ethm_eip8317::{Layout, LayoutEnvelope, LayoutId, Status};
 #[cfg(feature = "ops")]
 use ethm_state::RecordedBlock;
@@ -380,23 +378,24 @@ impl Pinned {
 
     /// The places the snapshot knows for the writes a block leaves without
     /// one: those a recipe computes, then those a Key Hint has.
-    pub fn supplied(&self, block: &PreparedBlock<'_>) -> Result<HintSet, RegistryError> {
-        let open = block.unplaced();
-        if open.is_empty() {
+    pub fn supplied(&self, open: &Unplaced<'_>) -> Result<HintSet, RegistryError> {
+        if open.slots().is_empty() {
             return Ok(HintSet::default());
         }
-        let hash = block.input().hash();
+        let hash = open.input().hash();
         // One that never ran has no hash to be known by.
-        let key = (!hash.is_zero()).then_some((hash, open));
+        let key = (!hash.is_zero()).then(|| (hash, open.slots().to_vec()));
         if let Some(key) = &key
             && let Some(known) = lock(&self.places).get(key)
         {
             return Ok(known.clone());
         }
-        let cooked = block.cooked(&*self.recipes()?);
-        let slots = block.unplaced().into_iter().map(|(_, slot)| slot);
-        let slots = slots.filter(|slot| cooked.path(*slot).is_none()).collect();
-        let supplied = cooked.with(self.kept(block, &slots)?);
+        let computed = open.recipe_hints(&*self.recipes()?);
+        let slots = open.slots().iter().map(|(_, slot)| *slot);
+        let slots = slots
+            .filter(|slot| computed.path(*slot).is_none())
+            .collect();
+        let supplied = computed.with(self.kept(open.input(), &slots)?);
         if let Some(key) = key {
             let mut places = lock(&self.places);
             if places.len() >= BLOCKS {
@@ -410,16 +409,12 @@ impl Pinned {
     /// The Key Hints for the writes a block leaves without a place: those a
     /// run of the block gave, those that came with it, and those any other
     /// block showed. Each is checked by its own hash when it is read.
-    pub fn hints(&self, block: &PreparedBlock<'_>) -> Result<HintSet, RegistryError> {
-        let slots = block.unplaced().into_iter().map(|(_, slot)| slot);
-        self.kept(block, &slots.collect())
+    pub fn hints(&self, open: &Unplaced<'_>) -> Result<HintSet, RegistryError> {
+        let slots = open.slots().iter().map(|(_, slot)| *slot);
+        self.kept(open.input(), &slots.collect())
     }
 
-    fn kept(
-        &self,
-        block: &PreparedBlock<'_>,
-        slots: &BTreeSet<U256>,
-    ) -> Result<HintSet, RegistryError> {
+    fn kept(&self, block: &BlockInput, slots: &BTreeSet<U256>) -> Result<HintSet, RegistryError> {
         if slots.is_empty() {
             return Ok(HintSet::default());
         }
@@ -441,7 +436,7 @@ impl Pinned {
         for file in files {
             take(file)?;
         }
-        let (chain_id, hash) = (block.input().chain_id(), block.input().hash());
+        let (chain_id, hash) = (block.chain_id(), block.hash());
         take(path::hints(chain_id, hash))?;
         take(path::traced(chain_id, hash))?;
         Ok(HintSet::new(found.into_values().collect()))

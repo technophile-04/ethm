@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use alloy_primitives::{Address, B256};
 use ethm_core::Header;
-use ethm_eip8317::{EntryPath, Layout, NameGrade, Observation, Seen};
+use ethm_eip8317::{ContradictionKind, EntryPath, Layout, Observation, Seen};
 use ethm_state::{CodeIdentity, State, StatePoint};
 use ethm_views::{BlockEnv, GetterSlot, ViewCall, probe_getter};
 
@@ -191,12 +191,8 @@ pub fn note_names(
         let is_noted = envelope
             .contradictions()
             .iter()
-            .any(|one| one.entry == check.entry);
-        if is_noted
-            || envelope
-                .name_grades(&check.entry)
-                .contains(NameGrade::Build)
-        {
+            .any(|one| one.kind == ContradictionKind::GetterMismatch && one.entry == check.entry);
+        if is_noted || envelope.is_built(&check.entry) {
             continue;
         }
         let seen = Seen {

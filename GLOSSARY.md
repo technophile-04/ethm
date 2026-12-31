@@ -42,8 +42,8 @@ _Avoid_: Database, index, API
 The test that a **Layout File** no compiler made has to pass for the grade `tested`. It reads real writes and refuses the file with reasons.
 _Avoid_: Review, approval, linter
 
-**Telling write**:
-A write that could have shown an entry of a **Layout File** wrong and did not. Only these count toward `tested`. A plain number agrees with every write, so its writes never tell.
+**Telling Write**:
+A write that could have shown an entry of a **Layout File** wrong and did not. Only these count toward `tested`. A plain number or an address agrees with nearly every write, so its writes never tell.
 _Avoid_: Good write, match, hit
 
 **Snapshot**:

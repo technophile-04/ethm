@@ -153,8 +153,8 @@ enum Command {
         /// A block. Repeatable.
         #[arg(long, value_name = "BLOCK", conflicts_with = "from")]
         block: Vec<u64>,
-        /// A recorded block, read with no node: no getter is asked then.
-        /// Repeatable.
+        /// A recorded block, read with no node: no getter is asked then, and
+        /// nobody says that the block is on the chain. Repeatable.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["block", "from"], requires = "codes")]
         block_file: Vec<PathBuf>,
         /// The code each account runs, for recorded blocks: `{address: code}`.
@@ -591,6 +591,9 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
             } else {
                 let mut blocks = block;
                 blocks.extend(from.zip(to).into_iter().flat_map(|(from, to)| from..=to));
+                // The getters are asked at the newest one.
+                blocks.sort_unstable();
+                blocks.dedup();
                 if blocks.is_empty() {
                     return Err(Failure::usage(
                         "nothing to test on: give --from and --to, --block or --block-file",
@@ -598,7 +601,15 @@ fn run(dir: &Path, command: Command) -> Result<(), Failure> {
                 }
                 let more = signatures_in(signatures.as_deref())?;
                 let state = node.state(registry.as_ref())?;
-                named_in(&state, &mut gate, &proposal, &blocks, &contract, &more)?;
+                named_in(
+                    &state,
+                    &mut gate,
+                    &proposal,
+                    registry.clone(),
+                    &blocks,
+                    &contract,
+                    &more,
+                )?;
             }
             let judged = gate.judge(&tree)?;
             print_judged(&proposal, &judged);
@@ -760,6 +771,7 @@ fn named_in(
     state: &State,
     gate: &mut Gate<'_>,
     proposal: &Proposal,
+    registry: Option<Arc<Pinned>>,
     blocks: &[u64],
     contracts: &[Address],
     more: &str,
@@ -768,7 +780,7 @@ fn named_in(
         layout: proposal.layout().clone(),
         envelope: None,
     };
-    let chooser = Layouts::new(state, vec![given], None);
+    let chooser = Layouts::new(state, vec![given], registry);
     let mut last = None;
     for number in blocks {
         let block = state.block(state.find(BlockId::Number(*number))?.hash())?;

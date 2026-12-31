@@ -188,8 +188,8 @@ pub enum Finding {
         /// The names of the values at the slot.
         entries: Vec<String>,
         /// Those among them that another write of this kind could have shown
-        /// wrong. A plain number or raw bytes agree with whatever is written,
-        /// so a file of nothing else would explain every bit and say nothing.
+        /// wrong. A plain number, raw bytes or an address agree with nearly
+        /// whatever is written, so a file of nothing else would explain every bit and say nothing.
         telling: Vec<String>,
         /// Whether the old slot value was known. Only telling writes with one
         /// count toward `tested`.
@@ -226,9 +226,12 @@ impl Decoded {
     /// The names whose type the write could have shown wrong and did not.
     ///
     /// Either an address or text is the key of the value, or the value has a
-    /// form that few words have and it changed: an address, a `bool`, or
-    /// text. A number below 2^64 passes for an address, so it does not count
-    /// as one.
+    /// form that few words have and it changed: a `bool`, or text.
+    ///
+    /// A value that is said to be an address never tells, under any key. Every
+    /// number below 2^160 is one, and the amounts of most tokens are below
+    /// that. As a key a number has to be above 2^128 to pass for an address,
+    /// for the slot is hashed from it and few numbers used as keys are.
     fn telling(&self, located: &Located) -> Vec<String> {
         let keys: Vec<&[u8]> = located
             .path
@@ -240,6 +243,9 @@ impl Decoded {
             })
             .collect();
         let tells = |hit: &&Hit| {
+            if hit.kind == ValueKind::Address {
+                return false;
+            }
             let keyed = hit.keys.iter().zip(&keys).any(|(kind, key)| match kind {
                 ValueKind::Address => is_wide(key),
                 ValueKind::String | ValueKind::Bytes => key.len() != 32,
@@ -257,7 +263,6 @@ impl Decoded {
                     value.changed == Some(true)
                         && match value.kind {
                             ValueKind::Bool => true,
-                            ValueKind::Address => either(is_wide),
                             ValueKind::String | ValueKind::Bytes => {
                                 hit.is_text() && either(|text| text.len() > 8)
                             }
@@ -275,9 +280,9 @@ fn names(located: &Located) -> Vec<String> {
     located.hits.iter().map(Hit::name).collect()
 }
 
-/// Whether a big-endian number needs more than 64 bits.
+/// Whether a big-endian number needs more than 128 bits.
 fn is_wide(bytes: &[u8]) -> bool {
-    let end = bytes.len().saturating_sub(8);
+    let end = bytes.len().saturating_sub(16);
     bytes[..end].iter().any(|byte| *byte != 0)
 }
 
@@ -602,6 +607,14 @@ impl LayoutEnvelope {
         Ok(())
     }
 
+    /// Whether an exact build gave the top-level entry with this label. It
+    /// can still have no grade: see [`Self::name_grades`].
+    pub fn is_built(&self, label: &str) -> bool {
+        self.build.as_ref().is_some_and(|build| {
+            build.quality == "exact" && !build.hand_written.iter().any(|listed| listed == label)
+        })
+    }
+
     /// The name grades a value has earned, by its labels joined with `.`. One
     /// contradiction against its top-level entry clears all of them.
     pub fn name_grades(&self, name: &str) -> NameGrades {
@@ -614,10 +627,7 @@ impl LayoutEnvelope {
             return NameGrades::none();
         }
         let mut grades = NameGrades::none();
-        if let Some(build) = &self.build
-            && build.quality == "exact"
-            && !build.hand_written.iter().any(|listed| listed == top)
-        {
+        if self.is_built(top) {
             grades = grades.with(NameGrade::Build);
         }
         if let Some(evidence) = self.entries.get(name) {

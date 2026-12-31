@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path};
 
 use alloy_primitives::{Address, B256, U256, keccak256};
 use common::{Scratch, fixtures, hash, mirror::serve, wrote};
-use ethm_core::{HintSet, KeyHint, LayoutSet, prepare};
+use ethm_core::{HintSet, KeyHint, LayoutSet, Recipes, prepare};
 use ethm_eip8317::{HashOrder, Layout, LayoutEnvelope, Root, SlotPath};
 use ethm_registry::{
     Candidate, LocalTree, Pinned, Registry, RegistryError, ingest_export, seal, select, verify,
@@ -248,7 +248,7 @@ impl Forged {
 #[test]
 fn a_snapshot_with_the_right_hashes_and_the_wrong_lists_is_refused() {
     type Change = fn(&mut Forged, &str);
-    let changes: [(&str, Change, &str); 9] = [
+    let changes: [(&str, Change, &str); 10] = [
         ("nothing", |_, _| {}, ""),
         (
             "a layout that is on disk alone",
@@ -293,6 +293,19 @@ fn a_snapshot_with_the_right_hashes_and_the_wrong_lists_is_refused() {
                 parts.insert(part_of(&out), vec![(out, B256::ZERO)]);
             },
             "is not a file of its place",
+        ),
+        (
+            "more recipes than a reader takes",
+            |forged, _| {
+                let parts = forged.lists.get_mut("recipes").unwrap();
+                parts.clear();
+                for n in 0..=Recipes::MOST {
+                    let file = format!("recipes/r{n:03}.json");
+                    let part = parts.entry(part_of(&file)).or_default();
+                    part.push((file, B256::ZERO));
+                }
+            },
+            "257 recipes, and a reader takes 256",
         ),
         (
             "a later one with none before it",
@@ -527,7 +540,9 @@ fn a_key_hint_is_checked_against_its_slot() {
     let (layouts, none) = (LayoutSet::empty(), HintSet::default());
     let found = |slots: &[U256]| {
         let input = wrote(HOLDER, slots);
-        pinned.hints(&prepare(&input, &layouts, &none)).unwrap()
+        pinned
+            .hints(&prepare(&input, &layouts, &none).unplaced())
+            .unwrap()
     };
     assert_eq!(found(&[slot, slot + U256::from(1)]), set);
     assert!(found(&[slot + U256::from(1)]).hints().is_empty());
@@ -552,8 +567,8 @@ fn a_recipe_of_a_snapshot_places_a_write() {
     let (layouts, none) = (LayoutSet::empty(), HintSet::default());
     let placed = |pinned: &Pinned| {
         let block = prepare(&input, &layouts, &none);
-        let supplied = pinned.supplied(&block).unwrap();
-        block.hinted(supplied).unplaced().is_empty()
+        let supplied = pinned.supplied(&block.unplaced()).unwrap();
+        block.hinted(supplied).unplaced().slots().is_empty()
     };
 
     let built_in = seal(&tree).unwrap();
@@ -628,7 +643,7 @@ fn a_forged_hint_in_a_sound_snapshot_is_refused() {
         let supplied = scratch
             .read()
             .unwrap()
-            .supplied(&prepare(&input, &layouts, &none));
+            .supplied(&prepare(&input, &layouts, &none).unplaced());
         if forged {
             let error = supplied.unwrap_err();
             assert!(matches!(&error, RegistryError::Invalid { path, .. } if *path == file));

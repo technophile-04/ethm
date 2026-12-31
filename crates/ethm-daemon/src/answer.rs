@@ -329,7 +329,7 @@ impl<'a> Reader<'a> {
     ) -> Result<FactStream> {
         let hints = HintSet::default();
         let prepared = prepare(&block.input, layouts, &hints);
-        let supplied = self.layouts.supplied(&prepared)?;
+        let supplied = self.layouts.supplied(&prepared.unplaced())?;
         let prepared = prepared.hinted(supplied);
         let prestate = self
             .state
@@ -347,6 +347,8 @@ impl<'a> Reader<'a> {
     ) -> Result<AccountFacts> {
         let hints = HintSet::default();
         let prepared = prepare_for(&block.input, layouts, &hints, asked);
+        let supplied = self.layouts.supplied(&prepared.unplaced())?;
+        let prepared = prepared.hinted(supplied);
         let needs = prepared.needs();
         let budget = ProofBudget::ASKED;
         let prestate = self.state.prestate(block, &needs, asked, budget)?;

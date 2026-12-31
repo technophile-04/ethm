@@ -123,7 +123,7 @@ pub enum Reason {
     Unexplained,
     /// Every write it explains would agree with any layout.
     #[error(
-        "none of the {0} writes it explains could have shown it wrong: plain numbers and raw bytes agree with every write"
+        "none of the {0} writes it explains could have shown it wrong: plain numbers, raw bytes and addresses agree with nearly every write"
     )]
     Vacuous(u64),
     /// Too little was seen.
@@ -307,7 +307,8 @@ pub struct Gate<'a> {
     run: LayoutEnvelope,
     reasons: Vec<Reason>,
     explained: BTreeMap<String, Explained>,
-    blocks: u64,
+    /// The chain and number of each block held so far.
+    blocks: BTreeSet<(u64, u64)>,
     /// The last block, and the last value of each slot written so far in the
     /// stretch it ends.
     last: Option<B256>,
@@ -326,7 +327,7 @@ impl<'a> Gate<'a> {
             rules: registry.map_or_else(DelegationRules::default, |all| all.rules().clone()),
             reasons: Vec::new(),
             explained: BTreeMap::new(),
-            blocks: 0,
+            blocks: BTreeSet::new(),
             last: None,
             values: BTreeMap::new(),
             ran: BTreeSet::new(),
@@ -338,14 +339,25 @@ impl<'a> Gate<'a> {
         self.ran.iter().copied()
     }
 
+    /// Whether this is the first block with its number. A write counts once,
+    /// however often its block is given, and two blocks of one number are
+    /// branches with mostly the same transactions.
+    fn is_new(&mut self, block: &BlockInput) -> bool {
+        self.blocks.insert((block.chain_id(), block.number()))
+    }
+
     /// Holds the layout against a block, with the state before it. Of
-    /// `accounts` those that run its code are read.
+    /// `accounts` those that run its code are read. A block whose number was
+    /// held before is left out.
     pub fn block(
         &mut self,
         state: &State,
         block: &Block,
         accounts: &[Address],
     ) -> Result<(), ChooseError> {
+        if !self.is_new(&block.input) {
+            return Ok(());
+        }
         let mut runs = Vec::new();
         for account in accounts {
             for (from, identity) in state.code_timeline(*account, block, &self.rules)? {
@@ -372,13 +384,17 @@ impl<'a> Gate<'a> {
     /// Holds the layout against a block with no state but the code in
     /// `codes`, which is what each account runs. An old value is then only
     /// known from an earlier write of the same block, or of the blocks before
-    /// it when they were held in order: `parent` says which one that is.
+    /// it when they were held in order: `parent` says which one that is. A
+    /// block whose number was held before is left out.
     pub fn alone(
         &mut self,
         input: &BlockInput,
         parent: Option<B256>,
         codes: &Prestate,
     ) -> Result<(), ChooseError> {
+        if !self.is_new(input) {
+            return Ok(());
+        }
         let accounts = input.change_list().accounts().iter();
         let runs: Vec<(Address, u32, bool)> = accounts
             .filter_map(|changed| {
@@ -397,7 +413,6 @@ impl<'a> Gate<'a> {
         runs: &[(Address, u32, bool)],
         before: impl FnOnce(&NeedSet) -> Result<Prestate, StateError>,
     ) -> Result<(), ChooseError> {
-        self.blocks += 1;
         if parent.is_none() || self.last != parent {
             self.values.clear();
         }
@@ -422,7 +437,7 @@ impl<'a> Gate<'a> {
         let mut prepared = prepare(input, &layouts, &none);
         if let Some(registry) = self.registry {
             let supplied = registry
-                .supplied(&prepared)
+                .supplied(&prepared.unplaced())
                 .map_err(ChooseError::Registry)?;
             prepared = prepared.hinted(supplied);
         }
@@ -552,7 +567,7 @@ impl<'a> Gate<'a> {
         let tested: Vec<String> = self.explained.keys().filter(is_tested).cloned().collect();
         let most = self.explained.iter().max_by_key(|(_, all)| all.telling);
         if self.ran.is_empty() {
-            reasons.push(Reason::Unseen(self.blocks));
+            reasons.push(Reason::Unseen(self.blocks.len() as u64));
         } else if tested.is_empty() && self.run.contradictions().is_empty() {
             reasons.push(match most {
                 Some((entry, all)) if all.telling > 0 => Reason::Few {

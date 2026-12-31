@@ -7,7 +7,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256};
-use ethm_core::{HintSet, LayoutSet, PreparedBlock};
+use ethm_core::{HintSet, LayoutSet, Unplaced};
 use ethm_eip8317::{ComposeError, Layout, LayoutEnvelope, LayoutPart, PartRole, Strength};
 use ethm_state::{
     Block, CodeIdentity, DelegationRules, Listed, Source, SourceMatch, State, StateError,
@@ -192,11 +192,11 @@ impl<'a> Layouts<'a> {
     /// The places the registry knows for the writes a block leaves without
     /// one, by its recipes and its Key Hints. Each is checked by its hash, so
     /// they are taken from a registry nobody vouches for as well.
-    pub fn supplied(&self, block: &PreparedBlock<'_>) -> Result<HintSet, ChooseError> {
+    pub fn supplied(&self, open: &Unplaced<'_>) -> Result<HintSet, ChooseError> {
         let Some(registry) = &self.registry else {
             return Ok(HintSet::default());
         };
-        match registry.supplied(block) {
+        match registry.supplied(open) {
             Err(error) if error.is_missing() && !self.whole => {
                 self.note(&error);
                 Ok(HintSet::default())

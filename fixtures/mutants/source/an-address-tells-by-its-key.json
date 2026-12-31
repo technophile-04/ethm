@@ -1,0 +1,9 @@
+{
+  "about": "An amount in a mapping from an address counts as one that was tested to be an address.",
+  "file": "crates/ethm-eip8317/src/envelope.rs",
+  "find": "if hit.kind == ValueKind::Address {",
+  "replace": "if hit.kind == ValueKind::Address && hit.keys.is_empty() {",
+  "package": "ethm-eip8317",
+  "test": "envelope",
+  "caught_by": "only_a_write_that_could_have_shown_a_value_wrong_tells"
+}

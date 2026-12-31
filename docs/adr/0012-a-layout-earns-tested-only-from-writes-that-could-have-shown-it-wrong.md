@@ -4,12 +4,15 @@ Most contracts have no layout from a compiler. Anybody can write one, a program 
 
 **So a write counts only when it could have shown the entry wrong.** The rule is `Finding::Explained::telling` in `ethm-eip8317`, and every reader of evidence uses it. The old value has to be known, and one of these has to hold:
 
-- the value is under a mapping key of type `address`, and the key has more than 64 bits, or under one that is text;
-- the value is an `address`, it changed, and it has or had more than 64 bits;
+- the value is no `address`, and it is under a mapping key of type `address`, and the key has more than 128 bits, or under one that is text;
 - the value is a `bool`, and it changed;
 - the value is a short `string` or `bytes` of more than 8 bytes, and it changed: its length has to fit its content.
 
-A number, an enum, a length and raw bytes never count, packed or not, for any split of a word into numbers explains it. A small number passes for an address, so it does not count as one. An entry that does not count gets no grade, and its name is not printed as one. It takes nothing from the others.
+A number, an enum, a length and raw bytes never count, packed or not, for any split of a word into numbers explains it.
+
+**An `address` value never counts, under any key.** Every number below 2^160 is one. An amount of a token with 18 decimals has 67 to 126 bits, so a total supply that is called `address treasury` would agree with each write. The key does not help: a balance in a `mapping(address => address)` has an honest key and is still no address. No bound on the size tells them apart, for a price in Q96 form and an unlimited allowance of 160 bits are as wide as an address. As a key it is another matter. The slot is hashed from it, so it has to be the right word, and few numbers that are used as keys have more than 128 bits. An address with four zero bytes in front is lost by that, and its write counts for nothing.
+
+An entry that does not count gets no grade, and its name is not printed as one. It takes nothing from the others.
 
 **`ethm-registry gate` says yes or no.** It reads the writes itself. Of an envelope that came with the file it takes only what is against the layout. It refuses a file, with every reason, when:
 
@@ -27,6 +30,7 @@ One bad entry stops the whole file. The entry can be left out, and a layout may 
 
 ## Considered Options
 
+- **An `address` value that counts from some size on.** It was 64 bits first, and amounts pass that. See above for why no size is right.
 - **A bound on the share of plain entries.** An honest pool is mostly numbers. The share says what a contract is and not whether the file is right.
 - **Only a rule about labels.** A program finds better words in a second.
 - **The rule in the gate alone.** A row, a wallet and another registry would then each read the same envelope and mean another thing by `tested`.
@@ -34,7 +38,9 @@ One bad entry stops the whole file. The entry can be left out, and a layout may 
 
 ## Consequences
 
-- `totalSupply` of an honest layout has no grade from this. A getter gives it one.
+- `totalSupply` of an honest layout has no grade from this, and neither do `owner`, the owners of an NFT or a mapping of delegates. A getter can give one.
 - A wrong name with no public getter passes. `tested` says structure, and the output says `tested` and not `build`.
 - The gate asks for the old value of each slot, which takes some seconds to a minute for each block on a public node. `--block-file` with `--codes` needs no node. It then knows only the old values it has read itself, and asks no getter.
+- **`tested` from files is worth what the choice of the files is worth.** `--block-file` takes a block as the file has it. Its hash is checked, and nobody says that the block is on the chain. Before the fork a header does not commit to its Change List either, so there the writes are as good as who made the file. Whoever runs the gate picks the blocks and the code in `--codes`, and an envelope does not say how they were picked. So a pipeline that accepts layouts from strangers picks the blocks itself, and with a node: `--from` and `--to` take the block of the trusted chain. The option stays for tests and for archives a person has.
+- A block counts once in a run, by its chain and number. A file that is given again adds nothing, and a branch with a block of the same number does not either.
 - A run replaces the live counts of the one before, so running it twice on the same blocks counts them once. What was shown wrong stays.

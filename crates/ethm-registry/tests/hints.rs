@@ -19,6 +19,7 @@ use ethm_registry::{
     seal,
 };
 use ethm_state::{BackendError, RecordedBlock};
+use serde_json::json;
 
 const HOLDER: Address = Address::repeat_byte(0x11);
 const RUN: B256 = B256::repeat_byte(0x22);
@@ -74,8 +75,8 @@ fn a_run_gives_the_keys_no_transaction_shows() {
 
     let (layouts, none) = (LayoutSet::empty(), HintSet::default());
     let bare = prepare(&input, &layouts, &none);
-    let slots = bare.unplaced();
-    let supplied = scratch.read().unwrap().supplied(&bare).unwrap();
+    let slots = bare.unplaced().slots().to_vec();
+    let supplied = scratch.read().unwrap().supplied(&bare.unplaced()).unwrap();
     let stream = bare.hinted(supplied).decode(&Prestate::empty());
     let supplied = stream.facts.iter().filter(|fact| {
         let storage = fact.storage();
@@ -148,13 +149,17 @@ fn a_path_is_put_together_from_the_hashes_of_a_run() {
     seal(&tree).unwrap();
     let pinned = scratch.read().unwrap();
     let (layouts, none) = (LayoutSet::empty(), HintSet::default());
-    let kept = pinned.hints(&prepare(&input, &layouts, &none)).unwrap();
+    let kept = pinned
+        .hints(&prepare(&input, &layouts, &none).unplaced())
+        .unwrap();
     for (slot, path) in slots.iter().zip(&paths) {
         assert_eq!(kept.path(*slot), Some(path));
     }
     // Any later block that writes the slot has the hint too.
     let later = wrote(Address::repeat_byte(0x33), &slots[..1]);
-    let kept = pinned.hints(&prepare(&later, &layouts, &none)).unwrap();
+    let kept = pinned
+        .hints(&prepare(&later, &layouts, &none).unplaced())
+        .unwrap();
     assert_eq!(kept.path(slots[0]), Some(&paths[0]));
 }
 
@@ -229,6 +234,11 @@ fn a_node_that_runs_nothing_says_so() {
     let ask = |answer| TraceNode::new(&node(answer)).hash_inputs(RUN);
     let good = ask(r#"{"jsonrpc":"2.0","id":1,"result":["0x0102"]}"#);
     assert_eq!(good, Ok(vec![Bytes::from(vec![1, 2])]));
+    // It need not have run the tracer it was given, with its limit.
+    let sized = |bytes: usize| format!("0x{}", "00".repeat(bytes));
+    let long = json!({"jsonrpc": "2.0", "id": 1, "result": [sized(1025), sized(1024)]});
+    let long = ask(Box::leak(long.to_string().into_boxed_str())).unwrap();
+    assert_eq!(long, [Bytes::from(vec![0; 1024])]);
     for (answer, says) in [
         (
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"the method debug_traceTransaction does not exist"}}"#,

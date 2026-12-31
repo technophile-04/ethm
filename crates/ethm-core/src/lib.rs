@@ -42,7 +42,7 @@ pub mod wire;
 pub use canon::CanonError;
 pub use change_list::{ChangeList, ValueGrade};
 pub use decode::{
-    AccountFacts, NeedSet, PreparedAccounts, PreparedBlock, decode, prepare, prepare_for,
+    AccountFacts, NeedSet, PreparedAccounts, PreparedBlock, Unplaced, decode, prepare, prepare_for,
 };
 pub use fact::{
     Class, Coord, Coverage, CrossCheck, Event, FORMAT, Fact, FactKind, FactStream, KeyOrigin,

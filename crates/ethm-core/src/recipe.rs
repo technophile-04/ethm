@@ -47,8 +47,8 @@ const RECIPE_WORK: usize = 1 << 21;
 const VALUES: usize = 1 << 16;
 /// The longest byte string an expression may build.
 const LENGTH: usize = 4096;
-/// Rules in one recipe, and steps in one rule.
-const RULES: usize = 32;
+/// Slots in one recipe, and steps to one slot.
+const STEPS: usize = 32;
 
 /// Why a recipe file was refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -84,7 +84,7 @@ pub struct Recipe {
     /// none it is tried once for each transaction.
     #[serde(default)]
     events: Vec<Topic>,
-    slots: Vec<Rule>,
+    slots: Vec<SlotSteps>,
 }
 
 impl Recipe {
@@ -137,11 +137,11 @@ impl Recipe {
         if self.about.is_empty() || self.source.is_empty() {
             return Err("it does not say what it is for and where that can be read".into());
         }
-        if !(1..=RULES).contains(&self.slots.len()) {
-            return Err(alloc::format!("it has not 1 to {RULES} slots"));
+        if !(1..=STEPS).contains(&self.slots.len()) {
+            return Err(alloc::format!("it has not 1 to {STEPS} slots"));
         }
         let of_log = !self.events.is_empty();
-        self.slots.iter().try_for_each(|rule| rule.check(of_log))
+        self.slots.iter().try_for_each(|slot| slot.check(of_log))
     }
 }
 
@@ -175,13 +175,13 @@ impl TryFrom<String> for Topic {
 /// One way from a start to a slot.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Rule {
+struct SlotSteps {
     from: Start,
     #[serde(default)]
     then: Vec<Level>,
 }
 
-/// Where a rule starts.
+/// Where the way to a slot starts.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Start {
@@ -196,7 +196,7 @@ enum Start {
     Preimage(Expr),
 }
 
-/// One step of a rule.
+/// One step on the way to a slot.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Level {
@@ -279,7 +279,7 @@ enum Kind {
     Strings,
 }
 
-impl Rule {
+impl SlotSteps {
     fn check(&self, of_log: bool) -> Result<(), String> {
         let strings = |ids: &[String]| {
             let sound = !ids.is_empty() && ids.iter().all(|id| !id.is_empty());
@@ -289,8 +289,8 @@ impl Rule {
             Start::Slot(expr) | Start::Preimage(expr) => expr.check(of_log)?,
             Start::Erc7201(ids) | Start::Keccak(ids) => strings(ids)?,
         }
-        if self.then.len() > RULES {
-            return Err(alloc::format!("a rule of more than {RULES} steps"));
+        if self.then.len() > STEPS {
+            return Err(alloc::format!("a slot of more than {STEPS} steps"));
         }
         for level in &self.then {
             match level {
@@ -304,7 +304,7 @@ impl Rule {
                 .iter()
                 .any(|level| !matches!(level, Level::Add(_)));
         if !hashes {
-            return Err("a rule has no hashing step, so nothing checks what it gives".into());
+            return Err("a slot has no hashing step, so nothing checks what it gives".into());
         }
         Ok(())
     }
@@ -633,8 +633,8 @@ impl Hunt<'_> {
         }
     }
 
-    fn try_row(&mut self, row: &Row<'_>, rule: &Rule) {
-        let levels: Vec<Ready> = rule
+    fn try_row(&mut self, row: &Row<'_>, steps: &SlotSteps) {
+        let levels: Vec<Ready> = steps
             .then
             .iter()
             .map(|level| match level {
@@ -644,7 +644,7 @@ impl Hunt<'_> {
                 Level::Add(n) => Ready::Add(U256::from(*n)),
             })
             .collect();
-        let starts: Vec<SlotPath> = match &rule.from {
+        let starts: Vec<SlotPath> = match &steps.from {
             Start::Slot(slots) => {
                 let slots = row.eval(slots);
                 let slots = slots.iter().filter_map(|value| word(value));
@@ -789,11 +789,11 @@ impl Recipes {
                         .collect()
                 };
                 for row in &rows {
-                    for rule in &recipe.slots {
+                    for steps in &recipe.slots {
                         if budget.is_spent() {
                             break;
                         }
-                        hunt.try_row(row, rule);
+                        hunt.try_row(row, steps);
                     }
                 }
             }

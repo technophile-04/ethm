@@ -33,6 +33,7 @@ use crate::{
     },
     hints::HintSet,
     input::BlockInput,
+    keys::Keys,
     recipe::Recipes,
     search::{Found, Scope, Search},
     sets::{Assignment, LayoutSet, Prestate},
@@ -129,7 +130,50 @@ pub struct AccountFacts {
     pub checks: Vec<CrossCheck>,
 }
 
+/// The writes of a block that nothing gave a place. [`hinted`] takes the
+/// hints that do.
+///
+/// [`hinted`]: PreparedBlock::hinted
+pub struct Unplaced<'a> {
+    input: &'a BlockInput,
+    keys: &'a Keys<'a>,
+    slots: Vec<(Address, U256)>,
+}
+
+impl Unplaced<'_> {
+    /// The block.
+    pub fn input(&self) -> &BlockInput {
+        self.input
+    }
+
+    /// The written slots, with who wrote them.
+    pub fn slots(&self) -> &[(Address, U256)] {
+        &self.slots
+    }
+
+    /// The places `recipes` find for them, each checked by its own hash.
+    pub fn recipe_hints(&self, recipes: &Recipes) -> HintSet {
+        recipes.hints(self.input, self.keys, &self.slots)
+    }
+}
+
 impl PreparedAccounts<'_> {
+    /// The writes of the whole block that have no place yet, or none when
+    /// those of these accounts all have one. So the hints for them are those
+    /// for the block, whichever of its accounts somebody asks about.
+    pub fn unplaced(&self) -> Unplaced<'_> {
+        self.block.unplaced()
+    }
+
+    /// See [`PreparedBlock::hinted`].
+    #[must_use]
+    pub fn hinted(self, hints: HintSet) -> Self {
+        Self {
+            block: self.block.hinted(hints),
+            ..self
+        }
+    }
+
     /// The part of [`PreparedBlock::needs`] that is about these accounts.
     pub fn needs(&self) -> NeedSet {
         let mut needs = self.block.needs();
@@ -221,16 +265,13 @@ impl<'a> PreparedBlock<'a> {
         self.input
     }
 
-    /// The written slots that have no place yet, by account.
-    pub fn unplaced(&self) -> Vec<(Address, U256)> {
-        self.search.unplaced(&self.found)
-    }
-
-    /// The places `recipes` find for the slots that have [none
-    /// yet](Self::unplaced), each checked by its own hash. They are used only
-    /// when they are given back as [`hinted`](Self::hinted).
-    pub fn cooked(&self, recipes: &Recipes) -> HintSet {
-        recipes.hints(self.input, self.search.keys(), &self.unplaced())
+    /// The writes that have no place yet.
+    pub fn unplaced(&self) -> Unplaced<'_> {
+        Unplaced {
+            input: self.input,
+            keys: self.search.keys(),
+            slots: self.search.unplaced(&self.found),
+        }
     }
 
     /// Adds hints to those the block was prepared with, without a second

@@ -365,7 +365,7 @@ mainnet at block 26745932
 0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84  the tree has no layout for its code
 ```
 
-`gate` tests a layout that somebody wrote by hand, or a program did, on real writes. When it passes, it is added with the grade `tested`. Nothing the file says of itself counts, and a plain number counts for nothing: it agrees with every write, so a file of one number for each slot would explain all of them. An entry needs 20 writes in 5 blocks that could have shown it wrong. This layout was made to pass:
+`gate` tests a layout that somebody wrote by hand, or a program did, on real writes. When it passes, it is added with the grade `tested`. Nothing the file says of itself counts, and a plain number or an address counts for nothing: it agrees with nearly every write, so a file of one number for each slot would explain all of them. A block counts once, however often it is given. An entry needs 20 writes in 5 blocks that could have shown it wrong. This layout was made to pass:
 
 ```console
 $ ethm-registry gate --network hoodi --rpc fixture:fixtures/chains/hoodi-upgrade --contract 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --from 4317225 --to 4317229 --layout fixtures/mutants/registry/hoodi-proxy-every-slot-a-number.json
@@ -374,11 +374,11 @@ layout 0xb6f0fd5dab6decb68c3f613f37795c711ec8328e76fd243a5f68b40b48cf813e for co
   no grade: flags, 0 of 1 writes could have shown it wrong
   no grade: slot51, 0 of 1 writes could have shown it wrong
   rejected: `slot51` is no name: say what the slot is for, or leave it out
-  rejected: none of the 3 writes it explains could have shown it wrong: plain numbers and raw bytes agree with every write
+  rejected: none of the 3 writes it explains could have shown it wrong: plain numbers, raw bytes and addresses agree with nearly every write
 error: the layout does not pass, for 2 reasons
 ```
 
-In a pull request, run it with `--check`, which writes nothing. It exits 0 or 4. [ADR 0011](docs/adr/0011-a-layout-earns-tested-only-from-writes-that-could-have-shown-it-wrong.md) has the rule.
+In a pull request, run it with `--check`, which writes nothing. It exits 0 or 4. [ADR 0012](docs/adr/0012-a-layout-earns-tested-only-from-writes-that-could-have-shown-it-wrong.md) has the rule.
 
 `archive` keeps each block with its Change List, which nodes drop after about a day and a half. It runs until it is stopped, and asks again for every block it misses. `--fallback-bal-rpc` names a second node for those. `compare` holds two archives that were filled apart against each other. These are the blocks around the fork on Hoodi. The first of them commits to nothing:
 
@@ -435,8 +435,8 @@ chain 560048 block 4317227 0x8e95616529b9940f134b2f9e2a87a88a7c408b6e4137819619f
   snapshot 1 0x98acec26df6acbd15a3b98447819f61e20f8f0467ed345d358ab59088f940616
   stream 0x9c278ffca2f21c6eca5ff076cb411995446ee42980be764c24c75d091623a5c1
 most unnamed writes, 10 of 10
-      9  0x1C87Bd84A7bfF6912e400F9dd30F978559cD9804  code not read
       9  0x2B8Be56d335A03aDedE334aFC42e7A1Cb4Ed1C70  code not read
+      9  0x1C87Bd84A7bfF6912e400F9dd30F978559cD9804  code 0x2df7767cb1a38c9d419d4bf7ec3f4fcfb3d5c1822a5740a7fd4521f15a8b1fa5
       4  0x3cbb0D8A74Ed7f677C3Ef3D22e4001E84e33137f  code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
       2  0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02  code not read
       2  0x219d33E6FCD0c8cdbc12b10205592F286D458a33  code not read
@@ -449,7 +449,7 @@ most unnamed writes, 10 of 10
 
 `ethm show`, `tail` and `diff` use the recipes and the hints of the registry you give them, and mark a place that comes from one with `(hint)`.
 
-`score --keep` puts the rows into the tree, and `probe --worst 20` starts with the contracts that would name the most. `snapshot --verify` checks a whole tree with no network. All of them exit 4 when a check fails and 5 when something is not available. [ADR 0009](docs/adr/0009-a-registry-is-a-tree-of-files-under-one-hash.md) has the reasons, and [ADR 0010](docs/adr/0010-a-recipe-is-data-that-makes-key-hints.md) those for recipes and traces.
+`score --keep` puts the rows into the tree, and `probe --worst 20` starts with the contracts that would name the most. `snapshot --verify` checks a whole tree with no network. All of them exit 4 when a check fails and 5 when something is not available. [ADR 0009](docs/adr/0009-a-registry-is-a-tree-of-files-under-one-hash.md) has the reasons, and [ADR 0011](docs/adr/0011-a-recipe-is-data-that-makes-key-hints.md) those for recipes and traces.
 
 ## Crates
 

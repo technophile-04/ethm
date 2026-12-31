@@ -13,6 +13,8 @@ use serde_json::Value;
 /// Two contracts keep a list of accounts here with a mapping to its places.
 /// The last keys of it are in no transaction.
 const BLOCK: u64 = 4_317_227;
+/// One of the two.
+const LISTED: &str = "0x1c87bd84a7bff6912e400f9dd30f978559cd9804";
 const MAINNET: &str = "fixtures/blocks/mainnet-26743249-reth.json";
 
 /// A registry with the recipes of this build and the hints of a block of the
@@ -64,6 +66,43 @@ fn a_registry_places_what_a_live_block_does_not_show() {
         assert!(with.contains("dark 13 (38%)"), "{verb}: {with}");
         // The hash was checked here, and who found the key is said beside it.
         assert!(with.contains("  chain hash (hint)\n"), "{verb}: {with}");
+    }
+}
+
+/// A question about one contract reads less of the block, and says the same
+/// of it.
+#[test]
+fn a_registry_places_the_writes_of_one_contract_as_those_of_the_block() {
+    let user = User::on(HOODI);
+    let registry = registry(&user);
+    let number = BLOCK.to_string();
+    let of = |line: &[&str]| {
+        let answer = user.run(&[line, &["--registry", &registry, "--json"]].concat());
+        let answer = answer.json();
+        let mut facts = match &answer["data"]["blocks"] {
+            Value::Array(blocks) => blocks[0]["facts"].as_array().unwrap().clone(),
+            _ => answer["data"]["facts"].as_array().unwrap().clone(),
+        };
+        facts.retain(|fact| {
+            fact["account"]
+                .as_str()
+                .unwrap()
+                .eq_ignore_ascii_case(LISTED)
+        });
+        facts
+    };
+    let whole = of(&["show", &number]);
+    let is_supplied = |fact: &&Value| fact["grades"]["key_origin"] == "supplied";
+    assert!(whole.iter().filter(is_supplied).count() > 0, "{whole:?}");
+    let one = ["tail", LISTED, "--from", &number, "--block", &number];
+    let one = of(&one);
+    assert_eq!(one.len(), whole.len());
+    for (one, whole) in one.iter().zip(&whole) {
+        assert_eq!(
+            (&one["slot"], &one["path"]),
+            (&whole["slot"], &whole["path"])
+        );
+        assert_eq!(one["grades"], whole["grades"]);
     }
 }
 

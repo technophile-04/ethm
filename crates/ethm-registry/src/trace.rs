@@ -23,7 +23,7 @@ const RUN: Duration = Duration::from_secs(60);
 
 /// Gives every `KECCAK256` input of a run once. In JavaScript because every
 /// client that traces runs it, and none names a tracer of its own for this
-/// that the others have. An input over 1,024 bytes is no key with its slot.
+/// that the others have. It leaves out what [`inputs_of`] would drop.
 const TRACER: &str = "{seen:{},step:function(log){if(log.op.toString()=='KECCAK256'){\
 var from=log.stack.peek(0).valueOf(),size=log.stack.peek(1).valueOf();\
 if(size>=32&&size<=1024){this.seen[toHex(log.memory.slice(from,from+size))]=1}}},\
@@ -49,9 +49,15 @@ impl TraceNode {
     }
 }
 
-/// The byte strings in the answer of the tracer.
+/// The longest input that is taken. A longer one is no key with its slot.
+const LONGEST: usize = 1024;
+
+/// The byte strings in the answer of the tracer, without those over
+/// [`LONGEST`]: a node need not run the tracer it was given.
 fn inputs_of(answer: Value) -> Option<Vec<Bytes>> {
-    serde_json::from_value(answer).ok()
+    let mut inputs: Vec<Bytes> = serde_json::from_value(answer).ok()?;
+    inputs.retain(|input| input.len() <= LONGEST);
+    Some(inputs)
 }
 
 impl TraceSource for TraceNode {
@@ -131,10 +137,11 @@ pub fn collect_hints(
     let (layouts, none) = (LayoutSet::empty(), HintSet::default());
     let mut prepared = prepare(block, &layouts, &none);
     if let Some(registry) = registry {
-        let supplied = registry.supplied(&prepared)?;
+        let supplied = registry.supplied(&prepared.unplaced())?;
         prepared = prepared.hinted(supplied);
     }
     let open = prepared.unplaced();
+    let open = open.slots();
     let mut wrote: BTreeMap<u64, Vec<U256>> = BTreeMap::new();
     for account in block.change_list().accounts() {
         for slot in &account.storage_changes {

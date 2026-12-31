@@ -285,11 +285,13 @@ fn placed(
     let mut supplied = HintSet::default();
     if let Some(registry) = registry {
         let all = registry.recipes().map_err(ChooseError::Registry)?;
-        let cooked = block.cooked(&all);
-        let block = block.hinted(cooked.clone());
+        let computed = block.unplaced().recipe_hints(&all);
+        let block = block.hinted(computed.clone());
         recipes = Some(Tier::of(&block.decode(&known)));
-        let kept = registry.hints(&block).map_err(ChooseError::Registry)?;
-        supplied = cooked.with(kept.clone());
+        let kept = registry
+            .hints(&block.unplaced())
+            .map_err(ChooseError::Registry)?;
+        supplied = computed.with(kept.clone());
         stream = block.hinted(kept).decode(&known);
         hints = Some(Tier::of(&stream));
         let kept = registry

@@ -185,8 +185,8 @@ pub(crate) fn run(args: &Args) -> Result {
     };
     let decode = |input: &BlockInput| {
         let prepared = prepare(input, &layouts, &hints);
-        let cooked = prepared.cooked(&recipes);
-        prepared.hinted(cooked).decode(&prestate)
+        let computed = prepared.unplaced().recipe_hints(&recipes);
+        prepared.hinted(computed).decode(&prestate)
     };
 
     let mut total = Tally::default();

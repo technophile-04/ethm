@@ -89,11 +89,16 @@ fn block(n: u64, parent: B256, writes: &[(U256, Vec<U256>)]) -> RecordedBlock {
 
 /// `count` blocks of a token. In each, two holders send each other a part of
 /// what they have, the owner changes, the supply grows and a blob is written.
+/// The token has 18 decimals, so its amounts have more than 64 bits.
 fn chain(count: u64) -> Vec<(RecordedBlock, B256)> {
     let mut parent = B256::ZERO;
     let mut blocks = Vec::new();
     for n in 1..=count {
-        let number = |base: u64| [base + n, base + n + 100].map(U256::from).to_vec();
+        let unit = U256::from(10).pow(U256::from(18));
+        let number = |base: u64| {
+            let both = [base + n, base + n + 100];
+            both.map(|whole| U256::from(whole) * unit).to_vec()
+        };
         let writes = [
             (
                 U256::ZERO,
@@ -133,6 +138,7 @@ fn file(storage: Value) -> Vec<u8> {
         "t_bytes32": plain("bytes32", "bytes", 32),
         "t_balances": mapping("t_address", "t_uint256"),
         "t_blobs": mapping("t_bytes32", "t_uint256"),
+        "t_delegates": mapping("t_address", "t_address"),
         "t_wide": { "encoding": "inplace_array", "label": "uint256[1000]",
             "numberOfBytes": "32000", "value": "t_uint256", "length": 1000 },
         "t_gap": { "encoding": "inplace_array", "label": "uint256[50]",
@@ -142,7 +148,7 @@ fn file(storage: Value) -> Vec<u8> {
     // A type nothing uses is no error, but a file should not have one.
     let uses = |id: &str| {
         used.contains(id)
-            || ["t_balances", "t_blobs", "t_wide", "t_gap"]
+            || ["t_balances", "t_blobs", "t_delegates", "t_wide", "t_gap"]
                 .iter()
                 .any(|outer| used.contains(outer))
     };
@@ -191,8 +197,8 @@ fn a_layout_that_says_what_a_token_keeps_earns_the_grade() {
     let proposal = Proposal::read(&file(honest()), None).unwrap();
     let judged = judged(&proposal, 12, &tree);
     assert_eq!(judged.reasons, []);
-    // A plain number has a name nobody could have tested, so it gets none.
-    // The owner has too few writes, and that takes nothing from the others.
+    // A plain number has a name nobody could have tested, so it gets none, and
+    // an address passes for one. That takes nothing from the others.
     assert_eq!(judged.tested, ["balances", "paused"]);
     let untested: Vec<_> = judged.untested.iter().map(|one| &*one.entry).collect();
     assert_eq!(untested, ["cap", "owner", "totalSupply"]);
@@ -229,6 +235,12 @@ fn a_layout_made_to_explain_every_bit_is_refused() {
     // A mapping that takes any key to any value.
     let blobs = json!([{ "label": "records", "slot": "2", "type": "t_blobs" }]);
     assert!(vacuous(&refused(blobs)));
+    // An amount is below 2^160, so it passes for an address, and a key that
+    // is one does not make it one.
+    let treasury = json!([{ "label": "treasury", "slot": "1", "type": "t_address" }]);
+    assert!(vacuous(&refused(treasury)));
+    let delegates = json!([{ "label": "delegates", "slot": "2", "type": "t_delegates" }]);
+    assert!(vacuous(&refused(delegates)));
 
     // An honest entry does not carry the others through.
     let with = |entry: Value| {
@@ -315,6 +327,42 @@ fn too_little_evidence_is_refused_and_says_what_is_missing() {
     assert_eq!(gate.judge(&tree).unwrap().reasons, [Reason::Unseen(1)]);
 }
 
+/// Two blocks given over and over are the evidence of two blocks. A branch
+/// with a block of the same number is no third one.
+#[test]
+fn a_block_that_is_given_again_counts_once() {
+    let scratch = Scratch::new();
+    let tree = LocalTree::new(&scratch.0);
+    let proposal = Proposal::read(&file(honest()), None).unwrap();
+    let two = chain(2);
+    let branch = block(
+        2,
+        two[0].0.hash,
+        &[(keyed(2, word(holder(0))), vec![U256::ONE])],
+    );
+    let over = |rounds: usize| {
+        let mut gate = Gate::new(&proposal, None);
+        for (block, parent) in std::iter::repeat_n(&two, rounds).flatten() {
+            let (input, _) = block.check().unwrap();
+            gate.alone(&input, Some(*parent), &codes()).unwrap();
+        }
+        let (input, _) = branch.check().unwrap();
+        gate.alone(&input, Some(two[0].0.hash), &codes()).unwrap();
+        gate.judge(&tree).unwrap()
+    };
+    let (once, often) = (over(1), over(10));
+    assert_eq!(
+        often.reasons,
+        [Reason::Few {
+            entry: "balances".into(),
+            writes: 9,
+            blocks: 2
+        }]
+    );
+    assert_eq!(often.reasons, once.reasons);
+    assert_eq!(often.envelope, once.envelope);
+}
+
 /// Whoever writes a layout can write its evidence too.
 #[test]
 fn evidence_that_came_with_a_layout_counts_only_against_it() {
@@ -382,7 +430,7 @@ fn the_job_exits_with_4_and_the_reasons_or_with_0_and_the_evidence() {
     let flat = json!([{ "label": "slot1", "slot": "1", "type": "t_uint256" }]);
     fs::write(path("flat.json"), file(flat)).unwrap();
     fs::write(path("broken.json"), b"{}").unwrap();
-    let run = |layout: &str, more: &[&str]| {
+    let run_on = |files: &[String], layout: &str, more: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_ethm-registry"))
             .current_dir(fixtures())
             .env_clear()
@@ -392,18 +440,26 @@ fn the_job_exits_with_4_and_the_reasons_or_with_0_and_the_evidence() {
             .arg(path(layout))
             .arg("--codes")
             .arg(path("codes.json"))
-            .args(&args)
+            .args(files)
             .args(more)
             .output()
             .unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
         (output.status.code().unwrap(), text)
     };
+    let run = |layout: &str, more: &[&str]| run_on(&args, layout, more);
     let (code, text) = run("flat.json", &[]);
     assert_eq!(code, 4, "{text}");
     assert!(text.contains("rejected: `slot1` is no name"), "{text}");
     assert!(text.contains("rejected: none of the 24 writes"), "{text}");
     assert_eq!(run("broken.json", &[]).0, 4);
+    assert!(!path("tree").exists());
+
+    // The files of two blocks, given ten times.
+    let again: Vec<&str> = args[..4].iter().map(String::as_str).collect();
+    let (code, text) = run_on(&[], "good.json", &again.repeat(10));
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("9 in 2 blocks"), "{text}");
     assert!(!path("tree").exists());
 
     assert_eq!(run("good.json", &["--check"]).0, 0);

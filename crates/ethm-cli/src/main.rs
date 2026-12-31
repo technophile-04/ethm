@@ -83,7 +83,7 @@ fn recorded(
     // Only one that was asked for here. The one of the environment names a
     // live block, and may not be there where a file is read.
     if globals.registry.is_some() {
-        let supplied = ask::pinned(globals)?.supplied(&prepared)?;
+        let supplied = ask::pinned(globals)?.supplied(&prepared.unplaced())?;
         prepared = prepared.hinted(supplied);
     }
     let stream = prepared.decode(&Prestate::empty());

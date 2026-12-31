@@ -183,6 +183,17 @@ fn audit(
     Ok(())
 }
 
+/// Whether a reader takes as many recipes as these files have.
+fn count_recipes(files: &Files) -> Result<(), RegistryError> {
+    let recipes = files.keys().filter(|file| file.starts_with("recipes/"));
+    let recipes = recipes.count();
+    if recipes > Recipes::MOST {
+        let problem = format!("{recipes} recipes, and a reader takes {}", Recipes::MOST);
+        return Err(RegistryError::invalid(path::RECIPES, problem));
+    }
+    Ok(())
+}
+
 /// The layouts a snapshot with these files has.
 fn layouts_of<'a>(
     tree: &'a LocalTree,
@@ -234,12 +245,7 @@ pub fn seal(tree: &LocalTree) -> Result<Snapshot, RegistryError> {
         }
         files.insert(file, hash);
     }
-    let recipes = files.keys().filter(|file| file.starts_with("recipes/"));
-    let recipes = recipes.count();
-    if recipes > Recipes::MOST {
-        let problem = format!("{recipes} recipes, and a reader takes {}", Recipes::MOST);
-        return Err(RegistryError::invalid(path::RECIPES, problem));
-    }
+    count_recipes(&files)?;
     let is_gone = |file: &String| file.starts_with("layouts/") && !files.contains_key(file);
     let layout_gone = known.keys().any(is_gone);
     for (file, hash) in &files {
@@ -323,6 +329,7 @@ pub fn verify(tree: &LocalTree, number: Option<u64>) -> Result<(Snapshot, usize)
         RegistryError::invalid(path::LATEST, "there is no snapshot with that number")
     })?;
     let files = files_of(tree, &wanted)?;
+    count_recipes(&files)?;
     // Every hash first: a file is only looked into when the ones it refers to
     // are the published ones.
     for (file, hash) in &files {

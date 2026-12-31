@@ -174,10 +174,12 @@ fn only_a_write_that_could_have_shown_a_value_wrong_tells() {
             { "label": "balances", "slot": "2", "type": "t_balances" },
             { "label": "blobs", "slot": "3", "type": "t_blobs" },
             { "label": "name", "slot": "4", "type": "t_string" },
+            { "label": "delegates", "slot": "5", "type": "t_delegates" },
         ]),
         json!({
             "t_balances": map("t_address", "t_uint256"),
             "t_blobs": map("t_uint256", "t_uint256"),
+            "t_delegates": map("t_address", "t_address"),
         }),
     ));
     let who = U256::from_be_slice(TOKEN.as_slice());
@@ -195,13 +197,22 @@ fn only_a_write_that_could_have_shown_a_value_wrong_tells() {
     let (zero, one) = (U256::ZERO, U256::from(1));
 
     assert_eq!(telling(at(0), one, zero), ["paused"]);
-    assert_eq!(telling(at(0), who << 8, zero), ["owner"]);
-    assert_eq!(telling(at(0), zero, who << 8), ["owner"]);
-    // A small number passes for an address.
-    assert!(telling(at(0), U256::from(7) << 8, zero).is_empty());
+    // Every number of up to 160 bits passes for an address, so one never tells,
+    // and the key before it says nothing of it.
+    let amount = U256::from(12_345) * U256::from(10).pow(U256::from(18));
+    for value in [who, amount, U256::from(7)] {
+        assert!(telling(at(0), value << 8, zero).is_empty());
+        assert!(telling(at(0), zero, value << 8).is_empty());
+        assert!(telling(keyed(5, who), value, zero).is_empty());
+    }
     assert!(telling(at(1), who, zero).is_empty());
     assert_eq!(telling(keyed(2, who), one, zero), ["balances"]);
-    assert!(telling(keyed(2, one), one, zero).is_empty());
+    // The most an amount or an id used as a key is expected to be.
+    let widest = (one << 128) - one;
+    for number in [one, amount, widest] {
+        assert!(telling(keyed(2, number), one, zero).is_empty());
+    }
+    assert_eq!(telling(keyed(2, widest + one), one, zero), ["balances"]);
     assert!(telling(keyed(3, who), one, zero).is_empty());
     let mut text = [0u8; 32];
     text[..10].copy_from_slice(b"Tether USD");

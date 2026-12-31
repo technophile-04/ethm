@@ -60,6 +60,8 @@ fn a_common_word_is_held_against_a_getter_only_when_the_types_fit() {
                 "of_number": mapping("uint256", "uint256"),
                 "listed": mapping("address", "bool"),
                 "of_two": mapping("address", "of_address"),
+                "list": { "encoding": "dynamic_array", "label": "uint256[]", "numberOfBytes": "32", "value": "uint256" },
+                "lists": mapping("address", "list"),
             },
         });
         let layout = Layout::parse(file.to_string().as_bytes()).unwrap();
@@ -83,6 +85,8 @@ fn a_common_word_is_held_against_a_getter_only_when_the_types_fit() {
         // do something.
         ("balances", "of_number"),
         ("balances", "of_two"),
+        // The length of a list is no balance.
+        ("balances", "lists"),
         ("allowed", "listed"),
         ("balances", "uint256"),
     ] {

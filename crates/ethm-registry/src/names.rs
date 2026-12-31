@@ -161,8 +161,8 @@ fn is_alias(label: &str, function: &str) -> bool {
 }
 
 /// Whether the entry could hold what the getter returns, wherever it is: its
-/// keys have the types of the getter's arguments, and no value under them is
-/// narrower than the answer. The owners of a wallet are in a mapping from an
+/// keys have the types of the getter's arguments, and a value under them is as
+/// wide as the answer. The length of a list is no such value. The owners of a wallet are in a mapping from an
 /// address, and `ownerOf` takes a number. A list of who is allowed holds a
 /// `bool`, and `allowance` gives an amount.
 fn could_be(layout: &Layout, label: &str, view: &ViewCall, getter: &GetterSlot) -> bool {
@@ -186,7 +186,7 @@ fn could_be(layout: &Layout, label: &str, view: &ViewCall, getter: &GetterSlot) 
         if !under.is_empty() {
             return under
                 .iter()
-                .all(|hit| takes(hit) && hit.bits >= getter.bits);
+                .any(|hit| takes(hit) && hit.kind != ValueKind::Length && hit.bits >= getter.bits);
         }
     }
     false
@@ -256,4 +256,51 @@ pub fn note_names(
         tree.note(&envelope)?;
     }
     Ok(noted)
+}
+
+#[cfg(test)]
+mod tests {
+    use ethm_eip8317::SlotPath;
+    use serde_json::json;
+
+    use super::*;
+
+    /// A token that packs a balance of 128 bits beside its other fields. No
+    /// recorded contract does, so the getter's answer is made here.
+    #[test]
+    fn a_field_beside_others_can_be_what_a_getter_returns() {
+        let value = |kind: &str, bytes: &str| json!({ "encoding": "inplace", "decodeAs": kind, "label": kind, "numberOfBytes": bytes });
+        let mapping = |value: &str| json!({ "encoding": "mapping", "label": "mapping", "numberOfBytes": "32", "key": "address", "value": value });
+        let file = json!({
+            "compiler": { "language": "Solidity", "version": "0.8.24" },
+            "context": { "codeHashes": [B256::ZERO] },
+            "storage": [
+                { "label": "balances", "slot": "0", "type": "packed" },
+                { "label": "_balances", "slot": "1", "type": "flags" },
+            ],
+            "types": {
+                "address": value("address", "20"),
+                "bool": value("bool", "1"),
+                "uint128": value("uint", "16"),
+                "account": { "encoding": "inplace_struct", "label": "struct Account", "numberOfBytes": "32", "members": [
+                    { "label": "frozen", "slot": "0", "type": "bool" },
+                    { "label": "amount", "slot": "0", "offset": 1, "type": "uint128" },
+                ] },
+                "packed": mapping("account"),
+                "flags": mapping("bool"),
+            },
+        });
+        let layout = Layout::parse(file.to_string().as_bytes()).unwrap();
+        let call = format!("balanceOf(address)(uint256) {}", Address::repeat_byte(0x11));
+        let view = given(Address::ZERO, &[call]).unwrap().remove(0);
+        let getter = |bits| GetterSlot {
+            slot: U256::from(9),
+            path: SlotPath::slot(U256::from(9)),
+            lo: 0,
+            bits,
+        };
+        assert!(could_be(&layout, "balances", &view, &getter(128)));
+        assert!(!could_be(&layout, "balances", &view, &getter(256)));
+        assert!(!could_be(&layout, "_balances", &view, &getter(128)));
+    }
 }

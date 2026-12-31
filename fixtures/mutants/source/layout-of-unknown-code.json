@@ -1,7 +1,7 @@
 {
   "about": "A layout is made for a proxy when nothing says which code it runs.",
   "file": "crates/ethm-views/src/layout.rs",
-  "find": "        .running()\n        .filter(|(_, code_hash)| *code_hash != KECCAK256_EMPTY)\n        .ok_or(ProbeError::Unbound)?;",
+  "find": "        .running()\n        .filter(|(_, code_hash)| *code_hash != KECCAK256_EMPTY)\n        .ok_or(Problem::Unbound)?;",
   "replace": "        .running()\n        .unwrap_or((target, KECCAK256_EMPTY));",
   "package": "ethm-views",
   "test": "getters",

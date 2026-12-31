@@ -17,7 +17,7 @@ use ethm_core::{Class, Fact, LayoutSet, prepare};
 use ethm_eip8317::{Layout, LayoutEnvelope, LayoutPart, PartRole, Step};
 use ethm_providers::{Fetch, FetchFrom, Unsent, Web, in_parallel};
 use ethm_registry::{Getters, Layouts, from_source};
-use ethm_state::{CodeIdentity, Delegate, Header, Source, State, StatePoint, Target};
+use ethm_state::{CodeIdentity, Delegate, Header, Source, Sourcify, State, StatePoint, Target};
 use ethm_views::{BlockEnv, Simulation, ToldState, ViewCall, ViewSpec, probe_layout_told};
 
 use crate::{
@@ -197,9 +197,8 @@ fn fetched(
     holder: Address,
     code_hash: B256,
 ) -> Result<Option<Described>, ()> {
-    const FIELDS: &str = "abi,storageLayout,sources,compilation,runtimeBytecode.onchainBytecode";
     let fetch = Fetch {
-        url: format!("https://sourcify.dev/server/v2/contract/{chain_id}/{holder}?fields={FIELDS}"),
+        url: Sourcify::url(chain_id, holder),
         body: None,
         from: FetchFrom::Us,
     };

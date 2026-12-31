@@ -28,11 +28,11 @@ python3 tools/reference-decoder/verify.py
 Snapshots in `crates/ethm-cli/tests/snapshots` hold the text, and a test runs the examples in `README.md` and `crates/ethm-cli/skills`. When the text changes, write both again and read the diff. `ethm-registry` examples are held by its `tests/jobs.rs` and edited by hand:
 
 ```sh
-ETHM_UPDATE_SNAPSHOTS=1 cargo test -p ethm-cli --test diff --test chain
+ETHM_UPDATE_SNAPSHOTS=1 cargo test -p ethm-cli --test diff --test chain --test told
 ETHM_UPDATE_EXAMPLES=1 cargo test -p ethm-cli --test skills
 ```
 
-Record a live block, written only if it passes its checks:
+Record a live block, written only if its checks pass:
 
 ```sh
 cargo xtask record --chain hoodi --rpc <url> --block <number>
@@ -51,7 +51,7 @@ Measure the key search on blocks elsewhere. The `stream hashes` line must stay t
 cargo xtask bench --blocks <dir> [--codes <file>]
 ```
 
-Time a warm daemon on the recorded chains. Each line's hash must stay the same:
+Time a warm daemon. Each hash must stay the same:
 
 ```sh
 cargo xtask bench-state
@@ -64,7 +64,7 @@ ethm-cli        the `ethm` binary: arguments, text, JSON, skills, MCP
 ethm-daemon     sessions, handles, baselines, head and reorg feed
 ethm-query      what a question is answered, as a node tells it
 ethm-registry   layouts, evidence, recipes, hints, archive, gate; `ethm-registry` binary
-ethm-views      local revm, Read Sets, why, the getter probe
+ethm-views      local revm, Read Sets, why, sim, the getter probe
 ethm-state      backends, trusted headers, slot journal, code identity
 ethm-providers  what was told: nodes, ABIs, names, history, chain profiles
 ethm-core       checks, key search, Facts, canonical bytes         <- ethm-wasm
@@ -98,6 +98,7 @@ A crate depends only on crates below it, and `ethm-providers` on no kernel crate
 - The jobs of `ethm-registry` are behind its feature `ops`, and `ethm` never links them.
 - A View that is skipped over a block gives what a run there gives (P8), and the steps of its change join up (P9). Anything a run can read goes into its Read Set.
 - Only `Rpc` asks a node what is told, and all of an answer is of one block. A told value never says `proven`.
+- `sim` never sends. It prints every difference between the node's run and the local one.
 - A number is scaled only by a Unit Rule or `--unit`. A symbol never resolves a target.
 - The daemon returns typed data and never text. A session's answers do not depend on other sessions.
 
@@ -108,7 +109,7 @@ A crate depends only on crates below it, and `ethm-providers` on no kernel crate
 - **Fixtures are what a node served, verbatim.** `fixtures/blocks/<chain>-<number>-<client>.json` holds the header, its RLP, the Change List, the transactions and the receipts. The client name is the node's own `web3_clientVersion`. The one exception is the Change List of Hoodi 4,219,716, which `xtask/src/rebuild.rs` made from a trace.
 - **`fixtures/contracts/getters.sol` has functions that only look like getters.** The command in it makes `getters.hex`. A new way to fool the probe goes there.
 - **Mainnet headers have no Change List commitment until the fork.** `verify::change_list` returns `NotCommitted` for them, and `ChangeList::unverified` is the labelled way in.
-- **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, what to corrupt in it and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them. When you add a check to `verify`, add a mutant that only that check catches. The subdirectories hold those of other tests. In `source` are changes to the code itself, which `cargo xtask guardrails` makes in a copy of the workspace.
-- **Guardrails are tested too.** Before a dependency rule in `guardrails.rs`, add a graph that breaks it.
+- **A stored mutant is a file in `fixtures/mutants`.** It names a recorded block, what to corrupt in it and the error that must come back. `crates/ethm-core/tests/mutants.rs` runs them. A new check in `verify` needs a mutant that only it catches. The subdirectories hold those of other tests. In `source` are changes to the code, which `cargo xtask guardrails` makes in a copy.
+- **Guardrails are tested too.** Add a graph that breaks a dependency rule before the rule.
 - **A test daemon needs a home of its own.** `ETHM_HOME` with a short path: a socket path has at most 103 bytes. `tests/common` in `ethm-cli` makes one and stops the daemon after. A rebuilt binary replaces it.
-- **A recording answers only what was asked when it was made.** Exit 5 on `fixture:` means that a question is missing. The new recording must answer every question before it replaces the old one.
+- **A recording answers only what was asked when it was made.** Exit 5 on `fixture:` means a question is missing. The new one must answer every question before it replaces the old one.

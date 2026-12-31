@@ -17,7 +17,7 @@ use crate::{
     scope::Span,
     text::{self, ether, plural, short, standing},
     words::{
-        QUOTE_CHARS, address, escaped, grades, grouped, label, path, quoted, raw, typed, word,
+        QUOTE_CHARS, Room, address, escaped, grades, grouped, label, path, quoted, raw, typed, word,
     },
 };
 
@@ -94,7 +94,7 @@ fn layout(layout: Option<&LayoutLine>, source: bool) -> String {
 
 fn value(value: &LiveValue, bytes: &[u8]) -> String {
     let shown = if value.valid {
-        typed(bytes, value.kind, value.bits)
+        typed(bytes, value.kind, value.bits, Room::Ends)
     } else {
         format!("{} (not a value of its type)", raw(bytes))
     };
@@ -382,7 +382,7 @@ fn proof(place: &SlotPath, slot: U256) -> Vec<Line> {
     let mut at = place.root().eval();
     let mut lines = vec![Line::from(format!(
         "  start       {} = {}",
-        path(&SlotPath::at(place.root().clone())),
+        path(&SlotPath::at(place.root().clone()), Room::Ends),
         whole(at)
     ))];
     for step in place.steps() {
@@ -693,8 +693,8 @@ fn write(fact: &Fact) -> Vec<Part> {
             let end = u32::from(value.lo) + u32::from(value.bits) - 1;
             let line = format!(
                 "value       {} = {} · bits {}-{end}",
-                crate::words::name(storage, position),
-                crate::words::shown(value, &value.new),
+                crate::words::name(storage, position, Room::Ends),
+                crate::words::shown(value, &value.new, Room::Ends),
                 value.lo,
             );
             parts.push(part("value", 1, line));
@@ -707,14 +707,14 @@ fn write(fact: &Fact) -> Vec<Part> {
     }
     let place = match &storage.path {
         Some(place) if place.has_hash_step() => {
-            let mut lines = vec![format!("place       {}", path(place)).into()];
+            let mut lines = vec![format!("place       {}", path(place, Room::Ends)).into()];
             lines.extend(proof(place, storage.slot));
             lines
         }
         Some(place) => vec![
             format!(
                 "place       {}: a fixed slot, with no hash to check",
-                path(place)
+                path(place, Room::Ends)
             )
             .into(),
         ],

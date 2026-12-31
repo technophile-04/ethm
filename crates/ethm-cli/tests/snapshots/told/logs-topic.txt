@@ -1,0 +1,7 @@
+$ ethm logs Transfer --involving 0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc --last 20 --top 10
+mainnet every contract · Transfer · blocks 26,752,628..26,752,647 (3 min) · rpc
+3 events in 2 transactions
+@e1 block 26,752,631  0x8847…c858 @c1  from 0xb4e1…c9dc @c2, to 0x9a9a…fc70 @c3, value 253.713765 "U\u{cbd}DC" · @tx1
+@e2 block 26,752,629  USDC 0xa0b8…eb48 @c4  from 0xb4e1…c9dc, to 0xd94e…9e04 @c5, value 0.222546 "USDC" · @tx2
+@e3 block 26,752,629  WETH 0xc02a…6cc2 @c6  from 0xd90a…e1f8 @c7, to 0xb4e1…c9dc, value 0.000140761 "WETH" · @tx2
+next     ethm inspect @e1 · ethm show @tx1

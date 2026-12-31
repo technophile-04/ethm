@@ -110,6 +110,10 @@ _Avoid_: History, feed
 A transaction, or several in order, run on the state of a block and never sent.
 _Avoid_: Dry run, trace, preview
 
+**Override**:
+Something that a **Simulation** takes to be there and that is not: a balance, a slot, code, or what a getter returns. An answer says how many it was made with.
+_Avoid_: Cheat, mock, patch
+
 **Amount**:
 A quantity of a token: its whole number, the token's decimals and the token.
 _Avoid_: Value, balance
@@ -155,6 +159,10 @@ _Avoid_: Slot name, cached call
 **Read Set**:
 Everything a **View** read while it ran: storage slots, account balances, account code and block environment fields. A change to any of them is the only thing that can change the **View**.
 _Avoid_: Access list, dependency cache
+
+**Access Hint**:
+The places that a node expects a run to read. It chooses what is proven first and is no evidence: the **Read Set** is what the run read.
+_Avoid_: Access list (for a **Read Set**), prefetch list
 
 **Step**:
 One point where a **View** moved: another block with its clock, or the writes at one block access index. A step holds the answer right before and right after, and the **Facts** that made it. The steps of a block join up from the old value to the new one.

@@ -26,7 +26,7 @@ use crate::{
     scope::Strict,
     text::{plural, scaled},
     why,
-    words::{self, grouped, label, quoted},
+    words::{self, Room, WHOLE_BYTES, grouped, label, quoted},
 };
 
 pub(crate) use card::{card, next};
@@ -302,18 +302,6 @@ fn money(chain: ChainId, line: Line, it: &Money, signs: bool) -> Line {
         }
     }
 }
-
-/// How much of a value is printed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Room {
-    /// Its ends, for a line that has other things in it.
-    Ends,
-    /// All of it, unless it is long.
-    Whole,
-}
-
-/// The longest bytes that are printed whole.
-const WHOLE_BYTES: usize = 32;
 
 fn value(chain: ChainId, line: Line, it: &Shown, room: Room) -> Line {
     match (&it.reading, &it.value) {

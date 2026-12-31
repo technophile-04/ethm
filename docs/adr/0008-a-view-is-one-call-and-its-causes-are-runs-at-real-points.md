@@ -1,5 +1,7 @@
 # A View is one call, and its causes are runs at real points
 
+Amended by [ADR 0018](0018-access-hint-chooses-what-to-prove-first.md), which asks a node what to prove first, and [ADR 0019](0019-a-simulation-compares-the-node-with-a-local-run.md), which runs transactions beside Views.
+
 `ethm-views` runs a contract's own function in a local EVM on state that `ethm-state` checked, and records everything the run read in a **Read Set**. When the answer moves, it says which writes moved it.
 
 **A View is a call and nothing else.** A transaction also loads its sender, pays the block's beneficiary and warms accounts. None of that is the function's doing, and in the Read Set it would make every View depend on an account that moves in every block. So a View takes `revm`'s way for system calls: the caller is the zero address, no value is sent, and 50 million gas is the most it may use, which is what the largest clients allow `eth_call`.

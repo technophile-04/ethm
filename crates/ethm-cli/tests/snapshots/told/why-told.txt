@@ -1,0 +1,7 @@
+$ ethm why 0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640 slot0 --last 5
+mainnet UniswapV3Pool 0x88e6…5640 @c3 slot0() @v1 · blocks 26,752,635..26,752,639 (48 s) · rpc · partial abi
+moved    sqrtPriceX96 1,586.057373 → 1,586.095792 "USDC" per "WETH" · in 2 of 5 blocks
+  block 26,752,637  sqrtPriceX96 1,586.057385 → 1,586.095792 "USDC" per "WETH" · 1 Swap · @tx2
+  block 26,752,636  sqrtPriceX96 1,586.057373 → 1,586.057385 "USDC" per "WETH" · 1 Swap · @tx3
+next     ethm show @tx2 · ethm call @v1
+the events are beside the move: which step of a block did it only Change Lists say, and this chain has none yet

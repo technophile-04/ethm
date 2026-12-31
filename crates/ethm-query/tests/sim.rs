@@ -1,0 +1,532 @@
+//! What transactions would do, and why some did not, by what live nodes said
+//! once. Each recording has the node's run, and the state that a run here
+//! reads.
+
+mod common;
+mod questions;
+
+use std::sync::Arc;
+
+use alloy_primitives::{Address, B256, U256, address};
+use common::{changed, engine, node, round_trips};
+use ethm_core::Class;
+use ethm_providers::{Labels, ReplayRpc, Rpc};
+use ethm_query::{
+    Allowed, Answer, Compared, Data, Differs, Ended, Engine, Money, Proofs, QueryError, Reading,
+    Returned, SimAsked, SimulationCard, Stopped, TransactionCard, TxText, ValueWord, WhyAsked,
+    WhyCard,
+};
+use ethm_registry::Getters;
+use ethm_state::State;
+use ethm_views::Value;
+use questions::{BUNDLE, EVERY_APE, FAILED, NOBODY, SWAP, TOO_LITTLE, VITALIK};
+
+const SIM: &str = "mainnet-sim";
+const VERIFY: &str = "mainnet-verify";
+const USDC: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+const WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+const ROUTER: Address = address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45");
+const SENDER: Address = address!("d8da6bf26964af9d7eed9e03e53415d37aa96045");
+
+fn card(answer: Answer) -> SimulationCard {
+    match answer.data {
+        Data::Simulation(card) => *card,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn tried(engine: &Engine, sim: &SimAsked) -> SimulationCard {
+    card(questions::simulate(engine, sim, None).unwrap())
+}
+
+/// A recording whose node says another thing of its own run. What the run
+/// here reads stays as it was.
+fn said_otherwise(name: &str, with: impl Fn(&mut serde_json::Value)) -> (Engine, Arc<ReplayRpc>) {
+    changed(name, |text| {
+        let mut all: serde_json::Value = serde_json::from_str(text).unwrap();
+        let exchanges = all["exchanges"].as_array_mut().unwrap();
+        for it in exchanges {
+            if it["method"] == "eth_simulateV1" && it["error"].is_null() {
+                with(it);
+            }
+        }
+        all.to_string()
+    })
+}
+
+/// The first transaction of the node's run.
+fn first(exchange: &mut serde_json::Value) -> &mut serde_json::Value {
+    exchange
+        .pointer_mut("/result/0/calls/0")
+        .expect("it was run")
+}
+
+/// What an account gained of a token, in its smallest unit.
+fn net(card: &SimulationCard, account: Address, token: Address) -> Option<String> {
+    let of = card.moved.iter().find(|it| it.account.address == account)?;
+    let mut sums = of.net.iter().filter_map(|it| match it {
+        Money::Amount(it) => Some(it),
+        _ => None,
+    });
+    let own = sums.find(|it| it.token.address == token)?;
+    let sign = if own.negative { "-" } else { "" };
+    Some(format!("{sign}{}", own.raw))
+}
+
+// --- What it says ---
+
+#[test]
+fn a_swap_says_what_moves_what_it_writes_and_that_two_runs_agree() {
+    let (engine, replay) = engine(SIM);
+    let sim = questions::sim(SWAP, VITALIK, &[]);
+    let answer = questions::simulate(&engine, &sim, None).unwrap();
+    assert_eq!(answer.trust.values, ValueWord::Simulated);
+    assert_eq!(answer.trust.basis, Some(ValueWord::Rpc));
+    assert!(!answer.trust.is_strict(), "a node said all of it");
+    let card = card(answer);
+
+    assert_eq!(card.compared, Compared::Agree);
+    let [swap] = &card.transactions[..] else {
+        panic!("one was tried")
+    };
+    let Ended::Succeeded(Returned::Values(returned)) = &swap.ended else {
+        panic!("{:?}", swap.ended)
+    };
+    let Value::Uint(bought) = returned[0].value else {
+        panic!("{returned:?}")
+    };
+    assert_eq!(returned[0].name, "amountOut");
+    assert_eq!(net(&card, SENDER, USDC), Some(bought.to_string()));
+    let paid = net(&card, SENDER, Address::ZERO);
+    assert_eq!(paid.as_deref(), Some("-100000000000000000"));
+    assert_eq!(net(&card, ROUTER, WETH), None, "it keeps nothing");
+    assert!(card.approvals.is_empty());
+
+    let writes = card.writes.unwrap();
+    let of = |token| writes.iter().filter(|it| it.account == token).count();
+    assert_eq!((writes.len(), of(USDC), of(WETH)), (6, 2, 1));
+    let weth = writes.iter().find(|it| it.account == WETH).unwrap();
+    assert_eq!(
+        weth.class(),
+        Some(Class::Named),
+        "its source is an exact match"
+    );
+    // The sender's balance is found by the keys that the run hashed.
+    let of_sender = writes.iter().any(|it| {
+        let path = it.storage().and_then(|it| it.path.as_ref());
+        path.is_some_and(|it| {
+            format!("{it:?}").contains("d8da6bf26964af9d7eed9e03e53415d37aa96045")
+        })
+    });
+    assert!(of_sender, "{writes:?}");
+
+    // What was learned is there for the next one.
+    let (_, trips) = round_trips(&replay, || tried(&engine, &sim));
+    assert!(trips <= 8, "{trips} round trips");
+}
+
+/// An allowance is a thing that somebody signs away without seeing it move.
+#[test]
+fn what_is_allowed_is_said_in_words() {
+    let (engine, _) = engine(SIM);
+    let apes = tried(&engine, &questions::sim(EVERY_APE, VITALIK, &[]));
+    let [approval] = &apes.approvals[..] else {
+        panic!("{:?}", apes.approvals)
+    };
+    assert_eq!(approval.allowed, Allowed::EveryItem);
+    assert_eq!(approval.owner.address, SENDER);
+    assert!(apes.moved.is_empty());
+
+    let both = tried(&engine, &questions::sim(BUNDLE, VITALIK, &[]));
+    assert!(both.transactions.iter().all(|it| it.ended.is_success()));
+    let [approval] = &both.approvals[..] else {
+        panic!("{:?}", both.approvals)
+    };
+    assert_eq!(approval.spender.address, ROUTER);
+    let Allowed::Some(Money::Amount(sum)) = &approval.allowed else {
+        panic!("{:?}", approval.allowed)
+    };
+    assert_eq!(sum.scaled(), "50");
+    // The second only goes through on what the first one left.
+    assert_eq!(net(&both, SENDER, USDC).as_deref(), Some("-50000000"));
+}
+
+#[test]
+fn a_revert_is_an_answer_with_its_reason() {
+    let (engine, _) = engine(SIM);
+    let card = tried(&engine, &questions::sim(TOO_LITTLE, VITALIK, &[]));
+    let Ended::Reverted { error, .. } = &card.transactions[0].ended else {
+        panic!("{:?}", card.transactions[0].ended)
+    };
+    let error = error.as_ref().unwrap();
+    assert_eq!(error.name, "Error");
+    assert_eq!(card.compared, Compared::Agree);
+    assert!(card.moved.is_empty() && card.approvals.is_empty());
+    assert_eq!(card.writes, Some(Vec::new()), "a revert leaves nothing");
+}
+
+/// The sender has no USDC. The getter says which slot the override is for.
+#[test]
+fn a_getter_can_be_taken_to_return_another_value() {
+    let (engine, _) = engine(SIM);
+    let card = tried(&engine, &questions::with_a_balance());
+    assert!(card.transactions[0].ended.is_success());
+    assert_eq!(card.spec.overrides(), 1);
+    assert_eq!(net(&card, SENDER, USDC).as_deref(), Some("1000000000"));
+    assert_eq!(card.compared, Compared::Agree);
+}
+
+#[test]
+fn a_sender_without_the_money_is_told_how_much_is_missing() {
+    let (engine, _) = engine(SIM);
+    let card = tried(
+        &engine,
+        &questions::sim("--to USDC --value 5ether", NOBODY, &[]),
+    );
+    let Some(Stopped::NotEnough { has, value, .. }) = card.stopped else {
+        panic!("{:?}", card.stopped)
+    };
+    assert!(has < value);
+    assert!(card.transactions.is_empty());
+}
+
+// --- Two runs ---
+
+/// Nothing is chosen for the reader: a program that shows only one of the two
+/// hides that one of them is wrong.
+#[test]
+fn a_difference_between_the_two_runs_is_in_the_answer() {
+    let sim = questions::sim(SWAP, VITALIK, &[]);
+    let differs = |with: fn(&mut serde_json::Value)| {
+        let (engine, _) = said_otherwise(SIM, with);
+        match tried(&engine, &sim).compared {
+            Compared::Differ(all) => all.into_iter().map(|it| it.about).collect(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let status: Vec<Differs> = differs(|it| {
+        first(it)["status"] = "0x0".into();
+        first(it)["returnData"] = "0x".into();
+        first(it)["logs"] = serde_json::json!([]);
+    });
+    assert_eq!(status[0], Differs::Status);
+    let returned = differs(|it| {
+        first(it)["returnData"] = format!("0x{:064x}", 7).into();
+    });
+    assert_eq!(returned, [Differs::Returned]);
+    let events = differs(|it| {
+        let logs = first(it)["logs"].as_array_mut().unwrap();
+        // One that reverts has none.
+        if let Some(swap) = logs.last_mut() {
+            swap["data"] = format!("0x{}", "00".repeat(160)).into();
+        }
+    });
+    assert_eq!(events, [Differs::Events]);
+    // ETH that the node says somebody else got.
+    let moved = differs(|it| {
+        let logs = first(it)["logs"].as_array_mut().unwrap();
+        if let Some(sent) = logs.first_mut() {
+            sent["topics"][2] = format!("0x{:064x}", 0xbeef).into();
+        }
+    });
+    assert!(moved.contains(&Differs::Movements), "{moved:?}");
+}
+
+#[test]
+fn a_node_without_the_method_leaves_the_run_here() {
+    let (engine, _) = said_otherwise(SIM, |it| {
+        it["result"] = serde_json::Value::Null;
+        it["error"] = serde_json::json!({ "refused": {
+            "code": -32601, "message": "the method eth_simulateV1 does not exist",
+            "data": null, "status": null } });
+    });
+    let card = tried(&engine, &questions::sim(SWAP, VITALIK, &[]));
+    let Compared::OnlyHere(why) = &card.compared else {
+        panic!("{:?}", card.compared)
+    };
+    assert!(why.contains("eth_simulateV1"), "{why}");
+    assert!(card.transactions[0].ended.is_success());
+    let paid = net(&card, SENDER, Address::ZERO);
+    assert_eq!(paid.as_deref(), Some("-100000000000000000"));
+}
+
+#[test]
+fn a_chain_with_other_rules_is_run_by_its_node_alone() {
+    let (engine, _) = engine("base-sim");
+    let card = tried(&engine, &questions::simulations_on_base()[0]);
+    assert!(matches!(card.compared, Compared::OnlyNode(_)));
+    assert_eq!(card.writes, None, "they are not known, which is not none");
+    assert_eq!(card.approvals.len(), 1);
+}
+
+// --- What was asked wrong ---
+
+#[test]
+fn a_question_that_is_wrong_is_refused() {
+    let (engine, _) = engine(SIM);
+    let refused = |sim: &SimAsked| match questions::simulate(&engine, sim, None) {
+        Err(QueryError::Usage(said)) => said,
+        other => panic!("{other:?}"),
+    };
+    let nobody = SimAsked {
+        from: None,
+        ..questions::sim(SWAP, VITALIK, &[])
+    };
+    assert!(refused(&nobody).contains("--from"));
+    let many = TxText::read("--to WETH --value 1").unwrap();
+    let many = SimAsked {
+        transactions: vec![many; 65],
+        ..nobody
+    };
+    assert!(refused(&many).contains("64"));
+    let nothing = questions::sim("USDC", VITALIK, &[]);
+    assert!(refused(&nothing).contains("--value"));
+}
+
+// --- What reverted, and what moved ---
+
+fn transaction(answer: Answer) -> TransactionCard {
+    match answer.data {
+        Data::Transaction(card) | Data::Path(card) => *card,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_transaction_that_reverted_is_replayed_down_to_the_call_that_failed() {
+    let (engine, _) = engine(SIM);
+    let shown = transaction(questions::show(&engine, FAILED).unwrap());
+    let why = questions::why(&engine, &WhyAsked::Transaction(FAILED.into())).unwrap();
+    assert!(matches!(why.data, Data::Path(_)));
+    for card in [shown, transaction(why)] {
+        let replay = card.replay.unwrap();
+        assert!(replay.is_here);
+        let Ended::Reverted { error, .. } = &replay.ended else {
+            panic!("{:?}", replay.ended)
+        };
+        let error = error.as_ref().unwrap();
+        assert_ne!(error.name, "Error", "it is one of the contract's own");
+        // The proxy hands on what the code behind it reverted with.
+        assert_eq!(replay.path.len(), 2);
+        let last = replay.path.last().unwrap();
+        assert_eq!(last.ended, replay.ended);
+        assert!(last.code.is_some());
+    }
+}
+
+#[test]
+fn a_transaction_that_succeeded_has_no_reason_to_revert() {
+    let (engine, _) = engine("mainnet-commands");
+    const SWAPPED: &str = "0xbc92464e9ee7bbbb60a60f02212681e045810eeb7f3b88397d082379bca2838f";
+    let asked = WhyAsked::Transaction(SWAPPED.into());
+    match questions::why(&engine, &asked) {
+        Err(QueryError::Usage(said)) => assert!(said.contains("did not revert"), "{said}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn why_says_in_which_blocks_a_price_moved() {
+    let (engine, _) = engine(SIM);
+    let answer = questions::why(&engine, &questions::why_the_price()).unwrap();
+    assert_eq!(answer.trust.values, ValueWord::Rpc);
+    let Data::Why(card) = answer.data else {
+        panic!("a View")
+    };
+    let WhyCard { moves, blocks, .. } = *card;
+    assert_eq!(blocks.count(), 5);
+    assert!(!moves.is_empty());
+    for step in &moves {
+        assert_ne!(step.before, step.after);
+        let swaps = step
+            .beside
+            .iter()
+            .any(|(kind, _)| format!("{kind:?}").contains("Swap"));
+        assert!(swaps, "{:?}", step.beside);
+        assert!(!step.transactions.is_empty());
+    }
+    // Each starts where the one before it ended.
+    for two in moves.windows(2) {
+        assert_eq!(two[0].after, two[1].before);
+    }
+}
+
+// --- On proven state ---
+
+struct Proven {
+    engine: Engine,
+    replay: Arc<ReplayRpc>,
+    state: State,
+    getters: Getters,
+}
+
+impl Proven {
+    /// A proven chain over the recording of its proofs.
+    fn over((engine, replay): (Engine, Arc<ReplayRpc>), is_trusted: bool) -> Self {
+        let hash = replay.recording().block_hash.parse().unwrap();
+        let state = questions::proven_state(replay.clone(), is_trusted.then_some(hash));
+        Self {
+            engine,
+            replay,
+            state,
+            getters: Getters::default(),
+        }
+    }
+
+    fn proofs(&self) -> Proofs<'_> {
+        Proofs {
+            state: &self.state,
+            getters: &self.getters,
+        }
+    }
+
+    fn call(&self, calls: &ethm_query::Calls) -> Result<Answer, QueryError> {
+        let asked = questions::newest(&ethm_query::NoHandles);
+        self.engine.call(calls, Some(&self.state), &asked)
+    }
+
+    /// How many requests of each round trip asked for a proof or a hint.
+    fn trips(&self) -> Vec<(usize, usize)> {
+        let count = |calls: &[ethm_providers::RpcCall], of: &str| {
+            calls.iter().filter(|it| it.method == of).count()
+        };
+        let trips = self.replay.asked();
+        let of = trips
+            .iter()
+            .map(|it| (count(it, "eth_createAccessList"), count(it, "eth_getProof")));
+        of.filter(|it| *it != (0, 0)).collect()
+    }
+}
+
+/// A quote reads some hundred slots, and one after the other is a round trip
+/// for each.
+#[test]
+fn a_long_quote_is_proven_in_three_round_trips() {
+    let proven = Proven::over(engine(VERIFY), true);
+    let answer = proven.call(&questions::a_long_quote()).unwrap();
+    assert_eq!(answer.trust.values, ValueWord::Proven);
+    assert!(answer.trust.is_strict());
+    let trips = proven.trips();
+    assert!(trips.len() <= 3, "{trips:?}");
+    assert!(
+        trips[0].0 > 0 && trips[0].1 == 0,
+        "the hint first: {trips:?}"
+    );
+}
+
+#[test]
+fn without_a_trusted_head_a_checked_call_is_not_called_proven() {
+    let proven = Proven::over(engine(VERIFY), false);
+    let answer = proven.call(&questions::a_long_quote()).unwrap();
+    assert_eq!(answer.trust.values, ValueWord::Rpc);
+    assert!(!answer.trust.is_strict());
+    let notes = &answer.trust.notes;
+    assert!(
+        notes.iter().any(|it| it.contains("nobody signed")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_simulation_on_proven_state_says_so_and_still_compares() {
+    let proven = Proven::over(engine(VERIFY), true);
+    let sim = questions::sim(SWAP, VITALIK, &[]);
+    let answer = questions::simulate(&proven.engine, &sim, Some(proven.proofs())).unwrap();
+    assert_eq!(answer.trust.values, ValueWord::Simulated);
+    assert_eq!(answer.trust.basis, Some(ValueWord::Proven));
+    assert!(answer.trust.is_strict());
+    let honest = card(answer);
+    assert_eq!(honest.compared, Compared::Agree);
+
+    // A node that lies about its own run changes nothing of what is shown.
+    let lying = said_otherwise(VERIFY, |it| {
+        first(it)["returnData"] = format!("0x{:064x}", 7).into();
+    });
+    let proven = Proven::over(lying, true);
+    let answer = questions::simulate(&proven.engine, &sim, Some(proven.proofs())).unwrap();
+    let card = card(answer);
+    assert!(matches!(card.compared, Compared::Differ(_)));
+    assert_eq!(card.transactions, honest.transactions);
+}
+
+fn is_failed_check(error: &QueryError) -> bool {
+    matches!(error, QueryError::Proof(error) if !error.is_missing())
+}
+
+/// A node that serves a wrong proof is not asked for its word in its place.
+#[test]
+fn a_proof_that_does_not_hold_is_no_answer() {
+    let broken = changed(VERIFY, |text| {
+        let mut all: serde_json::Value = serde_json::from_str(text).unwrap();
+        for it in all["exchanges"].as_array_mut().unwrap() {
+            if it["method"] == "eth_getProof" {
+                let node = it["result"]["accountProof"][1].as_str().unwrap().to_owned();
+                let end = if node.ends_with('0') { "1" } else { "0" };
+                let node = format!("{}{end}", &node[..node.len() - 1]);
+                it["result"]["accountProof"][1] = node.into();
+            }
+        }
+        all.to_string()
+    });
+    let proven = Proven::over(broken, true);
+    match proven.call(&questions::a_long_quote()) {
+        Err(error) => assert!(is_failed_check(&error), "{error:?}"),
+        Ok(answer) => panic!("{:?}", answer.trust),
+    }
+    let sim = questions::sim(SWAP, VITALIK, &[]);
+    match questions::simulate(&proven.engine, &sim, Some(proven.proofs())) {
+        Err(error) => assert!(is_failed_check(&error), "{error:?}"),
+        Ok(answer) => panic!("{:?}", answer.trust),
+    }
+}
+
+/// What a node said of a token is kept for the answers that are told. A proven
+/// one asks the token itself, and is scaled by what that returns.
+#[test]
+fn a_proven_amount_is_not_scaled_by_what_a_node_said_before() {
+    let recorded = engine(VERIFY).1;
+    let hash: B256 = recorded.recording().block_hash.parse().unwrap();
+    let manager: Address = questions::POOL_MANAGER.parse().unwrap();
+    let liar = node::Chain::new([
+        (
+            USDC,
+            node::Contract::token(&[1], 2).gives("balanceOf(address)", U256::from(500)),
+        ),
+        (manager, node::Contract::new(&[2])),
+    ]);
+    *liar.claims.lock().unwrap() = Some((recorded.recording().block, hash));
+    let engine = Engine::new(ethm_query::Sources {
+        chain: ethm_providers::ChainId(1).profile(),
+        rpc: Arc::new(Rpc::new(liar, None)),
+        abis: Arc::new(ethm_providers::AbiLookup::new(
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+        )),
+        labels: Labels::open(1, None, None).unwrap(),
+        ens: None,
+        web: None,
+    });
+    let decimals = |answer: Answer| {
+        let Data::Calls { calls, .. } = answer.data else {
+            panic!("a call")
+        };
+        let Returned::Values(values) = &calls[0].returned else {
+            panic!("{:?}", calls[0])
+        };
+        match &values[0].reading {
+            Some(Reading::Amount(it)) => it.token.decimals,
+            other => panic!("{other:?}"),
+        }
+    };
+    let calls = questions::a_balance();
+    assert_eq!(decimals(questions::ask(&engine, &calls).unwrap()), 2);
+    let state = questions::proven_state(recorded, Some(hash));
+    let asked = questions::newest(&ethm_query::NoHandles);
+    let answer = engine.call(&calls, Some(&state), &asked).unwrap();
+    assert_eq!(answer.trust.values, ValueWord::Proven);
+    assert_eq!(decimals(answer), 6);
+    // Nor does what was proven become what the node said.
+    assert_eq!(decimals(questions::ask(&engine, &calls).unwrap()), 2);
+}

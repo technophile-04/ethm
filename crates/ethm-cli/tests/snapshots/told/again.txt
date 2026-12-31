@@ -1,5 +1,5 @@
 $ ethm call @v1
-mainnet UniswapV3Pool 0x88e6…5640 @c24 at block 26,750,029 · rpc · partial abi
+mainnet UniswapV3Pool 0x88e6…5640 @c22 at block 26,750,029 · rpc · partial abi
 slot0() @v1
   sqrtPriceX96                1,956,148,652,449,202,192,224,978,545,253,898 = 1,640.421519 "USDC" per "WETH"
   tick                        202,293

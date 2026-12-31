@@ -170,6 +170,29 @@ pub(crate) fn wants_a_contract(error: &RpcError) -> bool {
     message.to_ascii_lowercase().contains(NAME_A_CONTRACT)
 }
 
+/// How many blocks a node says that it takes at once, when it says so with its
+/// refusal.
+pub(crate) fn most_blocks(error: &RpcError) -> Option<u64> {
+    const BEFORE: [&str; 5] = [
+        "limit of ",
+        "block range ",
+        "ranges over ",
+        "limited to ",
+        "up to a ",
+    ];
+    let RpcError::Refused { message, .. } = error else {
+        return None;
+    };
+    let message = message.to_ascii_lowercase();
+    let named = |before: &str| {
+        let rest = message.split_once(before)?.1;
+        let end = rest.find(|it: char| !it.is_ascii_digit() && it != ',');
+        let digits = rest[..end.unwrap_or(rest.len())].replace(',', "");
+        digits.parse().ok()
+    };
+    BEFORE.into_iter().find_map(named)
+}
+
 const UNSUPPORTED: [&str; 4] = [
     "method not found",
     "does not exist/is not available",
@@ -290,6 +313,19 @@ mod tests {
         ] {
             assert_eq!(of(method, code, message), expected, "{message}");
         }
+        let most = |message: &str| {
+            most_blocks(&RpcError::Refused {
+                code: -32602,
+                message: message.into(),
+                data: None,
+                status: None,
+            })
+        };
+        assert_eq!(most("range 50399 exceeds limit of 10000"), Some(10_000));
+        assert_eq!(most("query exceeds max block range 100000"), Some(100_000));
+        assert_eq!(most("requests with up to a 2,000 block range"), Some(2_000));
+        assert_eq!(most("query returned more than 10000 results"), None);
+        assert_eq!(most("the block range is too wide"), None);
         let missing = "block not found: hash 0x11";
         assert_eq!(
             of("eth_call", -32001, missing),

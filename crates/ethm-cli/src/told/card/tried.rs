@@ -15,7 +15,7 @@ use crate::{
     line::{Line, Style},
     text::{self, plural},
     told::{Extra, money, named, native, party, values},
-    words::{escaped, grouped, raw},
+    words::{Room, escaped, grouped, raw},
 };
 
 /// The most accounts of what moved, and the most approvals, that a card has.
@@ -54,6 +54,7 @@ fn ends(it: &SimulationCard) -> (Style, String) {
         (0, _, _) => (Style::Bad, "cannot be sent".into()),
         (1, 1, None) => (Style::Strong, "would succeed".into()),
         (1, 0, None) => (Style::Bad, "would revert".into()),
+        (2, 2, None) => (Style::Strong, "both would succeed".into()),
         (ran, all, None) if ran == all => (Style::Strong, format!("all {ran} would succeed")),
         (ran, some, _) => {
             let all = ran + usize::from(it.stopped.is_some());
@@ -80,6 +81,7 @@ impl Card {
         };
         self.page.push(badge(header, answer));
         if let Compared::Differ(all) = &it.compared {
+            self.loud = all.len();
             for differs in all {
                 let of = match it.transactions.len() {
                     1 => String::new(),
@@ -305,6 +307,10 @@ impl Card {
         if !lists {
             return;
         }
+        let room = match self.cap {
+            None => Room::Whole,
+            Some(_) => Room::Ends,
+        };
         let mut last = None;
         for fact in facts {
             let Some(storage) = fact.storage() else {
@@ -315,7 +321,7 @@ impl Card {
                 self.rows.push(Line::from("  ").then(account));
                 last = Some(fact.account);
             }
-            let bodies = text::written(fact, storage).into_iter();
+            let bodies = text::written(fact, storage, room).into_iter();
             self.rows
                 .extend(bodies.map(|it| Line::from(format!("    {it}"))));
         }
@@ -464,9 +470,7 @@ impl Card {
     pub(super) fn why(&mut self, answer: &Answer, it: &WhyCard) {
         let view = Thing::View(Box::new(it.view.clone()));
         let args = it.view.call.args().unwrap_or_default();
-        let args = args
-            .iter()
-            .map(|it| crate::told::output(it, crate::told::Room::Ends));
+        let args = args.iter().map(|it| crate::told::output(it, Room::Ends));
         let args = crate::told::joined(args.collect(), ", ");
         let header = party(self.chain, self.header(), &it.contract)
             .text(format!(

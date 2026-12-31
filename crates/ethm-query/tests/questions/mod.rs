@@ -8,11 +8,16 @@ use std::sync::Arc;
 
 use alloy_primitives::B256;
 use ethm_providers::{
-    AbiLookup, BlockRef, ChainId, EnsUniversal, Labels, NameProvider, Rpc, Sourcify, Web,
+    AbiLookup, BlockRef, ChainId, ChainRpc, EnsUniversal, Labels, NameProvider, Rpc, Sourcify, Web,
 };
+pub(crate) use ethm_query::WhyAsked;
 use ethm_query::{
     Answer, Asked, BlockAt, BlocksAsked, CallText, Calls, DiffAsked, Engine, Function, Handles,
-    Last, LogsAsked, LogsForm, NoHandles, OutputSelector, QueryError, Sources, TailAsked, Target,
+    Last, LogsAsked, LogsForm, NoHandles, OutputSelector, Proofs, QueryError, SimAsked, Sources,
+    TailAsked, Target, TxText,
+};
+use ethm_state::{
+    Chain, ChosenBlock, RpcUntrusted, SourcifyOver, State, Store, TrustedHead, VerifiedRpc,
 };
 
 /// Uniswap v4, whose source matches all but its metadata.
@@ -45,12 +50,12 @@ pub(crate) fn engine(rpc: Rpc, web: Arc<dyn Web>, chain_id: u64) -> Engine {
         abis: Arc::new(AbiLookup::new(
             Vec::new(),
             None,
-            vec![Box::new(Sourcify::over(web))],
+            vec![Box::new(Sourcify::over(web.clone()))],
             None,
         )),
         labels: Labels::open(chain_id, None, None).expect("a test reads the built-in labels"),
         ens,
-        web: None,
+        web: Some(web),
     })
 }
 
@@ -263,4 +268,135 @@ pub(crate) fn on_base() -> Vec<About> {
 /// On a chain that serves Change Lists.
 pub(crate) fn on_hoodi() -> Vec<About> {
     vec![tail(&[], 5), tail(&["BeaconDeposit"], 5)]
+}
+
+// --- What would happen, and why something did ---
+
+pub(crate) const VITALIK: &str = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
+pub(crate) const NOBODY: &str = "0x00000000000000000000000000000000deadbeef";
+
+/// 0.1 ETH for USDC, by the router of Uniswap v3.
+pub(crate) const SWAP: &str = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45 exactInputSingle((address,address,uint24,address,uint256,uint256,uint160)) (0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2,0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48,500,0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045,100000000000000000,1,0) --value 0.1ether";
+/// The same for more USDC than anybody gives.
+pub(crate) const TOO_LITTLE: &str = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45 exactInputSingle((address,address,uint24,address,uint256,uint256,uint160)) (0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2,0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48,500,0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045,100000000000000000,99999999999999,0) --value 0.1ether";
+/// Lets the market of OpenSea take every ape.
+pub(crate) const EVERY_APE: &str = "0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D setApprovalForAll 0x1E0049783F008A0085193E00003D00cd54003c71 true";
+/// Two that need each other.
+pub(crate) const BUNDLE: &str = include_str!("../../../../fixtures/calls/bundle.txt");
+
+/// A transaction that reverted with an error of the contract's own. A node
+/// that keeps no old state can replay it for some minutes only, so another one
+/// comes here with a new recording: `cargo xtask record-rpc mainnet-sim` says
+/// which.
+pub(crate) const FAILED: &str =
+    "0x0462b41819be42c0e865882fde4839ce27b682f7787aba673cf55af4f1dbff26";
+
+pub(crate) fn sim(lines: &str, from: &str, overrides: &[&str]) -> SimAsked {
+    SimAsked {
+        transactions: TxText::read_all(lines).expect("a test writes them right"),
+        from: Some(from.into()),
+        overrides: overrides.iter().map(|it| (*it).to_owned()).collect(),
+    }
+}
+
+/// What is tried on mainnet.
+pub(crate) fn simulations() -> Vec<SimAsked> {
+    vec![
+        sim(SWAP, VITALIK, &[]),
+        sim(TOO_LITTLE, VITALIK, &[]),
+        sim(EVERY_APE, VITALIK, &[]),
+        sim(BUNDLE, VITALIK, &[]),
+        with_a_balance(),
+        sim("--to USDC --value 5ether", NOBODY, &[]),
+    ]
+}
+
+/// A transfer of what the sender has only by an override.
+pub(crate) fn with_a_balance() -> SimAsked {
+    let balance = format!("USDC.balanceOf({NOBODY})=1000e6");
+    sim(
+        &format!("USDC transfer {VITALIK} 1000e6"),
+        NOBODY,
+        &[&balance],
+    )
+}
+
+/// What is tried on Base, whose rules only its node has.
+pub(crate) fn simulations_on_base() -> Vec<SimAsked> {
+    vec![sim("USDC approve Permit2 100e6", VITALIK, &[])]
+}
+
+/// Which blocks moved the price of a pool.
+pub(crate) fn why_the_price() -> WhyAsked {
+    WhyAsked::View {
+        call: CallText {
+            target: V3_POOL.into(),
+            function: Some(Function {
+                signature: "slot0".into(),
+                args: Vec::new(),
+            }),
+        },
+        blocks: last(5),
+    }
+}
+
+/// What one account was sent and sent on, of any token.
+pub(crate) fn logs_of_anybody() -> Vec<About> {
+    vec![About::Logs(LogsAsked {
+        involving: Some(V2_PAIR.into()),
+        ..logs(&["Transfer"], 20, LogsForm::Events, 10)
+    })]
+}
+
+/// A quote that reads hundreds of slots.
+pub(crate) fn a_long_quote() -> Calls {
+    call(
+        "UniswapV3QuoterV2",
+        "quoteExactInputSingle",
+        &["(WETH,USDC,1000ether,500,0)"],
+    )
+}
+
+/// An amount, which is scaled by what the token says of itself.
+pub(crate) fn a_balance() -> Calls {
+    call("USDC", "balanceOf(address)(uint256)", &["PoolManager"])
+}
+
+/// What is called on proven state.
+pub(crate) fn proven_calls() -> Vec<Calls> {
+    vec![a_long_quote(), call(V3_POOL, "slot0", &[]), a_balance()]
+}
+
+/// The state of mainnet by proofs of this node, held against the block with
+/// this hash, or against no block that anybody vouches for.
+pub(crate) fn proven_state<N>(node: Arc<N>, trusted: Option<B256>) -> State
+where
+    N: ChainRpc + Web + 'static,
+{
+    let backend = Arc::new(VerifiedRpc::over(node.clone()));
+    let trust: Arc<dyn TrustedHead> = match trusted {
+        Some(hash) => Arc::new(ChosenBlock(hash)),
+        None => Arc::new(RpcUntrusted),
+    };
+    let sources = Arc::new(SourcifyOver(node));
+    State::new(
+        Chain::Mainnet,
+        backend,
+        trust,
+        sources,
+        Store::new("/nowhere"),
+    )
+}
+
+/// The simulation, on what a node says or on proven state.
+pub(crate) fn simulate(
+    engine: &Engine,
+    asked: &SimAsked,
+    proofs: Option<Proofs<'_>>,
+) -> Result<Answer, QueryError> {
+    engine.sim(asked, proofs, &newest(&NoHandles))
+}
+
+pub(crate) fn why(engine: &Engine, asked: &WhyAsked) -> Result<Answer, QueryError> {
+    engine.why(asked, &newest(&NoHandles))
 }

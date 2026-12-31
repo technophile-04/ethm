@@ -17,9 +17,10 @@ const BEFORE: &str = "0x07a7e371178afbdd6ad7af680ab388a7602e0485b65537326dc59f8a
 const UPGRADE: &str = "0x7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82";
 const HOLDER: &str = "0x1b4b1811f172ef5c313228a1046f0264bc361c8c";
 
-const CORE: [&str; 8] = [
+const CORE: [&str; 9] = [
     "ethm_show",
     "ethm_call",
+    "ethm_sim",
     "ethm_logs",
     "ethm_diff",
     "ethm_why",
@@ -27,6 +28,13 @@ const CORE: [&str; 8] = [
     "ethm_source",
     "ethm_tail",
 ];
+
+/// What a node said of transactions that were tried.
+const SIM: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-sim.json.gz");
+const APES: &str = "0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D";
+const CONDUIT: &str = "0x1E0049783F008A0085193E00003D00cd54003c71";
+const SIGNER: &str = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
+const FAILED: &str = "0x0462b41819be42c0e865882fde4839ce27b682f7787aba673cf55af4f1dbff26";
 
 /// What the skill says of every answer. The list has no schema of it, since a
 /// host puts that before its model.
@@ -514,6 +522,28 @@ fn a_tool_says_what_its_command_prints() {
                 (vec!["why", "@w2"], json!({ "target": "@w2" })),
             ],
         ),
+        (
+            SIM,
+            vec![
+                (
+                    vec![
+                        "sim",
+                        APES,
+                        "setApprovalForAll",
+                        CONDUIT,
+                        "true",
+                        "--from",
+                        SIGNER,
+                        "--writes",
+                    ],
+                    json!({
+                        "target": APES, "function": "setApprovalForAll",
+                        "args": [CONDUIT, "true"], "from": SIGNER, "writes": true,
+                    }),
+                ),
+                (vec!["why", FAILED], json!({ "target": FAILED })),
+            ],
+        ),
     ];
     let mut texts = Vec::new();
     let mut refused = 0;
@@ -888,6 +918,14 @@ fn an_argument_is_never_more_than_a_value() {
             json!({ "target": PROXY, "check_slot": ["owner"] }),
         ),
         ("ethm_diff", json!({ "target": recorded })),
+        // Code from a file, a list of transactions from one, and stdin.
+        (
+            "ethm_sim",
+            json!({ "target": PROXY, "override": [format!("code:{PROXY}={recorded}")] }),
+        ),
+        ("ethm_sim", json!({ "bundle": recorded })),
+        ("ethm_sim", json!({ "target": "--bundle" })),
+        ("ethm_sim", json!({})),
         (
             "ethm_diff",
             json!({ "target": PROXY, "range": "1..2", "last": 2 }),

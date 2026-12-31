@@ -109,6 +109,28 @@ impl TrustedHead for RpcUntrusted {
     }
 }
 
+/// The block that a recording of a node is of. Whoever uses the recording has
+/// chosen to trust its hash, and everything in it is checked from there.
+#[derive(Clone, Copy, Debug)]
+pub struct ChosenBlock(pub B256);
+
+impl TrustedHead for ChosenBlock {
+    fn anchor(&self) -> Result<Option<Anchor>, TrustError> {
+        Ok(self.at_hand())
+    }
+
+    fn at_hand(&self) -> Option<Anchor> {
+        Some(Anchor {
+            latest: self.0,
+            finalized: self.0,
+        })
+    }
+
+    fn trust(&self) -> HeadTrust {
+        HeadTrust::Recorded
+    }
+}
+
 /// The heads of a recording. Whoever uses a recording has chosen to trust
 /// its `HEAD` file, and everything in it is checked from there.
 pub struct RecordedHead(pub Arc<FixtureBackend>);

@@ -4,9 +4,15 @@ A stored number is not always the meaning. A token can keep shares and compute t
 
 The examples run on a recorded stretch of Hoodi: `ETHM_NETWORK=hoodi ETHM_RPC_HOODI=fixture:fixtures/chains/hoodi-views`.
 
+## Two kinds of answer
+
+On a chain whose headers commit to Change Lists, as Hoodi here, `why` runs the function on checked state and names the writes. On any other chain it says what a node says: the blocks of `--last 10` that moved the answer, with the events beside each. An event beside a move is not called its cause. `--verify` asks for the first kind, and `call --verify` proves one value with no history.
+
+A transaction that reverted has a reason too: `why <tx>` has the calls down to the one that failed.
+
 ## Ask
 
-`ethm why <contract> <function> [args...]`. A name is enough when the source is verified. Otherwise give the signature as `cast` takes it, in quotes: `'balanceOf(address)(uint256)'`. An argument can be a handle such as `@c1`.
+`ethm why <contract> <function> [args...]`. A name is enough when the source is verified. Otherwise give the signature as `cast` takes it, in quotes: `'balanceOf(address)(uint256)'`. An argument can be a handle such as `@c1`, an ENS name or a label.
 
 ```console
 $ ethm why 0x79a6e25e15181f8593b6f0c77e63665429d39312 balanceOf 0x1b4b1811f172ef5c313228a1046f0264bc361c8c --block 4320590

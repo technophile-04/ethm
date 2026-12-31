@@ -13,10 +13,10 @@ use crate::{
     line::{Line, Style},
     text::{self, plural},
     told::{
-        Room, Writes, Written, amount, count, money, named, native, of_token, pair, party, plain,
-        price, rate, symbol, value, values,
+        Writes, Written, amount, count, money, named, native, of_token, pair, party, plain, price,
+        rate, symbol, value, values,
     },
-    words::{grouped, label},
+    words::{Room, grouped, label},
 };
 use ethm_daemon::Thing;
 
@@ -917,7 +917,7 @@ pub(super) fn writes(it: &Writes) -> Vec<Line> {
                 }
             })];
             for fact in named.iter().take(WRITTEN) {
-                let bodies = fact.storage().map(|it| text::written(fact, it));
+                let bodies = fact.storage().map(|it| text::written(fact, it, Room::Ends));
                 for body in bodies.into_iter().flatten() {
                     let line = Line::from(format!("  {body}"));
                     lines.push(line.handle(Thing::Write(Box::new(fact.clone()))));

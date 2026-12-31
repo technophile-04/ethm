@@ -11,7 +11,7 @@ use crate::{
     line::{Line, Page, Style},
     scope::Span,
     text::{self, at_idx, plural, standing},
-    words::{self, grades, grouped, label, moved, quoted, raw, typed, word},
+    words::{self, Room, grades, grouped, label, moved, quoted, raw, typed, word},
 };
 
 /// The most values of a list, and the most changed values of a step, that go
@@ -26,7 +26,12 @@ fn block_number(number: u64) -> String {
 pub(crate) fn value(value: &Value) -> String {
     match value {
         Value::Uint(number) => words::number(*number),
-        Value::Int(number) => typed(&number.into_raw().to_be_bytes::<32>(), ValueKind::Int, 256),
+        Value::Int(number) => typed(
+            &number.into_raw().to_be_bytes::<32>(),
+            ValueKind::Int,
+            256,
+            Room::Ends,
+        ),
         Value::Address(account) => words::address(*account),
         Value::Bool(yes) => yes.to_string(),
         Value::Bytes(bytes) if bytes.is_empty() => "0x".into(),
@@ -131,7 +136,7 @@ fn cause(chain: Chain, viewed: &Viewed, fact: &Fact) -> Vec<Line> {
 fn changed(fact: &Fact) -> Vec<String> {
     let whole = |what: &str| format!("{what}  {}", moved(fact.old.map(word), word(fact.new)));
     match &fact.kind {
-        FactKind::Storage(storage) => text::written(fact, storage),
+        FactKind::Storage(storage) => text::written(fact, storage, Room::Ends),
         FactKind::Balance => {
             let ether = moved(fact.old.map(text::ether), text::ether(fact.new));
             vec![format!("balance  {ether}")]

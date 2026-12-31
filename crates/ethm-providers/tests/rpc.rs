@@ -351,6 +351,55 @@ fn a_busy_contract_does_not_narrow_the_question_about_a_quiet_one() {
     assert!(asked < 20, "{asked}");
 }
 
+/// A node that refuses more than 10,000 blocks at once, and says so.
+struct Limited(AtomicUsize);
+
+impl ChainRpc for Limited {
+    fn name(&self) -> String {
+        "https://node.example".into()
+    }
+
+    fn is_public(&self) -> bool {
+        true
+    }
+
+    fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let answer = |call: &RpcCall| {
+            let end = |name: &str| {
+                let number = call.params[0][name].as_str().unwrap();
+                u64::from_str_radix(&number[2..], 16).unwrap()
+            };
+            let range = end("toBlock") - end("fromBlock");
+            // A range between the two is one that such a node stalls over.
+            assert!(!(10_000..=50_000).contains(&range), "{range}");
+            if range >= 10_000 {
+                return Err(RpcError::Refused {
+                    code: -32602,
+                    message: format!("range {range} exceeds limit of 10000"),
+                    data: None,
+                    status: None,
+                });
+            }
+            Ok(RawValue::from_string("[]".into()).unwrap())
+        };
+        calls.iter().map(answer).collect()
+    }
+}
+
+/// The width that a node names is the next one that it is asked for.
+#[test]
+fn a_limit_that_a_node_names_is_not_searched_for() {
+    let node = std::sync::Arc::new(Limited(AtomicUsize::new(0)));
+    let rpc = Rpc::new(node.clone(), None);
+    let week = BlockRange {
+        from: 1,
+        to: 50_400,
+    };
+    assert_eq!(rpc.logs(&LogFilter::default(), week).unwrap(), []);
+    assert_eq!(node.0.load(Ordering::Relaxed), 2);
+}
+
 /// A node that runs the calls of a batch in an order of its own, as a client
 /// with several workers does, while a new block comes in. Whatever it is asked
 /// at `latest` is of the block before or of the new one, in turns. Each call

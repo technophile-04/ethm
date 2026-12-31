@@ -3,18 +3,21 @@
 use std::{path::Path, sync::Arc};
 
 use alloy_primitives::B256;
+use ethm_providers::ReplayRpc;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BackendError, BeaconLightClient, Chain, FixtureBackend, RecordedHead, RpcUntrusted, SourceRepo,
-    Sourcify, State, StateBackend, Store, TrustedHead, VerifiedRpc,
+    BackendError, BeaconLightClient, Chain, ChosenBlock, FixtureBackend, RecordedHead,
+    RpcUntrusted, SourceRepo, Sourcify, SourcifyOver, State, StateBackend, Store, TrustedHead,
+    VerifiedRpc,
 };
 
 /// Where a chain's data comes from. An address the user did not give is
 /// the chain's default.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Endpoints {
-    /// A JSON-RPC URL, or `fixture:<absolute path>` for a recording.
+    /// A JSON-RPC URL, or `fixture:<absolute path>` for a recording: of a whole
+    /// chain in a directory, or of what one node said in a file.
     pub rpc: Option<String>,
     /// Where Change Lists come from when not from `rpc`.
     pub bal_rpc: Option<String>,
@@ -63,6 +66,9 @@ impl Endpoints {
     pub fn parts(&self, chain: Chain, cache: &Path) -> Result<Opened, OpenError> {
         let rpc = self.rpc.as_deref().unwrap_or(chain.config().rpc_url);
         if let Some(recording) = rpc.strip_prefix("fixture:") {
+            if Path::new(recording).is_file() {
+                return self.said_once(Path::new(recording));
+            }
             let recording = Arc::new(FixtureBackend::open(recording, chain)?);
             return Ok(Opened {
                 backend: recording.clone(),
@@ -94,6 +100,23 @@ impl Endpoints {
                 None => Arc::new(RpcUntrusted),
             },
             sources: Arc::new(Sourcify::default()),
+        })
+    }
+
+    /// What a node said once, checked as it is when a node says it now.
+    fn said_once(&self, recording: &Path) -> Result<Opened, OpenError> {
+        let unread = |it: &dyn std::fmt::Display| BackendError::NotFound(it.to_string());
+        let node = ReplayRpc::open(recording).map_err(|it| unread(&it))?;
+        let node = Arc::new(node);
+        let hash = node.recording().block_hash.parse::<B256>();
+        let hash = hash.map_err(|it| unread(&it))?;
+        Ok(Opened {
+            backend: Arc::new(VerifiedRpc::over(node.clone())),
+            trust: match self.beacon.as_deref() {
+                Some("none") => Arc::new(RpcUntrusted),
+                _ => Arc::new(ChosenBlock(hash)),
+            },
+            sources: Arc::new(SourcifyOver(node)),
         })
     }
 }

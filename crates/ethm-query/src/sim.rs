@@ -825,7 +825,10 @@ fn joined<T>(it: thread::Result<T>) -> T {
 /// of itself is asked there.
 fn placed<'l>(runs: impl Iterator<Item = &'l [SimulatedLog]>, at: Pinned) -> Vec<Vec<Log>> {
     let place = |(index, logs): (usize, &[SimulatedLog])| {
-        let log = |(place, it): (usize, &SimulatedLog)| Log {
+        // ETH that moves is no event of a contract, so it has no place among
+        // them.
+        let is_event = |it: &&SimulatedLog| !is_coin(it.address);
+        let log = |(before, it): (usize, &SimulatedLog)| Log {
             address: it.address,
             topics: it.topics.clone(),
             data: it.data.clone(),
@@ -833,7 +836,7 @@ fn placed<'l>(runs: impl Iterator<Item = &'l [SimulatedLog]>, at: Pinned) -> Vec
             block_hash: at.hash,
             transaction_hash: B256::from(U256::from(index + 1)),
             transaction_index: U64::from(index),
-            log_index: U64::from(place),
+            log_index: U64::from(logs[..before].iter().filter(is_event).count()),
             removed: false,
         };
         logs.iter().enumerate().map(log).collect()

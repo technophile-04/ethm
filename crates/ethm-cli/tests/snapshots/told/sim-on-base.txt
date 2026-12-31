@@ -1,0 +1,12 @@
+$ ethm sim USDC approve Permit2 100e6 --from 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045
+base simulation @s1 on block 77,792,358 · would succeed · simulated on rpc state
+call     USDC 0x8335…2913 @c1 approve(spender Permit2 0x0000…8ba3 @c2, value 100,000,000)
+from     0xd8da…6045 @c3
+returns  true
+moves    nothing
+approval Permit2 0x0000…8ba3 may take up to 100 "USDC" from 0xd8da…6045
+events   1 Approval
+state    its storage writes are not known: only a run here says them
+gas      55,377
+checked  only the node ran it: its transactions run by other rules than those of Ethereum
+next     ethm inspect @s1 · ethm show @c1

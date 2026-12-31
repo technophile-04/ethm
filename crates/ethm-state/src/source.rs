@@ -6,10 +6,10 @@
 //! implementation behind it, and an address can hold other code than it did
 //! when it was verified.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use alloy_primitives::{Address, B256, hex, keccak256};
-use ethm_providers::Endpoint;
+use ethm_providers::{Endpoint, Fetch, FetchFrom, Web};
 use serde_json::Value;
 
 use crate::backend::BackendError;
@@ -91,6 +91,47 @@ impl Default for Sourcify {
     }
 }
 
+/// What is asked of a contract: all that [`Source::read`] reads.
+fn path(chain_id: u64, address: Address) -> String {
+    format!(
+        "/v2/contract/{chain_id}/{address}?fields=abi,storageLayout,sources,compilation,runtimeBytecode.onchainBytecode"
+    )
+}
+
+impl Sourcify {
+    /// Where the source of a contract is, for whoever fetches it by itself.
+    pub fn url(chain_id: u64, address: Address) -> String {
+        format!("{SOURCIFY}{}", path(chain_id, address))
+    }
+}
+
+/// The same by way of the seam of the told path, for a recording of what
+/// Sourcify said.
+pub struct SourcifyOver(pub Arc<dyn Web>);
+
+impl SourceRepo for SourcifyOver {
+    fn fetch(
+        &self,
+        chain_id: u64,
+        address: Address,
+        _: B256,
+    ) -> Result<Option<Vec<u8>>, BackendError> {
+        let (status, body) = self.0.fetch(&Fetch {
+            url: Sourcify::url(chain_id, address),
+            body: None,
+            from: FetchFrom::Us,
+        })?;
+        match status {
+            200 => Ok(Some(body)),
+            404 => Ok(None),
+            status => Err(BackendError::Unreachable {
+                endpoint: SOURCIFY.into(),
+                problem: format!("it answered with status {status}"),
+            }),
+        }
+    }
+}
+
 impl SourceRepo for Sourcify {
     fn fetch(
         &self,
@@ -98,9 +139,7 @@ impl SourceRepo for Sourcify {
         address: Address,
         _: B256,
     ) -> Result<Option<Vec<u8>>, BackendError> {
-        Ok(self.0.get(&format!(
-            "/v2/contract/{chain_id}/{address}?fields=abi,storageLayout,sources,compilation,runtimeBytecode.onchainBytecode"
-        ))?)
+        Ok(self.0.get(&path(chain_id, address))?)
     }
 
     fn fetch_ahead(&self, chain_id: u64, address: Address) -> Option<Fetched> {

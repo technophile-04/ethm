@@ -54,7 +54,7 @@ pub(crate) struct Args {
 type Questions = fn(&Asked) -> Result;
 
 /// Each recording: its name, its chain and its questions.
-const RECORDINGS: [(&str, &str, Questions); 15] = [
+const RECORDINGS: [(&str, &str, Questions); 19] = [
     ("mainnet-calls", "mainnet", calls),
     ("mainnet-state", "mainnet", state),
     ("mainnet-names", "mainnet", names),
@@ -77,6 +77,19 @@ const RECORDINGS: [(&str, &str, Questions); 15] = [
     }),
     ("hoodi-changes", "hoodi", |it| {
         happened(it, &commands::on_hoodi())
+    }),
+    ("mainnet-sim", "mainnet", |it| {
+        tried(it, &commands::simulations())?;
+        reverted(it)
+    }),
+    ("base-sim", "base", |it| {
+        tried(it, &commands::simulations_on_base())
+    }),
+    ("mainnet-verify", "mainnet", proven),
+    // The node of mainnet refuses logs that name no contract. This one gives
+    // them: --rpc https://rpc.mevblocker.io
+    ("mainnet-topic", "mainnet", |it| {
+        happened(it, &commands::logs_of_anybody())
     }),
 ];
 
@@ -480,6 +493,108 @@ fn happened(asked: &Asked, questions: &[commands::About]) -> Result {
             asked.timed(&format!("{about:?}, {time}"), || {
                 patiently(|| commands::happened(engine, about))
             })?;
+        }
+    }
+    Ok(())
+}
+
+/// What transactions would do.
+fn tried(asked: &Asked, questions: &[ethm_query::SimAsked]) -> Result {
+    let chain_id = asked.rpc.chain_id()?;
+    asked.recorder.forget();
+    let engine = asked.engine(chain_id);
+    for sim in questions {
+        let alone = asked.engine(chain_id);
+        for (time, engine) in [("cold", &alone), ("warm", &alone), ("after all", &engine)] {
+            let answer = asked.timed(&format!("sim, {time}"), || {
+                patiently(|| commands::simulate(engine, sim, None))
+            })?;
+            let ethm_query::Data::Simulation(card) = answer.data else {
+                return Err("it is a simulation".into());
+            };
+            if let ethm_query::Compared::Differ(all) = &card.compared {
+                return Err(format!("two runs of {sim:?} differ: {all:?}").into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A transaction that reverted, why it did, and which blocks moved a price.
+fn reverted(asked: &Asked) -> Result {
+    let is_named = |answer: &Answer| {
+        let ethm_query::Data::Transaction(card) = &answer.data else {
+            return false;
+        };
+        let replay = card.replay.as_ref();
+        let error = replay.and_then(|it| match &it.ended {
+            ethm_query::Ended::Reverted { error, .. } => error.as_ref(),
+            _ => None,
+        });
+        // One with a name of its own, a call below the first.
+        error.is_some_and(|it| it.name != "Error" && it.name != "Panic")
+            && replay.is_some_and(|it| it.path.len() > 1)
+    };
+    let engine = asked.engine(1);
+    let answer = commands::show(&engine, commands::FAILED);
+    if !answer.as_ref().is_ok_and(&is_named) {
+        let before = asked.recorder.copy();
+        let other = sent(asked, |sent, it| {
+            it.status.is_some_and(|it| it.is_zero())
+                && commands::show(&engine, &sent.hash.to_string()).is_ok_and(|it| is_named(&it))
+        });
+        asked.recorder.restore(before);
+        return Err(format!(
+            "the node cannot replay FAILED in crates/ethm-query/tests/questions any more: write {} there",
+            other?
+        )
+        .into());
+    }
+    let ways = [
+        commands::WhyAsked::Transaction(commands::FAILED.into()),
+        commands::why_the_price(),
+    ];
+    for engine in [&asked.engine(1), &engine] {
+        asked.timed("show a transaction that reverted", || {
+            patiently(|| commands::show(engine, commands::FAILED))
+        })?;
+        for way in &ways {
+            asked.timed(&format!("why {way:?}"), || {
+                patiently(|| commands::why(engine, way))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Calls and a simulation on state that is held against the header of the
+/// block: each by itself, and then one after the other.
+fn proven(asked: &Asked) -> Result {
+    asked.recorder.forget();
+    let state = |trusted| commands::proven_state(asked.recorder.clone(), trusted);
+    let ask = |what: &str, engine: &ethm_query::Engine, state: &ethm_state::State, at: usize| {
+        let getters = ethm_registry::Getters::default();
+        let proofs = ethm_query::Proofs {
+            state,
+            getters: &getters,
+        };
+        let calls = commands::proven_calls();
+        let newest = commands::newest(&ethm_query::NoHandles);
+        asked.timed(&format!("question {at} with proofs, {what}"), || {
+            patiently(|| match calls.get(at) {
+                Some(calls) => engine.call(calls, Some(state), &newest),
+                None => {
+                    let swap = commands::sim(commands::SWAP, commands::VITALIK, &[]);
+                    commands::simulate(engine, &swap, Some(proofs))
+                }
+            })
+        })
+    };
+    for trusted in [Some(asked.at.hash), None] {
+        let (engine, kept) = (asked.engine(1), state(trusted));
+        for at in 0..=commands::proven_calls().len() {
+            ask("cold", &asked.engine(1), &state(trusted), at)?;
+            ask("after all", &engine, &kept, at)?;
         }
     }
     Ok(())

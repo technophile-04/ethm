@@ -1,5 +1,5 @@
 $ ethm call UniswapV4StateView getSlot0 0x21c67e77068de97969ba93d4aab21826d33ca12bb9f565d8496e8fda8a82ca27
-mainnet UniswapV4StateView 0x7ffe…7227 @c26 at block 26,750,029 · rpc · partial abi
+mainnet UniswapV4StateView 0x7ffe…7227 @c24 at block 26,750,029 · rpc · partial abi
 getSlot0(poolId 0x21c6…ca27) @v3
   sqrtPriceX96  3,209,354,373,237,223,144,788,156 = 1,640.877578 "USDC" per ETH
   tick          -202,291

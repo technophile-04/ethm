@@ -1,0 +1,9 @@
+{
+  "about": "What the node and the run here say differently is left out, so the answer says that they agree.",
+  "file": "crates/ethm-query/src/sim/compared.rs",
+  "find": "            false => Self::Differ(differences),\n",
+  "replace": "            false => Self::Agree,\n",
+  "package": "ethm-query",
+  "test": "sim",
+  "caught_by": "a_difference_between_the_two_runs_is_in_the_answer"
+}

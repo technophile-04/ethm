@@ -1,0 +1,3 @@
+$ ethm sim USDC transfer 0x00000000000000000000000000000000deadbeef 1
+error: say who would send it, with --from <address>
+hint: ethm <command> --help

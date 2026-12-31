@@ -202,6 +202,8 @@ impl Compared {
 fn short(bytes: &Bytes) -> String {
     match bytes.len() {
         0 => "no bytes".into(),
+        // One value, and its zeros in front say nothing.
+        32 => format!("{:#x}", U256::from_be_slice(bytes)),
         1..=36 => bytes.to_string(),
         length => format!("{}… ({length} bytes)", Bytes::copy_from_slice(&bytes[..36])),
     }

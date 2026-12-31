@@ -15,12 +15,12 @@ use ethm_query::{
 use ethm_state::Chain;
 use ethm_views::{Output, Value, ViewCall};
 
-use super::{Extra, Room, amount, joined, money, named, native, output, party, value, values};
+use super::{Extra, amount, joined, money, named, native, output, party, value, values};
 use crate::{
     cards::label_of_name,
     line::{self, Line, Page, Style},
     text::{RERUN, plural},
-    words::{escaped, grouped, label, quoted, raw},
+    words::{Room, escaped, grouped, label, quoted, raw},
 };
 
 /// The most characters of one note.
@@ -31,8 +31,10 @@ const ARGUMENTS: usize = 60;
 const NAMES: usize = 28;
 /// The most kinds of events that are counted by name.
 const KINDS: usize = 6;
-/// What is left free for the line that says what was left out.
-const LAST: usize = 60;
+/// The least that is left free for the line that says what was left out: what
+/// it takes when only the ends of lines are.
+const LAST: usize = 13 + ENDS.len() + 3 + RERUN.len() + 1;
+const ENDS: &str = "the ends of some lines";
 /// That there is more, in the fewest words.
 const MORE: &str = "… more: --all";
 /// The shortest that a line is cut to when a card has too little room.
@@ -48,6 +50,7 @@ pub(crate) fn card(answer: &Answer, extra: Extra<'_>, cap: Option<usize>) -> Vec
         what: "line",
         left_out: Vec::new(),
         not_shown: Vec::new(),
+        loud: 0,
     };
     let writes = |has_change_lists: bool| match extra.writes {
         Some(writes) => heard::writes(writes),
@@ -309,6 +312,8 @@ struct Card {
     left_out: Vec<Line>,
     /// What the card has no line for: how many, and what one is.
     not_shown: Vec<(usize, &'static str)>,
+    /// How many of the lines after the first are warnings.
+    loud: usize,
 }
 
 fn title(name: &str) -> Line {
@@ -380,12 +385,22 @@ fn duration(seconds: u64) -> String {
 }
 
 /// Cuts the longest of these lines until all of them take no more than `most`
-/// characters, or each is as short as a line can be. Whether any was cut.
-fn fit(lines: &mut [Line], most: usize) -> bool {
+/// characters, or each is as short as a line can be. Whether any was cut. The
+/// first `loud` of them are warnings, and are cut only when nothing else is
+/// left to cut.
+fn fit(lines: &mut [Line], loud: usize, most: usize) -> bool {
     let mut is_cut = false;
     loop {
         let all: usize = lines.iter().map(|it| it.width() + 1).sum();
-        let longest = lines.iter_mut().max_by_key(|it| it.width());
+        let (warnings, others) = lines.split_at_mut(loud.min(lines.len()));
+        let longest = |lines: &'_ mut [Line]| {
+            let at = (0..lines.len()).max_by_key(|at| lines[*at].width())?;
+            (lines[at].width() > SHORTEST).then_some(at)
+        };
+        let longest = match longest(others) {
+            Some(at) => others.get_mut(at),
+            None => longest(warnings).and_then(|at| warnings.get_mut(at)),
+        };
         let Some(longest) = longest.filter(|it| all > most && it.width() > SHORTEST) else {
             return is_cut;
         };
@@ -448,6 +463,15 @@ impl Card {
         let whole = [&lines[..], &self.rows[..]].concat();
         let after = widths(&last) + widths(next(&whole).as_slice());
         let all = widths(&whole) + widths(&notes) + after;
+        // What the line about the rest takes, with a count of rows and one of
+        // lines that may still come to it.
+        let more = [(9_999, self.what), (99, "line")];
+        let counts = self.not_shown.iter().chain(&more);
+        let counts = counts.map(|(count, what)| plural(*count as u64, what).len() + 2);
+        let of_rest = match self.not_shown.is_empty() {
+            true => LAST,
+            false => LAST.max(LAST - ENDS.len() + counts.sum::<usize>()),
+        };
         let mut cut = 0;
         let mut is_cut = false;
         let mut has_next = true;
@@ -457,7 +481,7 @@ impl Card {
             // What a card always has goes before its rows, and is cut only
             // where it takes all the room there is. The first line is whole
             // in any room: it says how far to trust the rest.
-            let mut room = cap.saturating_sub(after + LAST);
+            let mut room = cap.saturating_sub(after + of_rest);
             // In a small room the next commands go first, then the last lines,
             // then the notes: each line has some characters or is not there.
             let least = |lines: &[Line], notes: &[Line]| {
@@ -467,7 +491,7 @@ impl Card {
             };
             if least(&lines, &notes) > room {
                 has_next = false;
-                room = cap.saturating_sub(widths(&last) + LAST);
+                room = cap.saturating_sub(widths(&last) + of_rest);
             }
             while least(&lines, &notes) > room {
                 if lines.len() > 1 {
@@ -480,7 +504,7 @@ impl Card {
             let count = lines.len();
             lines.append(&mut notes);
             if let Some((first, rest)) = lines.split_first_mut() {
-                is_cut = fit(rest, room.saturating_sub(first.width() + 1));
+                is_cut = fit(rest, self.loud, room.saturating_sub(first.width() + 1));
             }
             notes = lines.split_off(count);
             let mut page = Page::new(Some(room.saturating_sub(widths(&lines) + widths(&notes))));
@@ -515,7 +539,7 @@ impl Card {
             .map(|(count, what)| plural(*count as u64, what))
             .collect();
         if left_out.is_empty() && is_cut {
-            left_out.push("the ends of some lines".into());
+            left_out.push(ENDS.into());
         }
         let left_out = left_out.join(", ");
         if !left_out.is_empty() {

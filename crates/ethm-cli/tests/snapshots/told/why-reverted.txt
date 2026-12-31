@@ -1,0 +1,6 @@
+$ ethm why 0x0462b41819be42c0e865882fde4839ce27b682f7787aba673cf55af4f1dbff26
+mainnet tx 0x0462…ff26 @tx1 · block 26,752,608 index 185 · reverted · rpc · not final
+reverted RelayFilled() · replayed on the state before its block
+path     Ethereum_SpokePool 0x5c7b…35c5 @c10 fillRelay(…) with 3 arguments
+         → delegatecall Ethereum_SpokePool 0x5c7b…35c5 by the code of Ethereum_SpokePool 0x456a…8e84 @c11 fillRelay(…) with 3 arguments · reverted RelayFilled()
+next     ethm show @tx1 · ethm show @c10

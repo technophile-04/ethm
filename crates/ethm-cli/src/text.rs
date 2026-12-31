@@ -20,7 +20,9 @@ use ethm_state::{Chain, CodeIdentity, Delegate};
 use crate::{
     line::{Line, Page, Style},
     scope::{Scope, Span},
-    words::{address, bit_range, escaped, grades, grouped, label, moved, name, path, shown, word},
+    words::{
+        Room, address, bit_range, escaped, grades, grouped, label, moved, name, path, shown, word,
+    },
 };
 
 /// The default cap on printed characters. An answer here is mostly hex and
@@ -152,7 +154,7 @@ fn write_lines(scope: &Scope, position: usize, storage: &StorageFact) -> Vec<Lin
     };
     let start = start.then(when(scope, position));
     let trust = grades(fact);
-    written(fact, storage)
+    written(fact, storage, Room::Ends)
         .into_iter()
         .map(|body| {
             start
@@ -165,7 +167,7 @@ fn write_lines(scope: &Scope, position: usize, storage: &StorageFact) -> Vec<Lin
 
 /// What one storage write changed: a name with the old and the new value for
 /// each value a layout names in the slot, or one for the whole slot.
-pub(crate) fn written(fact: &Fact, storage: &StorageFact) -> Vec<String> {
+pub(crate) fn written(fact: &Fact, storage: &StorageFact, room: Room) -> Vec<String> {
     // A name with no grade is the claim of a layout nothing has proven yet,
     // and the mark says so. A name the block shows wrong is not here at all:
     // `ethm-core` takes a contradicted entry out of its Facts, so such a
@@ -188,16 +190,16 @@ pub(crate) fn written(fact: &Fact, storage: &StorageFact) -> Vec<String> {
         };
         bodies.push(format!(
             "{}{mark}  {}{invalid}",
-            name(storage, position),
+            name(storage, position, room),
             moved(
-                value.old.as_ref().map(|old| shown(value, old)),
-                shown(value, &value.new)
+                value.old.as_ref().map(|old| shown(value, old, room)),
+                shown(value, &value.new, room)
             ),
         ));
     }
     if bodies.is_empty() {
         let place = match &storage.path {
-            Some(found) => path(found),
+            Some(found) => path(found, room),
             None => format!("slot {}", word(storage.slot)),
         };
         bodies.push(format!(

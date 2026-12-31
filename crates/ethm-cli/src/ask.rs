@@ -688,8 +688,7 @@ impl<'a> Ask<'a> {
 
     /// An override with the code of the file that it names. Hex stays as it is.
     fn with_code(&self, it: String) -> Result<String, Failure> {
-        let parts = it.strip_prefix("code:").and_then(|it| it.split_once('='));
-        let Some((account, file)) = parts.filter(|(_, code)| !code.trim().starts_with("0x")) else {
+        let Some((account, file)) = code_in_a_file(&it) else {
             return Ok(it);
         };
         let (account, file) = (account.to_owned(), PathBuf::from(file.trim()));
@@ -1309,7 +1308,10 @@ impl<'a> Ask<'a> {
         let (what, _) = args::target(target)?;
         let is_handle = |of: &str| matches!(&what, Target::Handle(it) if it.starts_with(of));
         let at = self.globals.block.unwrap_or_default();
-        let asked = if matches!(what, Target::Transaction(_)) || is_handle("@tx") {
+        // A recorded chain has only what is proven, and the proven path says
+        // what it takes in place of a transaction.
+        let is_transaction = matches!(what, Target::Transaction(_)) || is_handle("@tx");
+        let asked = if is_transaction && !self.has_only_writes()? {
             if asking.function.is_some() || asking.last.is_some() {
                 return Err(Failure::usage(
                     "why a transaction reverted takes nothing but the transaction".into(),
@@ -1896,4 +1898,11 @@ pub(crate) fn stop(globals: &Globals) -> Result<(), Failure> {
         });
     }
     Ok(())
+}
+
+/// The account and the file of an override that takes code from a file. An
+/// MCP call may not have one.
+pub(crate) fn code_in_a_file(it: &str) -> Option<(&str, &str)> {
+    let parts = it.strip_prefix("code:")?.split_once('=');
+    parts.filter(|(_, code)| !code.trim().starts_with("0x"))
 }

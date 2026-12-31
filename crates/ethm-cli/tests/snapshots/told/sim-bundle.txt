@@ -1,0 +1,12 @@
+$ ethm sim --bundle fixtures/calls/bundle.txt --from 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045
+mainnet simulation @s4 on block 26,752,639 · both would succeed · simulated on rpc state · partial abi
+#1       USDC 0xa0b8…eb48 @c7 approve(spender 0x68b3…fc45 @c1, value 50,000,000)
+#2       SwapRouter02 0x68b3…fc45 exactInputSingle(…) with 1 argument
+moves    0xd8da…6045 @c2  -50 "USDC"  +0.0315081 "WETH"
+         UniswapV3Pool 0x88e6…5640 @c3  +50 "USDC"  -0.0315081 "WETH"
+approval SwapRouter02 0x68b3…fc45 may take up to 50 "USDC" from 0xd8da…6045
+events   2 Transfer · 1 Approval · 1 Swap
+state    9 writes in 3 contracts · 2 named · 4 located · 3 dark · --writes lists them
+gas      174,888 · about 0.0000119825 ETH
+checked  the node's run and the run here agree
+next     ethm inspect @s4 · ethm show @c7

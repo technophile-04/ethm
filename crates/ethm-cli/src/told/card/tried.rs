@@ -1,0 +1,560 @@
+//! The cards of what ran here: a simulation, the calls down to a revert, and
+//! the blocks in which a View moved.
+
+use alloy_primitives::U256;
+use ethm_core::{Class, Fact};
+use ethm_daemon::Thing;
+use ethm_query::{
+    Allowed, Answer, Approval, CallCard, Compared, Ended, FrameCard, ReplayCard, Returned,
+    SimulationCard, Stopped, TransactionCard, TriedCard, ViewStep, WhyCard,
+};
+use ethm_state::Chain;
+
+use super::{Card, KINDS, badge, counted, heard, place, title};
+use crate::{
+    line::{Line, Style},
+    text::{self, plural},
+    told::{Extra, money, named, native, party, values},
+    words::{escaped, grouped, raw},
+};
+
+/// The most accounts of what moved, and the most approvals, that a card has.
+const MOVED: usize = 6;
+const APPROVED: usize = 6;
+/// The most characters of the arguments of one call on a path.
+const ARGUMENTS: usize = 90;
+/// The most values of a View that one line has.
+const VALUES: usize = 2;
+/// The most transactions beside one move.
+const BESIDE: usize = 2;
+
+/// Which contracts wrote, and how much is known about the writes.
+fn known_of(facts: &[Fact]) -> String {
+    let mut contracts: Vec<_> = facts.iter().map(|it| it.account).collect();
+    contracts.sort_unstable();
+    contracts.dedup();
+    let mut words = format!(
+        "{} in {} · ",
+        plural(facts.len() as u64, "write"),
+        plural(contracts.len() as u64, "contract"),
+    );
+    let classes = [Class::Named, Class::Located, Class::Dark].map(|class| {
+        let of = facts.iter().filter(|it| it.class() == Some(class));
+        format!("{} {}", of.count(), class.word())
+    });
+    words += &classes.join(" · ");
+    words
+}
+
+/// The word for how all of them end.
+fn ends(it: &SimulationCard) -> (Style, String) {
+    let succeeded = it.transactions.iter().filter(|it| it.ended.is_success());
+    let (succeeded, ran) = (succeeded.count(), it.transactions.len());
+    match (ran, succeeded, &it.stopped) {
+        (0, _, _) => (Style::Bad, "cannot be sent".into()),
+        (1, 1, None) => (Style::Strong, "would succeed".into()),
+        (1, 0, None) => (Style::Bad, "would revert".into()),
+        (ran, all, None) if ran == all => (Style::Strong, format!("all {ran} would succeed")),
+        (ran, some, _) => {
+            let all = ran + usize::from(it.stopped.is_some());
+            (Style::Bad, format!("{some} of {all} would succeed"))
+        }
+    }
+}
+
+impl Card {
+    // --- sim ---
+
+    pub(super) fn simulation(&mut self, answer: &Answer, it: &SimulationCard, extra: Extra<'_>) {
+        let (style, word) = ends(it);
+        let header = self
+            .header()
+            .text("simulation")
+            .handle(Thing::Simulation(Box::new(it.spec.clone())))
+            .text(place(answer.at).replacen(" at", " on", 1))
+            .text(" · ")
+            .styled(style, word);
+        let header = match &it.compared {
+            Compared::Differ(_) => header.styled(Style::Bad, " · !! two runs of it differ"),
+            _ => header,
+        };
+        self.page.push(badge(header, answer));
+        if let Compared::Differ(all) = &it.compared {
+            for differs in all {
+                let of = match it.transactions.len() {
+                    1 => String::new(),
+                    _ => format!(" of #{}", differs.transaction + 1),
+                };
+                self.page.push(Line::new().styled(
+                    Style::Bad,
+                    format!(
+                        "!! {}{of}: the node says {}, and the run here {}",
+                        differs.about.words(),
+                        escaped(&differs.node),
+                        escaped(&differs.here)
+                    ),
+                ));
+            }
+        }
+        match &it.transactions[..] {
+            [] => {}
+            [one] => self.tried(one),
+            all => {
+                for (at, one) in all.iter().enumerate() {
+                    self.page.push(self.tried_among(at, one));
+                }
+            }
+        }
+        if let Some(stopped) = &it.stopped {
+            self.stopped(it.transactions.len(), stopped);
+        }
+        self.effects(it);
+        self.wrote(it, extra);
+        let gas: u64 = it.transactions.iter().map(|it| it.gas_used).sum();
+        if !it.transactions.is_empty() {
+            let used = title("gas").text(grouped(&gas.to_string()));
+            let price = it.base_fee.map(|it| it.saturating_mul(U256::from(gas)));
+            self.page.push(match price {
+                Some(price) => used.text(format!(" · about {}", native(self.chain, price))),
+                None => used,
+            });
+        }
+        let overrides = it.spec.overrides();
+        if overrides > 0 {
+            self.page.push(title("taken").text(format!(
+                "{} to be another value than it is there",
+                plural(overrides as u64, "place")
+            )));
+        }
+        self.page
+            .push(self.compared(&it.compared, it.stopped.is_some()));
+        if it.transactions.len() > 1 {
+            for (at, one) in it.transactions.iter().enumerate() {
+                if !one.path.is_empty() {
+                    self.rows.push(Line::from(format!("#{}", at + 1)));
+                    self.path(&one.path);
+                }
+            }
+        }
+        if self.cap.is_none() {
+            let events = it.transactions.iter().flat_map(|it| &it.events);
+            let events: Vec<Line> = events.map(|it| super::event(self.chain, it)).collect();
+            self.rows.extend(events);
+        }
+        self.what = "line";
+    }
+
+    fn tried(&mut self, it: &TriedCard) {
+        let mut line = title("call");
+        line = match &it.to {
+            Some(to) => party(self.chain, line, to),
+            None => line.text("a new contract"),
+        };
+        if let Some(call) = &it.call {
+            line = self.function(line.text(" "), call, 300);
+        }
+        if !it.value.is_zero() {
+            line = line.text(format!(" · sends {}", native(self.chain, it.value)));
+        }
+        self.page.push(line);
+        self.page.push(party(self.chain, title("from"), &it.from));
+        match &it.ended {
+            Ended::Succeeded(Returned::Bytes(bytes)) if bytes.is_empty() => {}
+            Ended::Succeeded(Returned::Values(all)) if all.is_empty() => {}
+            Ended::Succeeded(returned) => {
+                let line = self.returned(title("returns"), returned);
+                self.page.push(line);
+            }
+            ended => self.page.push(self.ended(title("reverts"), ended)),
+        }
+        // One call alone is the one that the first line has.
+        if it.path.len() > 1 {
+            self.path(&it.path);
+        }
+    }
+
+    fn tried_among(&self, at: usize, it: &TriedCard) -> Line {
+        let line = Line::from(format!("{:<9}", format!("#{}", at + 1)));
+        let mut line = match &it.to {
+            Some(to) => party(self.chain, line, to),
+            None => line.text("a new contract"),
+        };
+        if let Some(call) = &it.call {
+            line = self.function(line.text(" "), call, ARGUMENTS);
+        }
+        if !it.value.is_zero() {
+            line = line.text(format!(" · sends {}", native(self.chain, it.value)));
+        }
+        match &it.ended {
+            Ended::Succeeded(_) => line,
+            ended => self.ended(line.text(" · reverts "), ended),
+        }
+    }
+
+    fn stopped(&mut self, at: usize, it: &Stopped) {
+        let line = match at {
+            0 => title("stops"),
+            at => title("stops").text(format!("#{} cannot be sent: ", at + 1)),
+        };
+        self.page.push(match it {
+            Stopped::NotEnough { sender, has, value } => line
+                .account(self.chain, *sender, true)
+                .text(format!(
+                    " has {} and this sends {} · --override balance:<address>=<amount> tries it with more",
+                    native(self.chain, *has),
+                    native(self.chain, *value)
+                )),
+            Stopped::Invalid(problem) => {
+                let problem: String = escaped(problem).chars().take(super::NOTE).collect();
+                line.text(problem)
+            }
+        });
+    }
+
+    /// What moved, what is allowed after, and what was emitted.
+    fn effects(&mut self, it: &SimulationCard) {
+        if !it.transactions.iter().any(|it| it.ended.is_success()) {
+            return;
+        }
+        let most = |most: usize| match self.cap {
+            None => usize::MAX,
+            Some(_) => most,
+        };
+        let (most_moved, most_approved) = (most(MOVED), most(APPROVED));
+        for (at, moved) in it.moved.iter().take(most_moved).enumerate() {
+            let line = title(if at == 0 { "moves" } else { "" });
+            let mut line = party(self.chain, line, &moved.account).text("  ");
+            for (at, sum) in moved.net.iter().enumerate() {
+                if at > 0 {
+                    line = line.text("  ");
+                }
+                line = money(self.chain, line, sum, true);
+            }
+            self.page.push(line);
+        }
+        if it.moved.is_empty() {
+            self.page.push(title("moves").text("nothing"));
+        }
+        if it.moved.len() > most_moved {
+            self.not_shown(it.moved.len() - most_moved, "account");
+        }
+        for (at, approval) in it.approvals.iter().take(most_approved).enumerate() {
+            let line = title(if at == 0 { "approval" } else { "" });
+            self.page.push(self.approval(line, approval));
+        }
+        if it.approvals.is_empty() {
+            self.page.push(title("approval").text("none changed"));
+        }
+        if it.approvals.len() > most_approved {
+            self.not_shown(it.approvals.len() - most_approved, "approval");
+        }
+        let events: Vec<_> = it.transactions.iter().flat_map(|it| &it.events).collect();
+        if !events.is_empty() {
+            self.page.push(title("events").text(counted(events)));
+        }
+    }
+
+    /// Who may take what of whom. What a reader has to see is first: how much.
+    fn approval(&self, line: Line, it: &Approval) -> Line {
+        let chain = self.chain;
+        let line = party(chain, line, &it.spender).text(" may take ");
+        let line = match &it.allowed {
+            Allowed::Nothing => party(chain, line.text("no more "), &it.token),
+            Allowed::Some(sum) => money(chain, line.text("up to "), sum, false),
+            Allowed::Everything => party(
+                chain,
+                line.styled(Style::Warn, "any amount").text(" of "),
+                &it.token,
+            ),
+            Allowed::Item(id) => {
+                let id = crate::words::number(*id);
+                party(chain, line.text(format!("#{id} of ")), &it.token)
+            }
+            Allowed::EveryItem => party(
+                chain,
+                line.styled(Style::Warn, "every item").text(" of "),
+                &it.token,
+            ),
+        };
+        let line = party(chain, line.text(" from "), &it.owner);
+        match &it.through {
+            Some(keeper) => party(chain, line.text(" by way of "), keeper),
+            None => line,
+        }
+    }
+
+    fn wrote(&mut self, it: &SimulationCard, extra: Extra<'_>) {
+        let Some(facts) = &it.writes else {
+            self.page.push(
+                title("state").text("its storage writes are not known: only a run here says them"),
+            );
+            return;
+        };
+        if facts.is_empty() {
+            if !it.transactions.is_empty() {
+                self.page.push(title("state").text("no writes"));
+            }
+            return;
+        }
+        let mut words = known_of(facts);
+        let lists = extra.lists_writes || self.cap.is_none();
+        if !lists {
+            words += " · --writes lists them";
+        }
+        self.page.push(title("state").text(words));
+        if !lists {
+            return;
+        }
+        let mut last = None;
+        for fact in facts {
+            let Some(storage) = fact.storage() else {
+                continue;
+            };
+            if last != Some(fact.account) {
+                let account = self.party_of(it, fact.account);
+                self.rows.push(Line::from("  ").then(account));
+                last = Some(fact.account);
+            }
+            let bodies = text::written(fact, storage).into_iter();
+            self.rows
+                .extend(bodies.map(|it| Line::from(format!("    {it}"))));
+        }
+    }
+
+    /// An account by the name that another part of the card has for it.
+    fn party_of(&self, it: &SimulationCard, account: alloy_primitives::Address) -> Line {
+        let of_calls = it.transactions.iter().filter_map(|it| it.to.as_ref());
+        let of_events = it.transactions.iter().flat_map(|it| &it.events);
+        let of_moves = it.moved.iter().map(|it| &it.account);
+        let mut all = of_calls
+            .chain(of_events.map(|it| &it.emitter))
+            .chain(of_moves);
+        match all.find(|it| it.address == account) {
+            Some(it) => party(self.chain, Line::new(), it),
+            None => Line::new().account(self.chain, account, true),
+        }
+    }
+
+    fn compared(&self, it: &Compared, is_stopped: bool) -> Line {
+        let reason = |it: &str| -> String { escaped(it).chars().take(super::NOTE).collect() };
+        let line = title("checked");
+        match it {
+            Compared::Agree => line.text("the node's run and the run here agree"),
+            Compared::Differ(all) => line.styled(
+                Style::Bad,
+                format!(
+                    "the node's run and the run here differ in {}",
+                    plural(all.len() as u64, "thing")
+                ),
+            ),
+            Compared::OnlyNode(why) => line.text(format!("only the node ran it: {}", reason(why))),
+            Compared::OnlyHere(why) if is_stopped => {
+                line.text(format!("the node did not run it either: {}", reason(why)))
+            }
+            Compared::OnlyHere(why) => line.text(format!("it ran only here: {}", reason(why))),
+        }
+    }
+
+    // --- A call ---
+
+    /// The function of a call with its arguments, as far as they take no more
+    /// than `most` characters.
+    pub(super) fn function(&self, line: Line, call: &CallCard, most: usize) -> Line {
+        let Some(function) = &call.function else {
+            let selector = raw(&call.data[..call.data.len().min(4)]);
+            return line.text(format!("{selector} · nobody knows this function"));
+        };
+        let name = named(&function.name, Some(function.origin));
+        let Some(all) = &function.arguments else {
+            return line.text(format!(
+                "{name}(…), and its arguments are not of these types"
+            ));
+        };
+        let arguments = values(self.chain, Line::new(), all, ", ");
+        match self.cap.is_some() && arguments.width() > most {
+            // A call with much in it would take the card.
+            true => line.text(format!(
+                "{name}(…) with {}",
+                plural(all.len() as u64, "argument")
+            )),
+            false => line.text(format!("{name}(")).then(arguments).text(")"),
+        }
+    }
+
+    pub(super) fn ended(&self, line: Line, it: &Ended) -> Line {
+        match it {
+            Ended::Succeeded(_) => line.text("succeeded"),
+            Ended::Reverted { data, error } => match error {
+                Some(error) => self.error(line, error),
+                None if data.is_empty() => line.text("with no reason"),
+                None => line.text(format!("with {}", raw(data))),
+            },
+            Ended::Halted(rule) if rule.starts_with("OutOfGas") => line.text("out of gas"),
+            Ended::Halted(rule) => line.text(format!("because it broke a rule: {}", escaped(rule))),
+        }
+    }
+
+    /// The calls down to the one that failed, each under the one that made it.
+    /// How one ended is said where the one inside it did not end the same.
+    pub(super) fn path(&mut self, path: &[FrameCard]) {
+        for (depth, it) in path.iter().enumerate() {
+            let line = title(if depth == 0 { "path" } else { "" });
+            let line = match depth {
+                0 => line,
+                _ => line.text(format!("{}→ {} ", "  ".repeat(depth - 1), it.kind.word())),
+            };
+            let line = match &it.to {
+                Some(to) => party(self.chain, line, to),
+                None => line.text("a new contract"),
+            };
+            let line = match &it.code {
+                Some(code) => party(self.chain, line.text(" by the code of "), code),
+                None => line,
+            };
+            let mut line = match &it.call {
+                Some(call) => self.function(line.text(" "), call, ARGUMENTS),
+                None => line,
+            };
+            if !it.value.is_zero() {
+                line = line.text(format!(" · sends {}", native(self.chain, it.value)));
+            }
+            if path
+                .get(depth + 1)
+                .is_none_or(|next| next.ended != it.ended)
+            {
+                line = self.ended(line.styled(Style::Bad, " · reverted "), &it.ended);
+            }
+            self.rows.push(line);
+        }
+        self.what = "call";
+    }
+
+    // --- A transaction that reverted ---
+
+    /// Why it reverted, in one line.
+    pub(super) fn replay(&self, it: &ReplayCard) -> Line {
+        match &it.ended {
+            Ended::Succeeded(_) => title("reverted").text(
+                "but not when it ran again on the state before its block: what came before it in its block decided it",
+            ),
+            ended => self
+                .ended(title("reverted"), ended)
+                .text(" · replayed on the state before its block"),
+        }
+    }
+
+    pub(super) fn reverted(&mut self, answer: &Answer, it: &TransactionCard) {
+        self.transaction_header(answer, it);
+        let Some(replay) = &it.replay else {
+            return;
+        };
+        self.page.push(self.replay(replay));
+        match (replay.is_here, replay.path.is_empty()) {
+            (true, false) => self.path(&replay.path),
+            (true, true) => {}
+            (false, _) => self.page.push(title("path").text(format!(
+                "not known: {} runs its transactions by rules of its own, and only the node ran it",
+                self.chain
+            ))),
+        }
+    }
+
+    // --- why ---
+
+    pub(super) fn why(&mut self, answer: &Answer, it: &WhyCard) {
+        let view = Thing::View(Box::new(it.view.clone()));
+        let args = it.view.call.args().unwrap_or_default();
+        let args = args
+            .iter()
+            .map(|it| crate::told::output(it, crate::told::Room::Ends));
+        let args = crate::told::joined(args.collect(), ", ");
+        let header = party(self.chain, self.header(), &it.contract)
+            .text(format!(
+                " {}(",
+                crate::words::label(&it.view.call.function.name)
+            ))
+            .then(args)
+            .text(")")
+            .handle(view)
+            .text(format!(" · {}", heard::span(&it.blocks)));
+        self.page.push(badge(header, answer));
+        let blocks = plural(it.blocks.count(), "block");
+        self.page.push(match (&it.before, &it.after) {
+            (Some(_), Some(after)) if it.moves.is_empty() => {
+                let line = values(self.chain, title("is"), after, " · ");
+                line.text(format!(" · did not move in {blocks}"))
+            }
+            (Some(before), Some(after)) => {
+                let is_back = before
+                    .iter()
+                    .map(|it| &it.value)
+                    .eq(after.iter().map(|it| &it.value));
+                let line = match is_back {
+                    true => values(self.chain, title("moved"), after, " · ").text(" again"),
+                    false => heard::moved(self.chain, title("moved"), before, after, VALUES),
+                };
+                line.text(format!(" · in {} of {blocks}", it.moves.len()))
+            }
+            (None, None) => title("moved").text(format!("it returned at neither end of {blocks}")),
+            (None, Some(_)) => {
+                title("moved").text("it did not return before these blocks, and does now")
+            }
+            (Some(_), None) => {
+                title("moved").text("it returned before these blocks, and does not now")
+            }
+        });
+        // The newest first: that is what is asked about most.
+        for step in it.moves.iter().rev() {
+            self.rows.push(self.step(step));
+        }
+        self.what = "block";
+        if !it.moves.is_empty() {
+            let line = match (it.has_change_lists, Chain::of(self.chain)) {
+                (true, Some(_)) => {
+                    "the events are beside the move: --verify has the exact step, with the write that did it"
+                }
+                _ => {
+                    "the events are beside the move: which step of a block did it only Change Lists say, and this chain has none yet"
+                }
+            };
+            self.left_out.push(Line::new().styled(Style::Faint, line));
+        }
+    }
+
+    fn step(&self, it: &ViewStep) -> Line {
+        let line = Line::from(format!("  block {}  ", grouped(&it.number.to_string())));
+        let line = match (&it.before, &it.after) {
+            (Some(before), Some(after)) => heard::moved(
+                self.chain,
+                line,
+                before,
+                after,
+                if self.cap.is_none() { usize::MAX } else { 1 },
+            ),
+            (None, _) => line.text("returned again"),
+            (_, None) => line.styled(Style::Bad, "did not return"),
+        };
+        if it.beside.is_empty() {
+            return line.text(" · no event of what it reads");
+        }
+        let line = line.text(format!(" · {}", heard::kinds(&it.beside, KINDS)));
+        let most = if self.cap.is_none() {
+            usize::MAX
+        } else {
+            BESIDE
+        };
+        let mut line = line.text(" ·");
+        for hash in it.transactions.iter().take(most) {
+            line = line
+                .either("", format!(" {hash}"))
+                .handle(Thing::Transaction(*hash));
+        }
+        match it
+            .transactions_in_all
+            .saturating_sub(it.transactions.len().min(most))
+        {
+            0 => line,
+            more => line.text(format!(" and {}", plural(more as u64, "more transaction"))),
+        }
+    }
+}

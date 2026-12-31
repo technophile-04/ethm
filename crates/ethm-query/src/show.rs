@@ -20,6 +20,7 @@ impl Command<'_> {
                 Meant::Transaction(hash) => self.transaction(hash),
                 Meant::Account(_) => self.shown_account(target),
                 Meant::Event { .. } => self.event_of(handle, None),
+                Meant::Simulation(_) => self.sim_of(handle, None),
                 Meant::View(_) => Err(QueryError::Usage(format!(
                     "{handle} is a View: `ethm call {handle}` runs it again"
                 ))),

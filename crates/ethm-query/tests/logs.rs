@@ -364,6 +364,7 @@ fn engine_over(rpc: Arc<dyn ChainRpc>) -> Engine {
         )),
         labels: Labels::open(1, None, None).unwrap(),
         ens: None,
+        web: None,
     })
 }
 

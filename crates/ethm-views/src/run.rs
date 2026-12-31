@@ -6,7 +6,7 @@ use alloy_dyn_abi::DynSolType;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use ethm_core::{Header, ValueGrade};
 use ethm_providers::RpcFailure;
-use ethm_state::{Expected, State, StateError, StatePoint, StateReader};
+use ethm_state::{Expected, Places, State, StateError, StatePoint, StateReader};
 use revm::{
     Context, MainBuilder, MainContext,
     context::{TxEnv, result::EVMError, result::ExecutionResult},
@@ -25,7 +25,7 @@ use crate::{
 
 /// Who every View is called by. Code can read it, so it is part of what a
 /// View is.
-const FROM: Address = Address::ZERO;
+pub(crate) const FROM: Address = Address::ZERO;
 /// The most gas a run may take: what the largest clients allow `eth_call`.
 const GAS: u64 = 50_000_000;
 
@@ -153,15 +153,11 @@ pub fn eval(
     env: &BlockEnv,
     spec: &ViewSpec,
 ) -> Result<ViewEval, ViewError> {
-    run(&state, env, spec).map_err(RunError::proven)
+    run(&state, env, spec, FROM).map_err(RunError::proven)
 }
 
 /// The same on what a node says, in as few round trips as there can be.
-pub fn eval_told(
-    state: &ToldState,
-    env: &BlockEnv,
-    spec: &ViewSpec,
-) -> Result<ViewEval, RunError> {
+pub fn eval_told(state: &ToldState, env: &BlockEnv, spec: &ViewSpec) -> Result<ViewEval, RunError> {
     run_ahead(state, env, spec)
 }
 
@@ -195,10 +191,10 @@ impl From<ExecutionResult> for Outcome {
     }
 }
 
-/// A View as the EVM takes it.
-pub(crate) fn transaction(spec: &ViewSpec) -> TxEnv {
+/// A View as the EVM takes it, when `from` calls it.
+pub(crate) fn transaction(spec: &ViewSpec, from: Address) -> TxEnv {
     TxEnv {
-        caller: FROM,
+        caller: from,
         kind: TxKind::Call(spec.target),
         data: spec.call.clone(),
         gas_limit: GAS,
@@ -213,17 +209,37 @@ pub(crate) fn run_ahead(
     env: &BlockEnv,
     spec: &ViewSpec,
 ) -> Result<ViewEval, RunError> {
-    let expected = Expected {
-        from: FROM,
+    let ran = run_all(state, env, &[(FROM, spec)])?;
+    Ok(ran.into_iter().next().expect("one run has one result"))
+}
+
+/// The same for several runs, each on the same state. What all of them are
+/// expected to read is asked for together.
+fn run_all(
+    state: &impl Source,
+    env: &BlockEnv,
+    calls: &[(Address, &ViewSpec)],
+) -> Result<Vec<ViewEval>, RunError> {
+    let expected = calls.iter().map(|(from, spec)| Expected {
+        from: *from,
         to: Some(spec.target),
         value: U256::ZERO,
         data: spec.call.clone(),
-    };
-    fetch_for(state, &[expected], &[], || {
-        let (_, recorded, _) = run_on(Recorded::attempt(state, &env.past), env, spec);
-        recorded.missed()
     });
-    run(state, env, spec)
+    fetch_for(state, &expected.collect::<Vec<_>>(), &[], || {
+        let mut missed = Places::new();
+        for (from, spec) in calls {
+            let attempt = Recorded::attempt(state, &env.past);
+            for (account, slots) in run_on(attempt, env, spec, *from).1.missed() {
+                missed.entry(account).or_default().extend(slots);
+            }
+        }
+        missed
+    });
+    let runs = calls
+        .iter()
+        .map(|(from, spec)| run(state, env, spec, *from));
+    runs.collect()
 }
 
 /// A result is worth no more than the weakest of what it was made from.
@@ -234,22 +250,19 @@ pub(crate) fn weakest(one: ValueGrade, other: ValueGrade) -> ValueGrade {
     }
 }
 
-type Ran<S> = (
-    Result<Outcome, EVMError<Unread>>,
-    S,
-    Watch,
-);
+type Ran<S> = (Result<Outcome, EVMError<Unread>>, S, Watch);
 
 fn run_on<'a, S: Source>(
     recorded: Recorded<'a, S>,
     env: &BlockEnv,
     spec: &ViewSpec,
+    from: Address,
 ) -> Ran<Recorded<'a, S>> {
     let mut evm = Context::mainnet()
         .with_db(recorded)
         .with_block(env.evm.block_env.clone())
         .with_cfg(env.evm.cfg_env.clone())
-        .with_tx(transaction(spec))
+        .with_tx(transaction(spec, from))
         .build_mainnet_with_inspector(Watch::default());
     // A transaction also pays for itself: it loads its sender and the
     // block's beneficiary. A View is only the call, so it takes the way of a
@@ -262,8 +275,13 @@ fn run_on<'a, S: Source>(
     )
 }
 
-fn run(state: &impl Source, env: &BlockEnv, spec: &ViewSpec) -> Result<ViewEval, RunError> {
-    let (outcome, recorded, watch) = run_on(Recorded::new(state, &env.past), env, spec);
+fn run(
+    state: &impl Source,
+    env: &BlockEnv,
+    spec: &ViewSpec,
+    from: Address,
+) -> Result<ViewEval, RunError> {
+    let (outcome, recorded, watch) = run_on(Recorded::new(state, &env.past), env, spec, from);
     let outcome = outcome?;
     let reads = recorded.reads(&watch);
     // The block's own facts only count when the run asked for one.
@@ -288,4 +306,19 @@ pub fn eval_at(state: &State, header: &Header, spec: &ViewSpec) -> Result<ViewEv
     let env = BlockEnv::of(state, header)?;
     let at = state.at(StatePoint::end(header.hash()))?;
     run_ahead(&at, &env, spec).map_err(RunError::proven)
+}
+
+/// Runs calls at the end of a block, each by itself, with who makes it. All
+/// that they are expected to read is proven in one round trip (ADR 0018).
+pub fn eval_calls_at(
+    state: &State,
+    header: &Header,
+    calls: &[(Option<Address>, ViewSpec)],
+) -> Result<Vec<ViewEval>, ViewError> {
+    let env = BlockEnv::of(state, header)?;
+    let at = state.at(StatePoint::end(header.hash()))?;
+    let calls = calls
+        .iter()
+        .map(|(from, spec)| (from.unwrap_or(FROM), spec));
+    run_all(&at, &env, &calls.collect::<Vec<_>>()).map_err(RunError::proven)
 }

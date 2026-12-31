@@ -53,10 +53,10 @@ pub struct TailAsked {
 }
 
 /// A View with what it returned at some blocks.
-struct Watched {
-    view: NamedView,
+pub(crate) struct Watched {
+    pub(crate) view: NamedView,
     /// None where nobody can say.
-    values: BTreeMap<u64, Vec<Shown>>,
+    pub(crate) values: BTreeMap<u64, Vec<Shown>>,
 }
 
 impl Command<'_> {
@@ -485,6 +485,16 @@ impl Command<'_> {
         {
             points.push(ends.last);
         }
+        self.values_in(views, &points)
+    }
+
+    /// What Views returned at the end of some blocks. One that returned
+    /// nothing in any of them is left out.
+    pub(crate) fn values_in(
+        &mut self,
+        views: Vec<NamedView>,
+        points: &[Pinned],
+    ) -> Result<Vec<Watched>, QueryError> {
         let mut questions = Questions::default();
         for view in &views {
             self.with_rule(&view.call.spec, |rule, place| {
@@ -506,7 +516,7 @@ impl Command<'_> {
                 };
                 scope.spawn(move || rpc.read(at, &query))
             });
-            let said = in_parallel(&points, |at| rpc.call_batch(&calls, *at));
+            let said = in_parallel(points, |at| rpc.call_batch(&calls, *at));
             (said, known.map(|it| it.join()))
         });
         let mut named = Vec::new();

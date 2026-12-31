@@ -284,7 +284,7 @@ fn first_of(count: u64, to: u64) -> Result<u64, QueryError> {
     }
 }
 
-fn in_order(from: u64, to: u64) -> Result<BlockRange, QueryError> {
+pub(crate) fn in_order(from: u64, to: u64) -> Result<BlockRange, QueryError> {
     match from > to {
         true => Err(QueryError::Usage(format!(
             "the range starts at block {from}, after its end at block {to}"
@@ -294,7 +294,11 @@ fn in_order(from: u64, to: u64) -> Result<BlockRange, QueryError> {
 }
 
 /// The header of a block as a question names it, up to `newest`.
-fn checked_block(state: &State, at: BlockAt, newest: &Header) -> Result<Header, QueryError> {
+pub(crate) fn checked_block(
+    state: &State,
+    at: BlockAt,
+    newest: &Header,
+) -> Result<Header, QueryError> {
     let id = match numbered(at, newest.number())? {
         Known::Number(number) if number == newest.number() => return Ok(newest.clone()),
         Known::Number(number) => BlockId::Number(number),

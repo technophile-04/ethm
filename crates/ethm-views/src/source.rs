@@ -19,6 +19,8 @@ use ethm_providers::{
 use ethm_state::{Expected, Places, StateError, StatePoint, StateReader};
 use revm::{bytecode::Bytecode, database_interface::DBErrorMarker, state::AccountInfo};
 
+use crate::run::RunError;
+
 /// Codes kept ready to run. One is at most 64 KiB, and an eighth of that says
 /// where it can jump to.
 const CODES: usize = 256;
@@ -197,6 +199,11 @@ impl ToldState {
     /// The block it is the state after.
     pub fn at(&self) -> Pinned {
         self.at
+    }
+
+    /// The value of a slot.
+    pub fn word(&self, account: Address, slot: U256) -> Result<U256, RunError> {
+        Ok(self.slot(account, slot)?)
     }
 
     fn heard(&self) -> MutexGuard<'_, Heard> {

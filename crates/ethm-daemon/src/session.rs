@@ -28,6 +28,9 @@ const MAX_HANDLES: usize = 10_000;
 /// The most things of one kind a session remembers to have looked at. The
 /// one whose block is oldest goes first, and then counts as never seen.
 const MAX_PLACES: usize = 1_000;
+/// The most simulations. One has all that its transactions are called with, and
+/// a session is written whole each time.
+const MAX_SIMULATIONS: usize = 100;
 
 /// What a handle names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +73,10 @@ pub(crate) fn key(chain: ChainId, thing: &Thing) -> B256 {
             .concat(),
         ),
         Thing::View(view) => view.call.spec.id(chain.0),
+        Thing::Simulation(spec) => {
+            let whole = serde_json::to_vec(spec).expect("it has no map with other keys than text");
+            alloy_primitives::keccak256(whole)
+        }
         Thing::Write(fact) => alloy_primitives::keccak256(
             [
                 fact.at.block_hash.as_slice(),
@@ -86,6 +93,14 @@ pub(crate) fn key(chain: ChainId, thing: &Thing) -> B256 {
     }
 }
 
+/// How many handles of its kind there are at most.
+fn most(thing: &Thing) -> usize {
+    match thing {
+        Thing::Simulation(_) => MAX_SIMULATIONS,
+        _ => MAX_HANDLES,
+    }
+}
+
 impl Table {
     fn index(&mut self) {
         self.numbers = self
@@ -96,6 +111,7 @@ impl Table {
     }
 
     fn give(&mut self, chain: ChainId, thing: Thing, now: u64) -> u32 {
+        let most = most(&thing);
         let key = (chain, key(chain, &thing));
         let mut held = Held {
             chain,
@@ -123,7 +139,7 @@ impl Table {
         self.last += 1;
         self.held.insert(self.last, held);
         self.numbers.insert(key, self.last);
-        if self.held.len() > MAX_HANDLES
+        if self.held.len() > most
             && let Some(oldest) = self
                 .held
                 .iter()
@@ -224,6 +240,9 @@ pub(crate) struct Session {
     /// A file from before events had handles has none.
     #[serde(default, rename = "event_handles")]
     events: Table,
+    /// A file from before there were simulations has none.
+    #[serde(default, rename = "simulation_handles")]
+    simulations: Table,
     #[serde(flatten)]
     places: Places,
     #[serde(skip)]
@@ -284,6 +303,7 @@ impl Session {
             &mut session.writes,
             &mut session.views,
             &mut session.events,
+            &mut session.simulations,
         ] {
             table.index();
         }
@@ -350,6 +370,7 @@ impl Session {
             &self.writes,
             &self.views,
             &self.events,
+            &self.simulations,
         ]
         .iter()
         .map(|table| table.held.len())
@@ -370,6 +391,7 @@ impl Session {
                 }
                 Thing::Write(_) => format!("@w{}", self.writes.give(chain, thing, now)),
                 Thing::View(_) => format!("@v{}", self.views.give(chain, thing, now)),
+                Thing::Simulation(_) => format!("@s{}", self.simulations.give(chain, thing, now)),
                 Thing::Event { .. } => format!("@e{}", self.events.give(chain, thing, now)),
             })
             .collect()
@@ -380,7 +402,7 @@ impl Session {
     pub(crate) fn resolve(&mut self, handle: &str, chain: ChainId) -> Result<Thing, Failed> {
         let unknown = || {
             usage(format!(
-                "no handle {handle} in this session: show, call, logs, tail, diff and why print the ones there are"
+                "no handle {handle} in this session: show, call, sim, logs, tail, diff and why print the ones there are"
             ))
         };
         let name = handle.strip_prefix('@').ok_or_else(unknown)?;
@@ -393,6 +415,7 @@ impl Session {
             "w" => &mut self.writes,
             "v" => &mut self.views,
             "e" => &mut self.events,
+            "s" => &mut self.simulations,
             _ => return Err(unknown()),
         };
         if number == 0 || number > table.last {
@@ -402,7 +425,12 @@ impl Session {
             return Err(Failed {
                 kind: FailedKind::RefExpired,
                 message: format!(
-                    "{handle} was not used for so long that it expired: a session keeps {MAX_HANDLES} of a kind"
+                    "{handle} was not used for so long that it expired: a session keeps {} of a kind",
+                    if kind == "s" {
+                        MAX_SIMULATIONS
+                    } else {
+                        MAX_HANDLES
+                    }
                 ),
             });
         };

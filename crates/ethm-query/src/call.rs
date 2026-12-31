@@ -10,9 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     answer::{Answer, Called, Data, NamedView, Reading, Returned, Shown, Wrong},
+    badge::ValueWord,
     decode,
     engine::{Command, HandleError, Meant, QueryError, error_of},
     known::Questions,
+    sim::UNSIGNED,
     spans::Needed,
     target::Target,
     units::Rule,
@@ -47,6 +49,9 @@ pub struct Calls {
     /// Outputs, each with the token it is an amount of.
     pub units: Vec<(OutputSelector, String)>,
 }
+
+/// What a proven answer says when ENS chose what it is about.
+const NAMED: &str = "the state is proven, and what an ENS name in the question stands for is what a node says: write its address to have it all proven";
 
 /// The most calls of one question.
 pub const MOST_CALLS: usize = 500;
@@ -99,12 +104,7 @@ impl CallText {
                 line.len()
             ));
         }
-        let words = split(line.trim(), char::is_whitespace)
-            .ok_or_else(|| format!("a bracket or a quote is left open in `{line}`"))?;
-        let mut words = words
-            .into_iter()
-            .filter(|it| !it.is_empty())
-            .map(str::to_owned);
+        let mut words = words(line)?.into_iter().map(str::to_owned);
         let target = words.next().ok_or("there is no call in an empty line")?;
         let function = words.next().map(|signature| Function {
             signature,
@@ -127,6 +127,18 @@ impl CallText {
     }
 }
 
+/// The words of a line that a file has. One in single quotes is what is in
+/// them, so that a line can be written as it is in a shell.
+pub(crate) fn words(line: &str) -> Result<Vec<&str>, String> {
+    let words = split(line.trim(), char::is_whitespace)
+        .ok_or_else(|| format!("a bracket or a quote is left open in `{line}`"))?;
+    let bare = |it: &'_ str| -> usize {
+        usize::from(it.len() > 1 && it.starts_with('\'') && it.ends_with('\''))
+    };
+    let words = words.into_iter().filter(|it| !it.is_empty());
+    Ok(words.map(|it| &it[bare(it)..it.len() - bare(it)]).collect())
+}
+
 /// A call on its way to an answer.
 struct Pending {
     contract: Option<Address>,
@@ -143,7 +155,7 @@ struct Made {
 }
 
 /// The function that is meant, before its contract is known.
-enum Meaning {
+pub(crate) enum Meaning {
     /// Everything about it.
     View(NamedView),
     /// Its text.
@@ -152,7 +164,7 @@ enum Meaning {
 
 impl Meaning {
     /// What the function is called, for a file that may describe it.
-    fn function(&self) -> FunctionName {
+    pub(crate) fn function(&self) -> FunctionName {
         let selector = |function: &Abi| FunctionName::Selector(function.selector());
         match self {
             Self::View(view) => selector(&view.call.function),
@@ -266,9 +278,38 @@ impl Command<'_> {
                 )));
             }
         }
-        let round_trips = (!self.asked_ens).then(|| self.rpc.round_trips());
+        let is_told = self.proven.is_none();
+        let round_trips = (!self.asked_ens && is_told).then(|| self.rpc.round_trips());
         let names = calls.iter().flat_map(Called::names).collect();
-        Ok(self.finish(Data::Calls { calls, round_trips }, names))
+        let is_signed = self.proven.as_ref().map(|it| it.is_signed);
+        if is_signed == Some(false) {
+            self.note(UNSIGNED);
+        }
+        // The address that a name stands for is what a node says.
+        if is_signed.is_some() && self.asked_ens {
+            self.note(NAMED);
+        }
+        let is_proven = is_signed == Some(true) && !self.asked_ens;
+        let mut answer = self.finish(Data::Calls { calls, round_trips }, names);
+        if is_proven {
+            answer.trust.values = ValueWord::Proven;
+        }
+        Ok(answer)
+    }
+
+    /// Runs the calls and the questions of the Unit Rules on proven state.
+    fn prove(
+        &mut self,
+        questions: &Questions,
+        asked: &[ContractCall],
+    ) -> Result<(Questions, Vec<Result<Said, RpcFailure>>), QueryError> {
+        let at = self.pin()?.pinned();
+        let calls: Vec<ContractCall> = questions.calls.iter().chain(asked).cloned().collect();
+        let mut of_rules = self.ask_contracts(&calls, at, &Needed::new())?;
+        let of_calls = of_rules.split_off(questions.calls.len());
+        let mut questions = questions.clone();
+        questions.hear(of_rules);
+        Ok((questions, of_calls))
     }
 
     /// The token of `--unit`. `ETH` is the chain's own coin.
@@ -279,7 +320,7 @@ impl Command<'_> {
         }
     }
 
-    fn meant(&mut self, call: &CallText) -> Result<(Address, Meaning), QueryError> {
+    pub(crate) fn meant(&mut self, call: &CallText) -> Result<(Address, Meaning), QueryError> {
         let target = Target::read(&call.target).map_err(QueryError::Usage)?;
         if let (Target::Handle(handle), None) = (&target, &call.function) {
             return match self.handles.resolve(handle)? {
@@ -356,19 +397,38 @@ impl Command<'_> {
         if asked.is_empty() {
             self.pin()?;
         } else {
+            let of_proof = match self.proven {
+                Some(_) => Some(self.prove(&questions, &asked)?),
+                None => None,
+            };
             let look = self.look(contracts, &mut questions);
-            let query = StateQuery {
+            let mut query = StateQuery {
                 calls: questions.calls.clone(),
-                alone: asked,
                 hints: look.hints.clone(),
                 ..StateQuery::default()
             };
-            let mut answer = self.rpc.read(self.at, &query)?;
-            self.hold(answer.head);
-            questions.hear(std::mem::take(&mut answer.calls));
-            said = std::mem::take(&mut answer.alone);
-            if !self.looked(&look, &answer, &questions)? {
-                return Ok(None);
+            if of_proof.is_none() {
+                query.alone = asked;
+            }
+            match self.rpc.read(self.at, &query) {
+                Ok(mut answer) => {
+                    self.hold(answer.head);
+                    questions.hear(std::mem::take(&mut answer.calls));
+                    said = std::mem::take(&mut answer.alone);
+                    if !self.looked(&look, &answer, &questions)? {
+                        return Ok(None);
+                    }
+                }
+                // What is proven does not need the names that it goes without.
+                Err(failure) if of_proof.is_some() => {
+                    self.note(&format!("some names are missing: {failure}"));
+                }
+                Err(failure) => return Err(failure.into()),
+            }
+            if let Some((of_rules, of_calls)) = of_proof {
+                // What a node says of the same is not looked at.
+                questions = of_rules;
+                said = of_calls;
             }
             self.hear_tokens(&questions);
         }
@@ -409,7 +469,7 @@ impl Command<'_> {
 
     /// The call that is meant, by the types that were written or the ABI of
     /// the contract.
-    fn view(
+    pub(crate) fn view(
         &mut self,
         contract: Address,
         meaning: &Meaning,

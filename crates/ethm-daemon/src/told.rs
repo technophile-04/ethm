@@ -1,6 +1,6 @@
 //! The told path: the nodes whose word is taken, and an engine for each.
 //!
-//! Only `logs` with proof reaches the checked state of the other path, and
+//! What is asked with proof is given the checked state of the other path, and
 //! nothing there reads what is kept here (ADR 0014).
 
 use std::{
@@ -117,7 +117,22 @@ impl Told {
                 engine.show(&target, &asked)
             }
             Question::Block => engine.show(&Target::Block(query.at), &asked),
-            Question::Call(calls) => engine.call(calls, &asked),
+            Question::Call {
+                asked: calls,
+                proofs,
+            } => {
+                let proofs = open_for(proofs.as_ref())?;
+                engine.call(calls, proofs.as_ref().map(|it| &it.state), &asked)
+            }
+            Question::Sim { asked: sim, proofs } => {
+                let proofs = open_for(proofs.as_ref())?;
+                engine.sim(sim, proofs.as_deref().map(OpenChain::proofs), &asked)
+            }
+            Question::Simulation { handle, proofs } => {
+                let proofs = open_for(proofs.as_ref())?;
+                engine.sim_of(handle, proofs.as_deref().map(OpenChain::proofs), &asked)
+            }
+            Question::Why(why) => engine.why(why, &asked),
             Question::Logs {
                 asked: logs,
                 proofs,
@@ -232,6 +247,7 @@ impl Told {
             // Those of each command are read when it is asked.
             labels: Labels::default(),
             ens,
+            web: Some(node.web.clone()),
         })
     }
 
@@ -299,6 +315,7 @@ impl Handles for OfSession<'_> {
             Ok(Thing::Account(account)) => Ok(Meant::Account(account)),
             Ok(Thing::Transaction(hash)) => Ok(Meant::Transaction(hash)),
             Ok(Thing::View(view)) => Ok(Meant::View(view)),
+            Ok(Thing::Simulation(spec)) => Ok(Meant::Simulation(spec)),
             Ok(Thing::Event {
                 block,
                 transaction,
@@ -374,6 +391,7 @@ impl From<QueryError> for Failed {
             QueryError::Handle(HandleError::Gone(_)) => FailedKind::RefExpired,
             QueryError::NoAddress(_) => FailedKind::NoName,
             QueryError::Provider(_) => FailedKind::Unreached,
+            QueryError::Run(_) => FailedKind::Internal,
         };
         Self {
             kind,

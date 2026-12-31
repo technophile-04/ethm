@@ -82,7 +82,7 @@ fn number(it: u64) -> String {
 }
 
 /// Blocks with the time they took.
-fn span(it: &Blocks) -> String {
+pub(super) fn span(it: &Blocks) -> String {
     let blocks = match it.from == it.to {
         true => format!("block {}", number(it.to)),
         false => format!("blocks {}..{}", number(it.from), number(it.to)),
@@ -116,7 +116,13 @@ pub(super) fn kinds(all: &[(Kind, usize)], most: usize) -> String {
 
 /// Values that are not the same, before and after. Those that mean an amount
 /// or a price come first: `slot0` has seven, and one of them is the price.
-fn moved(chain: ChainId, line: Line, before: &[Shown], after: &[Shown], most: usize) -> Line {
+pub(super) fn moved(
+    chain: ChainId,
+    line: Line,
+    before: &[Shown],
+    after: &[Shown],
+    most: usize,
+) -> Line {
     let both = before.iter().zip(after);
     let mut both: Vec<_> = both
         .filter(|(one, other)| one.value != other.value)

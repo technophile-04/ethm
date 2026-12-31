@@ -71,6 +71,17 @@ fn cursor(header: &Header) -> Cursor {
     }
 }
 
+/// What a word in the place of an address names.
+fn named(word: &str) -> std::result::Result<Target, String> {
+    Ok(match ethm_query::Target::read(word)? {
+        ethm_query::Target::Account(account) => Target::Account(account),
+        ethm_query::Target::Handle(handle) => Target::Handle(handle),
+        ethm_query::Target::Label(name) => Target::Label(name),
+        ethm_query::Target::Ens(name) => Target::Name(name),
+        _ => return Err(format!("{word} is no account")),
+    })
+}
+
 /// The answer, or `None` when it takes something the node does not serve.
 fn served<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
@@ -128,21 +139,24 @@ impl Reader<'_> {
                 header.number()
             )));
         }
-        let args = args
-            .iter()
-            .map(|arg| {
-                if !arg.starts_with('@') {
-                    return Ok(arg.clone());
-                }
-                match self.session().resolve(arg, self.read.chain.into())? {
-                    Thing::Account(account) => Ok(account.to_string()),
-                    _ => Err(usage(format!("{arg} is no address, so it is no argument"))),
-                }
-            })
-            .collect::<Result<Vec<String>>>()?;
         let abi = self.abi(&identity)?;
         let function = function(signature, args.len(), abi.as_ref())?;
-        Ok(ViewCall::new(target, function, &args)?)
+        // A name that could not be looked up for lack of an answer is no wrong
+        // argument, and is said as what it is.
+        let mut stopped = None;
+        let mut names = |name: &str| {
+            let found = self.account(&named(name)?).map(|(account, _)| account);
+            found.map_err(|failed| {
+                let words = failed.message.clone();
+                stopped = Some(failed);
+                words
+            })
+        };
+        let view = ViewCall::with_names(target, function, args, &mut names);
+        match stopped {
+            Some(failed) => Err(failed),
+            None => Ok(view?),
+        }
     }
 
     // --- A View ---

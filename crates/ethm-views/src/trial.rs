@@ -20,7 +20,7 @@ use revm::{
 use crate::{
     env::BlockEnv,
     reads::ReadSet,
-    run::{Outcome, RunError, ViewSpec, transaction},
+    run::{FROM, Outcome, RunError, ViewSpec, transaction},
     source::{Past, Source, Unread, code},
 };
 
@@ -35,12 +35,7 @@ pub(crate) struct Trials<'a, S: Source> {
 impl<'a, S: Source> Trials<'a, S> {
     /// `reads` is what a run on the true values read. A made-up value can
     /// lead a run anywhere, and nothing is fetched for that.
-    pub(crate) fn new(
-        state: S,
-        env: &'a BlockEnv,
-        spec: &ViewSpec,
-        reads: &'a ReadSet,
-    ) -> Self {
+    pub(crate) fn new(state: S, env: &'a BlockEnv, spec: &ViewSpec, reads: &'a ReadSet) -> Self {
         let assumed = Assumed {
             state,
             past: &env.past,
@@ -55,7 +50,7 @@ impl<'a, S: Source> Trials<'a, S> {
                 .with_db(assumed)
                 .with_block(env.evm.block_env.clone())
                 .with_cfg(env.evm.cfg_env.clone())
-                .with_tx(transaction(spec))
+                .with_tx(transaction(spec, FROM))
                 .build_mainnet(),
         }
     }

@@ -9,10 +9,15 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+alloy-consensus = { workspace = true, features = ["std", "k256"] }
+alloy-eips = { workspace = true, features = ["std"] }
 alloy-json-abi = { workspace = true, features = ["std"] }
 alloy-primitives = { workspace = true, features = ["std", "serde"] }
 alloy-sol-types = { workspace = true, features = ["std"] }
+ethm-core.workspace = true
+ethm-eip8317.workspace = true
 ethm-providers.workspace = true
+ethm-registry.workspace = true
 ethm-state.workspace = true
 ethm-views.workspace = true
 serde = { workspace = true, features = ["std"] }

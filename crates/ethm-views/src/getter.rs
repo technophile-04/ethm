@@ -222,7 +222,11 @@ fn test(
             continue;
         }
         let mut agreed = false;
-        for changed in changes(state.slot(other.0, other.1).map_err(RunError::from)?, seed, other.1) {
+        for changed in changes(
+            state.slot(other.0, other.1).map_err(RunError::from)?,
+            seed,
+            other.1,
+        ) {
             // With zero in the slot a product would be zero whatever the
             // other one holds.
             for (value, part) in held {

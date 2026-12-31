@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     amount::{Amount, Price, Token},
     badge::Trust,
+    replay::ReplayCard,
+    sim::SimulationCard,
+    why::WhyCard,
 };
 
 /// The answer to one command.
@@ -66,6 +69,12 @@ pub enum Data {
     Tail(Box<TailCard>),
     /// What changed between two blocks.
     Diff(Box<DiffCard>),
+    /// What transactions would do.
+    Simulation(Box<SimulationCard>),
+    /// What moved a View.
+    Why(Box<WhyCard>),
+    /// Why a transaction reverted.
+    Path(Box<TransactionCard>),
 }
 
 /// A name, and where it came from.
@@ -455,6 +464,8 @@ pub struct TransactionCard {
     pub moved: Vec<Moved>,
     /// What was emitted, in order.
     pub events: Vec<DecodedEvent>,
+    /// What it did when it was run again. None for one that did not revert.
+    pub replay: Option<ReplayCard>,
 }
 
 /// Blocks from one to another, both included.

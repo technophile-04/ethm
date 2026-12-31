@@ -116,6 +116,9 @@ pub struct Transaction {
     /// Which one of its sender it is.
     #[serde(deserialize_with = "quantity")]
     pub nonce: u64,
+    /// Its type of EIP-2718, when the node says one.
+    #[serde(rename = "type", default)]
+    pub kind: Option<U64>,
 }
 
 /// What came of a transaction.

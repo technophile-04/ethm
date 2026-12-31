@@ -9,12 +9,15 @@ use std::{
 
 use alloy_json_abi::Event;
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, bytes};
+use ethm_core::ValueGrade;
 use ethm_providers::{
     AbiLookup, BlockRef, Called, ChainId, ChainProfile, Code, ContractCall, Failure, FunctionName,
     Head, Hints, Labels, Looked, MAINNET, NameOrigin, NameProvider, Pinned, ProviderError,
     Resolution, Resolved, ResolvedBy, Rpc, RpcFailure, Selector, StateAnswer, StateQuery, Wanted,
+    Web,
 };
 use ethm_state::{DelegationRules, Header, ProxyPattern, State, StateError, in_code, pointed};
+use ethm_views::{Outcome, RunError, ViewError, ViewSpec, eval_calls_at};
 
 use crate::{
     amount::Token,
@@ -24,11 +27,14 @@ use crate::{
     decode::Origined,
     diff::DiffAsked,
     known::{Contract, Memory, Names, Questions, Running},
-    logs::LogsAsked,
+    logs::{self, LogsAsked},
+    sim::{SimAsked, SimSpec},
     spans::{Moment, Needed, Said, Spans},
     tail::TailAsked,
     target::{BlockAt, Target},
     units::{POSITIONS, Place, Rule, UnitRules},
+    why::WhyAsked,
+    writes::{Described, Proofs},
 };
 
 /// `implementation()`, which a beacon answers.
@@ -57,6 +63,9 @@ pub struct Sources {
     pub labels: Labels,
     /// ENS, whatever the chain. None when no node on mainnet is known.
     pub ens: Option<Arc<dyn NameProvider>>,
+    /// Where the layouts of verified source are. Without it only what getters
+    /// return has a name in storage.
+    pub web: Option<Arc<dyn Web>>,
 }
 
 /// Answers for one chain by what a node says.
@@ -82,6 +91,10 @@ pub struct Engine {
     pub(crate) named: Arc<Memory<(Address, Bytes), Vec<Address>>>,
     /// What tokens said of their decimals around the blocks of amounts.
     pub(crate) decimals: Arc<Memory<(Moment, Address), Said>>,
+    pub(crate) web: Option<Arc<dyn Web>>,
+    /// The layouts of verified source, by the hash of the code. None is for
+    /// code that has none.
+    pub(crate) layouts: Arc<Memory<B256, Option<Described>>>,
 }
 
 /// What a handle names.
@@ -93,6 +106,8 @@ pub enum Meant {
     Transaction(B256),
     /// A call with its arguments.
     View(Box<NamedView>),
+    /// Transactions that were tried.
+    Simulation(Box<SimSpec>),
     /// An event.
     Event {
         /// The hash of its block.
@@ -187,6 +202,9 @@ pub enum QueryError {
     /// What was served could not be checked, or did not pass.
     #[error(transparent)]
     Proof(Arc<StateError>),
+    /// The EVM of this program could not run something.
+    #[error("{0}")]
+    Run(String),
 }
 
 /// The head that a checked header is.
@@ -217,6 +235,22 @@ impl QueryError {
     }
 }
 
+impl From<RunError> for QueryError {
+    fn from(error: RunError) -> Self {
+        match error {
+            RunError::Node(failure) => Self::Node(failure),
+            RunError::View(ViewError::State(error)) => error.into(),
+            RunError::View(other) => Self::Run(other.to_string()),
+        }
+    }
+}
+
+impl From<ViewError> for QueryError {
+    fn from(error: ViewError) -> Self {
+        RunError::from(error).into()
+    }
+}
+
 impl From<StateError> for QueryError {
     fn from(error: StateError) -> Self {
         Self::Proof(Arc::new(error))
@@ -241,6 +275,7 @@ impl Engine {
             abis,
             labels,
             ens,
+            web,
         } = sources;
         Self {
             chain,
@@ -254,6 +289,8 @@ impl Engine {
             tokens: Arc::default(),
             named: Arc::default(),
             decimals: Arc::default(),
+            web,
+            layouts: Arc::default(),
         }
     }
 
@@ -273,6 +310,8 @@ impl Engine {
             tokens: self.tokens.clone(),
             named: self.named.clone(),
             decimals: self.decimals.clone(),
+            web: self.web.clone(),
+            layouts: self.layouts.clone(),
         }
     }
 
@@ -287,9 +326,45 @@ impl Engine {
     }
 
     /// What do these functions return? All of them at one block. A call that
-    /// fails takes nothing from the others.
-    pub fn call(&self, calls: &Calls, asked: &Asked<'_>) -> Result<Answer, QueryError> {
-        self.command(asked)?.call(calls)
+    /// fails takes nothing from the others. With `proofs` they run here on
+    /// state that was held against the header of the block.
+    pub fn call(
+        &self,
+        calls: &Calls,
+        proofs: Option<&State>,
+        asked: &Asked<'_>,
+    ) -> Result<Answer, QueryError> {
+        let mut command = self.beside(proofs.is_some(), asked)?;
+        if let Some(state) = proofs {
+            command.prove_on(state)?;
+        }
+        command.call(calls)
+    }
+
+    /// What would these transactions do? With `proofs` they start from state
+    /// that was held against the header of the block.
+    pub fn sim(
+        &self,
+        sim: &SimAsked,
+        proofs: Option<Proofs<'_>>,
+        asked: &Asked<'_>,
+    ) -> Result<Answer, QueryError> {
+        self.beside(proofs.is_some(), asked)?.sim(sim, proofs)
+    }
+
+    /// The simulation that a handle names, run again on the same state.
+    pub fn sim_of(
+        &self,
+        handle: &str,
+        proofs: Option<Proofs<'_>>,
+        asked: &Asked<'_>,
+    ) -> Result<Answer, QueryError> {
+        self.beside(proofs.is_some(), asked)?.sim_of(handle, proofs)
+    }
+
+    /// What moved this View, or why did this transaction revert?
+    pub fn why(&self, why: &WhyAsked, asked: &Asked<'_>) -> Result<Answer, QueryError> {
+        self.command(asked)?.why(why)
     }
 
     /// What does the handle of an event name? With `proofs` it is what the
@@ -332,6 +407,20 @@ impl Engine {
         self.command(asked)?.diff(diff)
     }
 
+    /// A command for something that may be asked with proof. Which block is
+    /// meant is for the headers to say then, so the node is not asked.
+    fn beside<'a>(&'a self, is_proven: bool, asked: &Asked<'a>) -> Result<Command<'a>, QueryError> {
+        if !is_proven {
+            return self.command(asked);
+        }
+        let mut command = self.command(&Asked {
+            at: BlockAt::default(),
+            ..*asked
+        })?;
+        command.asked_at = asked.at;
+        Ok(command)
+    }
+
     pub(crate) fn command<'a>(&'a self, asked: &Asked<'a>) -> Result<Command<'a>, QueryError> {
         let now = Instant::now();
         let left = asked
@@ -343,6 +432,7 @@ impl Engine {
         let mut command = Command {
             engine: self,
             rpc: Arc::new(self.rpc.for_command()),
+            asked_at: asked.at,
             at: BlockRef::Latest,
             head: None,
             is_final: (asked.at == BlockRef::Finalized.into()).then_some(true),
@@ -359,6 +449,7 @@ impl Engine {
             notes: Vec::new(),
             asked_ens: false,
             only_proven: false,
+            proven: None,
             newest: None,
             is_without_state: false,
             spans: Spans::default(),
@@ -423,6 +514,8 @@ struct Found {
 pub(crate) struct Command<'a> {
     pub(crate) engine: &'a Engine,
     pub(crate) rpc: Arc<Rpc>,
+    /// The block that the question names, as it was named.
+    pub(crate) asked_at: BlockAt,
     /// The block everything is asked at. It has a hash from the first answer
     /// on.
     pub(crate) at: BlockRef,
@@ -449,6 +542,9 @@ pub(crate) struct Command<'a> {
     /// Whether every value has to be proven. The block is out of a checked
     /// header then, and nothing of a token is asked.
     pub(crate) only_proven: bool,
+    /// Where contracts are asked when every value has to be proven. Without it
+    /// none is asked then.
+    pub(crate) proven: Option<OnProof<'a>>,
     /// The newest block, when the question is about an older one. A node need
     /// not have the state of that, and what it emitted can be told without.
     pub(crate) newest: Option<Head>,
@@ -459,7 +555,65 @@ pub(crate) struct Command<'a> {
     pub(crate) spans: Spans,
 }
 
+/// Runs calls here on proven state.
+pub(crate) struct OnProof<'a> {
+    state: &'a State,
+    header: Header,
+    /// Whether all that was read so far is what somebody signed for.
+    pub(crate) is_signed: bool,
+}
+
+impl OnProof<'_> {
+    /// What calls return at the end of the block, in the form that a node says
+    /// it in. A run that breaks a rule of the EVM is a revert with no bytes.
+    fn answers(&mut self, calls: &[ContractCall]) -> Result<Vec<Called>, QueryError> {
+        let of = |it: &ContractCall| {
+            let (target, call) = (it.to, it.data.clone());
+            (it.from, ViewSpec { target, call })
+        };
+        let specs: Vec<_> = calls.iter().map(of).collect();
+        let runs = eval_calls_at(self.state, &self.header, &specs)?;
+        self.is_signed &= runs.iter().all(|it| it.inputs == ValueGrade::Chain);
+        let said = runs.into_iter().map(|it| match it.outcome {
+            Outcome::Returned(bytes) => Called::Returned(bytes),
+            Outcome::Reverted(bytes) => Called::Reverted(bytes),
+            Outcome::Halted(_) => Called::Reverted(Bytes::new()),
+        });
+        Ok(said.collect())
+    }
+}
+
+impl<'a> Command<'a> {
+    /// Holds the command to a block with a checked header, and to what runs on
+    /// its proven state.
+    fn prove_on(&mut self, state: &'a State) -> Result<(), QueryError> {
+        let newest = state.head()?.latest;
+        let header = logs::checked_block(state, self.asked_at, &newest)?;
+        self.hold_checked(&header);
+        self.proven = Some(OnProof {
+            state,
+            header,
+            is_signed: true,
+        });
+        Ok(())
+    }
+}
+
 impl Command<'_> {
+    /// Asks contracts at the end of the block of the answer, and of nobody but
+    /// the state that was proven when the answer is held to that.
+    pub(crate) fn ask_contracts(
+        &mut self,
+        calls: &[ContractCall],
+        at: Pinned,
+        needed: &Needed,
+    ) -> Result<Vec<RpcAnswer<Called>>, QueryError> {
+        match &mut self.proven {
+            Some(proven) => Ok(proven.answers(calls)?.into_iter().map(Ok).collect()),
+            None => Ok(self.beside_spans(needed, |rpc| rpc.call_batch(calls, at))),
+        }
+    }
+
     // --- The block ---
 
     /// The block as a node can be asked for it.
@@ -537,6 +691,9 @@ impl Command<'_> {
                 ))),
                 Meant::Event { .. } => Err(QueryError::Usage(format!(
                     "{handle} is an event, and an account is needed here"
+                ))),
+                Meant::Simulation(_) => Err(QueryError::Usage(format!(
+                    "{handle} is a simulation, and an account is needed here"
                 ))),
             },
             Target::Label(name) => match self.engine.labels.resolve(name, self.at)? {
@@ -1016,6 +1173,9 @@ impl Command<'_> {
         if self.has_no_units() {
             return Some(None);
         }
+        if self.proven.is_some() {
+            return self.tokens.get(&address).cloned();
+        }
         self.tokens.get(&address).cloned().or_else(|| {
             let kept = self.engine.tokens.get(&(self.block_hash()?, address));
             // A block of a chain on somebody's own machine can be changed.
@@ -1026,7 +1186,7 @@ impl Command<'_> {
     /// Whether no token is asked what it is, and every amount is a whole
     /// number.
     pub(crate) fn has_no_units(&self) -> bool {
-        self.only_proven || self.is_without_state
+        (self.only_proven && self.proven.is_none()) || self.is_without_state
     }
 
     /// Leaves the amounts of a token whole numbers for the rest of the answer.
@@ -1070,6 +1230,7 @@ impl Command<'_> {
         for (address, token) in questions.tokens() {
             if let Some(hash) = self.block_hash()
                 && self.rpc.is_public()
+                && self.proven.is_none()
             {
                 self.engine.tokens.keep((hash, address), token.clone());
             }
@@ -1104,7 +1265,7 @@ impl Command<'_> {
         }
         let at = self.pin()?.pinned();
         let calls = questions.calls.clone();
-        let said = self.beside_spans(needed, |rpc| rpc.call_batch(&calls, at));
+        let said = self.ask_contracts(&calls, at, needed)?;
         questions.hear(said);
         self.hear_tokens(&questions);
         if let Some(failure) = questions.unanswered() {

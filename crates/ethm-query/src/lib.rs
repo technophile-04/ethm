@@ -35,12 +35,16 @@ mod engine;
 mod events;
 mod known;
 mod logs;
+mod replay;
 mod show;
+mod sim;
 mod spans;
 mod tail;
 mod target;
 mod total;
 mod units;
+mod why;
+mod writes;
 
 pub use amount::{Amount, Price, Token};
 pub use answer::{
@@ -59,6 +63,13 @@ pub use engine::{
     Asked, Engine, HandleError, Handles, Meant, NoHandles, QueryError, Sources, no_label,
 };
 pub use logs::{BlocksAsked, Last, LogsAsked, LogsForm, MOST_EVENTS, MOST_WHOLE, USUAL_BLOCKS};
+pub use replay::ReplayCard;
+pub use sim::{
+    Allowed, Approval, Compared, Difference, Differs, Does, Ended, FrameCard, MOST_TRIED, SimAsked,
+    SimSpec, SimulationCard, Stopped, TriedCard, TxText, Way, hex,
+};
 pub use tail::{MOST_TAIL, MOST_TAIL_WHOLE, TailAsked, USUAL_TAIL};
 pub use target::{BlockAt, Target};
 pub use units::{UnitRules, UnitRulesError};
+pub use why::{USUAL_WHY, ViewStep, WhyAsked, WhyCard};
+pub use writes::Proofs;

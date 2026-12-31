@@ -167,7 +167,9 @@ fn on(
     let expected: Vec<Expected> = transactions.iter().map(expected).collect();
     // A node leaves out whom a transaction pays for, whom it calls and whom it
     // pays, as reading those costs it nothing more.
-    let ends = transactions.iter().flat_map(|it| it.to.into_iter().chain([it.from]));
+    let ends = transactions
+        .iter()
+        .flat_map(|it| it.to.into_iter().chain([it.from]));
     let surely: Vec<Address> = ends.chain([env.evm.block_env.beneficiary]).collect();
     fetch_for(&state, &expected, &surely, || {
         let attempt = Recorded::attempt(&state, &env.past);

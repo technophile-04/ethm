@@ -50,6 +50,7 @@ pub(crate) fn engine(rpc: Rpc, web: Arc<dyn Web>, chain_id: u64) -> Engine {
         )),
         labels: Labels::open(chain_id, None, None).expect("a test reads the built-in labels"),
         ens,
+        web: None,
     })
 }
 
@@ -89,7 +90,7 @@ pub(crate) fn quotes() -> Calls {
 }
 
 pub(crate) fn ask(engine: &Engine, calls: &Calls) -> Result<Answer, QueryError> {
-    engine.call(calls, &newest(&NoHandles))
+    engine.call(calls, None, &newest(&NoHandles))
 }
 
 /// Contracts of each kind: a singleton with a partial match, a token behind a

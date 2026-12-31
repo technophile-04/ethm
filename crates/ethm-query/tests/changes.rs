@@ -78,6 +78,7 @@ fn over(chain: &Arc<Chain>, names: Vec<Box<dyn ethm_providers::AbiProvider>>) ->
         abis: Arc::new(AbiLookup::new(Vec::new(), None, names, None)),
         labels: Labels::open(1, None, None).unwrap(),
         ens: None,
+        web: None,
     })
 }
 
@@ -121,7 +122,7 @@ fn scaled(shown: &Shown) -> String {
 fn supply(engine: &Engine, at: BlockRef) -> [String; 2] {
     let asked = asked_at(at);
     let call = lines(&format!("{TOKEN} totalSupply()(uint256)"));
-    let call = called(engine.call(&call, &asked).unwrap());
+    let call = called(engine.call(&call, None, &asked).unwrap());
     let show = engine.show(&Target::Account(TOKEN), &asked).unwrap();
     let Data::Contract(card) = show.data else {
         panic!("{show:?}");
@@ -152,7 +153,7 @@ fn a_token_is_scaled_by_what_it_says_in_the_same_block() {
 /// took.
 fn output(engine: &Engine, chain: &Chain, call: &str) -> (String, usize) {
     let before = chain.round_trips();
-    let answer = engine.call(&lines(call), &asked_at(BlockRef::Latest));
+    let answer = engine.call(&lines(call), None, &asked_at(BlockRef::Latest));
     let called = called(answer.unwrap());
     (first(&called[0]).name.clone(), chain.round_trips() - before)
 }
@@ -247,7 +248,7 @@ fn an_answer_is_of_one_block_in_whatever_order_a_batch_runs() {
     let call = format!("{TOKEN} totalSupply()(uint256)");
     for _ in 0..6 {
         for engine in [&engine(&chain), &warm] {
-            let answer = engine.call(&lines(&call), &asked_at(BlockRef::Latest));
+            let answer = engine.call(&lines(&call), None, &asked_at(BlockRef::Latest));
             let answer = answer.unwrap();
             let at = answer.at.unwrap().number;
             let is = ["5000 TOK", "7 TOK"][usize::try_from(at).unwrap()];
@@ -285,6 +286,7 @@ fn a_function_that_an_upgrade_added_is_found() {
     assert_eq!(output(&warm, &chain, &both).0, "count");
     let answer = warm.call(
         &lines(&format!("{PROXY} missing")),
+        None,
         &asked_at(BlockRef::Latest),
     );
     assert!(matches!(answer, Err(QueryError::Usage(_))), "{answer:?}");
@@ -292,12 +294,12 @@ fn a_function_that_an_upgrade_added_is_found() {
     // Nor does what was a wallet stay one.
     let made = format!("{OLD} kept");
     chain.next([(OLD, Contract::default())]);
-    let answer = warm.call(&lines(&made), &asked_at(BlockRef::Latest));
+    let answer = warm.call(&lines(&made), None, &asked_at(BlockRef::Latest));
     assert!(matches!(answer, Err(QueryError::Usage(_))), "{answer:?}");
     chain.next([(OLD, Contract::new(OF_OLD).gives("kept()", U256::ONE))]);
     chain.is_out_of_order.store(true, Ordering::Relaxed);
     for _ in 0..4 {
-        let answer = warm.call(&lines(&made), &asked_at(BlockRef::Latest));
+        let answer = warm.call(&lines(&made), None, &asked_at(BlockRef::Latest));
         match answer {
             Ok(answer) => assert_eq!(answer.at.unwrap().number, 3),
             Err(error) => assert!(matches!(error, QueryError::Usage(_)), "{error}"),
@@ -314,7 +316,7 @@ fn a_slot_that_is_not_answered_does_not_count_as_unchanged() {
     assert_eq!(output(&warm, &chain, &call).0, "before");
     chain.next([(PROXY, proxy(NEW)), (NEW, Contract::new(OF_NEW))]);
     *chain.silent.lock().unwrap() = Some(|call| call.method == "eth_getStorageAt");
-    let answer = warm.call(&lines(&call), &asked_at(BlockRef::Latest));
+    let answer = warm.call(&lines(&call), None, &asked_at(BlockRef::Latest));
     assert!(matches!(answer, Err(QueryError::Node(_))), "{answer:?}");
     *chain.silent.lock().unwrap() = None;
     assert_eq!(output(&warm, &chain, &call).0, "since");
@@ -512,7 +514,7 @@ fn a_call_has_the_same_caller_however_it_is_asked() {
             ..lines(text)
         };
         let before = chain.round_trips();
-        let answer = engine(&chain).call(&calls, &asked_at(at)).unwrap();
+        let answer = engine(&chain).call(&calls, None, &asked_at(at)).unwrap();
         if chain.folds.load(Ordering::Relaxed) {
             let is_named = matches!(at, BlockRef::Hash(_));
             assert_eq!(chain.round_trips() - before, 2 - usize::from(is_named));
@@ -542,7 +544,7 @@ fn a_call_has_the_same_caller_however_it_is_asked() {
 fn a_line_that_is_no_call_takes_nothing_from_the_others() {
     let chain = Chain::new([(TOKEN, Contract::token(OF_TOKEN, 6))]);
     let batch = format!("{TOKEN} totalSupply\n{TOKEN} f (1,2\n{TOKEN} decimals");
-    let answer = engine(&chain).call(&lines(&batch), &asked_at(BlockRef::Latest));
+    let answer = engine(&chain).call(&lines(&batch), None, &asked_at(BlockRef::Latest));
     let all = called(answer.unwrap());
     assert_eq!(scaled(first(&all[0])), "5000 TOK");
     let Returned::Failed(wrong) = &all[1].returned else {
@@ -564,7 +566,7 @@ fn an_output_is_scaled_by_the_name_or_the_place_that_was_said() {
             units: vec![(OutputSelector::read(output), token.to_string())],
             ..lines(&format!("{TOKEN} totalSupply"))
         };
-        engine(&chain).call(&calls, &asked_at(BlockRef::Latest))
+        engine(&chain).call(&calls, None, &asked_at(BlockRef::Latest))
     };
     for output in ["supply", "0"] {
         let answer = called(ask(output, OLD).unwrap());
@@ -614,6 +616,7 @@ fn a_view_that_runs_again_says_who_named_it() {
     let given = named(&chain, NameOrigin::GivenAbi);
     let answer = given.call(
         &lines(&format!("{TOKEN} totalSupply")),
+        None,
         &asked_at(BlockRef::Latest),
     );
     let answer = answer.unwrap();
@@ -630,7 +633,7 @@ fn a_view_that_runs_again_says_who_named_it() {
     };
     // Nobody else describes the contract now.
     let answer = over(&chain, Vec::new())
-        .call(&lines("@v1"), &asked)
+        .call(&lines("@v1"), None, &asked)
         .unwrap();
     assert_eq!(answer.trust.names, word);
     assert_eq!(first(&called(answer)[0]).name, "supply");
@@ -650,13 +653,15 @@ fn a_view_that_runs_again_after_an_upgrade_is_named_by_the_new_code() {
             handles: saved,
             ..asked_at(BlockRef::Latest)
         };
-        let answer = engine.call(&lines("@v1"), &asked).unwrap();
+        let answer = engine.call(&lines("@v1"), None, &asked).unwrap();
         let one = called(answer).remove(0);
         (first(&one).name.clone(), one.names)
     };
     let save = |engine: &Engine| {
         let call = lines(&format!("{PROXY} kept"));
-        let answer = engine.call(&call, &asked_at(BlockRef::Latest)).unwrap();
+        let answer = engine
+            .call(&call, None, &asked_at(BlockRef::Latest))
+            .unwrap();
         let one = called(answer).remove(0);
         Saved(NamedView {
             call: one.view.unwrap(),
@@ -711,7 +716,9 @@ fn no_lookup_begins_once_nobody_waits_for_it() {
         until: Some(Instant::now() + Duration::from_millis(2_300)),
         ..asked_at(BlockRef::Latest)
     };
-    let answer = engine.call(&lines(&calls.join("\n")), &asked).unwrap();
+    let answer = engine
+        .call(&lines(&calls.join("\n")), None, &asked)
+        .unwrap();
     let notes = answer.trust.notes.clone();
     assert!(
         notes.iter().any(|it| it.contains("not there in time")),

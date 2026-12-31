@@ -10,14 +10,16 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{Coverage, Fact, FactStream};
 use ethm_eip8317::{Contradiction, NameGrade, NameGrades, ValueKind};
 use ethm_providers::{ChainId, NodeChoice};
-use ethm_query::{BlockAt, Calls, DiffAsked, LogsAsked, NamedView, TailAsked};
+use ethm_query::{
+    BlockAt, Calls, DiffAsked, LogsAsked, NamedView, SimAsked, SimSpec, TailAsked, WhyAsked,
+};
 use ethm_registry::{LayoutGrade, SnapshotId};
 use ethm_state::{Chain, CodeIdentity, Endpoints, HeadTrust, SourceMatch};
 use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
 use serde::{Deserialize, Serialize};
 
 /// The version of the shapes below.
-pub const PROTOCOL: u32 = 9;
+pub const PROTOCOL: u32 = 10;
 
 /// One request of the CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,7 +105,29 @@ pub enum Question {
     /// What is in the block of [`Query::at`]?
     Block,
     /// What do these functions return?
-    Call(Calls),
+    Call {
+        /// The calls.
+        asked: Calls,
+        /// Where the state comes from that proves it, when that is asked for.
+        proofs: Option<Endpoints>,
+    },
+    /// What would these transactions do?
+    Sim {
+        /// The transactions, and what is taken to be another than it is.
+        asked: SimAsked,
+        /// Where the state comes from that they start on, when it is to be
+        /// proven.
+        proofs: Option<Endpoints>,
+    },
+    /// What does this handle of a simulation name? It is run again.
+    Simulation {
+        /// The handle.
+        handle: String,
+        /// The same as for [`Question::Sim`].
+        proofs: Option<Endpoints>,
+    },
+    /// What moved a View, or why did a transaction revert?
+    Why(WhyAsked),
     /// What does this handle of an event name?
     Event {
         /// The handle.
@@ -1038,6 +1062,8 @@ pub enum Thing {
     Write(#[serde(with = "fact")] Box<Fact>),
     /// A View: `@vN`.
     View(Box<NamedView>),
+    /// Transactions that were tried: `@sN`.
+    Simulation(Box<SimSpec>),
     /// An event: `@eN`.
     Event {
         /// The hash of its block. The same transaction in another block made

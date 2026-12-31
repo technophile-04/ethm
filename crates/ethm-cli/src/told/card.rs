@@ -1,6 +1,7 @@
 //! One card for each kind of answer.
 
 mod heard;
+mod tried;
 
 use std::collections::BTreeMap;
 
@@ -69,6 +70,9 @@ pub(crate) fn card(answer: &Answer, extra: Extra<'_>, cap: Option<usize>) -> Vec
             writes(it.has_change_lists && !it.targets.is_empty()),
         ),
         Data::Diff(it) => card.diff(answer, it, writes(it.has_change_lists)),
+        Data::Simulation(it) => card.simulation(answer, it, extra),
+        Data::Path(it) => card.reverted(answer, it),
+        Data::Why(it) => card.why(answer, it),
     }
     let lines = card.end(answer).into_iter();
     // Who asks for all of it wants to copy what it names.
@@ -214,6 +218,39 @@ pub(crate) fn next(answer: &Answer, things: &[Thing]) -> Vec<Line> {
             let busiest = busiest.filter(has).map(|it| of("ethm show ", &it, ""));
             writes.into_iter().chain(busiest).collect()
         }
+        Data::Transaction(it) if it.replay.is_some() && has(&Thing::Transaction(it.hash)) => {
+            let hash = Thing::Transaction(it.hash);
+            let inspect = is_provable.then(|| of("ethm inspect ", &hash, ""));
+            let why = [of("ethm why ", &hash, "")];
+            why.into_iter().chain(inspect).collect()
+        }
+        Data::Path(it) => {
+            let hash = Some(Thing::Transaction(it.hash)).filter(has);
+            let to = it.to.as_ref().map(|it| Thing::Account(it.address));
+            let all = hash.into_iter().chain(to.filter(has));
+            all.map(|it| of("ethm show ", &it, "")).collect()
+        }
+        Data::Simulation(it) => {
+            let own = Thing::Simulation(Box::new(it.spec.clone()));
+            let own = Some(own).filter(has);
+            let to = it.transactions.first().and_then(|it| it.to.as_ref());
+            let to = to.map(|it| Thing::Account(it.address)).filter(has);
+            let inspect = own.map(|it| of("ethm inspect ", &it, ""));
+            let show = to.map(|it| of("ethm show ", &it, ""));
+            inspect.into_iter().chain(show).collect()
+        }
+        Data::Why(it) => {
+            let view = Some(Thing::View(Box::new(it.view.clone()))).filter(has);
+            let is_exact = is_provable && it.has_change_lists && !it.moves.is_empty();
+            let view = view.map(|it| match is_exact {
+                true => of("ethm why ", &it, " --verify"),
+                false => of("ethm call ", &it, ""),
+            });
+            let by = it.moves.iter().rev().flat_map(|it| &it.transactions);
+            let by = by.map(|it| Thing::Transaction(*it)).find(has);
+            let by = by.map(|it| of("ethm show ", &it, ""));
+            by.into_iter().chain(view).collect()
+        }
         Data::Transaction(it)
             if is_provable && answer.at.is_some() && has(&Thing::Transaction(it.hash)) =>
         {
@@ -287,7 +324,15 @@ fn place(at: Option<At>) -> String {
 
 /// The two words of the Trust Badge.
 fn badge(line: Line, answer: &Answer) -> Line {
-    let line = line.text(format!(" · {}", answer.trust.values.word()));
+    let line = line.text(match answer.trust.basis {
+        // What would happen is no fact of the chain. What it starts from is.
+        Some(basis) => format!(
+            " · {} on {} state",
+            answer.trust.values.word(),
+            basis.word()
+        ),
+        None => format!(" · {}", answer.trust.values.word()),
+    });
     match answer.trust.names {
         Some(word) => line.text(format!(" · {}", word.word())),
         None => line,
@@ -746,22 +791,8 @@ impl Card {
     // --- A transaction ---
 
     fn transaction(&mut self, answer: &Answer, it: &TransactionCard) {
+        self.transaction_header(answer, it);
         let chain = self.chain;
-        let mut header = self.header().tx(chain, it.hash);
-        header = match (answer.at, it.index) {
-            (Some(at), Some(index)) => header.text(format!(
-                " · block {} index {index}",
-                grouped(&at.number.to_string())
-            )),
-            _ => header.text(" · in no block yet"),
-        };
-        header = match it.succeeded {
-            Some(true) => header.text(" · succeeded"),
-            Some(false) => header.styled(Style::Bad, " · reverted"),
-            None if answer.at.is_some() => header.text(" · nobody says whether it succeeded"),
-            None => header,
-        };
-        self.page.push(is_final(badge(header, answer), answer.at));
         let mut from = party(chain, title("from"), &it.from).text(" → ");
         from = match (&it.to, &it.created) {
             (Some(to), _) => party(chain, from, to),
@@ -773,31 +804,10 @@ impl Card {
         }
         self.page.push(from);
         if let Some(call) = &it.call {
-            let line = title("call");
-            self.page.push(match &call.function {
-                None => line.text(format!(
-                    "{} · nobody knows this function",
-                    raw(&call.data[..call.data.len().min(4)])
-                )),
-                Some(function) => {
-                    let line = line.text(named(&function.name, Some(function.origin)));
-                    match &function.arguments {
-                        Some(all) => {
-                            let line = values(chain, line.text("("), all, ", ").text(")");
-                            // A call with much in it would take the card.
-                            match self.cap.is_some() && line.width() > 300 {
-                                true => title("call").text(format!(
-                                    "{}(…) with {} · {RERUN}",
-                                    named(&function.name, Some(function.origin)),
-                                    plural(all.len() as u64, "argument")
-                                )),
-                                false => line,
-                            }
-                        }
-                        None => line.text("(…), and its arguments are not of these types"),
-                    }
-                }
-            });
+            self.page.push(self.function(title("call"), call, 300));
+        }
+        if let Some(replay) = &it.replay {
+            self.page.push(self.replay(replay));
         }
         let mut paid = Vec::new();
         if let Some(wei) = it.paid {
@@ -828,6 +838,26 @@ impl Card {
             self.rows
                 .extend(it.events.iter().map(|it| heard::whole_event(chain, it)));
         }
+    }
+
+    /// The first line of a transaction.
+    fn transaction_header(&mut self, answer: &Answer, it: &TransactionCard) {
+        let chain = self.chain;
+        let mut header = self.header().tx(chain, it.hash);
+        header = match (answer.at, it.index) {
+            (Some(at), Some(index)) => header.text(format!(
+                " · block {} index {index}",
+                grouped(&at.number.to_string())
+            )),
+            _ => header.text(" · in no block yet"),
+        };
+        header = match it.succeeded {
+            Some(true) => header.text(" · succeeded"),
+            Some(false) => header.styled(Style::Bad, " · reverted"),
+            None if answer.at.is_some() => header.text(" · nobody says whether it succeeded"),
+            None => header,
+        };
+        self.page.push(is_final(badge(header, answer), answer.at));
     }
 
     // --- Calls ---
@@ -995,7 +1025,7 @@ fn compiler(text: &str) -> String {
 }
 
 /// How many events there are of each name, the most frequent first.
-fn counted(events: &[DecodedEvent]) -> String {
+fn counted<'e>(events: impl IntoIterator<Item = &'e DecodedEvent>) -> String {
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut unknown = 0;
     for it in events {

@@ -14,13 +14,17 @@ use ethm_core::{Class, Fact};
 use ethm_daemon::{BlockLine, Standing, Thing};
 use ethm_eip8317::Root;
 use ethm_providers::{ChainId, NameOrigin};
-use ethm_query::{Amount, Answer, Data, Money, Party, Price, Reading, Returned, Shown, Token};
+use ethm_query::{
+    Amount, Answer, Compared, Data, Money, Party, Price, Reading, Returned, Shown, SimulationCard,
+    Token,
+};
 use ethm_views::{Output, Value};
 
 use crate::{
     failure::Failure,
     line::{self, Line},
-    text::scaled,
+    scope::Strict,
+    text::{plural, scaled},
     why,
     words::{self, grouped, label, quoted},
 };
@@ -33,13 +37,45 @@ pub(crate) use json::answer as object;
 const PLACES: usize = 6;
 
 /// What `--strict` says of an answer that a node gave.
-pub(crate) fn refusal(answer: &Answer) -> Option<Failure> {
+pub(crate) fn refusal(answer: &Answer, policy: Strict) -> Option<Failure> {
+    if let Data::Simulation(it) = &answer.data {
+        return refusal_of_run(answer, it, policy);
+    }
     let word = answer.trust.values.word();
     (!answer.trust.is_strict()).then(|| {
         Failure::strict(format!(
             "the values are {word}: a node said so, and no trusted header was held against it"
         ))
     })
+}
+
+/// The same of a simulation. It passes when what it started from is proven, no
+/// other run says something else, and its writes pass the policy.
+fn refusal_of_run(answer: &Answer, it: &SimulationCard, policy: Strict) -> Option<Failure> {
+    if let Compared::Differ(all) = &it.compared {
+        let what: Vec<&str> = all.iter().map(|it| it.about.words()).collect();
+        return Some(Failure::strict(format!(
+            "the node's run and the run here differ: {}",
+            what.join(", ")
+        )));
+    }
+    if !answer.trust.is_strict() {
+        return Some(Failure::strict(
+            "the state it started from is told: a node said so, and no trusted header was held against it".into(),
+        ));
+    }
+    let Some(writes) = &it.writes else {
+        return Some(Failure::strict("what it writes is not known".into()));
+    };
+    let of = |is_wrong: fn(Option<Class>) -> bool| {
+        writes.iter().filter(|it| is_wrong(it.class())).count() as u64
+    };
+    let (count, what) = match policy {
+        Strict::Unverified => return None,
+        Strict::Unnamed => (of(|it| it != Some(Class::Named)), "without a proven name"),
+        Strict::Dark => (of(|it| it == Some(Class::Dark)), "that nothing places"),
+    };
+    (count > 0).then(|| Failure::strict(format!("{} {what}", plural(count, "write"))))
 }
 
 /// The exit code's failure of a batch in which some calls have no answer. A
@@ -74,6 +110,8 @@ pub(crate) struct Extra<'a> {
     pub(crate) ago: Option<u64>,
     /// What was written in its blocks.
     pub(crate) writes: Option<&'a Writes>,
+    /// Whether each write of a simulation is listed.
+    pub(crate) lists_writes: bool,
 }
 
 /// What contracts wrote in some blocks, by the Change Lists of those.

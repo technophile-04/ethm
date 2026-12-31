@@ -1,6 +1,6 @@
 # Grades: what each word proves
 
-A grade is one claim about one line. Claims are listed side by side and never added up to a score, because a reader may need one and not another.
+A grade is one claim about one line. Claims are listed side by side and never added up to a score, for a reader may need one and not another.
 
 | Word | The claim | What it does not say |
 | --- | --- | --- |
@@ -12,7 +12,7 @@ A grade is one claim about one line. Claims are listed side by side and never ad
 | `view` | A function of the contract ran here and gave this. With `chain`: the header vouches for all it read | That the function does what its name says |
 | `dark` | Nothing explains this write | That it is suspicious |
 
-Three words describe a write as a whole. A **named** write has a place and a proven name. A **located** write has a place only. A **dark** write has neither. The first line always counts all three, whatever was cut.
+Three words describe a write as a whole. A **named** write has a place and a proven name. A **located** write has a place only. A **dark** write has neither. The first line counts all three, whatever was cut.
 
 A contract you ask about gets names from its verified source. A whole block, or a `tail` with no contract, has names only from a registry of layouts: `ETHM_REGISTRY=<directory or URL>`. Names from a URL have a grade only with `ETHM_REGISTRY_ROOT=<hash>`, a root you got from someone you trust.
 
@@ -71,7 +71,7 @@ hoodi block 4,317,229 tx 40 @tx3 · 2 writes · named 2 (100%) located 0 (0%) da
 0x22a1…df1c @c4  EEZ  2 writes
   @w4  tx 40  verificationByRollup[1].lastVerifiedBlock  4,317,222 → 4,317,229  chain hash build
   @w5  tx 40  rollups[1].root  0x9ca1…5169 → 0xde61…f13d  chain hash build
-$ ethm inspect @w4
+$ ethm inspect @w4 --max-chars 960
 @w4 · hoodi block 4,317,229 0x8e84bacaef2e03f4c2af550d9d534585c7f31cb32de5a11e234850826a25d377 · checked · not final
 account     0x22a1a2e27197503ed8ac96e2650f9250883adf1c @c4
 written by  tx 40 0x07a7e371178afbdd6ad7af680ab388a7602e0485b65537326dc59f8aeffd201a @tx3

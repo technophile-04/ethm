@@ -568,10 +568,11 @@ fn a_tool_says_what_its_command_prints() {
         }
     }
     assert!(refused >= 4);
+    // `inspect` leaves nothing out.
+    texts.retain(|(name, text)| *name != "inspect" && !text.is_empty());
     for (name, text) in &texts {
         assert!(text.chars().count() <= 1_000, "{name}: {text}");
     }
-    texts.retain(|(name, text)| *name != "inspect" && !text.is_empty());
     assert_eq!(budget(&texts).1, Vec::<String>::new());
 }
 
@@ -650,9 +651,11 @@ fn tampered_data_is_refused_and_nothing_of_it_is_said() {
         let ran = user.run(&["show", target]);
         assert_eq!((ran.code, ran.stdout.as_str()), (4, ""), "{}", ran.stderr);
         let mut client = user.mcp(&[]);
-        let result = client.call("ethm_show", &json!({ "target": target }));
+        let result = client.call("ethm_show", &json!({ "target": target, "session": "new" }));
         assert_eq!(result["isError"], true);
         assert!(result.get("structuredContent").is_none());
+        // It made no handles, so no session is named.
+        assert_eq!(result["content"].as_array().unwrap().len(), 1, "{result}");
         let text = said(&result);
         assert!(
             text.starts_with("error: ") && text.ends_with("exit: 4 check_failed\n"),
@@ -1034,6 +1037,62 @@ fn a_new_session_is_new_each_time() {
     assert!(!names.contains(&name));
     let write = client.call("ethm_inspect", &json!({ "handle": "@w1", "session": name }));
     assert_eq!(write["isError"], false, "{write}");
+}
+
+/// A call that failed before it had an answer made no handles, so there is no
+/// session to go on in.
+#[test]
+fn a_new_session_that_has_no_handles_is_not_named() {
+    let user = User::on(HOODI);
+    let mut client = user.mcp(&["--tools=all"]);
+    let missing = json!({ "tool": "ethm_inspect", "arguments": { "handle": "@w900" } });
+    let show = json!({ "tool": "ethm_show", "arguments": { "target": "4317229" } });
+    let batch = |steps: &[&Value]| json!({ "session": "new", "steps": steps });
+    // Each with its exit code, and whether something was answered.
+    for (tool, given, exit, named) in [
+        (
+            "ethm_show",
+            json!({ "target": "no contract", "session": "new" }),
+            2,
+            false,
+        ),
+        (
+            "ethm_inspect",
+            json!({ "handle": "@w1", "session": "new" }),
+            2,
+            false,
+        ),
+        (
+            "ethm_show",
+            json!({ "target": "4317229", "color": "red", "session": "new" }),
+            2,
+            false,
+        ),
+        ("ethm_batch", batch(&[&missing, &show]), 2, false),
+        ("ethm_batch", batch(&[&show, &missing]), 2, true),
+        ("ethm_status", json!({ "session": "new" }), 2, false),
+        (
+            "ethm_skill",
+            json!({ "topic": "core", "session": "new" }),
+            2,
+            false,
+        ),
+        (
+            "ethm_show",
+            json!({ "target": "4317229", "strict": "dark", "session": "new" }),
+            3,
+            true,
+        ),
+    ] {
+        let result = client.call(tool, &given);
+        let text = said(&result);
+        assert!(
+            text.contains(&format!("\nexit: {exit} ")),
+            "{tool} {given}: {text}"
+        );
+        let parts = result["content"].as_array().unwrap().len();
+        assert_eq!(parts, 1 + usize::from(named), "{tool} {given}: {result}");
+    }
 }
 
 /// A host puts every part before its model, so the name of the session has

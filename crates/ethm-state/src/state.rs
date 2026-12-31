@@ -42,6 +42,10 @@ const WALK: u64 = 8;
 const HOPS: usize = 4;
 /// How far behind the head every node has the state at hand.
 const AT_HAND: u64 = 8;
+/// How far behind the head state is waited for as long as it takes: the 32
+/// blocks of a `tail`, the state before the first of them, and some more for
+/// the blocks that come while it is read.
+const IN_REACH: u64 = 40;
 /// How long a node that did not have some old state is not asked for more of
 /// it. One command asks for the same block many times, and the next command
 /// may reach another machine behind the same name.
@@ -384,8 +388,8 @@ impl State {
     /// their order, also when it left some out. Nothing follows from one it
     /// left out, so that is a failed request and not a missing thing.
     ///
-    /// A proof of old state is waited for only as long as the backend has
-    /// patience for, and one that is not there is not asked for again soon.
+    /// State that is out of reach is waited for only as long as the backend
+    /// has patience for, and what is not there is not asked for again soon.
     fn ask(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
         let Some(old) = self.old_state(wants) else {
             let mut answers = self.fetch(wants, None);
@@ -401,24 +405,16 @@ impl State {
         if let Some((_, problem)) = known.filter(|(at, _)| at.elapsed() < REFUSED) {
             return vec![Err(BackendError::TooOld(problem)); wants.len()];
         }
-        let patience = self.backend.patience();
-        let until = patience.map(|patience| Instant::now() + patience);
-        let mut answers = self.fetch(wants, until);
-        let late = until.is_some_and(|until| Instant::now() >= until);
         let OldState { number, behind, .. } = old;
+        let patience = (behind > IN_REACH).then(|| self.backend.patience());
+        let mut answers = self.fetch(wants, patience.flatten());
         let state = format!("the state at block {number}, {behind} blocks behind the head");
         let mut refused = None;
         for answer in &mut answers {
-            let problem = match answer {
-                Err(BackendError::TooOld(problem)) => format!("{state}: {problem}"),
-                Err(BackendError::Unreachable { endpoint, .. }) if late => format!(
-                    "{state}: {endpoint} gave no proof of it in {:.1} s",
-                    patience.unwrap_or_default().as_secs_f32()
-                ),
-                _ => continue,
-            };
-            refused.get_or_insert_with(|| problem.clone());
-            *answer = Err(BackendError::TooOld(problem));
+            if let Err(BackendError::TooOld(problem)) = answer {
+                *problem = format!("{state}: {problem}");
+                refused.get_or_insert_with(|| problem.clone());
+            }
         }
         if let Some(problem) = refused {
             let mut memory = self.memory();
@@ -432,17 +428,17 @@ impl State {
         answers
     }
 
-    /// The old state that `wants` need a proof of. All of them are about one
-    /// block when one is.
+    /// The old state that `wants` are about. All of them are about one block
+    /// when one is.
     fn old_state(&self, wants: &[Want]) -> Option<OldState> {
         if !self.is_live() {
             return None;
         }
         let block = wants.iter().find_map(|want| match want {
-            Want::Proof { at, .. } => Some(*at),
-            _ => None,
+            Want::Proof { at, .. } | Want::Code { at, .. } => Some(*at),
+            Want::Header(_) | Want::ChangeList(_) => None,
         })?;
-        // What checks the proof needs this header too.
+        // What checks a proof needs this header too.
         let number = self.header(block).ok()?.number();
         // Whoever names a block by its hash has not asked for the head yet.
         let behind = self.behind(number).or_else(|| {
@@ -474,8 +470,12 @@ impl State {
         behind.is_some_and(|behind| behind <= AT_HAND)
     }
 
-    fn fetch(&self, wants: &[Want], until: Option<Instant>) -> Vec<Result<Bytes, BackendError>> {
-        let mut answers = self.backend.fetch_batch(wants, until);
+    fn fetch(
+        &self,
+        wants: &[Want],
+        patience: Option<Duration>,
+    ) -> Vec<Result<Bytes, BackendError>> {
+        let mut answers = self.backend.fetch_batch(wants, patience);
         answers.resize_with(wants.len(), || {
             Err(BackendError::Unreachable {
                 endpoint: self.backend.capabilities().name,

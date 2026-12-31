@@ -396,7 +396,7 @@ fn answer((reading, globals): Question) -> (Kept, Result<(), Failure>) {
     if ended.is_ok() {
         kept.object = object::neutral(kept.object);
         if !globals.all {
-            kept.object = bounded(kept.object, globals.max_chars * OBJECT);
+            kept.object = bounded(kept.object, globals.most_chars() * OBJECT);
         }
     }
     (kept, ended)
@@ -509,17 +509,18 @@ pub(super) fn call(set: ToolSet, globals: &Globals, params: &Value) -> Result<Va
         Some(Value::Object(given)) => given,
         Some(_) => return Err(Fault::params("arguments is an object")),
     };
-    let (given, minted) = &in_new_session(given);
+    let (given, minted) = match name {
+        // These two make no handles.
+        STATUS | SKILL => (given.clone(), None),
+        _ => in_new_session(given),
+    };
+    let given = &given;
     let named = minted
         .as_ref()
         .map(|name| format!("session {name}: give it to a later call to use these handles\n"));
     // A host puts every part of an answer before its model.
-    let globals = &Globals {
-        max_chars: globals
-            .max_chars
-            .saturating_sub(named.as_ref().map_or(0, String::len)),
-        ..globals.clone()
-    };
+    let taken = named.as_ref().map_or(0, String::len);
+    let globals = &globals.with_chars(|most| most.saturating_sub(taken));
     let has_all = set == ToolSet::All;
     let (kept, ended) = match name {
         BATCH if has_all => batch(given, globals),
@@ -544,11 +545,13 @@ pub(super) fn call(set: ToolSet, globals: &Globals, params: &Value) -> Result<Va
             }
         },
     };
+    // What failed before there was an answer made no handles.
+    let named = named.filter(|_| ended.is_ok() || kept.has_answer);
     let mut result = match ended {
         Ok(()) => {
             let mut result = said(&kept.text, false);
             result["structuredContent"] = kept.object;
-            if let Some(name) = minted {
+            if let Some(name) = &minted {
                 result["structuredContent"]["session"] = json!(name);
             }
             result
@@ -633,6 +636,7 @@ fn batch(given: &Map<String, Value>, server: &Globals) -> (Kept, Result<(), Fail
     for (position, (tool, question)) in steps.into_iter().enumerate() {
         let (one, ended) = answer(question);
         kept.text += &format!("[{}/{all}] {}\n{}", position + 1, tool.name(), one.text);
+        kept.has_answer |= one.has_answer;
         if ended.is_err() {
             return (kept, ended);
         }
@@ -654,11 +658,8 @@ fn steps(given: &Map<String, Value>, server: &Globals) -> Result<Vec<Step>, Fail
     let steps = steps
         .filter(|steps| (1..=STEPS).contains(&steps.len()))
         .ok_or_else(wrong)?;
-    let room = server.max_chars * BATCH_ANSWERS / steps.len();
-    let server = Globals {
-        max_chars: room.min(server.max_chars),
-        ..server.clone()
-    };
+    let count = steps.len();
+    let server = server.with_chars(|most| most.min(most * BATCH_ANSWERS / count));
     steps
         .iter()
         .map(|step| {

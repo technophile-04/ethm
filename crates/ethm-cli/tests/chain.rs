@@ -216,11 +216,8 @@ fn the_text_is_what_the_stored_snapshots_say() {
         assert_eq!(text, stored, "{name}");
         answers.push((name, ran.stdout));
     }
-    // `inspect` prints whole hashes, which are many tokens for their length.
-    // A reader is there to check, and asks for one thing.
-    for (name, text) in &answers {
-        assert!(text.chars().count() <= 1_000, "{name}: {text}");
-    }
+    // `inspect` prints whole hashes and has no cap: a reader is there to
+    // check, and asks for one thing.
     // An error goes to the other stream, so nothing was answered.
     answers.retain(|(name, text)| !name.starts_with("inspect") && !text.is_empty());
     let (tokens, broken) = budget(&answers);
@@ -462,6 +459,7 @@ fn a_block_from_before_the_fork_is_told_in_one_way() {
         vec!["tail", USDT, "--from", GETTERS_AT],
         vec!["diff", USDT, "--last", "1"],
         vec!["source", USDT],
+        vec!["why", USDT, "totalSupply()(uint256)"],
         vec!["inspect", "@w1"],
     ];
     for line in lines {
@@ -791,7 +789,10 @@ fn a_card_with_its_last_line_is_no_longer_than_it_may_be() {
     user.text(&["show", GETTERS_AT]);
     let mut cut = BTreeSet::new();
     for handle in ["@c1", "@w1"] {
-        let whole = user.text(&["inspect", handle, "--all"]);
+        // Nothing is left out for one who did not ask for less.
+        let whole = user.text(&["inspect", handle]);
+        assert_eq!(whole, user.text(&["inspect", handle, "--all"]));
+        assert!(!whole.contains("not shown"), "{whole}");
         for most in (250..1_500).step_by(50) {
             let line = ["inspect", handle, "--max-chars", &most.to_string()];
             let text = user.text(&line);

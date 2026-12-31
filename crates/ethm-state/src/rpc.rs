@@ -139,14 +139,15 @@ impl Endpoint {
 
     /// Sends one request, a `POST` when there is a body. A connection that
     /// fails and an answer that says to come back are tried once more. An
-    /// answer that is longer than what is read is `None`. Nothing is waited
-    /// for after `until`.
+    /// answer that is longer than what is read is `None`. With `patience`, the
+    /// time starts when it is sent, and no answer after it is `TooOld`.
     fn send(
         &self,
         path: &str,
         body: Option<&Value>,
-        until: Option<Instant>,
+        patience: Option<Duration>,
     ) -> Result<Option<Served>, BackendError> {
+        let until = patience.map(|patience| Instant::now() + patience);
         let left = || until.map(|until| until.saturating_duration_since(Instant::now()));
         let url = format!("{}{path}", self.url);
         // An answer cannot send a reader on to a server that anyone in
@@ -189,6 +190,13 @@ impl Endpoint {
         // time, so it is not asked for again.
         let whole = |answer: Result<Served, ureq::Error>| match answer {
             Ok((_, bytes)) if bytes.len() as u64 > self.most => Ok(None),
+            Err(_) if left().is_some_and(|left| left.is_zero()) => {
+                Err(BackendError::TooOld(format!(
+                    "{} gave no proof of it in {:.1} s",
+                    self.name,
+                    patience.unwrap_or_default().as_secs_f32()
+                )))
+            }
             answer => answer.map(Some).map_err(|error| self.failed(error)),
         };
         let first = once();
@@ -208,9 +216,9 @@ impl Endpoint {
         &self,
         path: &str,
         body: Option<&Value>,
-        until: Option<Instant>,
+        patience: Option<Duration>,
     ) -> Result<Served, BackendError> {
-        self.send(path, body, until)?.ok_or_else(|| {
+        self.send(path, body, patience)?.ok_or_else(|| {
             self.failed(format!(
                 "the answer is over {} MB, which is the most that is read",
                 self.most >> 20
@@ -240,8 +248,8 @@ impl Endpoint {
         serde_json::from_str(result.get()).map_err(|error| self.failed(error))
     }
 
-    fn ask(&self, call: &Call, until: Option<Instant>) -> Result<Json, BackendError> {
-        let (status, body) = self.send_one("", Some(&call.request(1)), until)?;
+    fn ask(&self, call: &Call, patience: Option<Duration>) -> Result<Json, BackendError> {
+        let (status, body) = self.send_one("", Some(&call.request(1)), patience)?;
         let answer = serde_json::from_slice(&body).map_err(|_| {
             let method = call.method;
             self.failed(format!("{method} answered {status} with no JSON"))
@@ -272,7 +280,7 @@ impl Endpoint {
             self.name,
             message.replace(&self.url, &self.name)
         );
-        Err(if says_too_old(&error["code"], &message) {
+        Err(if call.is_state && says_too_old(&error["code"], &message) {
             BackendError::TooOld(refused)
         } else {
             BackendError::NotFound(refused)
@@ -292,6 +300,9 @@ struct Call {
     params: Value,
     /// What it asks for, for the message that there is none.
     what: String,
+    /// Whether it is about state, which a node can be without for an old
+    /// block that it has.
+    is_state: bool,
 }
 
 impl Call {
@@ -300,6 +311,7 @@ impl Call {
             method,
             params,
             what: what.into(),
+            is_state: matches!(method, "eth_getProof" | "eth_getCode" | "eth_call"),
         }
     }
 
@@ -368,6 +380,42 @@ struct Answer<'a> {
     error: Option<Value>,
 }
 
+/// Several requests for the state of one old block.
+struct Old {
+    /// How long each is waited for, from when it is sent. A node that has the
+    /// state can still be asked for more than it takes at one time.
+    patience: Duration,
+    /// Why the first of them had none. The others are then not sent.
+    gone: OnceLock<BackendError>,
+}
+
+impl Old {
+    fn new(patience: Duration) -> Self {
+        Self {
+            patience,
+            gone: OnceLock::new(),
+        }
+    }
+
+    fn patience(old: Option<&Self>) -> Option<Duration> {
+        old.map(|old| old.patience)
+    }
+
+    fn gone(&self) -> Option<BackendError> {
+        self.gone.get().cloned()
+    }
+
+    /// Takes note of an error that says the state is not there.
+    fn seen(old: Option<&Self>, error: BackendError) -> BackendError {
+        if let Some(old) = old
+            && matches!(error, BackendError::TooOld(_))
+        {
+            let _ = old.gone.set(error.clone());
+        }
+        error
+    }
+}
+
 /// One node, which several calls can be sent to in one request.
 struct Node {
     network: Network,
@@ -395,18 +443,29 @@ impl Node {
     }
 
     /// The answer to each call, in their order.
-    fn ask(&self, calls: &[Call], until: Option<Instant>) -> Vec<Result<Json, BackendError>> {
+    fn ask(&self, calls: &[Call], patience: Option<Duration>) -> Vec<Result<Json, BackendError>> {
+        let old = patience.map(Old::new);
         let some: Vec<&[Call]> = calls.chunks(BATCH).collect();
-        let answers = in_parallel(&some, |calls| self.together(calls, until));
-        answers.into_iter().flatten().collect()
+        let answers = in_parallel(&some, |calls| self.together(calls, old.as_ref()));
+        let answers = calls.iter().zip(answers.into_iter().flatten());
+        answers
+            .map(|(call, answer)| match answer {
+                // Only state is ever too old. The rest was just late.
+                Err(BackendError::TooOld(why)) if !call.is_state => Err(self.endpoint.failed(why)),
+                answer => answer,
+            })
+            .collect()
     }
 
     /// Asks in one request. What only the batch was too much for is asked
     /// again by itself.
-    fn together(&self, calls: &[Call], until: Option<Instant>) -> Vec<Result<Json, BackendError>> {
+    fn together(&self, calls: &[Call], old: Option<&Old>) -> Vec<Result<Json, BackendError>> {
+        if let Some(gone) = old.and_then(Old::gone) {
+            return vec![Err(gone); calls.len()];
+        }
         let greets = self.on_network.get().is_none();
         if self.one_by_one.get().is_some() || (calls.len() == 1 && !greets) {
-            return self.each(calls, until);
+            return self.each(calls, old);
         }
         let failed = |error: BackendError| vec![Err(error); calls.len()];
         // The number of a call is its place, and the greeting comes last.
@@ -414,12 +473,16 @@ impl Node {
         if greets {
             requests.push(Call::chain_id().request(calls.len()));
         }
-        let (status, body) = match self.endpoint.send("", Some(&Value::Array(requests)), until) {
-            Ok(Some(answered)) => answered,
-            // Each answer can still be short enough by itself.
-            Ok(None) => return self.each(calls, until),
-            Err(error) => return failed(error),
-        };
+        let (status, body) =
+            match self
+                .endpoint
+                .send("", Some(&Value::Array(requests)), Old::patience(old))
+            {
+                Ok(Some(answered)) => answered,
+                // Each answer can still be short enough by itself.
+                Ok(None) => return self.each(calls, old),
+                Err(error) => return failed(Old::seen(old, error)),
+            };
         let Ok(answers) = serde_json::from_slice::<Vec<Answer<'_>>>(&body) else {
             // One answer for all of them, or none.
             let one = serde_json::from_slice::<Answer<'_>>(&body);
@@ -427,13 +490,13 @@ impl Node {
             return match refused {
                 Ok(Err(BackendError::NotFound(_) | BackendError::TooOld(_))) => {
                     let _ = self.one_by_one.set(());
-                    self.each(calls, until)
+                    self.each(calls, old)
                 }
                 Ok(Err(later)) => failed(later),
                 _ if status == 429 || status >= 500 => {
                     failed(self.endpoint.failed(format!("answered {status}")))
                 }
-                _ => self.each(calls, until),
+                _ => self.each(calls, old),
             };
         };
         let mut answers: HashMap<u64, Answer<'_>> = answers
@@ -450,7 +513,8 @@ impl Node {
             .zip(calls)
             .map(|(id, call)| {
                 let answer = answers.remove(&id)?;
-                match self.endpoint.read(status, call, &answer) {
+                let read = self.endpoint.read(status, call, &answer);
+                match read.map_err(|error| Old::seen(old, error)) {
                     Err(BackendError::Unreachable { .. }) => None,
                     Err(BackendError::NotFound(why)) if is_too_much(&why) => None,
                     read => Some(read),
@@ -462,7 +526,7 @@ impl Node {
             .zip(calls)
             .filter_map(|(found, call)| found.is_none().then_some(call))
             .collect();
-        let again = in_parallel(&again, |call| self.endpoint.ask(call, until));
+        let again = in_parallel(&again, |call| self.alone(call, old));
         let missing = found.iter_mut().filter(|found| found.is_none());
         for (missing, answer) in missing.zip(again) {
             *missing = Some(answer);
@@ -470,13 +534,21 @@ impl Node {
         found.into_iter().flatten().collect()
     }
 
-    fn each(&self, calls: &[Call], until: Option<Instant>) -> Vec<Result<Json, BackendError>> {
+    fn each(&self, calls: &[Call], old: Option<&Old>) -> Vec<Result<Json, BackendError>> {
         if self.on_network.get().is_none()
-            && let Err(other) = self.greeted(self.endpoint.ask(&Call::chain_id(), until))
+            && let Err(other) = self.greeted(self.alone(&Call::chain_id(), old))
         {
             return vec![Err(other); calls.len()];
         }
-        in_parallel(calls, |call| self.endpoint.ask(call, until))
+        in_parallel(calls, |call| self.alone(call, old))
+    }
+
+    fn alone(&self, call: &Call, old: Option<&Old>) -> Result<Json, BackendError> {
+        if let Some(gone) = old.and_then(Old::gone) {
+            return Err(gone);
+        }
+        let answer = self.endpoint.ask(call, Old::patience(old));
+        answer.map_err(|error| Old::seen(old, error))
     }
 
     /// Takes a node's chain id.
@@ -601,16 +673,16 @@ impl VerifiedRpc {
     }
 
     /// The answer to each call, in their order, from the node that has it.
-    fn ask(&self, calls: Vec<Call>, until: Option<Instant>) -> Vec<Result<Json, BackendError>> {
+    fn ask(&self, calls: Vec<Call>, patience: Option<Duration>) -> Vec<Result<Json, BackendError>> {
         let Some(node) = &self.change_lists else {
-            return self.rpc.ask(&calls, until);
+            return self.rpc.ask(&calls, patience);
         };
         let is_list: Vec<bool> = calls.iter().map(|call| call.method == LISTS).collect();
         let (lists, others): (Vec<Call>, Vec<Call>) =
             calls.into_iter().partition(|call| call.method == LISTS);
         let (lists, others) = thread::scope(|scope| {
-            let lists = scope.spawn(|| node.ask(&lists, until));
-            let others = self.rpc.ask(&others, until);
+            let lists = scope.spawn(|| node.ask(&lists, patience));
+            let others = self.rpc.ask(&others, patience);
             match lists.join() {
                 Ok(lists) => (lists, others),
                 Err(panic) => std::panic::resume_unwind(panic),
@@ -728,9 +800,9 @@ impl StateBackend for VerifiedRpc {
     fn fetch_batch(
         &self,
         wants: &[Want],
-        until: Option<Instant>,
+        patience: Option<Duration>,
     ) -> Vec<Result<Bytes, BackendError>> {
-        let answers = self.ask(wants.iter().map(Call::of).collect(), until);
+        let answers = self.ask(wants.iter().map(Call::of).collect(), patience);
         let answers = wants.iter().zip(answers);
         answers
             .map(|(want, answer)| self.rpc.bytes(want, answer?))
@@ -996,16 +1068,74 @@ mod tests {
         });
         let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
         let start = Instant::now();
-        let until = start + Duration::from_millis(100);
-        for answer in rpc.fetch_batch(&codes(3), Some(until)) {
+        // More than is asked for at one time, and no more is asked then.
+        for answer in rpc.fetch_batch(&codes(200), Some(Duration::from_millis(100))) {
             let error = answer.unwrap_err();
-            assert!(
-                matches!(error, BackendError::Unreachable { .. }),
-                "{error:?}"
-            );
+            assert!(matches!(error, BackendError::TooOld(_)), "{error:?}");
         }
         assert!(start.elapsed() < Duration::from_secs(2));
-        assert_eq!(node.bodies().len(), 1);
+        assert!(node.bodies().len() <= 6);
+        // A header is not state, so another node is no better.
+        let header = Want::Header(BlockId::Hash(B256::ZERO));
+        let answers = rpc.fetch_batch(&[header], Some(Duration::from_millis(100)));
+        assert!(matches!(answers[0], Err(BackendError::Unreachable { .. })));
+    }
+
+    /// A node that has all state is asked for a lot of it at once, and the last
+    /// requests wait for the first. That is not the node's time.
+    #[test]
+    fn the_time_of_a_request_starts_when_it_is_sent() {
+        let node = Served::by(|_, body| {
+            let calls: Vec<Value> = serde_json::from_slice(body).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            (
+                200,
+                json!(calls.iter().map(answer).collect::<Vec<_>>()).to_string(),
+            )
+        });
+        let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        let start = Instant::now();
+        // Seven requests, and six go at one time.
+        let patience = Duration::from_millis(700);
+        assert!(right(&rpc.fetch_batch(&codes(150), Some(patience))));
+        assert!(start.elapsed() > patience);
+    }
+
+    /// A node can be without the Change List of an old block, and nobody who
+    /// keeps old state is better at that.
+    #[test]
+    fn only_state_is_too_old() {
+        let node = Served::by(|_, body| {
+            let refused = |call: &Value| match call["method"].as_str().unwrap() {
+                "eth_chainId" => answer(call),
+                _ => json!({ "id": call["id"], "error": {
+                    "code": 4444, "message": "pruned history unavailable" } }),
+            };
+            let calls: Vec<Value> = serde_json::from_slice(body).unwrap();
+            (
+                200,
+                json!(calls.iter().map(refused).collect::<Vec<_>>()).to_string(),
+            )
+        });
+        let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        let (account, at) = (Address::ZERO, B256::ZERO);
+        let slots = Vec::new();
+        let wants = [
+            Want::Proof { account, slots, at },
+            Want::Code {
+                holder: account,
+                at,
+            },
+            Want::ChangeList(at),
+            Want::Header(BlockId::Hash(at)),
+        ];
+        let is_old = |answer: &Result<Bytes, _>| matches!(answer, Err(BackendError::TooOld(_)));
+        let answers = rpc.fetch_batch(&wants, None);
+        assert_eq!(
+            answers.iter().map(is_old).collect::<Vec<_>>(),
+            [true, true, false, false]
+        );
+        assert!(matches!(answers[2], Err(BackendError::NotFound(_))));
     }
 
     /// An answer that is too long is said to be, and its first part is not

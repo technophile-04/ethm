@@ -288,7 +288,7 @@ pub(crate) fn card(network: Network, card: &Card, refusal: Option<&Failure>) -> 
             "tokens": view_tokens(token.checked),
         })),
         "version": card.version.as_ref().map(|version| json!({
-            "text": untrusted_up_to(200, &version.text),
+            "text": untrusted_up_to(64, &version.text),
             "tokens": view_tokens(version.checked),
         })),
         "values": values,

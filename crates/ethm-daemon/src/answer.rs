@@ -4,6 +4,7 @@ mod why;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    iter,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::Duration,
@@ -956,17 +957,19 @@ impl<'a> Reader<'a> {
             }
             let chain = self.state.range(first, &last)?;
             if asked.is_empty() {
-                for block in self.state.blocks(&chain)? {
-                    blocks.push(self.tail_block(&head, &block, Some(&block), &asked)?);
-                }
+                let whole = self.state.blocks(&chain)?;
+                blocks = first_and_then_all(&whole, |block| {
+                    self.tail_block(&head, block, Some(block), &asked)
+                })?;
             } else {
                 let lists = self.state.lists(&chain)?;
                 let whole = self.whole(&lists, |listed| {
                     asked.iter().any(|account| listed.may_concern(*account))
                 })?;
-                for (listed, whole) in lists.iter().zip(whole) {
-                    blocks.push(self.tail_block(&head, listed, whole.as_deref(), &asked)?);
-                }
+                let read: Vec<_> = lists.iter().zip(whole).collect();
+                blocks = first_and_then_all(&read, |(listed, whole)| {
+                    self.tail_block(&head, listed, whole.as_deref(), &asked)
+                })?;
             }
         }
         let mut reached = Cursor {
@@ -1442,6 +1445,23 @@ fn add(to: &mut Coverage, more: Coverage) {
     to.dark += more.dark;
 }
 
+/// Reads the first of `items` alone and then the others at the same time. The
+/// first one finds what the others use too, such as the getters of a contract.
+/// One after another, a node that takes seconds for each block would take
+/// minutes for them all, and the first blocks would be old by the end.
+fn first_and_then_all<T: Sync, R: Send>(
+    items: &[T],
+    read: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let Some((first, others)) = items.split_first() else {
+        return Ok(Vec::new());
+    };
+    let first = read(first)?;
+    iter::once(Ok(first))
+        .chain(in_parallel(others, read))
+        .collect()
+}
+
 fn transaction_at(transactions: &[B256], idx: u32) -> Option<B256> {
     transactions.get(idx.checked_sub(1)? as usize).copied()
 }
@@ -1598,4 +1618,38 @@ fn source_part(source: &Source, want: &SourceWant) -> Result<SourcePart> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        time::Instant,
+    };
+
+    use super::*;
+
+    #[test]
+    fn the_first_is_read_alone_and_the_others_at_the_same_time() {
+        let (started, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let read = |item: &usize| {
+            if *item == 0 {
+                thread::sleep(Duration::from_millis(50));
+                done.store(true, SeqCst);
+                return Ok((*item, started.load(SeqCst) == 0));
+            }
+            let after_the_first = done.load(SeqCst);
+            started.fetch_add(1, SeqCst);
+            // One that is read alone never sees the other start.
+            let late = Instant::now() + Duration::from_secs(5);
+            while started.load(SeqCst) < 2 && Instant::now() < late {
+                thread::yield_now();
+            }
+            Ok((*item, after_the_first && started.load(SeqCst) == 2))
+        };
+        let found = first_and_then_all(&[0, 1, 2], read).unwrap();
+        assert_eq!(found, [(0, true), (1, true), (2, true)]);
+        let none: Vec<usize> = first_and_then_all(&[], |item: &usize| Ok(*item)).unwrap();
+        assert!(none.is_empty());
+    }
 }

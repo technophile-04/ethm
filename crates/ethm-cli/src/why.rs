@@ -2,7 +2,7 @@
 //! the transaction behind it.
 
 use ethm_core::{Fact, FactKind};
-use ethm_daemon::{Moved, Standing, Thing, Viewed, Written};
+use ethm_daemon::{Moved, Thing, Viewed, Written};
 use ethm_eip8317::ValueKind;
 use ethm_state::Network;
 use ethm_views::{Cause, CauseStep, Outcome, Output, Value, ViewCall};
@@ -252,15 +252,9 @@ pub(crate) fn viewed(network: Network, found: &Viewed, cap: Option<usize>) -> Ve
     if let Some(name) = found.names.get(&target) {
         header = header.styled(Style::Strong, format!(" {}", label(name)));
     }
-    // The state a View reads is proven against the header, whatever list
-    // the block has.
-    let mut block = found.block;
-    if block.standing == Standing::NoCommitment {
-        block.standing = Standing::Checked;
-    }
     header = header
-        .text(format!(" at block {} · ", block_number(block.number)))
-        .then(standing(block));
+        .text(format!(" at block {} · ", block_number(found.block.number)))
+        .then(standing(found.block));
 
     let args = call.args().unwrap_or_default();
     let args: Vec<String> = args.iter().map(|arg| value(&arg.value)).collect();
@@ -578,7 +572,7 @@ mod tests {
                 number: last.block.number,
                 hash: last.block.hash,
                 finalized: true,
-                standing: Standing::Checked,
+                standing: ethm_daemon::Standing::Checked,
             },
             call: ViewCall::new(Address::ZERO, function, &[]).unwrap(),
             outcome: last.delta.new.clone(),

@@ -9,7 +9,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use alloy_primitives::{Address, B256, Bytes, U256};
@@ -257,7 +257,7 @@ impl StateBackend for Nodes {
     fn fetch_batch(
         &self,
         wants: &[Want],
-        until: Option<Instant>,
+        patience: Option<Duration>,
     ) -> Vec<Result<Bytes, BackendError>> {
         let none = BackendError::NotFound("no node was given".into());
         let mut answers = vec![Err(none); wants.len()];
@@ -265,7 +265,7 @@ impl StateBackend for Nodes {
             let missing = |place: &usize| answers[*place].is_err();
             let places: Vec<usize> = (0..wants.len()).filter(missing).collect();
             let left: Vec<Want> = places.iter().map(|place| wants[*place].clone()).collect();
-            for (place, answer) in places.into_iter().zip(node.fetch_batch(&left, until)) {
+            for (place, answer) in places.into_iter().zip(node.fetch_batch(&left, patience)) {
                 answers[place] = answer;
             }
         }
@@ -817,7 +817,7 @@ impl StateBackend for Archived {
     fn fetch_batch(
         &self,
         wants: &[Want],
-        until: Option<Instant>,
+        patience: Option<Duration>,
     ) -> Vec<Result<Bytes, BackendError>> {
         let kept = in_parallel(wants, |want| match want {
             Want::ChangeList(hash) => self.kept(*hash),
@@ -825,7 +825,7 @@ impl StateBackend for Archived {
         });
         let left = wants.iter().zip(&kept).filter(|(_, kept)| kept.is_none());
         let left: Vec<Want> = left.map(|(want, _)| want.clone()).collect();
-        let mut answers = self.node.fetch_batch(&left, until).into_iter();
+        let mut answers = self.node.fetch_batch(&left, patience).into_iter();
         kept.into_iter()
             .map(|kept| match kept {
                 Some(block) => Ok(block.change_list.into()),

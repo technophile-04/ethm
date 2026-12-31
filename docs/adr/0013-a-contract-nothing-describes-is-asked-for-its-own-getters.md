@@ -9,7 +9,17 @@ USDT and WETH are the contracts people try first, and both are from before compi
 - The answer is kept in the daemon by account and code hash, and apart for the time before an ABI was found. One that a node left holes in is used and not kept, so the next question fills them. One in which a call failed is used at other blocks for a minute: a paused contract can say more later, and many have a function that always fails.
 - `probe` and the reader share one list of functions and one rule, in `getters.rs`. So `ethm-registry` needs `ethm-views` without its feature `ops` too, which the layers allow. No job is linked into `ethm`.
 
-**Old state has a time limit.** A node can undo a hundred blocks to prove old state, and a public one took 1 to 29 seconds for each proof. A command needs several, one after another, so `--block finalized` was silent for up to 111 seconds. A backend now says how long a proof of state more than 8 blocks behind the head is worth waiting for: 0.8 seconds for the network's default node, and 10 for one that the reader chose. What is late or refused is `TooOld`, which is exit 5 with the node to add. It is remembered for 10 seconds, so one command asks once. Near the head nothing changes.
+**Old state has a time limit.** A node can undo a hundred blocks to prove old state, and a public one took 1 to 29 seconds for each proof. A command needs several, one after another, so `--block finalized` was silent for up to 111 seconds. What happens now depends on how far the state is behind the head:
+
+| Blocks behind | A node that is slow | A node that refuses |
+| --- | --- | --- |
+| 0 to 8 | is waited for | is wrong: every node has this state |
+| 9 to 40 | is waited for | `TooOld` |
+| over 40 | `TooOld` after 0.8 seconds for the network's default node, or 10 for one that the reader chose | `TooOld` |
+
+`TooOld` is exit 5 with the node to add. It is remembered for 10 seconds, so one command asks once. The time is that of one request, from when it is sent: a node that has all state is asked for more than it takes at one time, and the last requests are not late because of the first.
+
+The 40 blocks are the 32 that a `tail` reads, the state before them, and some for the blocks that come meanwhile. The default node of mainnet answered there in 0.2 to 12 seconds, by which machine was asked, so a short limit would fail a `tail` or a `diff --last 20` at random. A `tail` reads its first block alone, which finds the getters, and then up to six at a time: one after another, 32 such blocks took more than 280 seconds, and at the same time 45 to 117. It refuses state from more than about 128 blocks ago at once.
 
 The limit decides whether there is an answer, and never what it says.
 

@@ -1,6 +1,6 @@
 //! The backend seam: raw bytes in, nothing trusted.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{BlockError, BlockInput, RawBlock, verify::Transactions};
@@ -152,8 +152,9 @@ pub trait StateBackend: Send + Sync {
     /// `wait`, and gives the head then.
     fn subscribe(&self, after: B256, wait: Duration) -> Result<B256, BackendError>;
 
-    /// How long to wait for a proof of old state, which some nodes can only
-    /// make by undoing every block since. `None` is as long as it takes.
+    /// How long to wait for one request for old state, which some nodes can
+    /// only answer by undoing every block since. `None` is as long as it
+    /// takes.
     fn patience(&self) -> Option<Duration> {
         None
     }
@@ -163,14 +164,16 @@ pub trait StateBackend: Send + Sync {
     ///
     /// A backend that waits for each request answers them all in one. It is
     /// only faster, so a reader can ask for the same thing by itself after.
-    /// Nobody waits for an answer after `until`.
+    /// With `patience`, nobody waits longer than that for a request, from when
+    /// it is sent. State that did not come in time is
+    /// [`TooOld`](BackendError::TooOld).
     fn fetch_batch(
         &self,
         wants: &[Want],
-        until: Option<Instant>,
+        patience: Option<Duration>,
     ) -> Vec<Result<Bytes, BackendError>> {
         // A backend with no patience to tell answers at once.
-        let _ = until;
+        let _ = patience;
         let one = |want: &Want| match want {
             Want::Header(id) => self.header(*id),
             Want::ChangeList(hash) => self.change_list(*hash).map(Bytes::from),

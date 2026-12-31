@@ -92,7 +92,7 @@ hoodi block 4,317,229 tx 40 @tx3 · 2 writes · named 2 (100%) located 0 (0%) da
 0x22a1…df1c @c4  EEZ  2 writes
   @w6  tx 40  verificationByRollup[1].lastVerifiedBlock  4,317,222 → 4,317,229  chain hash build
   @w7  tx 40  rollups[1].root  0x9ca1…5169 → 0xde61…f13d  chain hash build
-$ ethm inspect @w6 --all
+$ ethm inspect @w6
 @w6 · hoodi block 4,317,229 0x8e84bacaef2e03f4c2af550d9d534585c7f31cb32de5a11e234850826a25d377 · checked · not final
 fact_id     0xc4b9b0edfeb93cd55e537e4a50dfd317132bfa255e1fe8b722f553e3519dfb81
 account     0x22a1a2e27197503ed8ac96e2650f9250883adf1c @c4
@@ -184,7 +184,7 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | Setting | Effect |
 | --- | --- |
 | `--rpc`, `ETHM_RPC_<NETWORK>` | Your own node, or `fixture:<directory>` for a recorded chain |
-| `--block finalized` | Read a block that cannot be undone. On mainnet that is 64 blocks or more behind the head, and public nodes take up to half a minute for one proof of state that old, or refuse it. `ethm` gives the default node under a second and then exits 5: `--rpc` names a node that keeps all state |
+| `--block finalized` | Read a block that cannot be undone. On mainnet that is 64 blocks or more behind the head, and public nodes take up to half a minute for one proof of state that old, or refuse it. For state more than 40 blocks behind the head, `ethm` gives the default node 0.8 seconds for a request, and one you name 10, and then exits 5: `--rpc` names a node that keeps all state. Newer state, such as for a `tail`, is waited for |
 | `--bal-rpc`, `ETHM_BAL_RPC_<NETWORK>` | Another node for Change Lists, when the first does not serve them |
 | `--beacon`, `ETHM_BEACON_<NETWORK>` | The light client's beacon node, or `none`. Headers are then unverified, and nothing gets `chain`. A node that does not answer has the same effect, and the answer says so. A head that fails a check is an error |
 | `--registry`, `ETHM_REGISTRY` | A directory or a URL with layouts, for blocks and contracts nobody asked Sourcify about. See [Make a registry](#make-a-registry) |
@@ -290,7 +290,7 @@ There is no network switch behind this. Trust is decided per block by what the b
 | `--tx <index or hash>` | Only one transaction |
 | `--layout <file>` | Add an [EIP-8317](https://eips.ethereum.org/EIPS/eip-8317) Layout File. Its evidence is read from `<name>.envelope.json` beside it. Repeatable. |
 | `--json` | One typed object with every Fact, never cut. Decoded integers are decimal strings; addresses, hashes, slots and raw words are `0x` hex. |
-| `--max-chars <n>`, `--all` | The text cap (default 1,000 characters, under 400 tokens), or no cap |
+| `--max-chars <n>`, `--all` | The text cap (default 1,000 characters, under 400 tokens, and none for `inspect`), or no cap |
 | `--strict[=dark\|unnamed\|unverified]` | Exit 3 when the scope has a Dark Write (`dark`, the default), any write without a proven name, dark or located (`unnamed`), or a value the header does not commit to (`unverified`). Each policy checks only its own question. |
 
 Exit codes: 0 success, 1 a bug, 2 usage, 3 `--strict` failed, 4 a check failed (a header or who signed it, a Change List, a proof, a layout the chain contradicts, or `--check-slot`), 5 not available (a node, the data, or the daemon itself), 6 a handle that expired or that a reorg dropped.

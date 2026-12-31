@@ -237,9 +237,13 @@ pub(crate) struct Globals {
     /// Print every line: no character cap.
     #[arg(long, global = true, conflicts_with = "max_chars")]
     pub(crate) all: bool,
-    /// The most characters of text to print.
-    #[arg(long, global = true, value_name = "N", default_value_t = text::MAX_CHARS)]
-    pub(crate) max_chars: usize,
+    /// The most characters of text to print: 1,000 when it is not given, and
+    /// no cap for `inspect`.
+    #[arg(long, global = true, value_name = "N")]
+    pub(crate) max_chars: Option<usize>,
+    /// The cap of an answer that has one when none is given.
+    #[arg(skip = text::MAX_CHARS)]
+    pub(crate) usual_chars: usize,
     /// Colour and links, which never change what the text says.
     #[arg(long, global = true, value_name = "WHEN", default_value = "auto")]
     pub(crate) color: Color,
@@ -275,6 +279,21 @@ pub(crate) struct Globals {
 }
 
 impl Globals {
+    /// The most characters of text to print, where nobody asked for all.
+    pub(crate) fn most_chars(&self) -> usize {
+        self.max_chars.unwrap_or(self.usual_chars)
+    }
+
+    /// The same options, with other room for the text.
+    #[must_use]
+    pub(crate) fn with_chars(&self, room: impl Fn(usize) -> usize) -> Self {
+        Self {
+            max_chars: self.max_chars.map(&room),
+            usual_chars: room(self.usual_chars),
+            ..self.clone()
+        }
+    }
+
     /// The options of one MCP call, on a server started with these. The one
     /// who started it chose what to trust, so a call can neither name another
     /// node nor change a policy.

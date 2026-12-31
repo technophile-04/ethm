@@ -101,7 +101,7 @@ fn recorded(
         emit(&json::line(&answer));
     } else {
         let limits = Limits {
-            cap: (!globals.all).then_some(globals.max_chars),
+            cap: (!globals.all).then_some(globals.most_chars()),
             only: None,
         };
         let lines = text::block(&scope, limits, Vec::new());

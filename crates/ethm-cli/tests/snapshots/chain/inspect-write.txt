@@ -1,14 +1,25 @@
 $ ethm inspect @w1
 @w1 · hoodi block 4,317,229 0x8e84bacaef2e03f4c2af550d9d534585c7f31cb32de5a11e234850826a25d377 · checked · not final
+fact_id     0xc4b9b0edfeb93cd55e537e4a50dfd317132bfa255e1fe8b722f553e3519dfb81
 account     0x22a1a2e27197503ed8ac96e2650f9250883adf1c @c6
 written by  tx 40 0x07a7e371178afbdd6ad7af680ab388a7602e0485b65537326dc59f8aeffd201a @tx3
 grades      chain hash build
+old         0x000000000000000000000000000000000000000000000000000000000041e026
+new         0x000000000000000000000000000000000000000000000000000000000041e02d
 slot        0xa15bc60c955c405d20d9149c709e2460f1c2d9a497496a7f46004d1772c3054c
 value       verificationByRollup[1].lastVerifiedBlock = 4,317,229 · bits 0-63
+value       verificationByRollup[1].entryQueueIndex = 0 · bits 64-127
+value       verificationByRollup[1].entryQueueLength = 0 · bits 128-191
+value       verificationByRollup[1].staticEntryQueueIndex = 0 · bits 192-255
+layout      0xb985374e35ee5ee334731e212cfacc376796fef0a89f8e709c7e1e265c7fd689
 place       slot 3[1]
   start       slot 3 = 0x0000000000000000000000000000000000000000000000000000000000000003
   keccak256   0x0000000000000000000000000000000000000000000000000000000000000001
             . 0x0000000000000000000000000000000000000000000000000000000000000003
             = 0xa15bc60c955c405d20d9149c709e2460f1c2d9a497496a7f46004d1772c3054c
   that is the slot written, so the place is proven
-… not shown: fact_id, old, new, value, layout, keys, code, evidence · add --all to list them
+keys        found in this block's calldata, logs or values, which the header commits to
+code        0xb129fcd380a45e6ed216af1d6f91fea79a9f38ae23a4d952e5dee584807665c7
+runs        0xb38b7608e12885b757356e4dc3ed304479f195f0 @c8, found by erc1967
+its code    0x9aea893d2a63b11d916cc7105610071d54d78aa1bf6fc8a0c1837f685f292828
+evidence    build: source from sourcify, exact match for code 0x9aea893d2a63b11d916cc7105610071d54d78aa1bf6fc8a0c1837f685f292828

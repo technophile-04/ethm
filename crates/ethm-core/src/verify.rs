@@ -431,7 +431,7 @@ pub fn account(proof: &AccountProof, state_root: B256) -> Result<AccountState, V
         state_root,
         key,
         Some(alloy_rlp::encode(claim)),
-        &proof.proof,
+        &proof.proof[..],
     )
     .is_ok()
     {
@@ -441,7 +441,7 @@ pub fn account(proof: &AccountProof, state_root: B256) -> Result<AccountState, V
     let empty_storage = proof.storage_root == EMPTY_ROOT_HASH || proof.storage_root.is_zero();
     let empty_code = proof.code_hash == KECCAK_EMPTY || proof.code_hash.is_zero();
     let empty = proof.nonce == 0 && proof.balance.is_zero() && empty_storage && empty_code;
-    if empty && verify_proof(state_root, key, None, &proof.proof).is_ok() {
+    if empty && verify_proof(state_root, key, None, &proof.proof[..]).is_ok() {
         return Ok(AccountState {
             storage_root: EMPTY_ROOT_HASH,
             code_hash: KECCAK_EMPTY,
@@ -457,7 +457,13 @@ pub fn account(proof: &AccountProof, state_root: B256) -> Result<AccountState, V
 pub fn storage(proof: &StorageProof, storage_root: B256) -> Result<U256, VerifyError> {
     let key = Nibbles::unpack(keccak256(proof.slot.to_be_bytes::<32>()));
     let expected = (!proof.value.is_zero()).then(|| alloy_rlp::encode(proof.value));
-    verify_proof(storage_root, key, expected, &proof.proof)
+    // A node shorter than a hash stands inside its parent, which shows it
+    // already. Reth lists it once more, and `verify_proof` takes no such copy.
+    // The root is never that short, for its keys are hashes.
+    let is_inside = |node: &Bytes| node.len() < B256::len_bytes();
+    let linked = proof.proof.iter().position(is_inside);
+    let nodes = &proof.proof[..linked.unwrap_or(proof.proof.len())];
+    verify_proof(storage_root, key, expected, nodes)
         .map(|()| proof.value)
         .map_err(|_| VerifyError::Proof("storage value"))
 }

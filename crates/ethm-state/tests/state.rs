@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use alloy_consensus::Header as FullHeader;
@@ -596,8 +596,8 @@ fn a_header_after_the_fork_without_the_commitment_is_refused() {
 fn an_answer_left_out_of_a_batch_is_a_failed_request() {
     struct Short(Arc<FixtureBackend>, usize);
     impl StateBackend for Short {
-        fn fetch_batch(&self, wants: &[Want], until: Option<Instant>) -> Vec<Answer<Bytes>> {
-            let mut answers = self.0.fetch_batch(wants, until);
+        fn fetch_batch(&self, wants: &[Want], patience: Option<Duration>) -> Vec<Answer<Bytes>> {
+            let mut answers = self.0.fetch_batch(wants, patience);
             answers.truncate(self.1);
             answers
         }
@@ -969,13 +969,14 @@ impl StateBackend for Forgets {
     fn patience(&self) -> Option<Duration> {
         Some(PATIENCE)
     }
-    fn fetch_batch(&self, wants: &[Want], until: Option<Instant>) -> Vec<Answer<Bytes>> {
-        match until {
+    fn fetch_batch(&self, wants: &[Want], patience: Option<Duration>) -> Vec<Answer<Bytes>> {
+        match patience {
             // It works on the proof, and whoever asked hangs up.
-            Some(until) if !self.refuses => {
+            Some(patience) if !self.refuses => {
                 self.asked.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(until.saturating_duration_since(Instant::now()));
-                wants.iter().map(|_| Err(away("the node"))).collect()
+                assert_eq!(patience, PATIENCE);
+                let late = BackendError::TooOld("the node gave no proof of it".into());
+                vec![Err(late); wants.len()]
             }
             _ => wants
                 .iter()
@@ -1000,10 +1001,6 @@ fn old_state_that_a_node_does_not_have_is_asked_for_once() {
         let mut head = chain.head().unwrap();
         let read = end(&hoodi(), 4_317_230);
         assert_eq!(read.block, head);
-        for number in 0..8 {
-            head = chain.add_child(head, b"[]", &format!("{number}")).unwrap();
-        }
-        chain.set_heads(head, read.block);
         let node = Arc::new(Forgets {
             honest: chain.clone(),
             refuses,
@@ -1011,7 +1008,7 @@ fn old_state_that_a_node_does_not_have_is_asked_for_once() {
         });
         // A command can name a block by its hash, and then nobody has asked
         // for the head yet.
-        let slots = |slot: B256, knows_head: bool| {
+        let slots = |knows_head: bool| {
             let state = over(
                 Network::Hoodi,
                 node.clone(),
@@ -1021,34 +1018,42 @@ fn old_state_that_a_node_does_not_have_is_asked_for_once() {
             if knows_head {
                 state.find(BlockId::Latest).unwrap();
             }
-            let one = |slot: B256| state.slots(PROXY, &[slot.into()], read);
-            [one(slot), one(slot)].map(|it| it.map_err(|error| (error.is_too_old(), error)))
+            let one = || state.slots(PROXY, &[IMPLEMENTATION.into()], read);
+            [one(), one()].map(|it| it.map_err(|error| (error.is_too_old(), error)))
         };
-        // Eight blocks behind the head every node has it at hand, so one
-        // that does not answer is waited for and one that refuses is wrong.
-        for near in [true, false]
-            .map(|knows| slots(IMPLEMENTATION, knows))
-            .into_iter()
-            .flatten()
-        {
-            match near {
-                Ok(values) => assert_eq!(Address::from_word(values[0].into()), SECOND),
-                Err((is_too_old, error)) => assert!(refuses && !is_too_old, "{error}"),
+        for behind in 1..=41 {
+            head = chain.add_child(head, b"[]", &format!("{behind}")).unwrap();
+            // The newest blocks are at hand everywhere, so a node that refuses
+            // them is wrong. Those of a `tail` are waited for as long as it
+            // takes, and older ones are not.
+            let (is_there, is_too_old) = match behind {
+                8 => (!refuses, false),
+                9 | 40 => (!refuses, true),
+                41 => (false, true),
+                _ => continue,
+            };
+            chain.set_heads(head, read.block);
+            for knows_head in [true, false] {
+                let before = node.asked.load(Ordering::Relaxed);
+                for answer in slots(knows_head) {
+                    if is_there {
+                        let values = answer.unwrap();
+                        assert_eq!(Address::from_word(values[0].into()), SECOND);
+                        continue;
+                    }
+                    let (said_too_old, error) = answer.unwrap_err();
+                    assert!(error.is_missing(), "{behind}: {error}");
+                    assert_eq!(said_too_old, is_too_old, "{behind}: {error}");
+                    let text = error.to_string();
+                    let says = format!(
+                        "the state at block 4317230, {behind} blocks behind the head: the node "
+                    );
+                    assert_eq!(text.starts_with(&says), is_too_old, "{text}");
+                }
+                if is_too_old && !is_there {
+                    assert_eq!(node.asked.load(Ordering::Relaxed), before + 1);
+                }
             }
-        }
-
-        let head = chain.add_child(head, b"[]", "one more").unwrap();
-        chain.set_heads(head, read.block);
-        for knows_head in [true, false] {
-            let before = node.asked.load(Ordering::Relaxed);
-            for old in slots(IMPLEMENTATION, knows_head) {
-                let (is_too_old, error) = old.unwrap_err();
-                assert!(is_too_old && error.is_missing(), "{error}");
-                let text = error.to_string();
-                let says = "the state at block 4317230, 9 blocks behind the head: the node ";
-                assert!(text.starts_with(says), "{text}");
-            }
-            assert_eq!(node.asked.load(Ordering::Relaxed), before + 1);
         }
     }
 }

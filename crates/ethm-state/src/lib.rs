@@ -7,8 +7,10 @@
 //!
 //! A backend hands over raw bytes and nothing it says is trusted. [`State`]
 //! is the only reader of a backend, and every byte it returns went through
-//! [`ethm_core::verify`] first. The one exception is an ENS name, which only
-//! a node can resolve here, and [`State::resolve_name`] says so.
+//! [`ethm_core::verify`] first. There are two exceptions. An ENS name only a
+//! node can resolve here, and [`State::resolve_name`] says so. And a dev node
+//! cannot prove the state it made, so a reader who trusts no head reads it by
+//! its word ([`State::untrusted`], ADR 0014).
 //!
 //! A block comes in two tiers: [`Listed`], its header and what it changed, and
 //! [`Block`], all of it. A reader takes the first until it needs the second,
@@ -21,6 +23,7 @@
 
 mod backend;
 mod beacon;
+mod dev_node;
 mod endpoints;
 mod fixture;
 mod identity;
@@ -38,7 +41,9 @@ mod state;
 mod store;
 mod trust;
 
-pub use backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want};
+pub use backend::{
+    AccountPart, BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want,
+};
 pub use beacon::BeaconLightClient;
 pub use endpoints::{Endpoints, OpenError, Opened};
 pub use fixture::FixtureBackend;

@@ -1,0 +1,9 @@
+{
+  "about": "A dev node's word is taken for state while a beacon node vouches for headers.",
+  "file": "crates/ethm-state/src/endpoints.rs",
+  "find": "Ok(if self.trusts_no_head() {",
+  "replace": "Ok(if self.trusts_no_head() || self.beacon.is_some() {",
+  "package": "ethm-state",
+  "test": "dev_node",
+  "caught_by": "a_dev_node_is_held_to_its_proofs_unless_the_reader_trusts_no_head"
+}

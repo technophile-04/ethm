@@ -530,8 +530,11 @@ fn an_unknown_word_for_who_vouches_is_refused() {
 /// commitment, so one without it is a failed check and not an old block.
 #[test]
 fn a_header_after_the_fork_without_the_commitment_is_refused() {
-    struct Without(Arc<FixtureBackend>, u64);
+    struct Without(Arc<FixtureBackend>, u64, &'static str);
     impl StateBackend for Without {
+        fn client(&self) -> Answer<String> {
+            Ok(self.2.into())
+        }
         fn header(&self, id: BlockId) -> Answer<Bytes> {
             let rlp = self.0.header(id)?;
             let header = FullHeader::decode(&mut rlp.as_ref()).unwrap();
@@ -579,12 +582,25 @@ fn a_header_after_the_fork_without_the_commitment_is_refused() {
         (Network::Hoodi, 1_797_361_944, false),
         (Network::Sepolia, 1_791_294_816, false),
     ] {
-        let backend = Arc::new(Without(chain.clone(), at));
-        let state = over(network, backend, &chain, Arc::new(RpcUntrusted));
+        let without = |client| Arc::new(Without(chain.clone(), at, client));
+        let state = over(
+            network,
+            without("anvil/v1.11.0"),
+            &chain,
+            Arc::new(RpcUntrusted),
+        );
         let header = state.find(BlockId::Latest);
         assert_eq!(header.is_ok(), taken, "{network} at {at}");
         if let Err(error) = header {
             assert!(matches!(error, StateError::NoCommitment { .. }), "{error}");
+        }
+        // A dev node runs the rules it was started with at any time. That is
+        // only for one, and only for a reader who trusts no head.
+        for (client, taken) in [("anvil/v1.11.0", true), ("Geth/v1.17.0", taken)] {
+            let nowhere = Store::new("/nowhere");
+            let state = State::untrusted(network, without(client), chain.clone(), nowhere);
+            let header = state.find(BlockId::Latest);
+            assert_eq!(header.is_ok(), taken, "{client}: {network} at {at}");
         }
     }
 }

@@ -57,6 +57,8 @@ impl From<StateError> for Failed {
         Self {
             kind: if error.is_too_old() {
                 FailedKind::TooOld
+            } else if error.is_no_change_list() {
+                FailedKind::NoChangeList
             } else if error.is_missing() {
                 FailedKind::Missing
             } else {
@@ -603,7 +605,14 @@ impl<'a> Reader<'a> {
                 .is_some_and(|described| self.layouts.is_given(&described.layout)),
         )?;
 
-        let (upgrades, recent, mut wrong) = recent?;
+        // A card has more to say than its last few blocks.
+        let (recent, recent_problem) = match recent {
+            Err(none) if none.kind == FailedKind::NoChangeList => {
+                (Recent::default(), Some(none.message))
+            }
+            recent => (recent?, None),
+        };
+        let (upgrades, recent, mut wrong) = recent;
         let mut values = match &described {
             Some(described) => self.values(account, described, &header, &mut wrong)?,
             None => Vec::new(),
@@ -653,6 +662,7 @@ impl<'a> Reader<'a> {
             upgrades,
             ran_before,
             recent,
+            recent_problem,
             contradictions: wrong,
             slot_checks,
             since: compared.since,
@@ -835,13 +845,7 @@ impl<'a> Reader<'a> {
 
     /// Upgrades and writes in the last few blocks, and what those writes
     /// show wrong about the layout.
-    #[allow(clippy::type_complexity)]
-    fn recent(
-        &self,
-        account: Address,
-        last: &Header,
-        identity: &CodeIdentity,
-    ) -> Result<(Vec<Upgrade>, Option<Seen>, Vec<(B256, Contradiction)>)> {
+    fn recent(&self, account: Address, last: &Header, identity: &CodeIdentity) -> Result<Recent> {
         let blocks = if identity.has_code() {
             self.state.recent(last, RECENT)?
         } else {
@@ -1368,6 +1372,10 @@ impl<'a> Reader<'a> {
         })
     }
 }
+
+/// Upgrades of a contract in the last few blocks, its writes there, and what
+/// those show wrong about its layout.
+type Recent = (Vec<Upgrade>, Option<Seen>, Vec<(B256, Contradiction)>);
 
 /// What describes a contract.
 struct Sources {

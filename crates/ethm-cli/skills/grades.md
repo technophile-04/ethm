@@ -22,6 +22,7 @@ A contract you ask about gets names from its verified source. A whole block, or 
 - `UNVERIFIED`: either nobody vouches for the header (`--beacon none`), or it is from before the fork and commits to no change list. No write gets `chain` then.
 - `not final`: the block can still be undone.
 - `note  head: …`: no newer head could be trusted, and why. A head that was served and fails its check is no note: that is exit 4.
+- `note  head: anvil/… is a dev node`: a local fork, read with `--beacon none`. It proves nothing, so the values are its word. `show <contract>`, `why` and `source` work there. `tail` and `diff` do not: it has no Change Lists.
 
 ```console
 $ ethm show 4317229 --beacon none --max-chars 400

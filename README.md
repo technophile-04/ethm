@@ -193,7 +193,21 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | `--idle-timeout`, `ETHM_IDLE_TIMEOUT_MS` | How long the background process stays with nothing to do. 0 is for ever |
 | `ETHM_HOME` | One directory for the socket, the cache and the sessions, in place of the XDG ones |
 
-ENS names are resolved by the node, and the answer says so: that is the one thing here nobody checks.
+ENS names are resolved by the node, and the answer says so: nobody checks them.
+
+### Read a local fork
+
+`ethm` reads a mainnet fork in Anvil once you say that nobody vouches for its headers:
+
+```sh
+anvil --fork-url <url>
+export ETHM_RPC_MAINNET=http://127.0.0.1:8545 ETHM_BEACON_MAINNET=none
+ethm show 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48
+```
+
+`show <contract>`, `why` and `source` then read the state as it is now, with your own transactions and `anvil_setStorageAt` in it. Such a node cannot prove its state, so its word is taken for it: every answer is `UNVERIFIED`, and nothing gets `chain`. It serves no Change Lists either, so `tail`, `diff` and `show <block>` exit 5 and say so.
+
+Hardhat and Ganache are known by name too, and only Anvil has been tried. Any other node still has to prove its state, also with `--beacon none`. [ADR 0014](docs/adr/0014-a-dev-node-is-taken-at-its-word-by-a-reader-who-trusts-no-head.md) has the rule.
 
 ## Use it from an agent
 
@@ -521,6 +535,8 @@ python3 tools/reference-decoder/verify.py   # its README has the two builds and 
 | `mainnet-26743249-reth.json` | reth 2.12.1 | Unverified: the header has no commitment yet |
 
 `fixtures/chains` holds stretches of live chains that `--rpc fixture:<directory>` reads: a Hoodi proxy from its creation to an upgrade in the middle of a block, seven whole Hoodi blocks in which a token balance moves, a beacon proxy and a Safe on Sepolia, an ENS name on mainnet, four mainnet tokens from before compilers gave storage layouts, and the three blocks around the fork on Hoodi. The Change List of the last block before that fork is the one part no node served: none has it any more, so `cargo xtask record-chain hoodi-fork` rebuilds it from a trace of the block, after the same steps gave every change that a later block's served list has. `fixtures/light-client` holds what a Hoodi beacon node served to a light client.
+
+`fixtures/dev-node` holds what Anvil 1.11.0 answered on a mainnet fork before and after a WETH deposit, with the script that records it.
 
 `fixtures/proofs` holds two `eth_getProof` answers with their headers: an account with two of its slots, and an account that does not exist.
 

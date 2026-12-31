@@ -10,12 +10,12 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, Bytes, U256, hex, keccak256};
-use ethm_core::wire;
+use ethm_core::{verify, wire};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
 use crate::{
-    backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want},
+    backend::{AccountPart, BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want},
     network::Network,
     state::in_parallel,
 };
@@ -272,6 +272,13 @@ impl Endpoint {
             .chars()
             .take(200)
             .collect();
+        if method == LISTS && says_no_method(&error["code"]) {
+            return Err(BackendError::NoChangeList(format!(
+                "{} does not serve Change Lists (EIP-7928): it refused {method}: {}",
+                self.name,
+                message.replace(&self.url, &self.name)
+            )));
+        }
         if says_later(status, &error["code"], &message) {
             return Err(self.failed(format!("{method}: {message}")));
         }
@@ -311,7 +318,15 @@ impl Call {
             method,
             params,
             what: what.into(),
-            is_state: matches!(method, "eth_getProof" | "eth_getCode" | "eth_call"),
+            is_state: matches!(
+                method,
+                "eth_getProof"
+                    | "eth_getCode"
+                    | "eth_call"
+                    | "eth_getStorageAt"
+                    | "eth_getBalance"
+                    | "eth_getTransactionCount"
+            ),
         }
     }
 
@@ -359,6 +374,19 @@ impl Call {
             Want::Code { holder, at } => {
                 let params = json!([holder, { "blockHash": at }]);
                 Self::new("eth_getCode", params, "that code")
+            }
+            Want::Unproven { account, part, at } => {
+                let at = json!({ "blockHash": at });
+                let (method, params) = match part {
+                    AccountPart::Balance => ("eth_getBalance", json!([account, at])),
+                    AccountPart::Nonce => ("eth_getTransactionCount", json!([account, at])),
+                    AccountPart::Code => ("eth_getCode", json!([account, at])),
+                    AccountPart::Slot(slot) => {
+                        let slot = B256::from(*slot);
+                        ("eth_getStorageAt", json!([account, slot, at]))
+                    }
+                };
+                Self::new(method, params, "that state")
             }
         }
     }
@@ -488,7 +516,11 @@ impl Node {
             let one = serde_json::from_slice::<Answer<'_>>(&body);
             let refused = one.map(|one| self.endpoint.read(status, &calls[0], &one));
             return match refused {
-                Ok(Err(BackendError::NotFound(_) | BackendError::TooOld(_))) => {
+                Ok(Err(
+                    BackendError::NotFound(_)
+                    | BackendError::TooOld(_)
+                    | BackendError::NoChangeList(_),
+                )) => {
                     let _ = self.one_by_one.set(());
                     self.each(calls, old)
                 }
@@ -580,14 +612,32 @@ impl Node {
             .ok_or_else(|| self.endpoint.failed(format!("{what} that is not hex")))
     }
 
+    fn word(&self, value: &RawValue) -> Result<Bytes, BackendError> {
+        text(value)
+            .and_then(|text| U256::from_str_radix(text.strip_prefix("0x")?, 16).ok())
+            .map(|word| word.to_be_bytes::<32>().into())
+            .ok_or_else(|| self.endpoint.failed("a number that is not one"))
+    }
+
     /// The bytes a reader wants, from the answer that has them.
     fn bytes(&self, want: &Want, answer: Json) -> Result<Bytes, BackendError> {
         match want {
             Want::Header(_) => self.header_rlp(answer.get().as_bytes()),
-            Want::Code { .. } => self.hex(&answer, "code"),
+            Want::Code { .. }
+            | Want::Unproven {
+                part: AccountPart::Code,
+                ..
+            } => self.hex(&answer, "code"),
+            Want::Unproven { .. } => self.word(&answer),
             Want::ChangeList(_) | Want::Proof { .. } => Ok(bytes(answer).into()),
         }
     }
+}
+
+/// Whether an error says that the node has no such method, or lets nobody use
+/// it. The codes are those of JSON-RPC and of EIP-1474.
+fn says_no_method(code: &Value) -> bool {
+    matches!(code.as_i64(), Some(-32601 | -32004))
 }
 
 /// Whether an error is about the moment and not about what was asked: a rate
@@ -715,6 +765,14 @@ impl StateBackend for VerifiedRpc {
         Capabilities { name, live: true }
     }
 
+    fn client(&self) -> Result<String, BackendError> {
+        // The one that serves state, and not one for Change Lists alone.
+        let call = Call::new("web3_clientVersion", json!([]), "a client name");
+        let name = self.rpc.find(call)?;
+        let name = text(&name).map(str::to_owned);
+        name.ok_or_else(|| self.rpc.endpoint.failed("a client name that is not one"))
+    }
+
     fn head(&self) -> Result<B256, BackendError> {
         self.header(BlockId::Latest).map(keccak256)
     }
@@ -736,9 +794,20 @@ impl StateBackend for VerifiedRpc {
         let block = block?;
         let body: Body = serde_json::from_str(block.get())
             .map_err(|_| self.rpc.endpoint.failed("a block without transactions"))?;
+        let header_rlp = self.rpc.header_rlp(block.get().as_bytes())?;
+        let change_list = change_list.map_err(|error| match error {
+            // Its header says that there is none to be had.
+            BackendError::NotFound(why)
+                if verify::header(&header_rlp, hash)
+                    .is_ok_and(|header| header.change_list_hash().is_none()) =>
+            {
+                BackendError::NoChangeList(format!("{why}, and its header commits to none"))
+            }
+            error => error,
+        })?;
         Ok(ServedBlock {
-            header_rlp: self.rpc.header_rlp(block.get().as_bytes())?,
-            change_list: bytes(change_list?),
+            header_rlp,
+            change_list: bytes(change_list),
             transactions: bytes(body.transactions),
             receipts: bytes(receipts?),
         })
@@ -850,6 +919,110 @@ mod tests {
             _ => 0,
         };
         node.bodies().into_iter().map(size).collect()
+    }
+
+    /// A filter in front of a node can refuse the method alone, in a batch, or
+    /// the whole batch for it. Another method is only not there.
+    #[test]
+    fn a_node_that_refuses_change_lists_says_that_it_has_none() {
+        let refused = |id: &Value| {
+            let error = json!({ "code": -32601, "message": "Method is not allowed" });
+            json!({ "jsonrpc": "2.0", "id": id, "error": error })
+        };
+        for takes_batches in [true, false] {
+            let node = Served::by(move |_, body| {
+                let one = |call: &Value| match call["method"].as_str().unwrap() {
+                    "eth_chainId" => answer(call),
+                    _ => refused(&call["id"]),
+                };
+                let said = match serde_json::from_slice(body).unwrap() {
+                    Value::Array(calls) if takes_batches => calls.iter().map(one).collect(),
+                    Value::Array(_) => refused(&Value::Null),
+                    call => one(&call),
+                };
+                (200, said.to_string())
+            });
+            let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+            let wants = [Want::ChangeList(B256::ZERO), codes(1).remove(0)];
+            let answers = rpc.fetch_batch(&wants, None);
+            let Err(BackendError::NoChangeList(why)) = &answers[0] else {
+                panic!("{:?}", answers[0]);
+            };
+            assert!(why.contains("Method is not allowed"), "{why}");
+            assert!(matches!(answers[1], Err(BackendError::NotFound(_))));
+        }
+    }
+
+    /// A block object as Anvil served it, whose header commits to no list.
+    #[test]
+    fn no_list_of_a_block_that_commits_to_none_is_not_a_block_that_is_gone() {
+        let recorded = include_str!("../../../fixtures/dev-node/anvil-weth.json");
+        let recorded: Value = serde_json::from_str(recorded).unwrap();
+        let phase = &recorded["phases"][1];
+        let hash: B256 = serde_json::from_value(phase["head"].clone()).unwrap();
+        let block = phase["answers"]["eth_getBlockByNumber [\"latest\",false]"]["result"].clone();
+        for commits in [false, true] {
+            let mut block = block.clone();
+            if commits {
+                block["blockAccessListHash"] = json!(B256::ZERO);
+            }
+            let node = Served::by(move |_, body| {
+                let calls: Vec<Value> = serde_json::from_slice(body).unwrap();
+                let answers = calls.iter().map(|call| {
+                    let result = match call["method"].as_str().unwrap() {
+                        "eth_chainId" => json!("0x1"),
+                        "eth_getBlockByHash" => block.clone(),
+                        "eth_getBlockReceipts" => json!([]),
+                        "eth_getBlockAccessList" => Value::Null,
+                        other => panic!("{other}"),
+                    };
+                    json!({ "jsonrpc": "2.0", "id": call["id"], "result": result })
+                });
+                (200, answers.collect::<Value>().to_string())
+            });
+            let rpc = VerifiedRpc::new(Network::Mainnet, &node.url, None);
+            let error = rpc.block(hash).unwrap_err();
+            let none = matches!(error, BackendError::NoChangeList(_));
+            assert_eq!(none, !commits, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_word_is_a_number_of_any_length() {
+        let node = Served::by(|_, body| {
+            let calls: Vec<Value> = serde_json::from_slice(body).unwrap();
+            let answers = calls.iter().map(|call| {
+                let result = match call["method"].as_str().unwrap() {
+                    "eth_chainId" => "0x88bb0",
+                    "eth_getBalance" => "0x0",
+                    "eth_getTransactionCount" => "0x1a5",
+                    "eth_getStorageAt" => {
+                        assert_eq!(call["params"][1], json!(B256::with_last_byte(2)));
+                        "0x0000000000000000000000000000000000000000000000000000000000000012"
+                    }
+                    "eth_getCode" => "0x",
+                    other => panic!("{other}"),
+                };
+                json!({ "jsonrpc": "2.0", "id": call["id"], "result": result })
+            });
+            (200, answers.collect::<Value>().to_string())
+        });
+        let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        let parts = [
+            AccountPart::Balance,
+            AccountPart::Nonce,
+            AccountPart::Slot(U256::from(2)),
+            AccountPart::Code,
+        ];
+        let (account, at) = (Address::ZERO, B256::ZERO);
+        let wants = parts.map(|part| Want::Unproven { account, part, at });
+        let answers: Vec<Bytes> = rpc
+            .fetch_batch(&wants, None)
+            .into_iter()
+            .map(|it| it.unwrap())
+            .collect();
+        let word = |of: u64| Bytes::from(U256::from(of).to_be_bytes::<32>());
+        assert_eq!(answers, [word(0), word(0x1a5), word(18), Bytes::new()]);
     }
 
     #[test]

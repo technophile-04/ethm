@@ -15,7 +15,7 @@ use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
 use serde::{Deserialize, Serialize};
 
 /// The version of the shapes below.
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 
 /// One request of the CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -266,6 +266,9 @@ pub enum FailedKind {
     /// The same, because it takes state from too long ago for this node.
     /// Another node can have it.
     TooOld,
+    /// The same, because it is read from Change Lists and there are none to
+    /// have.
+    NoChangeList,
     /// The handle was unused for so long that its place was given away.
     RefExpired,
     /// A reorg dropped what the handle names.
@@ -279,7 +282,7 @@ pub enum FailedKind {
 impl FailedKind {
     /// Whether the answer is only not there, and nothing is wrong.
     pub fn is_missing(self) -> bool {
-        matches!(self, Self::Missing | Self::TooOld)
+        matches!(self, Self::Missing | Self::TooOld | Self::NoChangeList)
     }
 }
 
@@ -527,6 +530,9 @@ pub struct Card {
     pub ran_before: Option<(u64, B256)>,
     /// Writes to it in the recent blocks.
     pub recent: Option<Seen>,
+    /// Why nothing can be said of the last few blocks, when there are no
+    /// Change Lists to read them from.
+    pub recent_problem: Option<String>,
     /// What those writes show wrong about its layout.
     pub contradictions: Vec<(B256, Contradiction)>,
     /// The slots a reader asked to check.

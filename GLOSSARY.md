@@ -60,6 +60,10 @@ _Avoid_: Archive node, history
 The newest and the newest final block that something other than the data's own server vouches for: a sync committee, or whoever chose a recording. Every check starts from it.
 _Avoid_: Latest block, node head
 
+**Dev Node**:
+A simulator on a developer's machine, such as Anvil, that makes its own blocks and changes state on request. It cannot prove its state, so its word is taken only by a reader who trusts no head.
+_Avoid_: Testnet, local network, mock
+
 **Code Identity**:
 Which code an account runs at a block and a block access index: its own, or the code of the account a proxy names there. It is never asked at the head when the question is about an earlier point.
 _Avoid_: Current implementation, proxy target

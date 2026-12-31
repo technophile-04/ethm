@@ -22,6 +22,9 @@ mod answer;
 mod client;
 mod home;
 mod protocol;
+#[cfg(test)]
+#[path = "../../ethm-state/tests/common/replay.rs"]
+mod replay;
 mod server;
 mod session;
 mod wire;

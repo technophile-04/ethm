@@ -1,0 +1,9 @@
+{
+  "about": "The word of any node is taken for state when the reader trusts no head, so a wrong proof is never seen.",
+  "file": "crates/ethm-state/src/state.rs",
+  "find": "Ok(client) if is_dev_node(&client) => {",
+  "replace": "Ok(client) if is_dev_node(&client) || !client.is_empty() => {",
+  "package": "ethm-state",
+  "test": "dev_node",
+  "caught_by": "a_wrong_proof_of_any_other_node_is_a_failed_check"
+}

@@ -22,7 +22,8 @@ use ethm_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want},
+    backend::{AccountPart, BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want},
+    dev_node::is_dev_node,
     identity::{self, CodeIdentity, Delegate, DelegationRules, ProxyPattern, Target},
     journal::Field,
     known::{Joining, Known},
@@ -30,7 +31,7 @@ use crate::{
     reader::StateReader,
     source::{Fetched, Source, SourceRepo},
     store::Store,
-    trust::{HeadTrust, TrustError, TrustedHead},
+    trust::{HeadTrust, RpcUntrusted, TrustError, TrustedHead},
 };
 
 /// The contract of EIP-2935 that keeps the hashes of the last 8,191 blocks.
@@ -50,6 +51,9 @@ const IN_REACH: u64 = 40;
 /// it. One command asks for the same block many times, and the next command
 /// may reach another machine behind the same name.
 const REFUSED: Duration = Duration::from_secs(10);
+/// How long a node that is no dev node is not asked again what it is. One
+/// that is a dev node is asked with every question.
+const NO_DEV_NODE: Duration = Duration::from_secs(60);
 /// Slots per proof request. Nodes refuse very long ones.
 const SLOTS_PER_PROOF: usize = 100;
 /// Requests at one time to one node.
@@ -75,6 +79,9 @@ const NO_SOURCE: Duration = Duration::from_secs(300);
 /// How often to ask for a new signed head, and how long a node's own word for
 /// the head is taken.
 const POLL: Duration = Duration::from_secs(2);
+
+/// The most characters of what a dev node calls itself.
+const CLIENT: usize = 40;
 
 /// The ENS registry, on every network that has one.
 const ENS: Address = address!("00000000000C2E074eC69A0dFb2997BA6C7d2e1e");
@@ -178,6 +185,12 @@ impl StateError {
     /// failed.
     pub fn is_missing(&self) -> bool {
         matches!(self, Self::Backend(_))
+    }
+
+    /// Whether it is missing because there is no Change List to have, of any
+    /// block of this node or of one whose header commits to none.
+    pub fn is_no_change_list(&self) -> bool {
+        matches!(self, Self::Backend(BackendError::NoChangeList(_)))
     }
 
     /// Whether it is missing because it is state from too long ago for this
@@ -306,6 +319,17 @@ struct Memory {
     /// The blocks whose state the backend did not have, when it said so, and
     /// what it said.
     too_old: HashMap<B256, (Instant, String)>,
+    /// What the node was when it was last asked.
+    node: Option<(Instant, Node)>,
+}
+
+/// What a node says it is.
+#[derive(Clone)]
+enum Node {
+    /// A local simulator, by its own name.
+    Dev(String),
+    /// Anything else. All it says of state is held against a proof.
+    Real,
 }
 
 /// A block whose state a node may no longer have at hand.
@@ -328,6 +352,9 @@ pub struct State {
     /// Where served bytes are kept. A recording is on disk already.
     store: Option<Store>,
     memory: Mutex<Memory>,
+    /// Whether state is taken without a proof when the node is a dev node.
+    /// Only [`untrusted`](Self::untrusted) sets it.
+    takes_word: bool,
 }
 
 impl State {
@@ -349,6 +376,25 @@ impl State {
             sources,
             store,
             memory: Mutex::default(),
+            takes_word: false,
+        }
+    }
+
+    /// Reads `network` from `backend` for a reader who chose to trust no head.
+    ///
+    /// Nothing read here is ever graded `chain`. Everything is checked as with
+    /// [`new`](Self::new), but for one thing: a node that says it is a dev
+    /// node cannot prove the state it made itself, so its word is taken for
+    /// it. There is no way to have that and a trusted head, see ADR 0014.
+    pub fn untrusted(
+        network: Network,
+        backend: Arc<dyn StateBackend>,
+        sources: Arc<dyn SourceRepo>,
+        store: Store,
+    ) -> Self {
+        Self {
+            takes_word: true,
+            ..Self::new(network, backend, Arc::new(RpcUntrusted), sources, store)
         }
     }
 
@@ -380,6 +426,134 @@ impl State {
     /// Never held while waiting for a backend.
     fn memory(&self) -> MutexGuard<'_, Memory> {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // --- Dev nodes ---
+
+    /// Says that a new question starts.
+    ///
+    /// A dev node can change its state with no new block, and another node can
+    /// have taken its place. So what it said is good for one question, and
+    /// what it is is asked again. For any other node this does nothing.
+    pub fn begin(&self) {
+        if !self.takes_word {
+            return;
+        }
+        let before = self.memory().node.clone();
+        if let Some((at, Node::Real)) = &before
+            && at.elapsed() < NO_DEV_NODE
+        {
+            return;
+        }
+        let node = self.ask_what_it_is();
+        let is_dev = |node: Option<&Node>| matches!(node, Some(Node::Dev(_)));
+        let mut memory = self.memory();
+        // Also when it is a dev node no more: its word is no proof for the
+        // node that is there now.
+        if is_dev(node.as_ref()) || is_dev(before.as_ref().map(|(_, node)| node)) {
+            memory.known = Known::default();
+            memory.said = None;
+            memory.too_old.clear();
+        }
+        memory.node = node.map(|node| (Instant::now(), node));
+    }
+
+    /// `None` when the node did not answer. Nothing follows from that, so its
+    /// state needs a proof.
+    fn ask_what_it_is(&self) -> Option<Node> {
+        match self.backend.client() {
+            Ok(client) if is_dev_node(&client) => {
+                Some(Node::Dev(client.chars().take(CLIENT).collect()))
+            }
+            Err(BackendError::Unreachable { .. }) => None,
+            Ok(_) | Err(_) => Some(Node::Real),
+        }
+    }
+
+    /// The name of the dev node this reads, when its word is taken for its
+    /// state. This is the one place that decides that.
+    fn dev_node(&self) -> Option<String> {
+        if !self.takes_word {
+            return None;
+        }
+        let known = self.memory().node.clone();
+        let node = known.map(|(_, node)| node).or_else(|| {
+            let node = self.ask_what_it_is();
+            self.memory().node = node.clone().map(|node| (Instant::now(), node));
+            node
+        });
+        match node? {
+            Node::Dev(client) => Some(client),
+            Node::Real => None,
+        }
+    }
+
+    /// Whether the state read here is a dev node's own word. It can then
+    /// change with no new block.
+    pub fn is_dev_node(&self) -> bool {
+        self.dev_node().is_some()
+    }
+
+    /// An account and some of its slots, by a dev node's word.
+    fn told(&self, account: Address, slots: &[U256], at: B256) -> Result<Told> {
+        let wants = unproven(account, slots, at);
+        let mut told = Vec::with_capacity(wants.len());
+        for (want, served) in wants.iter().zip(self.ask(&wants)) {
+            if let Want::Unproven { part, .. } = want {
+                told.push(self.take_unproven(account, *part, at, &served?)?);
+            }
+        }
+        let values = told.split_off(3).into_iter().map(|(_, value)| value);
+        let slots = slots.iter().copied().zip(values).collect();
+        let fields = told.try_into().expect("an account has three fields");
+        Ok((fields, slots))
+    }
+
+    /// Keeps what a dev node said, until the next question.
+    fn take_unproven(
+        &self,
+        account: Address,
+        part: AccountPart,
+        at: B256,
+        served: &Bytes,
+    ) -> Result<(Field, U256)> {
+        let field = match part {
+            AccountPart::Balance => Field::Balance,
+            AccountPart::Nonce => Field::Nonce,
+            AccountPart::Code => Field::CodeHash,
+            AccountPart::Slot(slot) => Field::Slot(slot),
+        };
+        let value = if part == AccountPart::Code {
+            let hash = keccak256(served);
+            self.take_code(hash, account, served)?;
+            hash.into()
+        } else {
+            U256::try_from_be_slice(served).ok_or_else(|| StateError::Other {
+                asked: format!("one word of {account}"),
+                served: format!("{} bytes", served.len()),
+            })?
+        };
+        self.memory().known.prove(account, field, at, value);
+        Ok((field, value))
+    }
+
+    /// Finds out whether a dev node has the Change List of a block whose
+    /// header commits to none. Most have none at all, and the receipts of a
+    /// forked block are much to ask for to learn that.
+    fn has_list(&self, header: &Header) -> Result<()> {
+        if header.change_list_hash().is_some() || !self.is_dev_node() {
+            return Ok(());
+        }
+        match self.backend.change_list(header.hash()) {
+            Err(BackendError::NotFound(_)) => Err(BackendError::NoChangeList(format!(
+                "{} does not serve Change Lists (EIP-7928): it has none of block {}",
+                self.backend.capabilities().name,
+                header.number()
+            ))
+            .into()),
+            Err(error) => Err(error.into()),
+            Ok(_) => Ok(()),
+        }
     }
 
     // --- Asking for several things at once ---
@@ -435,7 +609,7 @@ impl State {
             return None;
         }
         let block = wants.iter().find_map(|want| match want {
-            Want::Proof { at, .. } | Want::Code { at, .. } => Some(*at),
+            Want::Proof { at, .. } | Want::Code { at, .. } | Want::Unproven { at, .. } => Some(*at),
             Want::Header(_) | Want::ChangeList(_) => None,
         })?;
         // What checks a proof needs this header too.
@@ -492,6 +666,20 @@ impl State {
     /// This is only sooner. Everything is checked as it is when it is asked
     /// for by itself, and the readers below find it where they look first.
     fn gather(&self, wants: &[Want]) -> Vec<Result<()>> {
+        if !self.is_dev_node() {
+            return self.gather_each(wants);
+        }
+        let parts: Vec<Vec<Want>> = wants.iter().map(without_proof).collect();
+        let mut found = self.gather_each(&parts.concat()).into_iter();
+        let mut all = |parts: &Vec<Want>| {
+            // Each takes its own results, also after one that is an error.
+            let results: Vec<Result<()>> = found.by_ref().take(parts.len()).collect();
+            results.into_iter().collect()
+        };
+        parts.iter().map(&mut all).collect()
+    }
+
+    fn gather_each(&self, wants: &[Want]) -> Vec<Result<()>> {
         let mut found: Vec<Option<Result<()>>> = wants
             .iter()
             .map(|want| self.recalls(want).then_some(Ok(())))
@@ -562,6 +750,18 @@ impl State {
                 let hash = self.known_code_hash(*holder, *at);
                 hash.is_some_and(|hash| self.known_code(hash).is_some())
             }
+            Want::Unproven { account, part, at } => {
+                let known = |field| self.memory().known.value(*account, field, *at, u32::MAX);
+                match part {
+                    AccountPart::Balance => known(Field::Balance).is_some(),
+                    AccountPart::Nonce => known(Field::Nonce).is_some(),
+                    AccountPart::Slot(slot) => known(Field::Slot(*slot)).is_some(),
+                    AccountPart::Code => {
+                        let hash = known(Field::CodeHash).map(B256::from);
+                        hash.is_some_and(|hash| self.known_code(hash).is_some())
+                    }
+                }
+            }
         }
     }
 
@@ -581,6 +781,9 @@ impl State {
                     Err(BackendError::NotFound(format!("a proof of the code of {holder}")).into())
                 }
             },
+            Want::Unproven { account, part, at } => {
+                self.take_unproven(*account, *part, *at, &served).map(drop)
+            }
         }
     }
 
@@ -648,7 +851,12 @@ impl State {
         };
         let anchor = match anchor {
             Ok(Some(anchor)) => anchor,
-            Ok(None) => return self.said(None),
+            Ok(None) => {
+                let dev = self.dev_node();
+                let problem =
+                    dev.map(|client| format!("{client} is a dev node, and it proves no state"));
+                return self.said(problem);
+            }
             Err(TrustError::Backend(error)) => return self.said(Some(error.to_string())),
             Err(refused) => return Err(StateError::Trust(refused)),
         };
@@ -809,11 +1017,11 @@ impl State {
     /// Checks a header against its hash and takes it, unless it is after the
     /// fork and commits to no Change List.
     ///
-    /// A local fork of a network can have headers like that. It is another
-    /// chain, and needs a [`Network`] with a fork time of its own.
+    /// A dev node runs the rules of the fork it was started with, whatever time
+    /// it is on the network, so its headers can be like that.
     fn admit(&self, rlp: &Bytes, hash: B256) -> Result<Header> {
         let header = verify::header(rlp, hash)?;
-        if self.network.misses_commitment(&header) {
+        if self.network.misses_commitment(&header) && !self.is_dev_node() {
             return Err(StateError::NoCommitment {
                 number: header.number(),
                 network: self.network,
@@ -1034,7 +1242,8 @@ impl State {
     }
 
     /// The Change Lists of the blocks that end at `last`, oldest first: at
-    /// most `count`, and fewer when the backend does not have them all.
+    /// most `count`, and fewer when the backend does not have them all. When
+    /// there are none to have, that is an error.
     pub fn recent(&self, last: &Header, count: u64) -> Result<Vec<Listed>> {
         let first = last.number().saturating_sub(count.saturating_sub(1));
         self.fetch_headers(first, last);
@@ -1050,9 +1259,11 @@ impl State {
         }
         let mut lists = Vec::new();
         for listed in self.each_list(&chain) {
-            match present(listed)? {
-                Some(listed) => lists.push(listed),
-                None => break,
+            match listed {
+                Ok(listed) => lists.push(listed),
+                Err(error) if lists.is_empty() && error.is_no_change_list() => return Err(error),
+                Err(error) if is_absent(&error) => break,
+                Err(error) => return Err(error),
             }
         }
         lists.reverse();
@@ -1174,6 +1385,10 @@ impl State {
 
     /// Keeps what the blocks of a chain wrote, oldest first.
     fn record<'b>(&self, chain: impl IntoIterator<Item = &'b Listed>) {
+        // The lists of a dev node do not have what was changed between blocks.
+        if self.is_dev_node() {
+            return;
+        }
         // What is known is kept by hash, so it needs a list that belongs to
         // the hash and not a trusted one.
         let committed = chain.into_iter().filter(|listed| listed.committed);
@@ -1203,6 +1418,7 @@ impl State {
         let (input, transactions) = match kept {
             Some(checked) => checked,
             None => {
+                self.has_list(&header)?;
                 let served = self.backend.block(hash)?;
                 let checked = check(&served).map_err(|source| StateError::Block {
                     block: hash,
@@ -1351,8 +1567,8 @@ impl State {
                 None => self.field(account, field, StatePoint::end(self.state_before(at)?)),
             };
         }
-        let state = self.prove(account, &[], at.block, &mut BTreeMap::new())?;
-        let [balance, nonce, code_hash] = fields(&state);
+        let [balance, nonce, code_hash] =
+            self.prove(account, &[], at.block, &mut BTreeMap::new())?;
         Ok(match field {
             Field::Balance => balance.1,
             Field::Nonce => nonce.1,
@@ -1422,14 +1638,20 @@ impl State {
         is_known(Field::CodeHash) && slots.iter().all(|slot| is_known(Field::Slot(*slot)))
     }
 
-    /// Fetches and checks the proof of an account and some of its slots.
+    /// Fetches and checks the proof of an account and some of its slots. A dev
+    /// node has none that would hold, so there it is what the node says.
     fn prove(
         &self,
         account: Address,
         slots: &[U256],
         at: B256,
         found: &mut BTreeMap<U256, U256>,
-    ) -> Result<AccountState> {
+    ) -> Result<Fields> {
+        if self.is_dev_node() {
+            let (fields, values) = self.told(account, slots, at)?;
+            found.extend(values);
+            return Ok(fields);
+        }
         let (state, values) = match self.kept_proof(account, slots, at) {
             Some(kept) => kept,
             None => {
@@ -1443,10 +1665,15 @@ impl State {
             }
         };
         found.extend(values);
-        Ok(state)
+        Ok(fields(&state))
     }
 
     fn kept_proof(&self, account: Address, slots: &[U256], at: B256) -> Option<Proven> {
+        // The head of a new fork is a block of the network. A proof of it says
+        // nothing of what a dev node made of its state since.
+        if self.is_dev_node() {
+            return None;
+        }
         let kept = self.store.as_ref()?.proof(account, slots, at)?;
         self.admit_proof(account, slots, at, &kept).ok()
     }
@@ -1984,17 +2211,16 @@ impl State {
                 keccak256([node.0, keccak256(label).0].concat())
             });
         let from = self.backend.capabilities().name;
+        // What a dev node answers can change with no new block.
+        let store = self.store.as_ref().filter(|_| !self.is_dev_node());
         let ask = |to: Address, selector: [u8; 4]| -> Result<Option<Address>> {
             let data = [&selector[..], node.as_slice()].concat();
-            let kept = self
-                .store
-                .as_ref()
-                .and_then(|store| store.call(Some(&from), to, &data, at));
+            let kept = store.and_then(|store| store.call(Some(&from), to, &data, at));
             let result = match kept {
                 Some(result) => result,
                 None => {
                     let result = self.backend.call(to, &data, at)?;
-                    if let Some(store) = &self.store {
+                    if let Some(store) = store {
                         store.keep_call(&from, to, &data, at, &result);
                     }
                     result
@@ -2029,8 +2255,14 @@ impl KnownSource {
 /// An account with the value of each slot that was asked for.
 type Proven = (AccountState, Vec<(U256, U256)>);
 
+/// The same by a dev node's word.
+type Told = (Fields, Vec<(U256, U256)>);
+
+/// The balance, the nonce and the hash of the code of an account.
+type Fields = [(Field, U256); 3];
+
 /// What a proof says of an account besides its slots.
-fn fields(state: &AccountState) -> [(Field, U256); 3] {
+fn fields(state: &AccountState) -> Fields {
     [
         (Field::Balance, state.balance()),
         (Field::Nonce, U256::from(state.nonce())),
@@ -2059,11 +2291,37 @@ fn proofs(account: Address, slots: &[U256], at: B256) -> impl Iterator<Item = Wa
     })
 }
 
+/// The parts of an account that stand for a proof of it, in the order of
+/// [`Fields`] and then the slots.
+fn unproven(account: Address, slots: &[U256], at: B256) -> Vec<Want> {
+    let fields = [AccountPart::Balance, AccountPart::Nonce, AccountPart::Code];
+    let slots = slots.iter().map(|slot| AccountPart::Slot(*slot));
+    let parts = fields.into_iter().chain(slots);
+    parts
+        .map(|part| Want::Unproven { account, part, at })
+        .collect()
+}
+
+/// What to ask a node for that has no proofs, in place of `want`.
+fn without_proof(want: &Want) -> Vec<Want> {
+    match want {
+        Want::Proof { account, slots, at } => unproven(*account, slots, *at),
+        Want::Code { holder, at } => vec![Want::Unproven {
+            account: *holder,
+            part: AccountPart::Code,
+            at: *at,
+        }],
+        other => vec![other.clone()],
+    }
+}
+
 /// Whether the backend answered, and does not have it.
 fn is_absent(error: &StateError) -> bool {
     matches!(
         error,
-        StateError::Backend(BackendError::NotFound(_) | BackendError::TooOld(_))
+        StateError::Backend(
+            BackendError::NotFound(_) | BackendError::TooOld(_) | BackendError::NoChangeList(_)
+        )
     )
 }
 

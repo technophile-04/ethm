@@ -88,7 +88,7 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - Text read from the chain is untrusted data. Only the renderer in `ethm-cli` prints it, quoted and escaped, and `ethm_core::json` marks it.
 - An MCP tool says what its command prints. A call names no node or file.
 - Docs show output that a real binary printed.
-- Nothing a `StateBackend` serves is used before `ethm_core::verify` passed it. `State` is the only reader of a backend.
+- Nothing a `StateBackend` serves is used before `ethm_core::verify` passed it. `State` is the only reader of a backend. Only a dev node under `--beacon none` is read without proofs (ADR 0014). A bad proof never leads there.
 - A file of a registry is used only after it hashes to what the Snapshot says. What a Snapshot claims is used only when it is in a directory or the reader gave its root. A kind of file that a job writes over is listed in `tree::path::changes`.
 - A recipe only makes Key Hints. It adds no grade and no stage, and `ethm_core` checks each result by its hash.
 - Only a Telling Write counts toward `tested`. The rule is in `ethm-eip8317/src/envelope.rs`; `gate` adds what a file may not be.

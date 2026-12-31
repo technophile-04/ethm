@@ -1466,7 +1466,7 @@ fn stopping_and_asking_for_status_start_nothing() {
     user.text(&["show", PROXY]);
     let status = user.text(&["daemon", "status"]);
     for part in [
-        "protocol 7",
+        "protocol 8",
         "default",
         "hoodi",
         "recording hoodi-upgrade",

@@ -43,6 +43,30 @@ pub enum Want {
         /// The block.
         at: B256,
     },
+    /// One part of an account by the node's own word, with nothing to check it
+    /// by. [`State`](crate::State) asks only a dev node for this, see ADR
+    /// 0014.
+    Unproven {
+        /// The account.
+        account: Address,
+        /// Which part.
+        part: AccountPart,
+        /// The block whose end it is about.
+        at: B256,
+    },
+}
+
+/// A part of an account that a node gives by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountPart {
+    /// The balance, as 32 bytes.
+    Balance,
+    /// The nonce, as 32 bytes.
+    Nonce,
+    /// The code.
+    Code,
+    /// The value of a slot, as 32 bytes.
+    Slot(U256),
 }
 
 /// What a backend can do, for `ethm daemon status` and for the caller that
@@ -97,6 +121,11 @@ pub enum BackendError {
     /// it out than a reader waits. A node that keeps all state has it.
     #[error("{0}")]
     TooOld(String),
+    /// There is no Change List to have: the node serves none at all, or it has
+    /// none of a block whose header commits to none. A newer block or a second
+    /// try is no better.
+    #[error("{0}")]
+    NoChangeList(String),
     /// The backend could not be reached, will not answer now, or gave an
     /// answer that is not one. Nothing follows from it about the chain.
     #[error("{endpoint}: {problem}")]
@@ -117,6 +146,12 @@ pub enum BackendError {
 pub trait StateBackend: Send + Sync {
     /// What this backend is.
     fn capabilities(&self) -> Capabilities;
+
+    /// What the node calls itself. Nothing checks it, so the one thing it may
+    /// decide is whether a node is a dev node, see ADR 0014.
+    fn client(&self) -> Result<String, BackendError> {
+        Err(BackendError::NotFound("a client name".into()))
+    }
 
     /// The hash of the newest block.
     fn head(&self) -> Result<B256, BackendError>;
@@ -181,6 +216,9 @@ pub trait StateBackend: Send + Sync {
             // This backend may find code by its hash alone.
             Want::Code { holder, .. } => Err(BackendError::NotFound(format!(
                 "the code of {holder} is only asked for by its hash"
+            ))),
+            Want::Unproven { account, .. } => Err(BackendError::NotFound(format!(
+                "the state of {account} is only given with a proof"
             ))),
         };
         wants.iter().map(one).collect()

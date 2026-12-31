@@ -296,6 +296,7 @@ pub(crate) fn card(network: Network, card: &Card, refusal: Option<&Failure>) -> 
         "upgrades": upgrades(&card.upgrades),
         "ran_before": card.ran_before.map(|(block, code_hash)| json!({ "block": block, "code_hash": code_hash })),
         "recent": card.recent,
+        "recent_problem": card.recent_problem.as_deref().map(|problem| untrusted_up_to(PROBLEM, problem)),
         "contradictions": contradictions(&card.contradictions),
         "slot_checks": checks,
         "since": card.since,

@@ -478,6 +478,7 @@ fn answered(
     read: &Read,
     (registry, no_registry): (Option<Arc<Pinned>>, Option<String>),
 ) -> Result<(Reply, Vec<Note>), Failed> {
+    chain.state.begin();
     let reader = Reader::new(chain, session, read, registry, no_registry)?;
     let Answered {
         answer,
@@ -495,14 +496,18 @@ mod tests {
         thread::{self, ThreadId},
     };
 
-    use alloy_primitives::{Address, address};
+    use alloy_primitives::{Address, U256, address};
     use ethm_state::{
         Anchor, BackendError, BlockId, FixtureBackend, HeadTrust, RecordedHead, State, Store,
-        TrustError, TrustedHead,
+        TrustError, TrustedHead, VerifiedRpc,
     };
+    use ethm_views::Outcome;
 
     use super::*;
-    use crate::protocol::{Baseline, Target, Verb};
+    use crate::protocol::{
+        Answer, Baseline, Card, Shown, SourceWant, Standing, Target, Verb, Viewed, Why,
+    };
+    use crate::replay::{self, DEPOSITED, DevNode, SET, WETH};
 
     /// The proxy that the recording is about.
     const PROXY: Address = address!("d5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d");
@@ -646,5 +651,153 @@ mod tests {
         assert!(matches!(reply, Reply::Answer { problem: None, .. }));
         // The next one does need the head.
         assert!(answered(&state, &session, &read, (None, None)).is_err());
+    }
+
+    // --- A dev node ---
+
+    /// A fork of mainnet on a dev node, read by one who trusts no head. The
+    /// source of WETH is a recorded one.
+    fn fork(node: &DevNode) -> Chain {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sources = dir.join("../../fixtures/chains/mainnet-getters");
+        let sources = Arc::new(FixtureBackend::open(sources, Network::Mainnet).unwrap());
+        let backend = Arc::new(VerifiedRpc::new(Network::Mainnet, node.url(), None));
+        let cache = std::env::temp_dir().join(format!("ethm-fork-{}", process::id()));
+        Chain {
+            state: State::untrusted(Network::Mainnet, backend, sources, Store::new(cache)),
+            getters: Getters::default(),
+        }
+    }
+
+    fn weth() -> Target {
+        Target::Account(WETH.parse().unwrap())
+    }
+
+    fn ask(
+        chain: &Chain,
+        session: &Mutex<Session>,
+        delta: Baseline,
+        verb: Verb,
+    ) -> Result<Answer, Failed> {
+        let read = Read {
+            network: Network::Mainnet,
+            delta,
+            verb,
+            ..tail()
+        };
+        let (reply, notes) = answered(chain, session, &read, (None, None))?;
+        let kept = std::env::temp_dir().join(format!("ethm-fork-{}.json", process::id()));
+        held(session).keep(notes, &kept)?;
+        let Reply::Answer { answer, problem } = reply else {
+            panic!("{reply:?}");
+        };
+        let problem = problem.unwrap();
+        assert!(problem.contains("anvil/v1.11.0 is a dev node"), "{problem}");
+        Ok(answer)
+    }
+
+    fn card(chain: &Chain) -> Card {
+        let verb = Verb::Show {
+            target: weth(),
+            check_slots: Vec::new(),
+        };
+        match ask(chain, &Mutex::default(), Baseline::Ignore, verb) {
+            Ok(Answer::Shown(Shown::Contract(card))) => *card,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn view(chain: &Chain, session: &Mutex<Session>, delta: Baseline, signature: &str) -> Viewed {
+        let verb = Verb::Why(Why::Call {
+            contract: weth(),
+            signature: signature.into(),
+            args: Vec::new(),
+        });
+        match ask(chain, session, delta, verb) {
+            Ok(Answer::Viewed(viewed)) => *viewed,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn number(viewed: &Viewed) -> U256 {
+        match &viewed.outcome {
+            Outcome::Returned(word) => U256::from_be_slice(word),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_fork_is_read_as_it_is_now_and_nothing_of_it_is_checked() {
+        for refuses in [false, true] {
+            let node = DevNode::start();
+            if refuses {
+                node.refuse_lists();
+            }
+            let chain = fork(&node);
+            let decimals = |card: &Card| {
+                let value = card.values.iter().find(|value| value.label == ["decimals"]);
+                U256::from_be_slice(&value.unwrap().value)
+            };
+            let deposit = U256::from(5u128 * 10u128.pow(18));
+            let mut seen = Vec::new();
+            for phase in [replay::START, DEPOSITED, SET] {
+                node.go(phase);
+                let card = card(&chain);
+                assert_eq!(card.block.standing, Standing::UntrustedHeader);
+                assert!(!card.token.as_ref().unwrap().checked);
+                assert_eq!(card.source.as_ref().unwrap().name, "WETH9");
+                assert!(card.recent.is_none() && card.layout.is_some());
+                let problem = card.recent_problem.as_ref().unwrap();
+                assert!(problem.contains("does not serve Change Lists"), "{problem}");
+
+                let supply = view(
+                    &chain,
+                    &Mutex::default(),
+                    Baseline::Ignore,
+                    "totalSupply()(uint256)",
+                );
+                assert!(!supply.checked);
+                assert_eq!(number(&supply), card.balance);
+                assert!(supply.gap.unwrap().contains("does not serve Change Lists"));
+                assert_eq!(supply.moves.len(), usize::from(phase != replay::START));
+                seen.push((card.block.hash, card.balance, decimals(&card)));
+            }
+            let [start, deposited, set] = seen.try_into().unwrap();
+            assert_ne!(start.0, deposited.0);
+            assert_eq!(deposited.0, set.0);
+            assert_eq!([deposited.1, set.1], [start.1 + deposit; 2]);
+            assert_eq!([start.2, deposited.2, set.2], [18, 18, 8].map(U256::from));
+
+            let source = Verb::Source {
+                contract: weth(),
+                want: SourceWant::Files,
+            };
+            let source = ask(&chain, &Mutex::default(), Baseline::Ignore, source);
+            assert!(matches!(source, Ok(Answer::Source(_))), "{source:?}");
+            assert_eq!(node.asked("eth_getProof"), 0);
+        }
+    }
+
+    /// A View is told from where the session last saw it. The block can still
+    /// be the same one, and the state another.
+    #[test]
+    fn a_change_with_no_block_moves_a_view_that_was_seen() {
+        let node = DevNode::start();
+        let (chain, session) = (fork(&node), Mutex::default());
+        let look = || view(&chain, &session, Baseline::Since, "decimals()(uint8)");
+        node.go(DEPOSITED);
+        assert_eq!(number(&look()), U256::from(18));
+        let same = look();
+        assert!(same.resumed && same.moves.is_empty() && same.gap.is_none());
+
+        node.go(SET);
+        let moved = look();
+        assert_eq!(moved.block.hash, same.block.hash);
+        assert_eq!(number(&moved), U256::from(8));
+        let [step] = moved.moves.as_slice() else {
+            panic!("{:?}", moved.moves);
+        };
+        assert_eq!(step.delta.steps, None);
+        assert!(moved.gap.unwrap().contains("without a block"));
     }
 }

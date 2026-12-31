@@ -138,6 +138,11 @@ impl From<Failed> for Failure {
                 "not_available",
                 "old state takes a node that keeps all of it: --rpc <archive-node>",
             ),
+            FailedKind::NoChangeList => (
+                5,
+                "not_available",
+                "writes are read from Change Lists; `ethm show <contract>`, `ethm why` and `ethm source` read live state without them, and --bal-rpc names a node that has them",
+            ),
             FailedKind::RefExpired => (
                 6,
                 "ref_expired",

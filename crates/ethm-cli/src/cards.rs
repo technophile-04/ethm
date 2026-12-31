@@ -305,6 +305,12 @@ pub(crate) fn card(network: Network, card: &Card, cap: Option<usize>) -> Vec<Lin
         };
         page.push(format!("recent  last {blocks}: {counts}"));
     }
+    if let Some(problem) = &card.recent_problem
+        && !compared
+    {
+        let problem: String = escaped(problem).chars().take(160).collect();
+        page.push(Line::from("recent  not known: ").styled(Style::Warn, problem));
+    }
     if card.balance != U256::ZERO && !compared {
         page.push(format!("balance {}", ether(card.balance)));
     }

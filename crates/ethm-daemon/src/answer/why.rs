@@ -265,6 +265,9 @@ impl Reader<'_> {
         } else {
             match self.followed(call, from, prev.clone(), to, naming) {
                 Err(error) if error.kind.is_missing() => error.message,
+                Ok(path) if self.is_overtaken(&path.last, call, to)? => {
+                    "a dev node changed its state without a block".into()
+                }
                 other => return other,
             }
         };
@@ -289,6 +292,14 @@ impl Reader<'_> {
             untouched: 0,
             gap: Some(gap),
         })
+    }
+
+    /// Whether a dev node has other state now than its blocks lead to.
+    fn is_overtaken(&self, last: &ViewEval, call: &ViewCall, to: &Header) -> Result<bool> {
+        Ok(
+            self.state.is_dev_node()
+                && eval_at(self.state, to, &call.spec)?.outcome != last.outcome,
+        )
     }
 
     fn followed(

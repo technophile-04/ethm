@@ -55,7 +55,17 @@ impl Endpoints {
             sources,
         } = self.parts(network, cache)?;
         let store = Store::new(cache);
-        Ok(State::new(network, backend, trust, sources, store))
+        // Only a reader who says so trusts no head. A beacon node that does
+        // not answer is something else.
+        Ok(if self.trusts_no_head() {
+            State::untrusted(network, backend, sources, store)
+        } else {
+            State::new(network, backend, trust, sources, store)
+        })
+    }
+
+    fn trusts_no_head(&self) -> bool {
+        self.beacon.as_deref() == Some("none")
     }
 
     /// The same in its parts, for a caller that puts something in front of
@@ -66,17 +76,18 @@ impl Endpoints {
             let recording = Arc::new(FixtureBackend::open(recording, network)?);
             return Ok(Opened {
                 backend: recording.clone(),
-                trust: match self.beacon.as_deref() {
-                    Some("none") => Arc::new(RpcUntrusted),
-                    _ => Arc::new(RecordedHead(recording.clone())),
+                trust: if self.trusts_no_head() {
+                    Arc::new(RpcUntrusted)
+                } else {
+                    Arc::new(RecordedHead(recording.clone()))
                 },
                 sources: recording,
             });
         }
-        let beacon = match self.beacon.as_deref() {
-            Some("none") => None,
-            beacon => Some(beacon.unwrap_or(network.config().beacon_url)),
-        };
+        let beacon = (!self.trusts_no_head()).then(|| {
+            let beacon = self.beacon.as_deref();
+            beacon.unwrap_or(network.config().beacon_url)
+        });
         let all = [Some(rpc), self.bal_rpc.as_deref(), beacon];
         let is_url = |url: &str| url.starts_with("http://") || url.starts_with("https://");
         if !all.into_iter().flatten().all(is_url) {

@@ -7,7 +7,8 @@
 - Text that came from the chain has `"untrusted": true` beside it.
 - `grades` lists what is proven about a write or a value: `value` is `chain` or `unverified`, and `name` holds any of `build`, `getter` and `tested`.
 - `checks` holds each standard event against its writes, and `check_counts` has how many ended which way.
-- `trust.problem` is there when no newer head could be trusted, and says why.
+- `trust.problem` is there when no newer head could be trusted, or the node is a dev node, and says why.
+- `recent_problem` of a contract says why `recent` is not known. A dev node serves no Change Lists, for one.
 - With `--delta`, `since` is where your last look was: `block` is null on the first one, and `reorged` says that its block was undone.
 - `transactions` of a block in `tail` is null when the block did nothing to the contracts you named.
 - `refs` holds the handles. In a block with more than 200 writes only the first 200 get one.

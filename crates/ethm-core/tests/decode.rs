@@ -14,7 +14,7 @@ use common::{
 use ethm_core::{
     AssignError, BlockInput, ChangeList, Class, Coverage, Event, Fact, FactStream, HintError,
     HintSet, KeyHint, KeyOrigin, LayoutSet, Naming, PlaceGrade, Prestate, TrustGrade, TxView,
-    ValueGrade, Verdict, decode, prepare, verify::Log,
+    ValueGrade, Verdict, decode, prepare, prepare_for, verify::Log,
 };
 use ethm_eip8317::{
     ContradictionKind, EnvelopeError, Erc1967Role, Finding, HashOrder, Layout, LayoutEnvelope,
@@ -1350,6 +1350,15 @@ fn a_contradiction_reaches_every_account_that_uses_the_file() {
             vec![TxView::default()],
         );
         let stream = decode(&input, layouts, &HintSet::default(), &Prestate::empty());
+        // It also reaches one that is asked about alone.
+        for asked in [first, second] {
+            let hints = HintSet::default();
+            let alone = prepare_for(&input, layouts, &hints, &[asked]);
+            let alone = alone.decode(&Prestate::empty());
+            let of_asked = |fact: &&Fact| fact.account == asked;
+            assert!(alone.facts.iter().eq(stream.facts.iter().filter(of_asked)));
+            assert_eq!(alone.contradictions, stream.contradictions);
+        }
         for (account, label) in [(first, "own_a"), (second, "own_b")] {
             assert!(is_entry(storage(&stream, account, U256::ONE), label));
         }

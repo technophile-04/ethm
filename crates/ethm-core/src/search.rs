@@ -64,7 +64,30 @@ use crate::{
 pub(crate) struct Search<'a> {
     input: &'a BlockInput,
     touched: Touched,
-    keys: Keys,
+    keys: Keys<'a>,
+    scope: Scope,
+}
+
+/// Whose writes the caller wants placed.
+///
+/// It decides when the search may stop, and never what a stage tries. No
+/// stage takes back a place, so a write in scope has the place that a search
+/// for the whole block gives it.
+pub(crate) enum Scope {
+    /// Every write of the block.
+    Block,
+    /// The writes of these accounts. The others get a place or not, and
+    /// nothing may be said of them.
+    Accounts(BTreeSet<Address>),
+}
+
+impl Scope {
+    pub(crate) fn holds(&self, account: Address) -> bool {
+        match self {
+            Self::Block => true,
+            Self::Accounts(accounts) => accounts.contains(&account),
+        }
+    }
 }
 
 /// A place that a layout or a hint gives.
@@ -360,11 +383,13 @@ impl<'a> Search<'a> {
         input: &'a BlockInput,
         layouts: &LayoutSet,
         hints: &HintSet,
+        scope: Scope,
     ) -> (Self, Found) {
         let search = Self {
             input,
             touched: Touched::new(input),
             keys: Keys::collect(input, is_hashed),
+            scope,
         };
         let mut given = search.follow_layouts(layouts);
         for (target, given) in search.touched.targets.iter().zip(&mut given) {
@@ -386,11 +411,16 @@ impl<'a> Search<'a> {
         (search, found)
     }
 
+    /// Whose writes the search is for.
+    pub(crate) fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
     /// Runs `stages` in order. The rest of them cannot matter once every
-    /// target has a place.
+    /// target in scope has a place.
     fn stages(&self, stages: &[Stage], prestate: &Prestate, found: &mut Found) {
         for stage in stages {
-            if found.wanted().next().is_none() {
+            if self.wanted(found).next().is_none() {
                 return;
             }
             self.stage(stage, prestate, found);
@@ -413,13 +443,19 @@ impl<'a> Search<'a> {
         self.touched.target(account, slot)
     }
 
-    /// The accounts with a write that has no place yet.
-    pub(crate) fn unplaced(&self, found: &Found) -> Vec<Address> {
+    /// The accounts of the targets in scope with no place from anywhere.
+    fn wanted(&self, found: &Found) -> impl Iterator<Item = u32> {
         let accounts = self.input.change_list().accounts();
-        let wanted: BTreeSet<u32> = found
+        found
             .wanted()
             .map(|target| self.touched.targets[target].account)
-            .collect();
+            .filter(|account| self.scope.holds(accounts[*account as usize].address))
+    }
+
+    /// The accounts in scope with a write that has no place yet.
+    pub(crate) fn unplaced(&self, found: &Found) -> Vec<Address> {
+        let accounts = self.input.change_list().accounts();
+        let wanted: BTreeSet<u32> = self.wanted(found).collect();
         wanted
             .into_iter()
             .map(|account| accounts[account as usize].address)

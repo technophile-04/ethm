@@ -308,6 +308,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::search::Scope;
     use crate::{BlockInput, ChangeList, HintSet, TxView};
 
     /// Two entries, each keyed by a bool, a bool and a bool, so every level
@@ -349,7 +350,12 @@ mod tests {
             .collect();
         let list = ChangeList::unverified(&alloy_rlp::encode(vec![changes])).unwrap();
         let input = BlockInput::simulated(1, list, vec![TxView::default()]);
-        let (search, _) = Search::run(&input, &LayoutSet::empty(), &HintSet::default());
+        let (search, _) = Search::run(
+            &input,
+            &LayoutSet::empty(),
+            &HintSet::default(),
+            Scope::Block,
+        );
         let layout = layout();
         let spent = |left: usize| {
             let walk = search.walk(layout.search_plan(), &[0, 1], left);

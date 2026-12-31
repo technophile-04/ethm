@@ -12,6 +12,10 @@
     4317229,
     4317230
   ],
+  "traces": [
+    4317227
+  ],
+  "trace_rpc": "https://rpc.hoodi.ethpandaops.io",
   "commands": [
     "show 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --block 4317224",
     "show 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --block 4317225",

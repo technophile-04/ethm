@@ -592,3 +592,49 @@ fn a_recipe_of_a_snapshot_places_a_write() {
     assert_eq!(seal(&tree).unwrap().tree("recipes"), None);
     assert!(!placed(&scratch.read().unwrap()));
 }
+
+/// Whoever makes a snapshot can give every file its right hash. The hint in
+/// it still has to hash to its slot, for a reader who vouches for nobody.
+#[test]
+fn a_forged_hint_in_a_sound_snapshot_is_refused() {
+    let key = U256::from_be_bytes([0x77; 32]);
+    let slot = SlotPath::slot(U256::from(3))
+        .word_key(key, HashOrder::KeySlot)
+        .eval();
+    let path = SlotPath::slot(U256::from(3)).word_key(key, HashOrder::KeySlot);
+    let set = HintSet::new(vec![KeyHint::new(slot, path).unwrap()]);
+    let input = wrote(HOLDER, &[slot]);
+    let word = B256::from(slot);
+    let file = format!("hints/by-slot/{:02x}{:02x}.rlp", word[0], word[1]);
+    for forged in [false, true] {
+        let (scratch, tree) = published();
+        fs::create_dir_all(scratch.0.join("hints/by-slot")).unwrap();
+        fs::write(scratch.0.join(&file), set.encode()).unwrap();
+        fs::remove_dir_all(scratch.0.join("snapshots")).unwrap();
+        seal(&tree).unwrap();
+        if forged {
+            let mut bytes = set.encode();
+            let key = bytes.iter().position(|byte| *byte == 0x77).unwrap();
+            bytes[key] = 0x78;
+            fs::write(scratch.0.join(&file), &bytes).unwrap();
+            let mut snapshot = Forged::of(&scratch);
+            let (name, _) = snapshot.take(&file);
+            let parts = snapshot.lists.get_mut("hints").unwrap();
+            let list = parts.get_mut(&part_of(&file)).unwrap();
+            list.push((name, keccak256(&bytes)));
+            snapshot.publish(&scratch);
+        }
+        let (layouts, none) = (LayoutSet::empty(), HintSet::default());
+        let supplied = scratch
+            .read()
+            .unwrap()
+            .supplied(&prepare(&input, &layouts, &none));
+        if forged {
+            let error = supplied.unwrap_err();
+            assert!(matches!(&error, RegistryError::Invalid { path, .. } if *path == file));
+            assert!(verify(&tree, None).is_err());
+        } else {
+            assert_eq!(supplied.unwrap(), set);
+        }
+    }
+}

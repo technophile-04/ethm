@@ -3,7 +3,8 @@
 //! The daemon keeps every byte a node served, in the form a recording has.
 //! So a recording is made by asking a live node what the tests will ask, and
 //! copying what was kept. `recording.json` in the directory says what to ask:
-//! `commands` of the binary, and `probes` of getters. It names the blocks too,
+//! `commands` of the binary, `probes` of getters, and blocks to have `traces`
+//! of, from the node in `trace_rpc`. It names the blocks too,
 //! and a recording can be made again from it alone. A block in `rebuilt` has a
 //! Change List no node served, see [`crate::rebuild`].
 
@@ -14,8 +15,9 @@ use std::{
     process::Command,
 };
 
-use alloy_primitives::B256;
+use alloy_primitives::{B256, Bytes};
 use ethm_core::{verify, wire};
+use ethm_registry::{LocalTree, TraceNode, TraceSource, collect_hints};
 use ethm_state::{BlockId, Endpoints, Network};
 use serde_json::{Value, json};
 
@@ -28,7 +30,7 @@ pub(crate) struct Args {
 }
 
 /// What a recording holds besides `recording.json` and `HEAD`.
-const KINDS: [&str; 5] = ["blocks", "proofs", "code", "sources", "calls"];
+const KINDS: [&str; 6] = ["blocks", "proofs", "code", "sources", "calls", "traces"];
 
 /// A directory of this run alone, which goes when it ends.
 struct Scratch(PathBuf);
@@ -92,6 +94,10 @@ pub(crate) fn run(args: &Args) -> Result {
     let (latest, finalized) = (head(number("latest")?)?, head(number("finalized")?)?);
     probe::live(&plan, &kept, latest)?;
     score(network, rpc, &kept, &numbers("scores"))?;
+    let traced = numbers("traces");
+    if !traced.is_empty() {
+        trace(network, rpc, text("trace_rpc")?, &kept, &traced)?;
+    }
     let whole: BTreeSet<u64> = numbers("blocks").into_iter().collect();
 
     // The new recording is made beside the old one, and takes its place only
@@ -133,6 +139,51 @@ fn score(network: Network, rpc: &str, kept: &Path, blocks: &[u64]) -> Result {
         let row = ethm_registry::score(&state, None, &block)?;
         if row.unread > 0 {
             return Err(format!("{} accounts of block {number} were not read", row.unread).into());
+        }
+    }
+    Ok(())
+}
+
+/// A node whose answers are kept.
+struct Keeping(TraceNode, PathBuf);
+
+impl TraceSource for Keeping {
+    fn name(&self) -> String {
+        self.0.name()
+    }
+
+    fn hash_inputs(
+        &self,
+        transaction: B256,
+    ) -> std::result::Result<Vec<Bytes>, ethm_state::BackendError> {
+        let inputs = self.0.hash_inputs(transaction)?;
+        let file = self.1.join(format!("{transaction}.json"));
+        fs::write(file, json!(inputs).to_string())
+            .map_err(|error| ethm_state::BackendError::NotFound(error.to_string()))?;
+        Ok(inputs)
+    }
+}
+
+/// Keeps a run of every transaction that wrote a slot its block does not
+/// place, so with and without recipes there is one for each that is asked.
+fn trace(network: Network, rpc: &str, trace_rpc: &str, kept: &Path, blocks: &[u64]) -> Result {
+    let endpoints = Endpoints {
+        rpc: Some(rpc.into()),
+        beacon: Some("none".into()),
+        ..Endpoints::default()
+    };
+    let traces = kept.join("traces");
+    fs::create_dir_all(&traces)?;
+    let node = Keeping(TraceNode::new(trace_rpc), traces);
+    let state = endpoints.open(network, kept)?;
+    let unused = Scratch(std::env::temp_dir().join(format!("ethm-traces-{}", std::process::id())));
+    for number in blocks {
+        println!("trace {number}");
+        let block = state.block(state.find(BlockId::Number(*number))?.hash())?;
+        let tree = LocalTree::new(&unused.0);
+        let done = collect_hints(&tree, None, &node, &block.input, &block.transactions)?;
+        if let Some(problem) = done.missing.first() {
+            return Err(format!("block {number} was not traced: {problem}").into());
         }
     }
     Ok(())

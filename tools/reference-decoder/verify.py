@@ -170,6 +170,10 @@ def assisted(mainnet, sepolia, hoodi):
         "hint did not win",
     )
     mutants.reject("invalid Key Hint", stream, dict(hoodi, hints=[["0x1", *hint[1:]]]))
+    # With a free offset at the end, any path would reach any slot.
+    far = [hint[1][0], [*hint[1][1], [2, hex(1 << 32)]]]
+    far = [hex((slot + (1 << 32)) % (1 << 256)), far]
+    mutants.reject("invalid hint offset", stream, dict(hoodi, hints=[far]))
 
     # A controlled extra write on an uncommitted list exercises the successful
     # code stage. Keep the recorded header, transactions and receipts intact.

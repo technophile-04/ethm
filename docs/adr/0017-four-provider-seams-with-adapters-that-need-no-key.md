@@ -9,7 +9,7 @@ A default answer needs more than state: an ABI for the code that runs, a name fo
 | `NameProvider` | Which address is this name, and which name is this address? | ENS through its Universal Resolver, and **Labels** | Another naming system |
 | `HistoryProvider` | What did this account do? | The logs of recent blocks, and a recording | An indexer the user names |
 
-All four are in the crate, and no command asks them yet. Each has two adapters or more, since a seam with one is only indirection. The logs of recent blocks are the one adapter still to come, and until then `HistoryProvider` has a recording alone.
+`show` and `call` ask the first three, and no command asks for history yet. Each has two adapters or more, since a seam with one is only indirection. The logs of recent blocks are the one adapter still to come, and until then `HistoryProvider` has a recording alone.
 
 **An `AbiProvider` is given the code, and not only its hash.** An immutable value or the address of a library is in the code that runs and not in the build artifact. A hash would then find no contract that has one, and most proxies do. A repository is held to the hash: what it says of an address is used only when it is about this code.
 

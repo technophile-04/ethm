@@ -1,6 +1,6 @@
 # The Trust Badge is two claims, and the weakest value word wins
 
-This amends [ADR 0004](0004-trust-grades-are-separate-claims.md), which ruled out a "verified" badge because one word that blends several checks hides which of them failed. Once a default answer is told and not proven ([ADR 0014](0014-a-default-answer-is-told-and-types-keep-it-apart-from-proven-state.md)), somebody has to see which of the two they got without reading a grade on every line. So the first line of an answer ends with a **Trust Badge**: one word for the values, and one for the names when they are weaker than exact source. No command prints it yet.
+This amends [ADR 0004](0004-trust-grades-are-separate-claims.md), which ruled out a "verified" badge because one word that blends several checks hides which of them failed. Once a default answer is told and not proven ([ADR 0014](0014-a-default-answer-is-told-and-types-keep-it-apart-from-proven-state.md)), somebody has to see which of the two they got without reading a grade on every line. So the first line of an answer ends with a **Trust Badge**: one word for the values, and one for the names when they are weaker than exact source. `show` and `call` print it. What is proven has the grades of each line and no badge.
 
 **The value word** says where the values came from.
 

@@ -491,8 +491,8 @@ fn answered(
 #[cfg(test)]
 mod tests {
     use std::{
-        path::Path,
-        sync::atomic::{AtomicUsize, Ordering},
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU32, AtomicUsize, Ordering},
         thread::{self, ThreadId},
     };
 
@@ -655,6 +655,16 @@ mod tests {
 
     // --- A dev node ---
 
+    /// A directory nothing else uses. The one a session is kept in is made
+    /// private, which the directory for all temporary files must not be.
+    fn scratch() -> PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ethm-fork-{}-{next}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
     /// A fork of mainnet on a dev node, read by one who trusts no head. The
     /// source of WETH is a recorded one.
     fn fork(node: &DevNode) -> Chain {
@@ -662,7 +672,7 @@ mod tests {
         let sources = dir.join("../../fixtures/chains/mainnet-getters");
         let sources = Arc::new(FixtureBackend::open(sources, Network::Mainnet).unwrap());
         let backend = Arc::new(VerifiedRpc::new(Network::Mainnet, node.url(), None));
-        let cache = std::env::temp_dir().join(format!("ethm-fork-{}", process::id()));
+        let cache = scratch();
         Chain {
             state: State::untrusted(Network::Mainnet, backend, sources, Store::new(cache)),
             getters: Getters::default(),
@@ -686,8 +696,7 @@ mod tests {
             ..tail()
         };
         let (reply, notes) = answered(chain, session, &read, (None, None))?;
-        let kept = std::env::temp_dir().join(format!("ethm-fork-{}.json", process::id()));
-        held(session).keep(notes, &kept)?;
+        held(session).keep(notes, &scratch().join("session.json"))?;
         let Reply::Answer { answer, problem } = reply else {
             panic!("{reply:?}");
         };

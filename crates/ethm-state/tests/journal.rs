@@ -162,6 +162,74 @@ fn a_reorg_leaves_the_journal_a_clean_apply_gives() {
     assert!(reorgs > 200, "only {reorgs} reorgs were tried");
 }
 
+/// Everything a reader does, in any order: it follows the tip, walks back,
+/// proves values here and there, and sees reorgs, until old blocks are pushed
+/// out. The journal may not know an answer, and it never has a wrong one.
+#[test]
+fn no_order_of_events_makes_a_wrong_answer() {
+    /// What each slot held before the first block.
+    fn held(chain: &[Block], at: usize, account: u8, slot: u8, after: u32) -> U256 {
+        let start = 5_000 + u64::from(account) * 10 + u64::from(slot);
+        replay(chain, at, account, slot, after).unwrap_or(U256::from(start))
+    }
+    let (mut known, mut reorgs, mut pushed_out) = (0, 0, 0);
+    for seed in 1..=40u64 {
+        let mut numbers = Numbers(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut chain: Vec<Block> = Vec::new();
+        for _ in 0..200 {
+            chain.push(Block::child(&mut numbers, chain.last()));
+        }
+        let mut journal = Journal::new();
+        chain[199].apply(&mut journal);
+        for step in 0..1_200 {
+            let first = journal.blocks().next().unwrap();
+            let first = chain.iter().position(|it| it.hash == first).unwrap();
+            match numbers.next(16) {
+                0..=6 => {
+                    let block = Block::child(&mut numbers, chain.last());
+                    block.apply(&mut journal);
+                    chain.push(block);
+                }
+                7..=8 if first > 0 && journal.blocks().count() < 256 => {
+                    chain[first - 1].apply(&mut journal);
+                }
+                9 => {
+                    let far = 1 + numbers.next(6) as usize;
+                    let keep = (chain.len() - far).max(first + 1);
+                    chain.truncate(keep);
+                    let block = Block::child(&mut numbers, chain.last());
+                    let done = block.apply(&mut journal);
+                    reorgs += usize::from(matches!(done, Advance::Reorged { .. }));
+                    chain.push(block);
+                }
+                _ => {
+                    // One before the first is a place to prove a value too.
+                    let from = first.saturating_sub(1);
+                    let at = from + numbers.next((chain.len() - from) as u64) as usize;
+                    let (account, slot) = (numbers.next(2) as u8, numbers.next(3) as u8);
+                    let value = held(&chain, at, account, slot, u32::MAX);
+                    let place = Field::Slot(U256::from(slot));
+                    journal.observe(Address::repeat_byte(account), place, chain[at].hash, value);
+                }
+            }
+            pushed_out += usize::from(journal.blocks().count() == 256);
+            for _ in 0..8 {
+                let at = chain.len() - 1 - numbers.next(chain.len().min(300) as u64) as usize;
+                let (account, slot) = (numbers.next(2) as u8, numbers.next(3) as u8);
+                let after = [0, 1, 3, u32::MAX][numbers.next(4) as usize];
+                if let Some(value) = ask(&journal, &chain[at], account, slot, after) {
+                    known += 1;
+                    let right = held(&chain, at, account, slot, after);
+                    assert_eq!(value, right, "seed {seed}, step {step}, block {at}");
+                }
+            }
+        }
+    }
+    assert!(known > 50_000, "only {known} answers were compared");
+    assert!(reorgs > 1_000, "only {reorgs} reorgs were tried");
+    assert!(pushed_out > 1_000, "only {pushed_out} times it was full");
+}
+
 /// Values that were proven stay right through a reorg: one proven on the
 /// dropped branch is forgotten, and one from below it is not.
 #[test]

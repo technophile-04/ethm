@@ -7,6 +7,7 @@
 //! part of the profile, and [`Class`] names each group.
 
 use alloc::{collections::BTreeSet, vec, vec::Vec};
+use core::cell::OnceCell;
 
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 
@@ -57,9 +58,15 @@ struct TxKeys {
     texts: Vec<Bytes>,
 }
 
-/// The keys of every transaction of a block.
-pub(crate) struct Keys {
-    txs: Vec<TxKeys>,
+/// The keys of every transaction of a block. Those of one transaction are
+/// read when a stage first asks for them: a search that ends early never
+/// looks at most of a block.
+pub(crate) struct Keys<'a> {
+    input: &'a BlockInput,
+    txs: Vec<OnceCell<TxKeys>>,
+    /// By block access index: 0 is before the transactions.
+    touched: Vec<Touched>,
+    known: Known,
     accounts: Vec<U256>,
     untied: Vec<U256>,
     clock: [U256; 2],
@@ -161,12 +168,11 @@ struct Touched {
     own: Vec<Address>,
 }
 
-impl Keys {
-    /// Reads the keys of every transaction. `targets` holds for a slot the
+impl<'a> Keys<'a> {
+    /// Reads what the Change List ties to each transaction. `targets` holds for a slot the
     /// search may place.
-    pub(crate) fn collect(input: &BlockInput, targets: impl Fn(U256) -> bool) -> Self {
+    pub(crate) fn collect(input: &'a BlockInput, targets: impl Fn(U256) -> bool) -> Self {
         let accounts = input.change_list().accounts();
-        // By block access index: 0 is before the transactions.
         let mut touched = vec![Touched::default(); input.txs().len() + 1];
         for account in accounts {
             let mut changed = BTreeSet::new();
@@ -227,14 +233,10 @@ impl Keys {
         let known = Known::new(accounts.iter().map(|account| account.address));
         let clock = [U256::from(input.number()), U256::from(input.timestamp())];
         Self {
-            txs: input
-                .txs()
-                .iter()
-                .enumerate()
-                .map(|(position, tx)| {
-                    TxKeys::collect(position, tx, &touched[position + 1], &known, clock)
-                })
-                .collect(),
+            input,
+            txs: input.txs().iter().map(|_| OnceCell::new()).collect(),
+            touched,
+            known,
             accounts: accounts
                 .iter()
                 .map(|account| address(account.address))
@@ -244,10 +246,23 @@ impl Keys {
         }
     }
 
+    fn tx(&self, tx: u32) -> &TxKeys {
+        let position = tx as usize;
+        self.txs[position].get_or_init(|| {
+            TxKeys::collect(
+                position,
+                &self.input.txs()[position],
+                &self.touched[position + 1],
+                &self.known,
+                self.clock,
+            )
+        })
+    }
+
     /// The keys of `classes` that belong to transaction `tx` alone, each
     /// once.
     pub(crate) fn of_tx(&self, tx: u32, classes: &[Class]) -> Vec<U256> {
-        let keys = &self.txs[tx as usize];
+        let keys = self.tx(tx);
         let mut out = Vec::new();
         let mut take = |words: &[U256], most: usize| {
             out.extend_from_slice(&words[..words.len().min(most)]);
@@ -298,12 +313,12 @@ impl Keys {
     /// The accounts whose logs gave transaction `tx` its [`Class::Near`]
     /// keys.
     pub(crate) fn near_by(&self, tx: u32) -> &[Address] {
-        &self.txs[tx as usize].seeded_by
+        &self.tx(tx).seeded_by
     }
 
     /// The byte strings transaction `tx` shows.
     pub(crate) fn texts(&self, tx: u32) -> &[Bytes] {
-        &self.txs[tx as usize].texts
+        &self.tx(tx).texts
     }
 }
 

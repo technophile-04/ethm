@@ -18,6 +18,33 @@ pub enum BlockId {
     Hash(B256),
 }
 
+/// One thing to ask for, among others in
+/// [`fetch_batch`](StateBackend::fetch_batch).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Want {
+    /// What [`header`](StateBackend::header) gives.
+    Header(BlockId),
+    /// What [`change_list`](StateBackend::change_list) gives.
+    ChangeList(B256),
+    /// What [`proof`](StateBackend::proof) gives.
+    Proof {
+        /// The account.
+        account: Address,
+        /// Slots of it.
+        slots: Vec<U256>,
+        /// The block whose end it is about.
+        at: B256,
+    },
+    /// The code an account has at the end of a block, for a reader who will
+    /// learn its hash from a proof in the same batch.
+    Code {
+        /// The account.
+        holder: Address,
+        /// The block.
+        at: B256,
+    },
+}
+
 /// What a backend can do, for `ethm daemon status` and for the caller that
 /// decides what to keep.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +123,12 @@ pub trait StateBackend: Send + Sync {
     /// A block with its Change List, transactions and receipts.
     fn block(&self, hash: B256) -> Result<ServedBlock, BackendError>;
 
+    /// The `result` of `eth_getBlockAccessList` alone. A block that changed
+    /// nothing a reader asked about is not worth its transactions.
+    fn change_list(&self, hash: B256) -> Result<Vec<u8>, BackendError> {
+        Ok(self.block(hash)?.change_list)
+    }
+
     /// The `result` of `eth_getProof` at the end of a block.
     fn proof(&self, account: Address, slots: &[U256], at: B256) -> Result<Vec<u8>, BackendError>;
 
@@ -114,4 +147,22 @@ pub trait StateBackend: Send + Sync {
     /// Waits until the head is another block than `after`, for at most
     /// `wait`, and gives the head then.
     fn subscribe(&self, after: B256, wait: Duration) -> Result<B256, BackendError>;
+
+    /// The answer to each of `wants`, in their order: the bytes the method
+    /// for one of its kind gives, or why there are none.
+    ///
+    /// A backend that waits for each request answers them all in one. It is
+    /// only faster, so a reader can ask for the same thing by itself after.
+    fn fetch_batch(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
+        let one = |want: &Want| match want {
+            Want::Header(id) => self.header(*id),
+            Want::ChangeList(hash) => self.change_list(*hash).map(Bytes::from),
+            Want::Proof { account, slots, at } => self.proof(*account, slots, *at).map(Bytes::from),
+            // This backend may find code by its hash alone.
+            Want::Code { holder, .. } => Err(BackendError::NotFound(format!(
+                "the code of {holder} is only asked for by its hash"
+            ))),
+        };
+        wants.iter().map(one).collect()
+    }
 }

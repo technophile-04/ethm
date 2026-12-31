@@ -11,13 +11,14 @@ use std::{
 
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use ethm_core::{
-    Coverage, Fact, FactKind, FactStream, Header, HintSet, LayoutSet, Verdict, prepare,
+    AccountFacts, Coverage, CrossCheck, Fact, FactKind, FactStream, Header, HintSet, LayoutSet,
+    Verdict, prepare, prepare_for,
 };
 use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId};
 use ethm_registry::{ChooseError, Described, Given, Layouts, Pinned, from_source};
 use ethm_state::{
-    Block, BlockId, CodeIdentity, HeadView, ProofBudget, Source, State, StateError, StatePoint,
-    in_parallel,
+    Block, BlockId, CodeIdentity, HeadView, Listed, ProofBudget, Source, State, StateError,
+    StatePoint, in_parallel,
 };
 use ethm_views::ViewCall;
 use serde_json::json;
@@ -85,6 +86,15 @@ fn missing(message: String) -> Failed {
     }
 }
 
+/// An answer that is ready.
+pub(crate) struct Answered {
+    pub(crate) answer: Answer,
+    /// What was wrong with the head it was held against.
+    pub(crate) problem: Option<String>,
+    /// What the session is to remember once the answer is on its way.
+    pub(crate) notes: Vec<Note>,
+}
+
 /// One request being answered.
 pub(crate) struct Reader<'a> {
     state: &'a State,
@@ -96,6 +106,8 @@ pub(crate) struct Reader<'a> {
     no_registry: Option<String>,
     /// What the session is to remember when the answer is on its way.
     notes: Mutex<Vec<Note>>,
+    /// What was wrong with the head this answer was last held against.
+    head_problem: Mutex<Option<String>>,
 }
 
 /// What a handle, an address or a name was resolved to.
@@ -142,11 +154,12 @@ impl<'a> Reader<'a> {
             layouts: Layouts::new(state, given, registry),
             no_registry,
             notes: Mutex::default(),
+            head_problem: Mutex::default(),
         })
     }
 
     /// The answer, and what the session is to remember with it.
-    pub(crate) fn answer(self) -> Result<(Answer, Vec<Note>)> {
+    pub(crate) fn answer(self) -> Result<Answered> {
         let answer = match &self.read.verb {
             Verb::Show {
                 target,
@@ -208,7 +221,24 @@ impl<'a> Reader<'a> {
             Verb::Why(why) => self.why(why)?,
         };
         let notes = self.notes.into_inner();
-        Ok((answer, notes.unwrap_or_else(PoisonError::into_inner)))
+        let problem = self.head_problem.into_inner();
+        Ok(Answered {
+            answer,
+            problem: problem.unwrap_or_else(PoisonError::into_inner),
+            notes: notes.unwrap_or_else(PoisonError::into_inner),
+        })
+    }
+
+    /// The head, whose trouble is told with the answer. Others read the same
+    /// network at the same time, so it is kept here and not with the network.
+    fn head(&self) -> Result<HeadView> {
+        Ok(self.used(self.state.head()?))
+    }
+
+    fn used(&self, head: HeadView) -> HeadView {
+        let problem = self.head_problem.lock();
+        *problem.unwrap_or_else(PoisonError::into_inner) = head.problem.clone();
+        head
     }
 
     fn note(&self, note: Note) {
@@ -282,13 +312,13 @@ impl<'a> Reader<'a> {
     }
 
     fn line(&self, header: &Header) -> Result<BlockLine> {
-        let head = self.state.head()?;
+        let head = self.head()?;
         Ok(line(&head, header, self.state.is_trusted(header)?))
     }
 
     // --- Decoding ---
 
-    /// Decodes a block with prior values for the accounts asked about.
+    /// Everything a block says, with prior values for the accounts asked about.
     fn decode(
         &self,
         block: &Block,
@@ -304,9 +334,41 @@ impl<'a> Reader<'a> {
         Ok(prepared.decode(&prestate))
     }
 
+    /// What a block says of the accounts asked about, which is the same and
+    /// takes less work.
+    fn decode_for(
+        &self,
+        block: &Block,
+        layouts: &LayoutSet,
+        asked: &[Address],
+    ) -> Result<AccountFacts> {
+        let hints = HintSet::default();
+        let prepared = prepare_for(&block.input, layouts, &hints, asked);
+        let needs = prepared.needs();
+        let budget = ProofBudget::ASKED;
+        let prestate = self.state.prestate(block, &needs, asked, budget)?;
+        Ok(prepared.decode(&prestate))
+    }
+
+    /// The whole of each block that `reads` accepts, fetched at the same
+    /// time. Nearly every block does nothing to a contract, and its Change
+    /// List is enough to know that.
+    fn whole(
+        &self,
+        lists: &[Listed],
+        reads: impl Fn(&Listed) -> bool + Sync,
+    ) -> Result<Vec<Option<Arc<Block>>>> {
+        in_parallel(lists, |listed| {
+            let whole = reads(listed).then(|| self.state.block(listed.header.hash()));
+            Ok(whole.transpose()?)
+        })
+        .into_iter()
+        .collect()
+    }
+
     /// Accounts to describe in a block: those asked about, and those a given
     /// layout is for.
-    fn with_given(&self, block: &Block, asked: &[Address]) -> Result<Vec<Address>> {
+    fn with_given(&self, block: &Listed, asked: &[Address]) -> Result<Vec<Address>> {
         let mut described = asked.to_vec();
         for account in self.layouts.given_in(block)? {
             if !described.contains(&account) {
@@ -423,9 +485,14 @@ impl<'a> Reader<'a> {
             transactions: block.transactions.clone(),
             tx,
             write,
-            contradictions: used_and_wrong(&stream, &layouts, |fact| {
-                idx.is_none_or(|idx| fact.at.idx == idx)
-            }),
+            contradictions: used_and_wrong(
+                &layouts,
+                &stream.contradictions,
+                stream
+                    .facts
+                    .iter()
+                    .filter(|fact| idx.is_none_or(|idx| fact.at.idx == idx)),
+            ),
             names: self.names(&described, StatePoint::end(block.header.hash()))?,
             unread,
             source_problem: self.problem(),
@@ -498,28 +565,31 @@ impl<'a> Reader<'a> {
         name: Option<String>,
         check_slots: &[(U256, String)],
     ) -> Result<Card> {
+        self.state.source_ahead(account);
         let header = self.state.find(self.read.block)?;
         let at = StatePoint::end(header.hash());
         let identity = self.layouts.identity(account, at)?;
         let block = self.line(&header)?;
-        self.fetch_ahead(&identity, &header);
-
-        let source = self.layouts.source(&identity)?;
-        let proxied =
-            identity.has_code() && identity.running().map(|(running, _)| running) != Some(account);
-        let proxy_source = if proxied {
-            self.layouts.source_of(account, identity.code_hash)?
-        } else {
-            None
-        };
-        let described = self.layouts.describe(&identity)?;
+        // None of these needs another. What they found is put together
+        // below, always in the same order.
+        let (named, recent, token) = thread::scope(|scope| {
+            let recent = scope.spawn(|| self.recent(account, &header, &identity));
+            let token = scope.spawn(|| self.token(&identity, at));
+            let named = self.sources(account, &identity, at);
+            (named, joined(recent), joined(token))
+        });
+        let Sources {
+            source,
+            proxy_source,
+            described,
+        } = named?;
         self.uses_given(
             described
                 .as_ref()
                 .is_some_and(|described| self.layouts.is_given(&described.layout)),
         )?;
 
-        let (upgrades, recent, mut wrong) = self.recent(account, &header, &identity)?;
+        let (upgrades, recent, mut wrong) = recent?;
         let mut values = match &described {
             Some(described) => self.values(account, described, &header, &mut wrong)?,
             None => Vec::new(),
@@ -562,7 +632,7 @@ impl<'a> Reader<'a> {
             proxy_source: proxy_source.as_deref().map(source_line),
             source_problem: self.problem(),
             layout: described.as_ref().map(layout_line),
-            token: self.token(&identity, at)?,
+            token: token?,
             values,
             unchanged: compared.unchanged,
             upgrades,
@@ -574,21 +644,33 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// Asks for what a card needs at the same time, for the first look at a
-    /// contract. Each answer is kept, and a problem comes back when the card
-    /// asks for it.
-    fn fetch_ahead(&self, identity: &CodeIdentity, header: &Header) {
-        if !identity.has_code() {
-            return;
-        }
-        let own = (identity.account, identity.code_hash);
-        thread::scope(|scope| {
-            scope.spawn(|| self.layouts.source_of(own.0, own.1));
-            if let Some((running, code_hash)) = identity.running().filter(|it| *it != own) {
-                scope.spawn(move || self.layouts.source_of(running, code_hash));
-            }
-            scope.spawn(|| self.state.recent(header, RECENT));
+    /// What describes a contract. The values at its fixed slots are fetched
+    /// as soon as it says which those are.
+    fn sources(
+        &self,
+        account: Address,
+        identity: &CodeIdentity,
+        at: StatePoint,
+    ) -> Result<Sources> {
+        let running = identity.running().map(|(running, _)| running);
+        let proxied = identity.has_code() && running != Some(account);
+        let (source, proxy_source) = thread::scope(|scope| {
+            let own = || self.layouts.source_of(account, identity.code_hash);
+            let own = proxied.then(|| scope.spawn(own));
+            let source = self.layouts.source(identity);
+            (source, own.map(joined).transpose())
         });
+        let (source, proxy_source) = (source?, proxy_source?.flatten());
+        let described = self.layouts.describe(identity)?;
+        if let Some(described) = &described {
+            // They are kept, and a problem comes back when they are read.
+            let _ = self.state.slots(account, &fixed(&described.layout), at);
+        }
+        Ok(Sources {
+            source,
+            proxy_source,
+            described,
+        })
     }
 
     /// The values at the fixed slots of a layout.
@@ -604,8 +686,7 @@ impl<'a> Reader<'a> {
         wrong: &mut Vec<(B256, Contradiction)>,
     ) -> Result<Vec<LiveValue>> {
         let layout = &described.layout;
-        let mut slots = layout.scalar_slots();
-        slots.truncate(CARD_SLOTS);
+        let slots = fixed(layout);
         let held = self
             .state
             .slots(account, &slots, StatePoint::end(header.hash()))?;
@@ -753,24 +834,16 @@ impl<'a> Reader<'a> {
         let mut upgrades = Vec::new();
         let mut wrong = Vec::new();
         for block in &blocks {
-            let steps = self.steps(account, block)?;
-            upgrades.extend(steps);
-            let wrote =
-                block.input.change_list().accounts().iter().any(|changed| {
-                    changed.address == account && !changed.storage_changes.is_empty()
-                });
-            if !wrote {
+            upgrades.extend(self.steps(account, block)?);
+            let changed = block.of(account);
+            if changed.is_none_or(|changed| changed.storage_changes.is_empty()) {
                 continue;
             }
             let layouts = self.layouts.assign(block, &[account], &[])?;
-            let stream = self.decode(block, &layouts, &[account], ProofBudget::ASKED)?;
-            add(
-                &mut coverage,
-                Coverage::of(stream.facts.iter().filter(|fact| fact.account == account)),
-            );
-            wrong.extend(used_and_wrong(&stream, &layouts, |fact| {
-                fact.account == account
-            }));
+            let whole = self.state.block(block.header.hash())?;
+            let said = self.decode_for(&whole, &layouts, &[account])?;
+            add(&mut coverage, Coverage::of(&said.facts));
+            wrong.extend(used_and_wrong(&layouts, &said.contradictions, &said.facts));
         }
         upgrades.reverse();
         Ok((
@@ -788,7 +861,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The changes of the code an account runs in one block.
-    fn steps(&self, account: Address, block: &Block) -> Result<Vec<Upgrade>> {
+    fn steps(&self, account: Address, block: &Listed) -> Result<Vec<Upgrade>> {
         let timeline = match self.layouts.timeline(account, block) {
             Ok(timeline) => timeline,
             // The state before the block is gone, so there is nothing to
@@ -796,12 +869,16 @@ impl<'a> Reader<'a> {
             Err(error) if error.is_missing() => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
+        if timeline.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let whole = self.state.block(block.header.hash())?;
         Ok(timeline
             .windows(2)
             .map(|pair| Upgrade {
                 block: block.header.number(),
                 idx: pair[1].0,
-                transaction: transaction_at(&block.transactions, pair[1].0),
+                transaction: transaction_at(&whole.transactions, pair[1].0),
                 before: pair[0].1,
                 after: pair[1].1,
             })
@@ -834,12 +911,12 @@ impl<'a> Reader<'a> {
             resumes.then(|| self.session().cursor(&of)).flatten()
         });
 
-        let mut head = self.state.head()?;
+        let mut head = self.head()?;
         if from.is_none()
             && let Some(cursor) = cursor
             && !wait.is_zero()
         {
-            head = self.state.wait_head(cursor.number, cursor.hash, wait)?;
+            head = self.used(self.state.wait_head(cursor.number, cursor.hash, wait)?);
         }
         let last = match self.read.block {
             BlockId::Latest => head.latest.clone(),
@@ -859,8 +936,18 @@ impl<'a> Reader<'a> {
                 first = shown;
             }
             let chain = self.state.range(first, &last)?;
-            for block in self.state.blocks(&chain)? {
-                blocks.push(self.tail_block(&head, &block, &asked)?);
+            if asked.is_empty() {
+                for block in self.state.blocks(&chain)? {
+                    blocks.push(self.tail_block(&head, &block, Some(&block), &asked)?);
+                }
+            } else {
+                let lists = self.state.lists(&chain)?;
+                let whole = self.whole(&lists, |listed| {
+                    asked.iter().any(|account| listed.may_concern(*account))
+                })?;
+                for (listed, whole) in lists.iter().zip(whole) {
+                    blocks.push(self.tail_block(&head, listed, whole.as_deref(), &asked)?);
+                }
             }
         }
         let mut reached = Cursor {
@@ -902,7 +989,36 @@ impl<'a> Reader<'a> {
         Ok((at.number() + 1, Some(reorg)))
     }
 
-    fn tail_block(&self, head: &HeadView, block: &Block, asked: &[Address]) -> Result<TailBlock> {
+    /// One block of a `tail`. Without the `whole` of it, nothing in it is
+    /// about the accounts asked about.
+    fn tail_block(
+        &self,
+        head: &HeadView,
+        listed: &Listed,
+        whole: Option<&Block>,
+        asked: &[Address],
+    ) -> Result<TailBlock> {
+        let mut upgrades = Vec::new();
+        for account in asked {
+            upgrades.extend(self.steps(*account, listed)?);
+        }
+        let mut found = TailBlock {
+            block: line(head, &listed.header, listed.trusted),
+            transactions: whole.map(|block| block.transactions.clone()),
+            coverage: Coverage::default(),
+            facts: Vec::new(),
+            contradictions: Vec::new(),
+            failed_checks: 0,
+            upgrades,
+        };
+        let Some(block) = whole else {
+            if !found.upgrades.is_empty() {
+                // What it runs changed, and nothing of its own did.
+                let block = self.state.block(listed.header.hash())?;
+                found.transactions = Some(block.transactions.clone());
+            }
+            return Ok(found);
+        };
         let described = self.with_given(block, asked)?;
         let others = if asked.is_empty() {
             self.registered(block, &described)?
@@ -910,38 +1026,22 @@ impl<'a> Reader<'a> {
             Vec::new()
         };
         let layouts = self.layouts.assign(block, &described, &others)?;
-        let budget = if asked.is_empty() {
-            ProofBudget::TAIL
+        let said = if asked.is_empty() {
+            let stream = self.decode(block, &layouts, asked, ProofBudget::TAIL)?;
+            AccountFacts {
+                facts: stream.facts,
+                contradictions: stream.contradictions,
+                checks: stream.header.checks,
+            }
         } else {
-            ProofBudget::ASKED
+            self.decode_for(block, &layouts, asked)?
         };
-        let stream = self.decode(block, &layouts, asked, budget)?;
-        let holds = |account: Address| asked.is_empty() || asked.contains(&account);
-        let failed_checks = stream
-            .header
-            .checks
-            .iter()
-            .filter(|check| holds(check.account) && check.verdict != Verdict::Matched)
-            .count() as u32;
-        let contradictions = used_and_wrong(&stream, &layouts, |fact| holds(fact.account));
-        let facts: Vec<Fact> = stream
-            .facts
-            .into_iter()
-            .filter(|fact| holds(fact.account))
-            .collect();
-        let mut upgrades = Vec::new();
-        for account in asked {
-            upgrades.extend(self.steps(*account, block)?);
-        }
-        Ok(TailBlock {
-            block: line(head, &block.header, block.trusted),
-            transactions: block.transactions.clone(),
-            coverage: Coverage::of(&facts),
-            facts,
-            contradictions,
-            failed_checks,
-            upgrades,
-        })
+        let failed = |check: &&CrossCheck| check.verdict != Verdict::Matched;
+        found.failed_checks = said.checks.iter().filter(failed).count() as u32;
+        found.contradictions = used_and_wrong(&layouts, &said.contradictions, &said.facts);
+        found.coverage = Coverage::of(&said.facts);
+        found.facts = said.facts;
+        Ok(found)
     }
 
     // --- diff ---
@@ -982,7 +1082,7 @@ impl<'a> Reader<'a> {
 
         let chain = self.state.range(start, &to)?;
         let from = chain[0].clone();
-        let blocks = self.state.blocks(&chain[1..])?;
+        let blocks = self.state.lists(&chain[1..])?;
         let net = self.net(account, &from, &blocks)?;
         if self.read.delta != Baseline::Ignore {
             let at = Cursor {
@@ -1010,14 +1110,13 @@ impl<'a> Reader<'a> {
 
     /// The net changes of an account over a chain of blocks that starts
     /// after `from`.
-    fn net(&self, account: Address, from: &Header, blocks: &[Arc<Block>]) -> Result<Net> {
+    fn net(&self, account: Address, from: &Header, blocks: &[Listed]) -> Result<Net> {
         // Every slot the range writes, proven once at its start. The rest of
         // the way the journal knows them.
         let start = StatePoint::end(from.hash());
         let written: BTreeSet<U256> = blocks
             .iter()
-            .flat_map(|block| block.input.change_list().accounts())
-            .filter(|changed| changed.address == account)
+            .filter_map(|block| block.of(account))
             .flat_map(|changed| &changed.storage_changes)
             .map(|slot| slot.slot)
             .collect();
@@ -1031,19 +1130,27 @@ impl<'a> Reader<'a> {
         let mut net = Net::default();
         let mut last: BTreeMap<(u8, U256), LastWrite> = BTreeMap::new();
         let mut used_given = false;
-        for block in blocks {
-            let layouts = self.layouts.assign(block, &[account], &[])?;
+        let whole = self.whole(blocks, |block| {
+            block.of(account).is_some_and(|changed| {
+                !changed.storage_changes.is_empty() || !changed.balance_changes.is_empty()
+            })
+        })?;
+        for (listed, whole) in blocks.iter().zip(whole) {
+            net.upgrades.extend(self.steps(account, listed)?);
+            // A file that was given may only be for the code of a block that
+            // changed nothing.
+            if whole.is_none() && self.layouts.given().is_empty() {
+                continue;
+            }
+            let layouts = self.layouts.assign(listed, &[account], &[])?;
             used_given |= self.given_describes(&layouts, &[account]);
-            let stream = self.decode(block, &layouts, &[account], ProofBudget::ASKED)?;
+            let Some(block) = whole else {
+                continue;
+            };
+            let said = self.decode_for(&block, &layouts, &[account])?;
             net.contradictions
-                .extend(used_and_wrong(&stream, &layouts, |fact| {
-                    fact.account == account
-                }));
-            net.upgrades.extend(self.steps(account, block)?);
-            for fact in stream.facts {
-                if fact.account != account {
-                    continue;
-                }
+                .extend(used_and_wrong(&layouts, &said.contradictions, &said.facts));
+            for fact in said.facts {
                 let slot = match &fact.kind {
                     FactKind::Storage(storage) => {
                         net.writes += 1;
@@ -1235,6 +1342,27 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// What describes a contract.
+struct Sources {
+    source: Option<Arc<Source>>,
+    /// The one of the proxy, when the contract is one.
+    proxy_source: Option<Arc<Source>>,
+    described: Option<Described>,
+}
+
+/// The fixed slots of a layout that a card reads.
+fn fixed(layout: &Layout) -> Vec<U256> {
+    let mut slots = layout.scalar_slots();
+    slots.truncate(CARD_SLOTS);
+    slots
+}
+
+/// What a thread found. A panic in it goes on here.
+fn joined<T>(thread: thread::ScopedJoinHandle<'_, T>) -> T {
+    let ended = thread.join();
+    ended.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 /// A card held against the session's baseline.
 #[derive(Default)]
 struct Compared {
@@ -1301,27 +1429,24 @@ fn same_place(one: &Fact, other: &Fact) -> bool {
         && one.storage().map(|storage| storage.slot) == other.storage().map(|storage| storage.slot)
 }
 
-/// What a block shows wrong about the layouts of the Facts in scope. The
-/// block keeps the first such write of an entry, which can be another
-/// account's.
-fn used_and_wrong(
-    stream: &FactStream,
+/// What a block shows wrong about the layouts of these Facts. The block
+/// keeps the first such write of an entry, which can be another account's.
+fn used_and_wrong<'f>(
     layouts: &LayoutSet,
-    holds: impl Fn(&Fact) -> bool,
+    contradictions: &[(LayoutId, Contradiction)],
+    facts: impl IntoIterator<Item = &'f Fact>,
 ) -> Vec<(B256, Contradiction)> {
-    if stream.contradictions.is_empty() {
+    if contradictions.is_empty() {
         return Vec::new();
     }
-    let used: BTreeSet<LayoutId> = stream
-        .facts
-        .iter()
-        .filter(|fact| fact.storage().is_some() && holds(fact))
+    let used: BTreeSet<LayoutId> = facts
+        .into_iter()
+        .filter(|fact| fact.storage().is_some())
         .filter_map(|fact| layouts.at(fact.account, fact.at.idx))
         .flat_map(Layout::parts)
         .copied()
         .collect();
-    stream
-        .contradictions
+    contradictions
         .iter()
         .filter(|(file, _)| used.contains(file))
         .map(|(file, shown)| (file.0, shown.clone()))

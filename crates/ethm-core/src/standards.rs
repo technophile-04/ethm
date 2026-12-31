@@ -219,15 +219,24 @@ const OWNED: [Event; 3] = [Event::Upgraded, Event::AdminChanged, Event::BeaconUp
 
 /// Holds every table event of the block against the storage Facts of its
 /// transaction, and every write to a slot a standard owns against the logs.
-pub(crate) fn cross_check(input: &BlockInput, facts: &[Fact]) -> Vec<CrossCheck> {
+///
+/// Only the accounts that `holds` accepts are checked, and `facts` has all of
+/// theirs. A check reads the storage of no account but its own.
+pub(crate) fn cross_check(
+    input: &BlockInput,
+    facts: &[Fact],
+    holds: impl Fn(Address) -> bool,
+) -> Vec<CrossCheck> {
     let mut accounts: BTreeMap<Address, Account> = BTreeMap::new();
     // Whose balance changed where. An ETH transfer has no slot: its place is
     // the balance of both parties.
     let mut balances: BTreeSet<(u32, Address)> = BTreeSet::new();
     for account in input.change_list().accounts() {
         let slots = &mut accounts.entry(account.address).or_default().slots;
-        slots.extend(account.storage_reads.iter().copied());
-        slots.extend(account.storage_changes.iter().map(|changes| changes.slot));
+        if holds(account.address) {
+            slots.extend(account.storage_reads.iter().copied());
+            slots.extend(account.storage_changes.iter().map(|changes| changes.slot));
+        }
         for change in &account.balance_changes {
             balances.insert((change.block_access_index.0 as u32, account.address));
         }
@@ -270,6 +279,9 @@ pub(crate) fn cross_check(input: &BlockInput, facts: &[Fact]) -> Vec<CrossCheck>
     let mut quiet: BTreeMap<(Address, Alternatives), Option<U256>> = BTreeMap::new();
     for (idx, tx) in (1u32..).zip(input.txs()) {
         for (position, log) in (0u32..).zip(&tx.logs) {
+            if !holds(log.address) {
+                continue;
+            }
             let Some(event) = signatures.event_of(log) else {
                 continue;
             };

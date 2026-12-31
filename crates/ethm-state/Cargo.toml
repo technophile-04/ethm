@@ -17,7 +17,7 @@ ethm-core.workspace = true
 ethm-eip8317.workspace = true
 helios-consensus-core.workspace = true
 serde = { workspace = true, features = ["std"] }
-serde_json = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "raw_value"] }
 thiserror = { workspace = true, features = ["std"] }
 tree_hash.workspace = true
 ureq.workspace = true

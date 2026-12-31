@@ -4,6 +4,7 @@
 //! the live beacon and the Safe deployment list say.
 
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -14,7 +15,7 @@ use std::{
 use alloy_consensus::Header as FullHeader;
 use alloy_primitives::{Address, B256, Bytes, U256, address, b256, keccak256};
 use alloy_rlp::Decodable;
-use ethm_core::{HintSet, LayoutSet, ValueGrade, prepare};
+use ethm_core::{HintSet, LayoutSet, NeedSet, ValueGrade, prepare};
 use ethm_state::{
     Anchor, BackendError, BlockId, Capabilities, CodeIdentity, Delegate, DelegationRules,
     FixtureBackend, HeadTrust, HeaderFrom, Network, ProofBudget, ProxyPattern, RecordedBlock,
@@ -30,6 +31,14 @@ fn rules() -> DelegationRules {
 const PROXY: Address = address!("d5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d");
 const FIRST: Address = address!("98cbc62f99ee1eac611b314712f4f80798451437");
 const SECOND: Address = address!("33bea512f3cecd1327fbfdc95e1b96449cbaac66");
+/// A token of the other Hoodi recording.
+const TOKEN: Address = address!("79a6e25e15181f8593b6f0c77e63665429d39312");
+/// Two accounts of that recording: one with no code, and one that delegates.
+const NO_CODE: Address = address!("c4e4d47058471b307105451671afc559111ae204");
+const DELEGATED: Address = address!("1b4b1811f172ef5c313228a1046f0264bc361c8c");
+/// The block that both are recorded at.
+const DELEGATED_AT: B256 =
+    b256!("0ef6ceecd4f7578a4fb0e89b420b8293e1a9f0808d4c71a44d75492615639bac");
 const UPGRADE: B256 = b256!("7da8d4842e295897609c9565d1c01620bc8bd68049719b064736e9e0145e5d82");
 /// `keccak256("eip1967.proxy.implementation") - 1`.
 const IMPLEMENTATION: B256 =
@@ -279,6 +288,183 @@ fn no_lie_of_a_backend_is_believed() {
         let error = read_all(&state(Network::Hoodi, liar, &honest)).expect_err(&format!("{lie:?}"));
         println!("{lie:?}: {error}");
         assert!(!error.is_missing(), "{lie:?}: {error}");
+    }
+}
+
+/// A Change List is also read without its block, by itself and in a batch.
+/// The header has its hash, so a wrong one is refused there too.
+#[test]
+fn a_wrong_change_list_alone_is_refused() {
+    let honest = recording("hoodi-upgrade");
+    let lying = |lie| {
+        let liar = Liar {
+            honest: honest.clone(),
+            lie,
+        };
+        state(Network::Hoodi, Arc::new(liar), &honest)
+    };
+    // One that lies about something else, so what is refused is the list.
+    let other = lying(Lie::BlockOfAnother);
+    let upgrade = other.find(BlockId::Number(4_317_229)).unwrap();
+    let hash = upgrade.hash();
+    assert!(other.listed(hash).unwrap().committed);
+
+    let alone = lying(Lie::ChangedValue).listed(hash);
+    let batch = lying(Lie::ChangedValue).lists(&[upgrade]);
+    for error in [alone.unwrap_err(), batch.unwrap_err()] {
+        let StateError::Block { block, .. } = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(*block, hash);
+        assert!(!error.is_missing(), "{error}");
+    }
+}
+
+// --- What a backend is asked for ---
+
+/// An honest backend that remembers what it was asked for.
+struct Asked {
+    honest: Arc<FixtureBackend>,
+    /// Whether it passes for a node.
+    live: bool,
+    /// The blocks whose state was asked for.
+    state_at: Mutex<Vec<B256>>,
+    /// How many slots each proof was asked for.
+    slots: Mutex<Vec<usize>>,
+    /// The blocks that were read whole.
+    whole: Mutex<Vec<B256>>,
+}
+
+impl Asked {
+    fn of(honest: &Arc<FixtureBackend>, live: bool) -> Arc<Self> {
+        Arc::new(Self {
+            honest: honest.clone(),
+            live,
+            state_at: Mutex::default(),
+            slots: Mutex::default(),
+            whole: Mutex::default(),
+        })
+    }
+}
+
+impl StateBackend for Asked {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            live: self.live,
+            ..self.honest.capabilities()
+        }
+    }
+
+    fn head(&self) -> Answer<B256> {
+        self.honest.head()
+    }
+
+    fn header(&self, id: BlockId) -> Answer<Bytes> {
+        self.honest.header(id)
+    }
+
+    fn block(&self, hash: B256) -> Answer<ServedBlock> {
+        self.whole.lock().unwrap().push(hash);
+        self.honest.block(hash)
+    }
+
+    fn change_list(&self, hash: B256) -> Answer<Vec<u8>> {
+        self.honest.change_list(hash)
+    }
+
+    fn proof(&self, account: Address, slots: &[U256], at: B256) -> Answer<Vec<u8>> {
+        self.state_at.lock().unwrap().push(at);
+        self.slots.lock().unwrap().push(slots.len());
+        self.honest.proof(account, slots, at)
+    }
+
+    fn code(&self, hash: B256, holder: Address, at: B256) -> Answer<Bytes> {
+        self.state_at.lock().unwrap().push(at);
+        self.honest.code(hash, holder, at)
+    }
+
+    fn call(&self, to: Address, data: &[u8], at: B256) -> Answer<Bytes> {
+        self.honest.call(to, data, at)
+    }
+
+    fn block_of(&self, transaction: B256) -> Answer<Option<B256>> {
+        self.honest.block_of(transaction)
+    }
+
+    fn subscribe(&self, after: B256, wait: Duration) -> Answer<B256> {
+        self.honest.subscribe(after, wait)
+    }
+}
+
+/// What a card does. The Change Lists say that nothing in the last blocks
+/// changed what a contract runs, so what is proven at the head held before
+/// them too. To ask a node for state from before them costs a request that
+/// is refused by one that keeps no old state.
+#[test]
+fn what_is_proven_at_the_head_is_not_asked_for_again_some_blocks_before() {
+    let chain = recording("hoodi-views");
+    let asked = Asked::of(&chain, false);
+    let state = state(Network::Hoodi, asked.clone(), &chain);
+    let head = state.find(BlockId::Latest).unwrap();
+    let identity = state
+        .code_identity(TOKEN, StatePoint::end(head.hash()), &rules())
+        .unwrap();
+    let at_head = asked.state_at.lock().unwrap().len();
+    assert!(at_head > 0);
+
+    let recent = state.recent(&head, 4).unwrap();
+    assert_eq!(recent.len(), 4);
+    for listed in &recent {
+        let timeline = state.code_timeline(TOKEN, listed, &rules()).unwrap();
+        assert_eq!(timeline, [(0, identity)]);
+    }
+    assert_eq!(asked.state_at.lock().unwrap().len(), at_head);
+    // And no block was read whole to find that out.
+    assert_eq!(asked.whole.lock().unwrap().len(), 0);
+}
+
+/// Nodes refuse a proof of too many slots, so what is read ahead is asked
+/// for in as many proofs as when it is read.
+#[test]
+fn what_is_read_ahead_is_asked_for_in_proofs_a_node_gives() {
+    let chain = recording("hoodi-upgrade");
+    let asked = Asked::of(&chain, false);
+    let state = state(Network::Hoodi, asked.clone(), &chain);
+    let places = (0..201).map(|slot| (PROXY, U256::from(slot))).collect();
+    let reader = state.at(end(&state, 4_317_230)).unwrap();
+    reader.fetch_ahead(&places, &BTreeSet::from([FIRST]));
+    let mut sizes = asked.slots.lock().unwrap().clone();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [0, 1, 100, 100]);
+}
+
+/// A Change List is read without the rest of its block, and says the same.
+#[test]
+fn a_change_list_alone_is_the_one_of_the_whole_block() {
+    let chain = recording("hoodi-upgrade");
+    let state = state(Network::Hoodi, chain.clone(), &chain);
+    let head = state.find(BlockId::Latest).unwrap();
+    for listed in state.recent(&head, 4).unwrap() {
+        let block = state.block(listed.header.hash()).unwrap();
+        assert_eq!(listed.change_list.hash(), block.input.change_list().hash());
+        assert_eq!(
+            (listed.committed, listed.trusted, &listed.header),
+            (block.committed, block.trusted, &block.header)
+        );
+        // Whoever changed or logged something may be told more of by the
+        // whole block. A filter can say so of others too, but not of most.
+        let logs = block.input.txs().iter().flat_map(|tx| &tx.logs);
+        assert!(logs.into_iter().all(|log| listed.may_concern(log.address)));
+        let accounts = listed.change_list.accounts().iter();
+        let changed = accounts.filter(|changed| !changed.storage_changes.is_empty());
+        assert!(changed.into_iter().all(|it| listed.may_concern(it.address)));
+        let nobody = (0..100u8).map(Address::repeat_byte);
+        assert!(
+            nobody
+                .filter(|account| listed.may_concern(*account))
+                .count()
+                < 50
+        );
     }
 }
 
@@ -595,6 +781,108 @@ fn no_source_for_one_account_says_nothing_about_another() {
     assert!(state.source(PROXY, code).unwrap().is_some());
 }
 
+/// Source is asked for by address while the code hash is still being proven.
+/// That answer is the only one asked for, and it is worth nothing when it is
+/// for other code.
+#[test]
+fn source_that_was_fetched_ahead_is_held_against_the_code_that_is_there() {
+    struct Ahead {
+        chain: Arc<FixtureBackend>,
+        /// The code whose source it has.
+        of: B256,
+        asked: Mutex<Vec<&'static str>>,
+    }
+    impl SourceRepo for Ahead {
+        fn fetch(&self, id: u64, at: Address, hash: B256) -> Answer<Option<Vec<u8>>> {
+            self.asked.lock().unwrap().push("with the hash");
+            self.chain.fetch(id, at, hash)
+        }
+
+        fn fetch_ahead(&self, id: u64, at: Address) -> Option<Answer<Option<Vec<u8>>>> {
+            self.asked.lock().unwrap().push("ahead");
+            Some(self.chain.fetch(id, at, self.of))
+        }
+    }
+    let chain = recording("hoodi-upgrade");
+    let recorded = state(Network::Hoodi, chain.clone(), &chain);
+    let at = end(&recorded, 4_317_230);
+    let hash = |account| recorded.code_hash(account, at).unwrap();
+    for (of, found) in [(hash(PROXY), true), (hash(SECOND), false)] {
+        assert!(chain.fetch(0, PROXY, of).unwrap().is_some());
+        let sources = Arc::new(Ahead {
+            chain: chain.clone(),
+            of,
+            asked: Mutex::default(),
+        });
+        let dir = format!("ethm-state-ahead-{found}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = State::new(
+            Network::Hoodi,
+            Asked::of(&chain, true),
+            Arc::new(RecordedHead(chain.clone())),
+            sources.clone(),
+            Store::new(&dir),
+        );
+        state.source_ahead(PROXY);
+        let source = state.source(PROXY, hash(PROXY)).unwrap();
+        assert_eq!(source.is_some(), found);
+        assert_eq!(*sources.asked.lock().unwrap(), ["ahead"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A node that keeps no old state refuses the proof. What the Change List of
+/// the block before says is known all the same, and only the rest is missing.
+#[test]
+fn a_refused_proof_takes_no_known_value_out_of_the_prestate() {
+    let chain = recording("hoodi-upgrade");
+    let node = Flaky::of(&chain);
+    let state = state(Network::Hoodi, node.clone(), &chain);
+    let upgrade = end(&state, 4_317_229).block;
+    let next = state.listed(end(&state, 4_317_230).block).unwrap();
+    let (known, unknown) = (IMPLEMENTATION.into(), U256::from(0x1234));
+    let needs = NeedSet {
+        slots: vec![(PROXY, known), (PROXY, unknown)],
+        codes: Vec::new(),
+    };
+    let read = || {
+        let budget = ProofBudget::TAIL;
+        let prestate = state.prestate(&next, &needs, &[PROXY], budget).unwrap();
+        [known, unknown].map(|slot| prestate.slot(PROXY, slot))
+    };
+    node.pruned.store(true, Ordering::Relaxed);
+    assert_eq!(read(), [None, None]);
+    state.listed(upgrade).unwrap();
+    assert_eq!(read(), [Some(SECOND.into_word().into()), None]);
+}
+
+/// Code that is known can decide what an account runs: no code is nothing,
+/// and an account that delegates (EIP-7702) names the other one in it. The
+/// slots of a proxy are not needed then, so nobody is asked for them.
+#[test]
+fn known_code_that_decides_needs_no_node() {
+    let chain = recording("hoodi-views");
+    let node = Flaky::of(&chain);
+    let state = state(Network::Hoodi, node.clone(), &chain);
+    let at = StatePoint::end(DELEGATED_AT);
+    let target = Address::from_slice(&state.code(DELEGATED, at).unwrap()[3..]);
+    state.code_hash(target, at).unwrap();
+    state.code_hash(NO_CODE, at).unwrap();
+    state.code(TOKEN, at).unwrap();
+
+    node.away.store(true, Ordering::Relaxed);
+    let identity = |account| state.code_identity(account, at, &rules());
+    assert_eq!(identity(NO_CODE).unwrap().delegate, Delegate::None);
+    assert_eq!(
+        behind(&identity(DELEGATED).unwrap()),
+        (ProxyPattern::Delegation, target)
+    );
+    // Code that does not decide is no answer without the slots.
+    let error = identity(TOKEN).unwrap_err();
+    assert!(error.is_missing(), "{error}");
+}
+
 // --- A source of trust that has trouble ---
 
 fn away(endpoint: &str) -> BackendError {
@@ -681,9 +969,19 @@ fn an_old_head_stands_in_for_a_missing_one_only_for_a_while() {
 struct Flaky {
     honest: Arc<FixtureBackend>,
     away: AtomicBool,
+    /// Whether it keeps no state to prove.
+    pruned: AtomicBool,
 }
 
 impl Flaky {
+    fn of(honest: &Arc<FixtureBackend>) -> Arc<Self> {
+        Arc::new(Self {
+            honest: honest.clone(),
+            away: AtomicBool::new(false),
+            pruned: AtomicBool::new(false),
+        })
+    }
+
     fn ask<T>(&self, answer: Answer<T>) -> Answer<T> {
         if self.away.load(Ordering::Relaxed) {
             return Err(away("the node"));
@@ -706,6 +1004,9 @@ impl StateBackend for Flaky {
         self.ask(self.honest.block(hash))
     }
     fn proof(&self, account: Address, slots: &[U256], at: B256) -> Answer<Vec<u8>> {
+        if self.pruned.load(Ordering::Relaxed) {
+            return Err(BackendError::NotFound("that state".into()));
+        }
         self.ask(self.honest.proof(account, slots, at))
     }
     fn code(&self, hash: B256, holder: Address, at: B256) -> Answer<Bytes> {
@@ -727,10 +1028,7 @@ impl StateBackend for Flaky {
 fn a_node_that_does_not_answer_is_no_reorg() {
     let chain = copy("hoodi-upgrade", "flaky");
     let (latest, finalized) = chain.heads().unwrap();
-    let node = Arc::new(Flaky {
-        honest: chain.clone(),
-        away: AtomicBool::new(false),
-    });
+    let node = Flaky::of(&chain);
     // Its own head is all there is, so each question goes to it.
     let state = over(Network::Hoodi, node.clone(), &chain, Arc::new(RpcUntrusted));
     let old = end(&state, 4_317_228).block;

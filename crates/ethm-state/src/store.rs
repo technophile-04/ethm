@@ -7,10 +7,11 @@
 //!
 //! ```text
 //! HEAD                        {"latest": "0x…", "finalized": "0x…"}
-//! blocks/<block hash>.json    header_rlp, and the parts when they were fetched
+//! blocks/<block hash>.json    header_rlp, and each other part when it was fetched
 //! proofs/<block hash>-<account>.json   the `eth_getProof` answer
 //! code/<code hash>.hex
 //! sources/<code hash>.json    the source repository's answer
+//! ran/<account>               the code hash whose source was last asked for
 //! calls/<digest>.json         an `eth_call`, its result, and who said so
 //! ```
 //!
@@ -28,12 +29,34 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, Bytes, U256, hex, keccak256};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json, value::RawValue};
 
 use crate::{
     backend::ServedBlock,
     private::{is_own_dir, write_private},
 };
+
+/// A block file. The parts are the JSON a node served, which can be several
+/// megabytes, so they are passed on and not read here.
+#[derive(Default, Serialize, Deserialize)]
+struct BlockFile<'a> {
+    header_rlp: Bytes,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    change_list: Option<&'a RawValue>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    transactions: Option<&'a RawValue>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    receipts: Option<&'a RawValue>,
+}
+
+fn part(json: &[u8]) -> Option<&RawValue> {
+    serde_json::from_slice(json).ok()
+}
+
+fn bytes(part: &RawValue) -> Vec<u8> {
+    part.get().into()
+}
 
 /// A directory of served bytes.
 #[derive(Clone, Debug)]
@@ -128,19 +151,53 @@ impl Store {
         self.write("HEAD", head.to_string().as_bytes());
     }
 
+    /// Reads something of a block file.
+    fn of_block<T>(&self, hash: B256, read: impl FnOnce(BlockFile<'_>) -> Option<T>) -> Option<T> {
+        let file = self.read(&format!("blocks/{hash}.json"))?;
+        read(serde_json::from_slice(&file).ok()?)
+    }
+
+    fn write_block(&self, hash: B256, block: &BlockFile<'_>) {
+        if let Ok(file) = serde_json::to_vec(block) {
+            self.write(&format!("blocks/{hash}.json"), &file);
+        }
+    }
+
     pub(crate) fn header(&self, hash: B256) -> Option<Bytes> {
-        let block = self.read_json(&format!("blocks/{hash}.json"))?;
-        hex::decode(block["header_rlp"].as_str()?)
-            .ok()
-            .map(Bytes::from)
+        self.of_block(hash, |block| Some(block.header_rlp))
     }
 
     pub(crate) fn keep_header(&self, hash: B256, header_rlp: &Bytes) {
-        let file = format!("blocks/{hash}.json");
-        if !self.dir.join(&file).exists() {
-            self.write(
-                &file,
-                json!({ "header_rlp": header_rlp }).to_string().as_bytes(),
+        if !self.dir.join(format!("blocks/{hash}.json")).exists() {
+            let header_rlp = header_rlp.clone();
+            self.write_block(
+                hash,
+                &BlockFile {
+                    header_rlp,
+                    ..BlockFile::default()
+                },
+            );
+        }
+    }
+
+    pub(crate) fn change_list(&self, hash: B256) -> Option<Vec<u8>> {
+        if !self.blocks {
+            return None;
+        }
+        self.of_block(hash, |block| block.change_list.map(bytes))
+    }
+
+    /// Keeps a Change List beside the header. A file that has one has it
+    /// from a whole block.
+    pub(crate) fn keep_change_list(&self, hash: B256, header_rlp: &Bytes, change_list: &[u8]) {
+        if self.blocks && self.change_list(hash).is_none() {
+            self.write_block(
+                hash,
+                &BlockFile {
+                    header_rlp: header_rlp.clone(),
+                    change_list: part(change_list),
+                    ..BlockFile::default()
+                },
             );
         }
     }
@@ -149,18 +206,13 @@ impl Store {
         if !self.blocks {
             return None;
         }
-        let block = self.read_json(&format!("blocks/{hash}.json"))?;
-        let part = |name: &str| {
-            block
-                .get(name)
-                .filter(|part| !part.is_null())
-                .and_then(|part| serde_json::to_vec(part).ok())
-        };
-        Some(ServedBlock {
-            header_rlp: hex::decode(block["header_rlp"].as_str()?).ok()?.into(),
-            change_list: part("change_list")?,
-            transactions: part("transactions")?,
-            receipts: part("receipts")?,
+        self.of_block(hash, |block| {
+            Some(ServedBlock {
+                change_list: block.change_list.map(bytes)?,
+                transactions: block.transactions.map(bytes)?,
+                receipts: block.receipts.map(bytes)?,
+                header_rlp: block.header_rlp,
+            })
         })
     }
 
@@ -168,14 +220,15 @@ impl Store {
         if !self.blocks {
             return;
         }
-        let part = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
-        let whole = json!({
-            "header_rlp": block.header_rlp,
-            "change_list": part(&block.change_list),
-            "transactions": part(&block.transactions),
-            "receipts": part(&block.receipts),
-        });
-        self.write(&format!("blocks/{hash}.json"), whole.to_string().as_bytes());
+        self.write_block(
+            hash,
+            &BlockFile {
+                header_rlp: block.header_rlp.clone(),
+                change_list: part(&block.change_list),
+                transactions: part(&block.transactions),
+                receipts: part(&block.receipts),
+            },
+        );
     }
 
     /// The hash of every block kept here.
@@ -195,34 +248,17 @@ impl Store {
             .collect()
     }
 
-    /// The proof of an account with the slots among `slots` it holds. The
-    /// caller sees which are missing when it looks for them.
+    /// The proof of an account with all of `slots` and no other, or nothing.
     pub(crate) fn proof(&self, account: Address, slots: &[U256], at: B256) -> Option<Vec<u8>> {
         let mut proof = self.read_json(&proof_file(at, account))?;
-        let kept = proof["storageProof"].take();
-        let wanted: Vec<&Value> = kept
-            .as_array()?
-            .iter()
-            .filter(|slot| proof_key(slot).is_some_and(|key| slots.contains(&key)))
-            .collect();
-        proof["storageProof"] = json!(wanted);
+        let Value::Array(mut kept) = proof["storageProof"].take() else {
+            return None;
+        };
+        kept.retain(|slot| proof_key(slot).is_some_and(|key| slots.contains(&key)));
+        let has = |slot: &U256| kept.iter().any(|kept| proof_key(kept) == Some(*slot));
+        slots.iter().all(has).then_some(())?;
+        proof["storageProof"] = Value::Array(kept);
         serde_json::to_vec(&proof).ok()
-    }
-
-    /// The proof of an account with all of `slots`, or nothing.
-    pub(crate) fn whole_proof(
-        &self,
-        account: Address,
-        slots: &[U256],
-        at: B256,
-    ) -> Option<Vec<u8>> {
-        let proof = self.proof(account, slots, at)?;
-        let read: Value = serde_json::from_slice(&proof).ok()?;
-        let kept = read["storageProof"].as_array()?;
-        slots
-            .iter()
-            .all(|slot| kept.iter().any(|kept| proof_key(kept) == Some(*slot)))
-            .then_some(proof)
     }
 
     /// Keeps a proof beside the slots that were proven for the same account
@@ -270,6 +306,22 @@ impl Store {
         self.write(&format!("sources/{code_hash}.json"), body);
     }
 
+    /// The hash of the code an account had when its source was last asked
+    /// for. It only says whether to ask again before the hash is proven.
+    pub(crate) fn ran(&self, account: Address) -> Option<B256> {
+        let text = self.read(&format!("ran/{account:#x}"))?;
+        std::str::from_utf8(&text).ok()?.parse().ok()
+    }
+
+    pub(crate) fn keep_ran(&self, account: Address, code_hash: B256) {
+        if self.ran(account) != Some(code_hash) {
+            self.write(
+                &format!("ran/{account:#x}"),
+                code_hash.to_string().as_bytes(),
+            );
+        }
+    }
+
     /// The result of a call. Nothing can check one, so what one node said is
     /// no answer of another: with `from`, only a result of that node is
     /// given.
@@ -307,7 +359,7 @@ impl Store {
     }
 
     fn files(&self) -> Vec<(PathBuf, fs::Metadata)> {
-        ["blocks", "proofs", "code", "sources", "calls"]
+        ["blocks", "proofs", "code", "sources", "calls", "ran"]
             .iter()
             .map(|kind| self.dir.join(kind))
             // What a link points at is not ours to count or to remove.

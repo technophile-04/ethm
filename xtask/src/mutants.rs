@@ -1,14 +1,20 @@
 //! Stored mutants of the source: one change to the code that a named test has
 //! to catch.
 //!
-//! Each is made in a copy of the workspace, so the tree somebody works in is
-//! never changed. The copy builds into the same `target`, where the crates it
-//! does not contain are already built.
+//! They are made one after another in one copy of the workspace, so the tree
+//! somebody works in is never changed. The copy builds into the same `target`,
+//! where the crates it does not contain are already built, and a mutant
+//! compiles again only what depends on the file it changes.
+//!
+//! Cargo takes a crate for built when no file of it is newer than the build.
+//! So every file that is put into the copy or put back gets the time of now.
+//! With its old time, the last mutant would still be in the build of the next.
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
+    time::SystemTime,
 };
 
 use serde::Deserialize;
@@ -36,14 +42,27 @@ struct Mutant {
 /// Runs every mutant in `fixtures/mutants/source` and says which are not
 /// caught.
 pub(crate) fn uncaught() -> Result<Vec<String>> {
-    let mut uncaught = Vec::new();
+    let mut mutants = Vec::new();
     for entry in fs::read_dir(root().join("fixtures/mutants/source"))? {
         let path = entry?.path();
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         let mutant: Mutant = serde_json::from_slice(&fs::read(&path)?)?;
-        let copy = root().join("target/mutants").join(&*name);
-        let result = caught(&mutant, &copy);
-        let _ = fs::remove_dir_all(&copy);
+        mutants.push((name.into_owned(), mutant));
+    }
+    // Those of one file follow each other, so nothing is compiled in between
+    // only to undo a change.
+    mutants.sort_by(|(name, one), (other_name, other)| {
+        (&one.file, name).cmp(&(&other.file, other_name))
+    });
+    let copy = Copy::new(root().join("target/mutants/work"))?;
+    let mut uncaught = Vec::new();
+    for (name, mutant) in mutants {
+        let file = copy.0.join(&mutant.file);
+        let source = fs::read_to_string(&file)
+            .map_err(|error| format!("the mutant {name}: {}: {error}", mutant.file))?;
+        let result = caught(&mutant, &copy.0, &source);
+        // The next one starts from the code as it is, whatever came of this.
+        fs::write(&file, &source)?;
         match result {
             Ok(()) => println!("caught by {}: {}", mutant.caught_by, mutant.about),
             Err(why) => uncaught.push(format!("the mutant {name}: {why}")),
@@ -52,18 +71,34 @@ pub(crate) fn uncaught() -> Result<Vec<String>> {
     Ok(uncaught)
 }
 
-fn caught(mutant: &Mutant, copy: &Path) -> Result {
-    let _ = fs::remove_dir_all(copy);
-    copy_dir(&root(), copy, &LEFT_OUT)?;
-    // Tests read the fixtures, and none is changed here.
-    std::os::unix::fs::symlink(root().join("fixtures"), copy.join("fixtures"))?;
+/// A copy of the workspace, which goes away with this value.
+struct Copy(PathBuf);
 
-    let file = copy.join(&mutant.file);
-    let source = fs::read_to_string(&file)?;
+impl Copy {
+    fn new(to: PathBuf) -> Result<Self> {
+        // One may be left from a run that was stopped.
+        let _ = fs::remove_dir_all(&to);
+        let copy = Self(to);
+        copy_dir(&root(), &copy.0, &LEFT_OUT)?;
+        // Tests read the fixtures, and none is changed here.
+        std::os::unix::fs::symlink(root().join("fixtures"), copy.0.join("fixtures"))?;
+        Ok(copy)
+    }
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Makes the mutant of `source`, its file, and runs the test that must fail.
+fn caught(mutant: &Mutant, copy: &Path, source: &str) -> Result {
     if source.matches(&mutant.find).count() != 1 {
         return Err(format!("{} does not have `{}` once", mutant.file, mutant.find).into());
     }
-    fs::write(&file, source.replace(&mutant.find, &mutant.replace))?;
+    let changed = source.replace(&mutant.find, &mutant.replace);
+    fs::write(copy.join(&mutant.file), changed)?;
 
     // Code that does not compile fails every test, and that proves nothing.
     let built = test(mutant, copy, &["--no-run"])?;
@@ -101,7 +136,12 @@ fn copy_dir(from: &Path, to: &Path, left_out: &[&str]) -> Result {
         if entry.file_type()?.is_dir() {
             copy_dir(&entry.path(), &to, &[])?;
         } else {
-            fs::copy(entry.path(), to)?;
+            // A copy can come with the time of its source.
+            fs::copy(entry.path(), &to)?;
+            fs::File::options()
+                .append(true)
+                .open(to)?
+                .set_modified(SystemTime::now())?;
         }
     }
     Ok(())

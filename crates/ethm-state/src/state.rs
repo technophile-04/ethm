@@ -3,28 +3,32 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     hash::Hash,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    ops::Deref,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
 use alloy_consensus::{TxEnvelope, transaction::SignerRecoverable};
-use alloy_eips::Decodable2718;
-use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, address, hex, keccak256};
+use alloy_eips::{Decodable2718, eip7928::AccountChanges};
+use alloy_primitives::{
+    Address, B256, BloomInput, Bytes, KECCAK256_EMPTY, U256, address, hex, keccak256,
+};
 use ethm_core::{
-    BlockError, BlockInput, Header, NeedSet, Prestate, ValueGrade, VerifyError,
+    BlockError, BlockInput, ChangeList, Header, NeedSet, Prestate, ValueGrade, VerifyError,
     verify::{self, AccountState},
     wire,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend},
+    backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want},
     identity::{self, CodeIdentity, Delegate, DelegationRules, ProxyPattern, Target},
-    journal::{Field, Journal},
+    journal::Field,
+    known::{Joining, Known},
     network::Network,
     reader::StateReader,
-    source::{Source, SourceRepo},
+    source::{Fetched, Source, SourceRepo},
     store::Store,
     trust::{HeadTrust, TrustError, TrustedHead},
 };
@@ -40,10 +44,10 @@ const HOPS: usize = 4;
 const SLOTS_PER_PROOF: usize = 100;
 /// Requests at one time to one node.
 const PARALLEL: usize = 6;
-/// Decoded blocks in memory.
+/// Decoded blocks in memory, and Change Lists.
 const BLOCKS: usize = 64;
-/// Proven values in memory before the oldest use of memory is given up.
-const VALUES: usize = 200_000;
+/// Change Lists to ask for at one time. They fit in memory together.
+const LISTS: usize = 48;
 /// Headers in memory, and blocks known to be on the trusted chain.
 const HEADERS: usize = 20_000;
 /// Codes in memory. One is at most 64 KiB.
@@ -58,7 +62,8 @@ const UNSERVED: usize = 8;
 /// How long "no verified source" is believed. Somebody may be about to
 /// verify the contract.
 const NO_SOURCE: Duration = Duration::from_secs(300);
-/// How often to ask for a new signed head.
+/// How often to ask for a new signed head, and how long a node's own word for
+/// the head is taken.
 const POLL: Duration = Duration::from_secs(2);
 
 /// The ENS registry, on every network that has one.
@@ -193,19 +198,60 @@ impl HeadView {
     }
 }
 
-/// One block whose parts were checked against its header.
+/// A header and what its block changed, checked against each other. That is
+/// all it takes to know that a block did not touch something.
 #[derive(Clone, Debug)]
-pub struct Block {
+pub struct Listed {
     /// The header.
     pub header: Header,
-    /// What to decode.
-    pub input: BlockInput,
-    /// The hash of each transaction, in block order.
-    pub transactions: Vec<B256>,
+    /// What the block changed.
+    pub change_list: ChangeList,
     /// Whether the header commits to the Change List.
     pub committed: bool,
     /// Whether the header is on the trusted chain.
     pub trusted: bool,
+}
+
+impl Listed {
+    /// What the block changed of an account, or `None` when the block does
+    /// not list it.
+    pub fn of(&self, account: Address) -> Option<&AccountChanges> {
+        let mut accounts = self.change_list.accounts().iter();
+        accounts.find(|changed| changed.address == account)
+    }
+
+    /// Whether the whole block can say more of an account: it changed the
+    /// account, or the header does not rule out a log of it. A bloom filter
+    /// is wrong only by saying yes.
+    pub fn may_concern(&self, account: Address) -> bool {
+        let changed = self.of(account).is_some_and(|changed| {
+            !changed.storage_changes.is_empty()
+                || !changed.balance_changes.is_empty()
+                || !changed.nonce_changes.is_empty()
+                || !changed.code_changes.is_empty()
+        });
+        let logs = &self.header.fields().logs_bloom;
+        changed || logs.contains_input(BloomInput::Raw(account.as_slice()))
+    }
+}
+
+/// One block whose parts were all checked against its header.
+#[derive(Clone, Debug)]
+pub struct Block {
+    /// The header and the Change List.
+    pub listed: Listed,
+    /// What to decode.
+    pub input: BlockInput,
+    /// The hash of each transaction, in block order.
+    pub transactions: Vec<B256>,
+}
+
+impl Deref for Block {
+    type Target = Listed;
+
+    fn deref(&self) -> &Listed {
+        &self.listed
+    }
 }
 
 #[derive(Default)]
@@ -217,20 +263,28 @@ struct Memory {
     /// take them off the chain, so this is emptied when the head moves to a
     /// block that does not come after the last one.
     recent: HashSet<B256>,
+    /// Change Lists that a header commits to, by block.
+    lists: VecDeque<(B256, ChangeList)>,
     /// By hash and whether the header was trusted then.
     blocks: VecDeque<((B256, bool), Arc<Block>)>,
-    journal: Journal,
-    accounts: HashMap<(B256, Address), AccountState>,
-    slots: HashMap<(B256, Address, U256), U256>,
+    known: Known,
     codes: HashMap<B256, Bytes>,
     sources: HashMap<B256, Arc<Source>>,
     /// When an account was last found to have no verified source. Another
     /// account with the same code can have one.
     unverified: HashMap<(Address, B256), Instant>,
+    /// What a repository says of accounts whose code hash was not known when
+    /// it was asked. Whoever needs it first waits for it here.
+    ahead: HashMap<Address, Arc<OnceLock<Option<Fetched>>>>,
+    /// Held by whoever asks for the source of a contract, so that one who
+    /// needs it at the same time waits and asks for nothing.
+    asking: HashMap<Address, Arc<Mutex<()>>>,
     /// The last trusted head whose blocks were served.
     head: Option<HeadView>,
     /// The signed heads since that one, which were not.
     unserved: Vec<B256>,
+    /// The head by a live node's own word, and when it said so.
+    said: Option<(Instant, HeadView)>,
 }
 
 /// One network's chain data, checked.
@@ -289,9 +343,159 @@ impl State {
         self.store.as_ref().map_or(0, Store::size)
     }
 
+    /// Whether a request takes a round trip to somebody else's machine.
+    fn is_live(&self) -> bool {
+        self.store.is_some()
+    }
+
     /// Never held while waiting for a backend.
     fn memory(&self) -> MutexGuard<'_, Memory> {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // --- Asking for several things at once ---
+
+    /// Makes sure that each of `wants` is known here, asking for all that are
+    /// not in one go. A result says why one of them is not.
+    ///
+    /// This is only sooner. Everything is checked as it is when it is asked
+    /// for by itself, and the readers below find it where they look first.
+    fn gather(&self, wants: &[Want]) -> Vec<Result<()>> {
+        let mut found: Vec<Option<Result<()>>> = wants
+            .iter()
+            .map(|want| self.recalls(want).then_some(Ok(())))
+            .collect();
+        let missing: Vec<Want> = wants
+            .iter()
+            .zip(&found)
+            .filter(|(_, found)| found.is_none())
+            .map(|(want, _)| self.unknown(want))
+            .collect();
+        if missing.is_empty() {
+            return wants.iter().map(|_| Ok(())).collect();
+        }
+        let served = self.backend.fetch_batch(&missing);
+        let served: Vec<(Want, Result<Bytes, BackendError>)> =
+            missing.into_iter().zip(served).collect();
+        // Code is held against a hash that a proof in the same batch gives.
+        let is_code = |want: &Want| matches!(want, Want::Code { .. });
+        let mut taken = in_parallel(&served, |(want, served)| {
+            (!is_code(want)).then(|| self.take(want, served.clone()?))
+        });
+        for (taken, (want, served)) in taken.iter_mut().zip(&served) {
+            if taken.is_none() {
+                *taken = Some(
+                    served
+                        .clone()
+                        .map_err(StateError::from)
+                        .and_then(|code| self.take(want, code)),
+                );
+            }
+        }
+        let mut taken = taken.into_iter().flatten();
+        for found in found.iter_mut().filter(|found| found.is_none()) {
+            *found = taken.next();
+        }
+        found.into_iter().flatten().collect()
+    }
+
+    /// What of `want` is not known. A backend that has a part of a proof may
+    /// not have the rest, and the rest is not needed.
+    fn unknown(&self, want: &Want) -> Want {
+        let mut want = want.clone();
+        if let Want::Proof { account, slots, at } = &mut want {
+            let memory = self.memory();
+            let value = |slot| {
+                memory
+                    .known
+                    .value(*account, Field::Slot(slot), *at, u32::MAX)
+            };
+            slots.retain(|slot| value(*slot).is_none());
+        }
+        want
+    }
+
+    /// Whether something is in memory, or on disk and still passes its
+    /// check. Then it is in memory after this.
+    fn recalls(&self, want: &Want) -> bool {
+        match want {
+            Want::Header(BlockId::Hash(hash)) => self.known_header(*hash).is_some(),
+            // Which block that is changes.
+            Want::Header(_) => false,
+            Want::ChangeList(hash) => self.known_list(*hash).is_some(),
+            Want::Proof { account, slots, at } => {
+                self.are_known(*account, slots, *at)
+                    || self.kept_proof(*account, slots, *at).is_some()
+            }
+            Want::Code { holder, at } => {
+                let hash = self.known_code_hash(*holder, *at);
+                hash.is_some_and(|hash| self.known_code(hash).is_some())
+            }
+        }
+    }
+
+    /// Checks one answer and keeps it.
+    fn take(&self, want: &Want, served: Bytes) -> Result<()> {
+        match want {
+            Want::Header(BlockId::Hash(hash)) => self.take_header(*hash, &served).map(drop),
+            Want::Header(_) => self.take_header(keccak256(&served), &served).map(drop),
+            Want::ChangeList(hash) => self.take_list(&self.header(*hash)?, &served).map(drop),
+            Want::Proof { account, slots, at } => {
+                self.take_proof(*account, slots, *at, &served).map(drop)
+            }
+            Want::Code { holder, at } => match self.known_code_hash(*holder, *at) {
+                Some(hash) if self.known_code(hash).is_some() => Ok(()),
+                Some(hash) => self.take_code(hash, *holder, &served),
+                None => {
+                    Err(BackendError::NotFound(format!("a proof of the code of {holder}")).into())
+                }
+            },
+        }
+    }
+
+    /// Asks for an account with some slots, and for its code, in one go. A
+    /// proof that was refused, or a node that is away, is told here. Whatever
+    /// else is missing is found out when it is read.
+    fn look_ahead(&self, account: Address, slots: Vec<U256>, at: StatePoint) -> Result<()> {
+        let at = self.state_before(at)?;
+        let proof = Want::Proof { account, slots, at };
+        let code = Want::Code {
+            holder: account,
+            at,
+        };
+        let mut found = self.gather(&[proof, code]);
+        present(found.swap_remove(0)).map(drop)
+    }
+
+    /// Asks for all of these places in one go. A problem comes back when one
+    /// of them is read.
+    pub(crate) fn fetch_ahead(&self, places: BTreeMap<Address, Vec<U256>>, at: StatePoint) {
+        if let Ok(at) = self.state_before(at) {
+            let proofs = places
+                .iter()
+                .flat_map(|(account, slots)| proofs(*account, slots, at));
+            self.gather(&proofs.collect::<Vec<_>>());
+        }
+    }
+
+    /// Asks for the headers from block number `first` to right before `last`
+    /// in one go, by number. The reader walks from parent to parent, so one
+    /// of another chain is never used.
+    fn fetch_headers(&self, first: u64, last: &Header) {
+        let mut from = last.clone();
+        while from.number() > first
+            && let Some(parent) = self.known_header(from.parent_hash())
+        {
+            from = parent;
+        }
+        let numbers = (first..from.number()).rev();
+        let wants: Vec<Want> = numbers
+            .map(|number| Want::Header(BlockId::Number(number)))
+            .collect();
+        // One is asked for by its hash.
+        if wants.len() > 1 {
+            self.gather(&wants);
+        }
     }
 
     // --- Headers and trust ---
@@ -300,31 +504,37 @@ impl State {
     /// cannot be reached, the head is what the backend says and is not
     /// trusted. A source that served something forged is an error.
     pub fn head(&self) -> Result<HeadView> {
-        let unvouched = |problem| {
-            Ok(HeadView {
-                latest: self.served(BlockId::Latest)?,
-                finalized: self.served(BlockId::Finalized)?,
-                trusted: false,
-                problem,
+        let known = self.memory().head.clone();
+        let anchor = if self.is_live() && known.is_none() {
+            // The node mostly has the signed blocks as its own head, so on
+            // the first look both are asked at the same time.
+            thread::scope(|scope| {
+                scope.spawn(|| self.said(None));
+                self.trust.anchor()
             })
+        } else {
+            self.trust.anchor()
         };
-        let anchor = match self.trust.anchor() {
+        let anchor = match anchor {
             Ok(Some(anchor)) => anchor,
-            Ok(None) => return unvouched(None),
-            Err(TrustError::Backend(error)) => return unvouched(Some(error.to_string())),
+            Ok(None) => return self.said(None),
+            Err(TrustError::Backend(error)) => return self.said(Some(error.to_string())),
             Err(refused) => return Err(StateError::Trust(refused)),
         };
-        let known = self.memory().head.clone();
         if let Some(known) = &known
             && known.latest.hash() == anchor.latest
             && known.finalized.hash() == anchor.finalized
         {
             return Ok(known.clone());
         }
+        let ids = [anchor.latest, anchor.finalized].map(BlockId::Hash);
+        let mut found = self.gather(&ids.map(Want::Header));
+        found.swap_remove(1)?;
         let finalized = self.header(anchor.finalized)?;
-        let Some(latest) = present(self.header(anchor.latest))? else {
+        if present(found.swap_remove(0))?.is_none() {
             return Ok(self.unserved_head(anchor.latest, finalized));
-        };
+        }
+        let latest = self.header(anchor.latest)?;
         let extends = known.is_some_and(|known| self.extends(&latest, &known.latest));
         let view = HeadView {
             latest,
@@ -342,6 +552,32 @@ impl State {
         self.vouch(&view, &view.latest);
         self.vouch(&view, &view.finalized);
         Ok(view)
+    }
+
+    /// The head by the backend's own word.
+    fn said(&self, problem: Option<String>) -> Result<HeadView> {
+        let said = self.memory().said.clone();
+        // One command asks for the head many times.
+        if let Some((_, head)) = said.filter(|(at, _)| at.elapsed() < POLL) {
+            return Ok(HeadView { problem, ..head });
+        }
+        let ids = [BlockId::Latest, BlockId::Finalized];
+        let mut heads = Vec::new();
+        for rlp in self.backend.fetch_batch(&ids.map(Want::Header)) {
+            let rlp = rlp?;
+            heads.push(self.take_header(keccak256(&rlp), &rlp)?);
+        }
+        let [latest, finalized] = <[Header; 2]>::try_from(heads).expect("each want has an answer");
+        let head = HeadView {
+            latest,
+            finalized,
+            trusted: false,
+            problem,
+        };
+        if self.is_live() {
+            self.memory().said = Some((Instant::now(), head.clone()));
+        }
+        Ok(head)
     }
 
     /// The head to use when the node does not have the signed one. A
@@ -428,12 +664,13 @@ impl State {
             if news || left.is_zero() {
                 return Ok(head);
             }
-            if (head.trusted && self.store.is_some()) || latest.hash() != seen {
+            if (head.trusted && self.is_live()) || latest.hash() != seen {
                 // The node's own head says nothing: it is ahead of the
                 // committee, or behind what was seen.
                 thread::sleep(left.min(POLL));
             } else {
                 self.backend.subscribe(seen, left)?;
+                self.memory().said = None;
             }
         }
     }
@@ -455,28 +692,34 @@ impl State {
         Ok(header)
     }
 
-    /// The header with this hash.
-    pub fn header(&self, hash: B256) -> Result<Header> {
-        if let Some(known) = self.memory().headers.get(&hash) {
-            return Ok(known.clone());
-        }
-        if let Some(kept) = self.store.as_ref().and_then(|store| store.header(hash))
-            && let Ok(header) = self.admit(&kept, hash)
-        {
-            return Ok(header);
-        }
-        let rlp = self.backend.header(BlockId::Hash(hash))?;
-        let header = self.admit(&rlp, hash)?;
+    fn take_header(&self, hash: B256, rlp: &Bytes) -> Result<Header> {
+        let header = self.admit(rlp, hash)?;
         if let Some(store) = &self.store {
-            store.keep_header(hash, &rlp);
+            store.keep_header(hash, rlp);
         }
         Ok(header)
+    }
+
+    fn known_header(&self, hash: B256) -> Option<Header> {
+        if let Some(known) = self.memory().headers.get(&hash) {
+            return Some(known.clone());
+        }
+        let kept = self.store.as_ref()?.header(hash)?;
+        self.admit(&kept, hash).ok()
+    }
+
+    /// The header with this hash.
+    pub fn header(&self, hash: B256) -> Result<Header> {
+        match self.known_header(hash) {
+            Some(known) => Ok(known),
+            None => self.take_header(hash, &self.backend.header(BlockId::Hash(hash))?),
+        }
     }
 
     /// A header the backend chose. Its hash is only what the bytes hash to.
     fn served(&self, id: BlockId) -> Result<Header> {
         let rlp = self.backend.header(id)?;
-        self.admit(&rlp, keccak256(&rlp))
+        self.take_header(keccak256(&rlp), &rlp)
     }
 
     /// The header a reader named. `latest` and `finalized` are the trusted
@@ -544,6 +787,8 @@ impl State {
             return Ok(None);
         }
         if from.number() - number <= WALK {
+            // The last parent is named by its child.
+            self.fetch_headers(number + 1, &from);
             while from.number() > number {
                 let parent = from.parent_hash();
                 if from.number() - 1 == number {
@@ -607,13 +852,7 @@ impl State {
     /// The headers from block number `first` to `last`, oldest first. Each
     /// is the parent of the next, so they are one chain.
     pub fn range(&self, first: u64, last: &Header) -> Result<Vec<Header>> {
-        // Ask for them all at once. What is linked below decides.
-        let numbers: Vec<u64> = (first..last.number()).collect();
-        if self.store.is_some() && numbers.len() > 2 {
-            in_parallel(&numbers, |number| {
-                let _ = self.find(BlockId::Number(*number));
-            });
-        }
+        self.fetch_headers(first, last);
         let mut chain = vec![last.clone()];
         while let Some(oldest) = chain.last()
             && oldest.number() > first
@@ -631,7 +870,7 @@ impl State {
     /// value in it is graded `chain`.
     pub fn block(&self, hash: B256) -> Result<Arc<Block>> {
         let block = self.checked(hash)?;
-        self.record(&block);
+        self.record([&block.listed]);
         Ok(block)
     }
 
@@ -644,16 +883,30 @@ impl State {
         let blocks: Vec<Arc<Block>> = in_parallel(chain, |header| self.checked(header.hash()))
             .into_iter()
             .collect::<Result<_>>()?;
-        for block in &blocks {
-            self.record(block);
-        }
+        self.record(blocks.iter().map(|block| &block.listed));
         Ok(blocks)
     }
 
-    /// The blocks that end at `last`, oldest first: at most `count`, and
-    /// fewer when the backend does not have them all.
-    pub fn recent(&self, last: &Header, count: u64) -> Result<Vec<Arc<Block>>> {
+    /// The Change Lists of these headers, which must be a chain, oldest
+    /// first.
+    pub fn lists(&self, chain: &[Header]) -> Result<Vec<Listed>> {
+        // The newest first: a trusted header vouches for its parent.
+        for header in chain.iter().rev() {
+            self.is_trusted(header)?;
+        }
+        let lists = self
+            .each_list(chain)
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        self.record(&lists);
+        Ok(lists)
+    }
+
+    /// The Change Lists of the blocks that end at `last`, oldest first: at
+    /// most `count`, and fewer when the backend does not have them all.
+    pub fn recent(&self, last: &Header, count: u64) -> Result<Vec<Listed>> {
         let first = last.number().saturating_sub(count.saturating_sub(1));
+        self.fetch_headers(first, last);
         let mut chain = vec![last.clone()];
         while let Some(oldest) = chain.last()
             && oldest.number() > first
@@ -664,44 +917,143 @@ impl State {
         for header in &chain {
             self.is_trusted(header)?;
         }
-        let mut blocks: Vec<Arc<Block>> = Vec::new();
-        for block in in_parallel(&chain, |header| self.checked(header.hash())) {
-            match present(block)? {
-                Some(block) => blocks.push(block),
+        let mut lists = Vec::new();
+        for listed in self.each_list(&chain) {
+            match present(listed)? {
+                Some(listed) => lists.push(listed),
                 None => break,
             }
         }
-        blocks.reverse();
-        for block in &blocks {
-            self.record(block);
-        }
-        Ok(blocks)
+        lists.reverse();
+        self.record(&lists);
+        Ok(lists)
     }
 
-    /// A block for what its list says of the state inside it. Whether its
+    /// The Change List of each header, asked for some at a time.
+    fn each_list(&self, chain: &[Header]) -> Vec<Result<Listed>> {
+        let mut lists = Vec::with_capacity(chain.len());
+        for some in chain.chunks(LISTS) {
+            let (listed, whole): (Vec<&Header>, Vec<&Header>) = some
+                .iter()
+                .partition(|header| header.change_list_hash().is_some());
+            let wants: Vec<Want> = listed
+                .iter()
+                .map(|header| Want::ChangeList(header.hash()))
+                .collect();
+            let mut listed = self.gather(&wants).into_iter();
+            let mut whole = in_parallel(&whole, |header| self.checked(header.hash())).into_iter();
+            for header in some {
+                lists.push(if header.change_list_hash().is_some() {
+                    let gathered = listed.next().unwrap_or(Ok(()));
+                    gathered.and_then(|()| self.list(header))
+                } else {
+                    let block = whole.next().unwrap_or_else(|| self.checked(header.hash()));
+                    block.map(|block| block.listed.clone())
+                });
+            }
+        }
+        lists
+    }
+
+    /// The Change List of a block, whose header may be read alone.
+    pub fn listed(&self, hash: B256) -> Result<Listed> {
+        let listed = self.list(&self.header(hash)?)?;
+        self.record([&listed]);
+        Ok(listed)
+    }
+
+    fn list(&self, header: &Header) -> Result<Listed> {
+        let hash = header.hash();
+        if header.change_list_hash().is_none() {
+            // Nothing in the header says that a list is this block's, so it
+            // is read with everything that the header does say something of.
+            return Ok(self.checked(hash)?.listed.clone());
+        }
+        let trusted = self.is_trusted(header)?;
+        let change_list = match self.known_list(hash) {
+            Some(known) => known,
+            None => self.take_list(header, &self.backend.change_list(hash)?)?,
+        };
+        Ok(Listed {
+            header: header.clone(),
+            change_list,
+            committed: true,
+            trusted,
+        })
+    }
+
+    /// Checks a Change List against the header that commits to it.
+    fn admit_list(&self, header: &Header, served: &[u8]) -> Result<ChangeList> {
+        let hash = header.hash();
+        let checked = wire::change_list_rlp(served)
+            .map_err(BlockError::from)
+            .and_then(|rlp| Ok(verify::change_list(&rlp, header)?));
+        let list = checked.map_err(|source| StateError::Block {
+            block: hash,
+            source,
+        })?;
+        let mut memory = self.memory();
+        memory.lists.push_back((hash, list.clone()));
+        if memory.lists.len() > BLOCKS {
+            memory.lists.pop_front();
+        }
+        Ok(list)
+    }
+
+    fn take_list(&self, header: &Header, served: &[u8]) -> Result<ChangeList> {
+        let list = self.admit_list(header, served)?;
+        if let Some(store) = &self.store {
+            let rlp = alloy_rlp::encode(header.fields()).into();
+            store.keep_change_list(header.hash(), &rlp, served);
+        }
+        Ok(list)
+    }
+
+    /// A Change List that its header commits to, when it was read before.
+    fn known_list(&self, hash: B256) -> Option<ChangeList> {
+        {
+            let memory = self.memory();
+            if let Some((_, list)) = memory.lists.iter().find(|(known, _)| *known == hash) {
+                return Some(list.clone());
+            }
+            let mut blocks = memory.blocks.iter().filter(|(_, block)| block.committed);
+            if let Some((_, block)) = blocks.find(|((known, _), _)| *known == hash) {
+                return Some(block.change_list.clone());
+            }
+        }
+        let kept = self.store.as_ref()?.change_list(hash)?;
+        self.admit_list(&self.known_header(hash)?, &kept).ok()
+    }
+
+    /// What a block changed, for a look at the state inside it. Whether its
     /// header is trusted is the reader's to know, so the head is not asked
     /// for again with every value.
-    fn lists(&self, hash: B256) -> Result<Arc<Block>> {
-        let known = self
-            .memory()
-            .blocks
-            .iter()
-            .find(|((known, _), _)| *known == hash)
-            .map(|(_, block)| block.clone());
-        known.map_or_else(|| self.block(hash), Ok)
+    fn changes(&self, hash: B256) -> Result<ChangeList> {
+        if let Some(known) = self.known_list(hash) {
+            return Ok(known);
+        }
+        let known = {
+            let memory = self.memory();
+            let mut blocks = memory.blocks.iter();
+            let known = blocks.find(|((known, _), _)| *known == hash);
+            known.map(|(_, block)| block.change_list.clone())
+        };
+        known.map_or_else(|| Ok(self.listed(hash)?.change_list), Ok)
     }
 
-    fn record(&self, block: &Block) {
-        // The journal is keyed by hash, so it needs a list that belongs to
+    /// Keeps what the blocks of a chain wrote, oldest first.
+    fn record<'b>(&self, chain: impl IntoIterator<Item = &'b Listed>) {
+        // What is known is kept by hash, so it needs a list that belongs to
         // the hash and not a trusted one.
-        if block.committed {
-            self.memory().journal.advance(
-                block.header.number(),
-                block.header.hash(),
-                block.header.parent_hash(),
-                block.input.change_list(),
-            );
-        }
+        let committed = chain.into_iter().filter(|listed| listed.committed);
+        let joining = committed.map(|listed| Joining {
+            number: listed.header.number(),
+            hash: listed.header.hash(),
+            parent: listed.header.parent_hash(),
+            list: &listed.change_list,
+        });
+        let joining: Vec<Joining<'_>> = joining.collect();
+        self.memory().known.join(&joining);
     }
 
     fn checked(&self, hash: B256) -> Result<Arc<Block>> {
@@ -732,11 +1084,14 @@ impl State {
             }
         };
         let block = Arc::new(Block {
-            committed: input.value() == ValueGrade::Chain,
+            listed: Listed {
+                header,
+                change_list: input.change_list().clone(),
+                committed: input.value() == ValueGrade::Chain,
+                trusted,
+            },
             input: if trusted { input } else { input.untrusted() },
-            header,
             transactions: transactions.txs().iter().map(|tx| tx.hash).collect(),
-            trusted,
         });
         let mut memory = self.memory();
         memory.blocks.push_back((key, block.clone()));
@@ -816,8 +1171,8 @@ impl State {
     }
 
     /// What the block itself wrote to a place, up to and with `after`.
-    fn written(&self, block: &Block, account: Address, field: Field, after: u32) -> Option<U256> {
-        let mut changed = block.input.change_list().accounts().iter();
+    fn written(list: &ChangeList, account: Address, field: Field, after: u32) -> Option<U256> {
+        let mut changed = list.accounts().iter();
         let changed = changed.find(|it| it.address == account)?;
         let last = |writes: &mut dyn Iterator<Item = (u64, U256)>| {
             writes
@@ -853,23 +1208,24 @@ impl State {
     fn field(&self, account: Address, field: Field, at: StatePoint) -> Result<U256> {
         let known = self
             .memory()
-            .journal
+            .known
             .value(account, field, at.block, at.after);
         if let Some(value) = known {
             return Ok(value);
         }
         if at.after != u32::MAX {
-            let block = self.lists(at.block)?;
-            return match self.written(&block, account, field, at.after) {
+            let list = self.changes(at.block)?;
+            return match Self::written(&list, account, field, at.after) {
                 Some(value) => Ok(value),
-                None => self.field(account, field, StatePoint::end(block.header.parent_hash())),
+                None => self.field(account, field, StatePoint::end(self.state_before(at)?)),
             };
         }
-        let state = self.account(account, at.block)?;
+        let state = self.prove(account, &[], at.block, &mut BTreeMap::new())?;
+        let [balance, nonce, code_hash] = fields(&state);
         Ok(match field {
-            Field::Balance => state.balance(),
-            Field::Nonce => U256::from(state.nonce()),
-            Field::CodeHash => U256::from_be_bytes(state.code_hash().0),
+            Field::Balance => balance.1,
+            Field::Nonce => nonce.1,
+            Field::CodeHash => code_hash.1,
             Field::Slot(_) => unreachable!("slots are read by `slots`"),
         })
     }
@@ -877,21 +1233,7 @@ impl State {
     /// The value of each slot at a point, in the order asked.
     pub fn slots(&self, account: Address, slots: &[U256], at: StatePoint) -> Result<Vec<U256>> {
         let mut found: BTreeMap<U256, U256> = BTreeMap::new();
-        {
-            let memory = self.memory();
-            for slot in slots {
-                let value = memory
-                    .journal
-                    .value(account, Field::Slot(*slot), at.block, at.after)
-                    .or_else(|| {
-                        (at.after == u32::MAX)
-                            .then(|| memory.slots.get(&(at.block, account, *slot)).copied())?
-                    });
-                if let Some(value) = value {
-                    found.insert(*slot, value);
-                }
-            }
-        }
+        self.find_known(account, slots, at, &mut found);
         let mut missing: Vec<U256> = slots
             .iter()
             .copied()
@@ -900,23 +1242,53 @@ impl State {
         missing.sort_unstable();
         missing.dedup();
         if at.after != u32::MAX && !missing.is_empty() {
-            let block = self.lists(at.block)?;
+            let list = self.changes(at.block)?;
             missing.retain(|slot| {
-                let value = self.written(&block, account, Field::Slot(*slot), at.after);
+                let value = Self::written(&list, account, Field::Slot(*slot), at.after);
                 if let Some(value) = value {
                     found.insert(*slot, value);
                 }
                 value.is_none()
             });
-            let before = StatePoint::end(block.header.parent_hash());
+            let before = StatePoint::end(self.state_before(at)?);
             let values = self.slots(account, &missing, before)?;
             found.extend(missing.iter().copied().zip(values));
         } else {
+            if missing.len() > SLOTS_PER_PROOF {
+                let wants: Vec<Want> = proofs(account, &missing, at.block).collect();
+                self.gather(&wants).into_iter().collect::<Result<()>>()?;
+                self.find_known(account, &missing, at, &mut found);
+                missing.retain(|slot| !found.contains_key(slot));
+            }
             for some in missing.chunks(SLOTS_PER_PROOF) {
                 self.prove(account, some, at.block, &mut found)?;
             }
         }
         Ok(slots.iter().map(|slot| found[slot]).collect())
+    }
+
+    /// Puts what is known of these slots at a point into `found`.
+    fn find_known(
+        &self,
+        account: Address,
+        slots: &[U256],
+        at: StatePoint,
+        found: &mut BTreeMap<U256, U256>,
+    ) {
+        let memory = self.memory();
+        for slot in slots {
+            let field = Field::Slot(*slot);
+            let value = memory.known.value(account, field, at.block, at.after);
+            found.extend(value.map(|value| (*slot, value)));
+        }
+    }
+
+    /// Whether these slots are known at the end of a block, and what code
+    /// their account has there.
+    fn are_known(&self, account: Address, slots: &[U256], at: B256) -> bool {
+        let memory = self.memory();
+        let is_known = |field| memory.known.value(account, field, at, u32::MAX).is_some();
+        is_known(Field::CodeHash) && slots.iter().all(|slot| is_known(Field::Slot(*slot)))
     }
 
     /// Fetches and checks the proof of an account and some of its slots.
@@ -927,75 +1299,72 @@ impl State {
         at: B256,
         found: &mut BTreeMap<U256, U256>,
     ) -> Result<AccountState> {
-        let root = self.header(at)?.state_root();
-        let check = |served: &[u8]| -> Result<(AccountState, Vec<(U256, U256)>)> {
-            let other = |what: String| StateError::Other {
-                asked: format!("a proof of {account}"),
-                served: what,
-            };
-            let (claim, claims) = wire::proof(served).map_err(|error| other(error.to_string()))?;
-            if claim.address != account {
-                return Err(other(format!("one of {}", claim.address)));
-            }
-            let state = verify::account(&claim, root)?;
-            let values = slots
-                .iter()
-                .map(|slot| {
-                    let claim = claims
-                        .iter()
-                        .find(|claim| claim.slot == *slot)
-                        .ok_or_else(|| other(format!("one without slot {slot:#x}")))?;
-                    Ok((*slot, verify::storage(claim, state.storage_root())?))
-                })
-                .collect::<Result<_>>()?;
-            Ok((state, values))
-        };
-        let kept = self
-            .store
-            .as_ref()
-            .and_then(|store| store.proof(account, slots, at))
-            .and_then(|kept| check(&kept).ok());
-        let (state, values) = match kept {
-            Some(checked) => checked,
+        let (state, values) = match self.kept_proof(account, slots, at) {
+            Some(kept) => kept,
             None => {
                 let served = self.backend.proof(account, slots, at)?;
-                let checked = check(&served)?;
-                if let Some(store) = &self.store {
-                    store.keep_proof(account, at, &served);
-                }
-                checked
+                self.take_proof(account, slots, at, &served)?
             }
         };
-        let mut memory = self.memory();
-        if memory.slots.len() + memory.accounts.len() > VALUES {
-            memory.slots.clear();
-            memory.accounts.clear();
-        }
-        memory.accounts.insert((at, account), state);
-        let code_hash = U256::from_be_bytes(state.code_hash().0);
-        for (field, value) in [
-            (Field::Balance, state.balance()),
-            (Field::Nonce, U256::from(state.nonce())),
-            (Field::CodeHash, code_hash),
-        ] {
-            memory.journal.observe(account, field, at, value);
-        }
-        for (slot, value) in values {
-            memory.slots.insert((at, account, slot), value);
-            memory
-                .journal
-                .observe(account, Field::Slot(slot), at, value);
-            found.insert(slot, value);
-        }
+        found.extend(values);
         Ok(state)
     }
 
-    /// The account at the end of a block.
-    fn account(&self, account: Address, at: B256) -> Result<AccountState> {
-        if let Some(known) = self.memory().accounts.get(&(at, account)) {
-            return Ok(*known);
+    fn kept_proof(&self, account: Address, slots: &[U256], at: B256) -> Option<Proven> {
+        let kept = self.store.as_ref()?.proof(account, slots, at)?;
+        self.admit_proof(account, slots, at, &kept).ok()
+    }
+
+    fn take_proof(
+        &self,
+        account: Address,
+        slots: &[U256],
+        at: B256,
+        served: &[u8],
+    ) -> Result<Proven> {
+        let proven = self.admit_proof(account, slots, at, served)?;
+        if let Some(store) = &self.store {
+            store.keep_proof(account, at, served);
         }
-        self.prove(account, &[], at, &mut BTreeMap::new())
+        Ok(proven)
+    }
+
+    /// Checks a proof against the state root of a block.
+    fn admit_proof(
+        &self,
+        account: Address,
+        slots: &[U256],
+        at: B256,
+        served: &[u8],
+    ) -> Result<Proven> {
+        let root = self.header(at)?.state_root();
+        let other = |what: String| StateError::Other {
+            asked: format!("a proof of {account}"),
+            served: what,
+        };
+        let (claim, claims) = wire::proof(served).map_err(|error| other(error.to_string()))?;
+        if claim.address != account {
+            return Err(other(format!("one of {}", claim.address)));
+        }
+        let state = verify::account(&claim, root)?;
+        let claims: HashMap<U256, _> = claims.iter().map(|claim| (claim.slot, claim)).collect();
+        let values = slots
+            .iter()
+            .map(|slot| {
+                let claim = claims
+                    .get(slot)
+                    .ok_or_else(|| other(format!("one without slot {slot:#x}")))?;
+                Ok((*slot, verify::storage(claim, state.storage_root())?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut memory = self.memory();
+        for (field, value) in fields(&state) {
+            memory.known.prove(account, field, at, value);
+        }
+        for (slot, value) in &values {
+            memory.known.prove(account, Field::Slot(*slot), at, *value);
+        }
+        Ok((state, values))
     }
 
     /// The balance at a point.
@@ -1022,52 +1391,84 @@ impl State {
         if hash == KECCAK256_EMPTY {
             return Ok(Bytes::new());
         }
-        if let Some(known) = self.memory().codes.get(&hash) {
-            return Ok(known.clone());
+        if let Some(known) = self.known_code(hash) {
+            return Ok(known);
         }
-        let is_it = |code: &Bytes| keccak256(code) == hash;
-        let kept = self
-            .store
-            .as_ref()
-            .and_then(|store| store.code(hash))
-            .filter(is_it);
-        let code = match kept {
+        // Code that was set in this very block is in its list, and the node
+        // may have other code at the end of the block.
+        let in_list = (at.after != u32::MAX)
+            .then(|| self.changes(at.block))
+            .transpose()?
+            .and_then(|list| {
+                let changed = list.accounts().iter().filter(|it| it.address == account);
+                changed
+                    .flat_map(|changed| &changed.code_changes)
+                    .map(|change| change.new_code().clone())
+                    .find(|code| keccak256(code) == hash)
+            });
+        let code = match in_list {
             Some(code) => code,
-            None => {
-                // Code that was set in this very block is in its list, and
-                // the node may have other code at the end of the block.
-                let in_list = (at.after != u32::MAX)
-                    .then(|| self.lists(at.block))
-                    .transpose()?
-                    .and_then(|block| {
-                        block
-                            .input
-                            .change_list()
-                            .accounts()
-                            .iter()
-                            .filter(|changed| changed.address == account)
-                            .flat_map(|changed| &changed.code_changes)
-                            .map(|change| change.new_code().clone())
-                            .find(is_it)
-                    });
-                let code = match in_list {
-                    Some(code) => code,
-                    None => self.backend.code(hash, account, self.state_before(at)?)?,
-                };
-                if !is_it(&code) {
-                    return Err(StateError::Other {
-                        asked: format!("the code {hash} of {account}"),
-                        served: format!("code that hashes to {}", keccak256(&code)),
-                    });
-                }
-                if let Some(store) = &self.store {
-                    store.keep_code(hash, &code);
-                }
-                code
+            None => self.backend.code(hash, account, self.state_before(at)?)?,
+        };
+        self.take_code(hash, account, &code)?;
+        Ok(code)
+    }
+
+    /// `keccak256` of the code of an account at the end of a block, when that
+    /// is known.
+    fn known_code_hash(&self, account: Address, at: B256) -> Option<B256> {
+        let memory = self.memory();
+        let hash = memory.known.value(account, Field::CodeHash, at, u32::MAX);
+        hash.map(B256::from)
+    }
+
+    /// The code at a point, when nobody has to be asked for it.
+    fn recalled_code(&self, account: Address, at: StatePoint) -> Option<Bytes> {
+        let at_end = |at: B256| {
+            let slots = Vec::new();
+            self.recalls(&Want::Proof { account, slots, at })
+                .then(|| self.known_code_hash(account, at))?
+        };
+        let hash = if at.after == u32::MAX {
+            at_end(at.block)?
+        } else {
+            let list = self.known_list(at.block)?;
+            match Self::written(&list, account, Field::CodeHash, at.after) {
+                Some(hash) => B256::from(hash),
+                None => at_end(self.known_header(at.block)?.parent_hash())?,
             }
         };
+        self.known_code(hash)
+    }
+
+    /// The code with this hash, when it was read before.
+    fn known_code(&self, hash: B256) -> Option<Bytes> {
+        if hash == KECCAK256_EMPTY || hash.is_zero() {
+            return Some(Bytes::new());
+        }
+        if let Some(known) = self.memory().codes.get(&hash) {
+            return Some(known.clone());
+        }
+        let kept = self.store.as_ref()?.code(hash)?;
+        (keccak256(&kept) == hash).then_some(())?;
+        remember(&mut self.memory().codes, CODES, hash, kept.clone());
+        Some(kept)
+    }
+
+    /// Checks code against its hash and keeps it.
+    fn take_code(&self, hash: B256, account: Address, code: &Bytes) -> Result<()> {
+        let served = keccak256(code);
+        if served != hash {
+            return Err(StateError::Other {
+                asked: format!("the code {hash} of {account}"),
+                served: format!("code that hashes to {served}"),
+            });
+        }
+        if let Some(store) = &self.store {
+            store.keep_code(hash, code);
+        }
         remember(&mut self.memory().codes, CODES, hash, code.clone());
-        Ok(code)
+        Ok(())
     }
 
     /// The last block end at or before a point, which is what a node can be
@@ -1084,10 +1485,11 @@ impl State {
     /// are needed for `asked`, and for the other accounts as many as the
     /// budget allows, in the order of the block.
     ///
-    /// A value the backend does not have is left out.
+    /// A value that is not known and that the backend does not have is left
+    /// out.
     pub fn prestate(
         &self,
-        block: &Block,
+        block: &Listed,
         needs: &NeedSet,
         asked: &[Address],
         budget: ProofBudget,
@@ -1117,22 +1519,47 @@ impl State {
             .into_iter()
             .filter(|(account, slots)| !slots.is_empty() || needs.codes.contains(account))
             .collect();
-        let read = in_parallel(&wanted, |(account, slots)| -> Result<_> {
-            let values = present(self.slots(*account, slots, before))?;
-            let code = if needs.codes.contains(account) {
-                present(self.code(*account, before))?
-            } else {
-                None
-            };
-            Ok((values, code))
-        });
-        let mut prestate = Prestate::empty();
-        for ((account, slots), read) in wanted.iter().zip(read) {
-            let (values, code) = read?;
-            for (slot, value) in slots.iter().zip(values.into_iter().flatten()) {
-                prestate = prestate.with_slot(*account, *slot, value);
+        let mut wants: Vec<Want> = Vec::new();
+        for (account, slots) in &wanted {
+            wants.extend(proofs(*account, slots, before.block));
+            if needs.codes.contains(account) {
+                wants.push(Want::Code {
+                    holder: *account,
+                    at: before.block,
+                });
             }
-            if let Some(code) = code.filter(|code| !code.is_empty()) {
+        }
+        // What the backend does not have is not asked for a second time.
+        let gathered = wants.iter().zip(self.gather(&wants));
+        let gone: BTreeSet<Address> = gathered
+            .filter_map(|(want, result)| match (want, result) {
+                (Want::Proof { account, .. }, Err(error)) => {
+                    matches!(error, StateError::Backend(BackendError::NotFound(_)))
+                        .then_some(*account)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut prestate = Prestate::empty();
+        for (account, slots) in &wanted {
+            let values = if gone.contains(account) {
+                None
+            } else {
+                present(self.slots(*account, slots, before))?
+            };
+            let mut found = BTreeMap::new();
+            match values {
+                Some(values) => found.extend(slots.iter().copied().zip(values)),
+                // One of them is not served. The others can be known.
+                None => self.find_known(*account, slots, before, &mut found),
+            }
+            for (slot, value) in found {
+                prestate = prestate.with_slot(*account, slot, value);
+            }
+            if needs.codes.contains(account)
+                && let Some(code) = present(self.code(*account, before))?
+                && !code.is_empty()
+            {
                 prestate = prestate.with_code(*account, code);
             }
         }
@@ -1150,6 +1577,14 @@ impl State {
         at: StatePoint,
         rules: &DelegationRules,
     ) -> Result<CodeIdentity> {
+        let named = identity::proxy_slots();
+        let mut slots: Vec<U256> = named.iter().map(|(_, slot)| *slot).collect();
+        // Code that is known can decide by itself. A node that is away then
+        // does not matter, for its slots are not needed.
+        let decides = |code: Bytes| code.is_empty() || identity::in_code(&code).is_some();
+        if !self.recalled_code(account, at).is_some_and(decides) {
+            self.look_ahead(account, slots.clone(), at)?;
+        }
         let code_hash = self.code_hash(account, at)?;
         let identity = |delegate| CodeIdentity {
             account,
@@ -1160,6 +1595,8 @@ impl State {
             return Ok(identity(Delegate::None));
         }
         let target = |pattern, address| -> Result<Delegate> {
+            // Whoever asks what runs mostly reads that code next.
+            self.look_ahead(address, Vec::new(), at)?;
             Ok(Delegate::To(Target {
                 pattern,
                 address,
@@ -1169,8 +1606,6 @@ impl State {
         if let Some((pattern, address)) = identity::in_code(&self.code(account, at)?) {
             return Ok(identity(target(pattern, address)?));
         }
-        let named = identity::proxy_slots();
-        let mut slots: Vec<U256> = named.iter().map(|(_, slot)| *slot).collect();
         let rule = rules.of(code_hash);
         slots.extend(rule.map(|(_, slot)| slot));
         let values = self.slots(account, &slots, at)?;
@@ -1201,7 +1636,7 @@ impl State {
     pub fn code_timeline(
         &self,
         account: Address,
-        block: &Block,
+        block: &Listed,
         rules: &DelegationRules,
     ) -> Result<Vec<(u32, CodeIdentity)>> {
         let hash = block.header.hash();
@@ -1231,8 +1666,7 @@ impl State {
                 }
             }
             let next: BTreeSet<u32> = block
-                .input
-                .change_list()
+                .change_list
                 .accounts()
                 .iter()
                 .filter(|changed| changed.address == account || decides.contains(&changed.address))
@@ -1278,19 +1712,72 @@ impl State {
         Ok(steps)
     }
 
+    /// Asks for the source of a contract before its code hash is proven, and
+    /// waits for nothing. [`source`](Self::source) takes the answer when it is
+    /// of the code that is proven to be there.
+    pub fn source_ahead(&self, address: Address) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        {
+            let mut memory = self.memory();
+            if memory.ahead.contains_key(&address) {
+                return;
+            }
+            // Somebody asked about the code it had, so the answer is here.
+            if store.ran(address).is_some() {
+                return;
+            }
+            if memory.ahead.len() >= SOURCES {
+                memory.ahead.clear();
+            }
+            memory.ahead.insert(address, Arc::default());
+        }
+        let Some(answer) = self.memory().ahead.get(&address).cloned() else {
+            return;
+        };
+        let (sources, chain_id) = (self.sources.clone(), self.network.chain_id());
+        thread::spawn(move || {
+            answer.get_or_init(|| sources.fetch_ahead(chain_id, address));
+        });
+    }
+
     /// The verified source of the code with this hash, which `address` has.
     pub fn source(&self, address: Address, code_hash: B256) -> Result<Option<Arc<Source>>> {
-        let asked = (address, code_hash);
-        {
-            let memory = self.memory();
-            if let Some(known) = memory.sources.get(&code_hash) {
-                return Ok(Some(known.clone()));
-            }
-            let recent = |asked: &Instant| asked.elapsed() < NO_SOURCE;
-            if memory.unverified.get(&asked).is_some_and(recent) {
-                return Ok(None);
+        if let Some(known) = self.known_source(address, code_hash) {
+            return Ok(known);
+        }
+        let asking = self.memory().asking.entry(address).or_default().clone();
+        let _asking = asking.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = self.known_source(address, code_hash) {
+            return Ok(known);
+        }
+        let found = self.find_source(address, code_hash);
+        let mut memory = self.memory();
+        memory.asking.remove(&address);
+        let found = found?;
+        match &found {
+            Some(source) => remember(&mut memory.sources, SOURCES, code_hash, source.clone()),
+            None => {
+                let asked = (address, code_hash);
+                remember(&mut memory.unverified, HEADERS, asked, Instant::now());
             }
         }
+        Ok(found)
+    }
+
+    /// A source in memory, or that there was none a moment ago.
+    #[allow(clippy::option_option)]
+    fn known_source(&self, address: Address, code_hash: B256) -> Option<Option<Arc<Source>>> {
+        let memory = self.memory();
+        if let Some(known) = memory.sources.get(&code_hash) {
+            return Some(Some(known.clone()));
+        }
+        let asked = memory.unverified.get(&(address, code_hash))?;
+        (asked.elapsed() < NO_SOURCE).then_some(None)
+    }
+
+    fn find_source(&self, address: Address, code_hash: B256) -> Result<Option<Arc<Source>>> {
         let kept = self
             .store
             .as_ref()
@@ -1299,23 +1786,29 @@ impl State {
         let source = match kept {
             Some(source) => Some(source),
             None => {
-                let body = self
-                    .sources
-                    .fetch(self.network.chain_id(), address, code_hash)?;
+                let chain_id = self.network.chain_id();
+                let ahead = self.memory().ahead.get(&address).cloned();
+                let ahead = ahead.and_then(|answer| {
+                    answer
+                        .get_or_init(|| self.sources.fetch_ahead(chain_id, address))
+                        .clone()
+                });
+                self.memory().ahead.remove(&address);
+                let body = match ahead {
+                    Some(fetched) => fetched?,
+                    None => self.sources.fetch(chain_id, address, code_hash)?,
+                };
+                if let Some(store) = &self.store {
+                    store.keep_ran(address, code_hash);
+                }
                 let read = body.as_ref().and_then(|body| Source::read(body, code_hash));
                 if let (Some(store), Some(body), Some(_)) = (&self.store, &body, &read) {
                     store.keep_source(code_hash, body);
                 }
                 read
             }
-        }
-        .map(Arc::new);
-        let mut memory = self.memory();
-        match &source {
-            Some(source) => remember(&mut memory.sources, SOURCES, code_hash, source.clone()),
-            None => remember(&mut memory.unverified, HEADERS, asked, Instant::now()),
-        }
-        Ok(source)
+        };
+        Ok(source.map(Arc::new))
     }
 
     /// The address an ENS name points to at the end of block `at`, as the backend says.
@@ -1354,6 +1847,18 @@ impl State {
     }
 }
 
+/// An account with the value of each slot that was asked for.
+type Proven = (AccountState, Vec<(U256, U256)>);
+
+/// What a proof says of an account besides its slots.
+fn fields(state: &AccountState) -> [(Field, U256); 3] {
+    [
+        (Field::Balance, state.balance()),
+        (Field::Nonce, U256::from(state.nonce())),
+        (Field::CodeHash, U256::from_be_bytes(state.code_hash().0)),
+    ]
+}
+
 /// Keeps something in memory that can be fetched or proven again. When there
 /// is no room, everything of its kind goes.
 fn remember<K: Eq + Hash, V>(known: &mut HashMap<K, V>, most: usize, key: K, value: V) {
@@ -1361,6 +1866,18 @@ fn remember<K: Eq + Hash, V>(known: &mut HashMap<K, V>, most: usize, key: K, val
         known.clear();
     }
     known.insert(key, value);
+}
+
+/// The proofs that together have these slots of an account at the end of a
+/// block, and one of the account alone when there are none.
+fn proofs(account: Address, slots: &[U256], at: B256) -> impl Iterator<Item = Want> {
+    let alone = slots.is_empty().then_some(slots);
+    let some = alone.into_iter().chain(slots.chunks(SLOTS_PER_PROOF));
+    some.map(move |slots| Want::Proof {
+        account,
+        slots: slots.to_vec(),
+        at,
+    })
 }
 
 /// An answer, or `None` when the backend does not have it. An unreachable

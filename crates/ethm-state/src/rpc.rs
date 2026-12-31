@@ -1,6 +1,7 @@
 //! Ethereum JSON-RPC as a backend.
 
 use std::{
+    collections::HashMap,
     io::Read,
     net::IpAddr,
     sync::OnceLock,
@@ -10,11 +11,13 @@ use std::{
 
 use alloy_primitives::{Address, B256, Bytes, U256, hex, keccak256};
 use ethm_core::wire;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
 
 use crate::{
-    backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend},
+    backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want},
     network::Network,
+    state::in_parallel,
 };
 
 const CONNECT: Duration = Duration::from_secs(5);
@@ -25,6 +28,34 @@ const POLL: Duration = Duration::from_secs(2);
 /// The largest answer to read. A full mainnet block with its receipts is a
 /// few megabytes.
 const MAX_ANSWER: u64 = 128 << 20;
+/// Calls in one request. Public nodes take about a hundred, and a smaller
+/// batch is answered sooner beside others.
+const BATCH: usize = 24;
+/// Open connections to keep for the next request, and for how long. A new
+/// one takes three round trips, and somebody who works with a contract asks
+/// again within a minute.
+const IDLE: usize = 8;
+const IDLE_AGE: Duration = Duration::from_secs(55);
+
+/// The method that a node of its own can be named for.
+const LISTS: &str = "eth_getBlockAccessList";
+
+/// The connections of this process. Every endpoint uses them.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(CONNECT))
+            .timeout_global(Some(ANSWER))
+            .http_status_as_error(false)
+            .max_idle_connections(IDLE * 4)
+            .max_idle_connections_per_host(IDLE)
+            .max_idle_age(IDLE_AGE)
+            .user_agent("ethm")
+            .build()
+            .new_agent()
+    })
+}
 
 /// A URL reduced to what is safe to print. The path, the query and the user
 /// part of an RPC URL often hold a key.
@@ -44,7 +75,6 @@ pub(crate) fn public_name(url: &str) -> String {
 pub struct Endpoint {
     url: String,
     name: String,
-    agent: ureq::Agent,
     /// The largest answer to read.
     most: u64,
 }
@@ -56,16 +86,6 @@ impl Endpoint {
             url: url.trim_end_matches('/').into(),
             name: public_name(url),
             most: MAX_ANSWER,
-            agent: ureq::Agent::config_builder()
-                .timeout_connect(Some(CONNECT))
-                .timeout_global(Some(ANSWER))
-                .http_status_as_error(false)
-                // An answer cannot send a reader on to a server that anyone
-                // in between can speak for.
-                .https_only(url.starts_with("https://"))
-                .user_agent("ethm")
-                .build()
-                .new_agent(),
         }
     }
 
@@ -98,19 +118,27 @@ impl Endpoint {
     }
 
     /// Sends one request, a `POST` when there is a body. A connection that
-    /// fails and an answer that says to come back are tried once more.
-    fn send(&self, path: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>), BackendError> {
+    /// fails and an answer that says to come back are tried once more. An
+    /// answer that is longer than what is read is `None`.
+    fn send(&self, path: &str, body: Option<&Value>) -> Result<Option<Served>, BackendError> {
         let url = format!("{}{path}", self.url);
-        let once = || -> Result<(u16, Vec<u8>), ureq::Error> {
+        // An answer cannot send a reader on to a server that anyone in
+        // between can speak for.
+        let tls = url.starts_with("https://");
+        let once = || -> Result<Served, ureq::Error> {
             let response = match body {
-                Some(body) => self
-                    .agent
+                Some(body) => agent()
                     .post(&url)
+                    .config()
+                    .https_only(tls)
+                    .build()
                     .header("content-type", "application/json")
                     .send(body.to_string())?,
-                None => self
-                    .agent
+                None => agent()
                     .get(&url)
+                    .config()
+                    .https_only(tls)
+                    .build()
                     .header("accept", "application/json")
                     .call()?,
             };
@@ -126,12 +154,9 @@ impl Endpoint {
         };
         // A part of an answer is not one. The rest would not come the second
         // time, so it is not asked for again.
-        let whole = |answer: Result<(u16, Vec<u8>), ureq::Error>| match answer {
-            Ok((_, bytes)) if bytes.len() as u64 > self.most => Err(self.failed(format!(
-                "the answer is over {} MB, which is the most that is read",
-                self.most >> 20
-            ))),
-            answer => answer.map_err(|error| self.failed(error)),
+        let whole = |answer: Result<Served, ureq::Error>| match answer {
+            Ok((_, bytes)) if bytes.len() as u64 > self.most => Ok(None),
+            answer => answer.map(Some).map_err(|error| self.failed(error)),
         };
         let first = once();
         let again = match &first {
@@ -145,48 +170,295 @@ impl Endpoint {
         whole(once())
     }
 
+    /// The same for one question, whose answer has to fit.
+    fn send_one(&self, path: &str, body: Option<&Value>) -> Result<Served, BackendError> {
+        self.send(path, body)?.ok_or_else(|| {
+            self.failed(format!(
+                "the answer is over {} MB, which is the most that is read",
+                self.most >> 20
+            ))
+        })
+    }
+
     /// `GET`s a path. `None` is an answer of 404.
     pub fn get(&self, path: &str) -> Result<Option<Vec<u8>>, BackendError> {
-        match self.send(path, None)? {
+        match self.send_one(path, None)? {
             (200, body) => Ok(Some(body)),
             (404, _) => Ok(None),
             (status, _) => Err(self.failed(format!("answered {status}"))),
         }
     }
 
-    /// Calls a JSON-RPC method and gives its `result`.
-    fn call(&self, method: &str, params: Value) -> Result<Value, BackendError> {
-        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let (status, body) = self.send("", Some(&request))?;
-        let mut answer: Value = serde_json::from_slice(&body)
-            .map_err(|_| self.failed(format!("{method} answered {status} with no JSON")))?;
-        if let Some(error) = answer.get("error").filter(|error| !error.is_null()) {
-            let message: String = error["message"]
-                .as_str()
-                .unwrap_or("an error with no message")
-                .chars()
-                .take(200)
-                .collect();
-            if says_later(status, &error["code"], &message) {
-                return Err(self.failed(format!("{method}: {message}")));
-            }
-            return Err(BackendError::NotFound(format!(
-                "{} refused {method}: {}",
-                self.name,
-                message.replace(&self.url, &self.name)
-            )));
+    /// The `result` in a JSON-RPC answer. No result means that there is no
+    /// such thing.
+    fn read(&self, status: u16, call: &Call, answer: &Answer<'_>) -> Result<Json, BackendError> {
+        let Some(error) = &answer.error else {
+            return answer.result.map(ToOwned::to_owned).ok_or_else(|| {
+                BackendError::NotFound(format!("{} does not have {}", self.name, call.what))
+            });
+        };
+        let method = call.method;
+        let message: String = error["message"]
+            .as_str()
+            .unwrap_or("an error with no message")
+            .chars()
+            .take(200)
+            .collect();
+        if says_later(status, &error["code"], &message) {
+            return Err(self.failed(format!("{method}: {message}")));
         }
-        Ok(answer["result"].take())
+        Err(BackendError::NotFound(format!(
+            "{} refused {method}: {}",
+            self.name,
+            message.replace(&self.url, &self.name)
+        )))
+    }
+}
+
+/// The status and the body of an answer.
+type Served = (u16, Vec<u8>);
+
+/// JSON as it was served.
+type Json = Box<RawValue>;
+
+/// One JSON-RPC call.
+struct Call {
+    method: &'static str,
+    params: Value,
+    /// What it asks for, for the message that there is none.
+    what: String,
+}
+
+impl Call {
+    fn new(method: &'static str, params: Value, what: impl Into<String>) -> Self {
+        Self {
+            method,
+            params,
+            what: what.into(),
+        }
     }
 
-    /// [`call`](Self::call) where no result means there is no such thing.
-    fn find(&self, method: &str, params: Value, what: &str) -> Result<Value, BackendError> {
-        match self.call(method, params)? {
-            Value::Null => Err(BackendError::NotFound(format!(
-                "{} does not have {what}",
-                self.name
-            ))),
-            found => Ok(found),
+    fn chain_id() -> Self {
+        Self::new("eth_chainId", json!([]), "a chain id")
+    }
+
+    fn header(id: BlockId, full: bool) -> Self {
+        let (method, id, what) = match id {
+            BlockId::Latest => ("eth_getBlockByNumber", json!("latest"), "a head".into()),
+            BlockId::Finalized => (
+                "eth_getBlockByNumber",
+                json!("finalized"),
+                "a finalized block".into(),
+            ),
+            BlockId::Number(number) => (
+                "eth_getBlockByNumber",
+                json!(format!("{number:#x}")),
+                format!("block {number}"),
+            ),
+            BlockId::Hash(hash) => ("eth_getBlockByHash", json!(hash), format!("block {hash}")),
+        };
+        Self::new(method, json!([id, full]), what)
+    }
+
+    fn change_list(hash: B256) -> Self {
+        let what = "the block's change list";
+        Self::new(LISTS, json!([hash]), what)
+    }
+
+    fn receipts(hash: B256) -> Self {
+        let what = "the block's receipts";
+        Self::new("eth_getBlockReceipts", json!([hash]), what)
+    }
+
+    fn of(want: &Want) -> Self {
+        match want {
+            Want::Header(id) => Self::header(*id, false),
+            Want::ChangeList(hash) => Self::change_list(*hash),
+            Want::Proof { account, slots, at } => {
+                let slots: Vec<B256> = slots.iter().map(|slot| B256::from(*slot)).collect();
+                let params = json!([account, slots, { "blockHash": at }]);
+                Self::new("eth_getProof", params, "that state")
+            }
+            Want::Code { holder, at } => {
+                let params = json!([holder, { "blockHash": at }]);
+                Self::new("eth_getCode", params, "that code")
+            }
+        }
+    }
+
+    fn request(&self, id: usize) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": self.method, "params": self.params })
+    }
+}
+
+/// A JSON-RPC answer. The result can be megabytes, so it is passed on as it
+/// is, and only the check of it reads it.
+#[derive(Deserialize)]
+struct Answer<'a> {
+    #[serde(default)]
+    id: Value,
+    #[serde(borrow, default)]
+    result: Option<&'a RawValue>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+/// One node, which several calls can be sent to in one request.
+struct Node {
+    network: Network,
+    endpoint: Endpoint,
+    /// Whether it was seen to be on the network. The check is for a clear
+    /// message: data of another chain fails its checks anyway.
+    on_network: OnceLock<()>,
+    /// Whether it refused more than one call in a request.
+    one_by_one: OnceLock<()>,
+}
+
+impl Node {
+    fn new(network: Network, url: &str) -> Self {
+        Self {
+            network,
+            endpoint: Endpoint::new(url),
+            on_network: OnceLock::new(),
+            one_by_one: OnceLock::new(),
+        }
+    }
+
+    fn find(&self, call: Call) -> Result<Json, BackendError> {
+        let mut answers = self.ask(&[call]);
+        answers.pop().expect("each call has an answer")
+    }
+
+    /// The answer to each call, in their order.
+    fn ask(&self, calls: &[Call]) -> Vec<Result<Json, BackendError>> {
+        let some: Vec<&[Call]> = calls.chunks(BATCH).collect();
+        let answers = in_parallel(&some, |calls| self.together(calls));
+        answers.into_iter().flatten().collect()
+    }
+
+    /// Asks in one request. What only the batch was too much for is asked
+    /// again by itself.
+    fn together(&self, calls: &[Call]) -> Vec<Result<Json, BackendError>> {
+        let greets = self.on_network.get().is_none();
+        if self.one_by_one.get().is_some() || (calls.len() == 1 && !greets) {
+            return self.each(calls);
+        }
+        let failed = |error: BackendError| vec![Err(error); calls.len()];
+        // The number of a call is its place, and the greeting comes last.
+        let mut requests: Vec<Value> = (0..).zip(calls).map(|(id, it)| it.request(id)).collect();
+        if greets {
+            requests.push(Call::chain_id().request(calls.len()));
+        }
+        let (status, body) = match self.endpoint.send("", Some(&Value::Array(requests))) {
+            Ok(Some(answered)) => answered,
+            // Each answer can still be short enough by itself.
+            Ok(None) => return self.each(calls),
+            Err(error) => return failed(error),
+        };
+        let Ok(answers) = serde_json::from_slice::<Vec<Answer<'_>>>(&body) else {
+            // One answer for all of them, or none.
+            let one = serde_json::from_slice::<Answer<'_>>(&body);
+            let refused = one.map(|one| self.endpoint.read(status, &calls[0], &one));
+            return match refused {
+                Ok(Err(BackendError::NotFound(_))) => {
+                    let _ = self.one_by_one.set(());
+                    self.each(calls)
+                }
+                Ok(Err(later)) => failed(later),
+                _ if status == 429 || status >= 500 => {
+                    failed(self.endpoint.failed(format!("answered {status}")))
+                }
+                _ => self.each(calls),
+            };
+        };
+        let mut answers: HashMap<u64, Answer<'_>> = answers
+            .into_iter()
+            .filter_map(|answer| Some((answer.id.as_u64()?, answer)))
+            .collect();
+        if greets && let Some(id) = answers.remove(&(calls.len() as u64)) {
+            let id = self.endpoint.read(status, &Call::chain_id(), &id);
+            if let Err(other) = self.greeted(id) {
+                return failed(other);
+            }
+        }
+        let mut found: Vec<Option<Result<Json, BackendError>>> = (0..)
+            .zip(calls)
+            .map(|(id, call)| {
+                let answer = answers.remove(&id)?;
+                match self.endpoint.read(status, call, &answer) {
+                    Err(BackendError::Unreachable { .. }) => None,
+                    Err(BackendError::NotFound(why)) if is_too_much(&why) => None,
+                    read => Some(read),
+                }
+            })
+            .collect();
+        let again: Vec<&Call> = found
+            .iter()
+            .zip(calls)
+            .filter_map(|(found, call)| found.is_none().then_some(call))
+            .collect();
+        let again = in_parallel(&again, |call| self.alone(call));
+        let missing = found.iter_mut().filter(|found| found.is_none());
+        for (missing, answer) in missing.zip(again) {
+            *missing = Some(answer);
+        }
+        found.into_iter().flatten().collect()
+    }
+
+    fn each(&self, calls: &[Call]) -> Vec<Result<Json, BackendError>> {
+        if self.on_network.get().is_none()
+            && let Err(other) = self.greeted(self.alone(&Call::chain_id()))
+        {
+            return vec![Err(other); calls.len()];
+        }
+        in_parallel(calls, |call| self.alone(call))
+    }
+
+    fn alone(&self, call: &Call) -> Result<Json, BackendError> {
+        let (status, body) = self.endpoint.send_one("", Some(&call.request(1)))?;
+        let answer = serde_json::from_slice(&body).map_err(|_| {
+            let method = call.method;
+            self.endpoint
+                .failed(format!("{method} answered {status} with no JSON"))
+        })?;
+        self.endpoint.read(status, call, &answer)
+    }
+
+    /// Takes a node's chain id.
+    fn greeted(&self, id: Result<Json, BackendError>) -> Result<(), BackendError> {
+        let id = text(&id?).and_then(|id| u64::from_str_radix(id.strip_prefix("0x")?, 16).ok());
+        if id != Some(self.network.chain_id()) {
+            return Err(self.endpoint.failed(format!(
+                "is chain {}, and {} is chain {}",
+                id.map_or("unknown".into(), |id| id.to_string()),
+                self.network,
+                self.network.chain_id()
+            )));
+        }
+        let _ = self.on_network.set(());
+        Ok(())
+    }
+
+    fn header_rlp(&self, block: &[u8]) -> Result<Bytes, BackendError> {
+        wire::header_rlp(block).map(Bytes::from).map_err(|error| {
+            self.endpoint
+                .failed(format!("a header that is not one: {error}"))
+        })
+    }
+
+    fn hex(&self, value: &RawValue, what: &str) -> Result<Bytes, BackendError> {
+        text(value)
+            .and_then(|text| hex::decode(text).ok())
+            .map(Bytes::from)
+            .ok_or_else(|| self.endpoint.failed(format!("{what} that is not hex")))
+    }
+
+    /// The bytes a reader wants, from the answer that has them.
+    fn bytes(&self, want: &Want, answer: Json) -> Result<Bytes, BackendError> {
+        match want {
+            Want::Header(_) => self.header_rlp(answer.get().as_bytes()),
+            Want::Code { .. } => self.hex(&answer, "code"),
+            Want::ChangeList(_) | Want::Proof { .. } => Ok(bytes(answer).into()),
         }
     }
 }
@@ -212,15 +484,28 @@ fn says_later(status: u16, code: &Value, message: &str) -> bool {
         || WORDS.iter().any(|word| message.contains(word))
 }
 
+/// Whether an error is about how much was asked for in one request.
+fn is_too_much(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    ["batch", "too large", "response size"]
+        .iter()
+        .any(|word| message.contains(word))
+}
+
+fn bytes(json: Json) -> Vec<u8> {
+    String::from(Box::<str>::from(json)).into_bytes()
+}
+
+fn text(json: &RawValue) -> Option<&str> {
+    serde_json::from_str(json.get()).ok()
+}
+
 /// A node reached over JSON-RPC. What it serves is checked by
 /// [`State`](crate::State), so any node will do, and a wrong one is caught.
 pub struct VerifiedRpc {
-    network: Network,
-    rpc: Endpoint,
+    rpc: Node,
     /// Where Change Lists come from when `rpc` does not keep them.
-    change_lists: Option<Endpoint>,
-    /// Whether the endpoints were seen to be on the network.
-    on_network: OnceLock<()>,
+    change_lists: Option<Node>,
 }
 
 impl VerifiedRpc {
@@ -229,86 +514,50 @@ impl VerifiedRpc {
     /// round. Nothing is sent until something is asked.
     pub fn new(network: Network, rpc_url: &str, bal_rpc_url: Option<&str>) -> Self {
         Self {
-            network,
-            rpc: Endpoint::new(rpc_url),
-            change_lists: bal_rpc_url.map(Endpoint::new),
-            on_network: OnceLock::new(),
+            rpc: Node::new(network, rpc_url),
+            change_lists: bal_rpc_url.map(|url| Node::new(network, url)),
         }
     }
 
-    /// The endpoint, once it was seen to be on the right chain. The check is
-    /// for a clear message: data of another chain fails its checks anyway.
-    fn rpc(&self) -> Result<&Endpoint, BackendError> {
-        if self.on_network.get().is_none() {
-            for endpoint in [Some(&self.rpc), self.change_lists.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                let id = endpoint.call("eth_chainId", json!([]))?;
-                let id = quantity(&id);
-                if id != Some(self.network.chain_id()) {
-                    return Err(endpoint.failed(format!(
-                        "is chain {}, and {} is chain {}",
-                        id.map_or("unknown".into(), |id| id.to_string()),
-                        self.network,
-                        self.network.chain_id()
-                    )));
-                }
-            }
-            let _ = self.on_network.set(());
-        }
-        Ok(&self.rpc)
-    }
-
-    fn block_object(&self, id: BlockId, full: bool) -> Result<Value, BackendError> {
-        let (method, id, what) = match id {
-            BlockId::Latest => ("eth_getBlockByNumber", json!("latest"), "a head".into()),
-            BlockId::Finalized => (
-                "eth_getBlockByNumber",
-                json!("finalized"),
-                "a finalized block".into(),
-            ),
-            BlockId::Number(number) => (
-                "eth_getBlockByNumber",
-                json!(format!("{number:#x}")),
-                format!("block {number}"),
-            ),
-            BlockId::Hash(hash) => ("eth_getBlockByHash", json!(hash), format!("block {hash}")),
+    /// The answer to each call, in their order, from the node that has it.
+    fn ask(&self, calls: Vec<Call>) -> Vec<Result<Json, BackendError>> {
+        let Some(node) = &self.change_lists else {
+            return self.rpc.ask(&calls);
         };
-        self.rpc()?.find(method, json!([id, full]), &what)
+        let is_list: Vec<bool> = calls.iter().map(|call| call.method == LISTS).collect();
+        let (lists, others): (Vec<Call>, Vec<Call>) =
+            calls.into_iter().partition(|call| call.method == LISTS);
+        let (lists, others) = thread::scope(|scope| {
+            let lists = scope.spawn(|| node.ask(&lists));
+            let others = self.rpc.ask(&others);
+            match lists.join() {
+                Ok(lists) => (lists, others),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        });
+        let (mut lists, mut others) = (lists.into_iter(), others.into_iter());
+        let next = |list| if list { lists.next() } else { others.next() };
+        is_list.into_iter().filter_map(next).collect()
     }
 
-    fn header_rlp(&self, block: &Value) -> Result<Bytes, BackendError> {
-        wire::header_rlp(&bytes(block))
-            .map(Bytes::from)
-            .map_err(|error| {
-                self.rpc
-                    .failed(format!("a header that is not one: {error}"))
-            })
-    }
-
-    fn hex(&self, value: &Value, what: &str) -> Result<Bytes, BackendError> {
-        value
-            .as_str()
-            .and_then(|text| hex::decode(text).ok())
-            .map(Bytes::from)
-            .ok_or_else(|| self.rpc.failed(format!("{what} that is not hex")))
+    fn one(&self, want: Want) -> Result<Bytes, BackendError> {
+        let mut answers = self.fetch_batch(&[want]);
+        answers.pop().expect("each want has an answer")
     }
 }
 
-fn bytes(value: &Value) -> Vec<u8> {
-    value.to_string().into_bytes()
-}
-
-fn quantity(value: &Value) -> Option<u64> {
-    u64::from_str_radix(value.as_str()?.strip_prefix("0x")?, 16).ok()
+/// The transactions of a block object.
+#[derive(Deserialize)]
+struct Body {
+    transactions: Json,
 }
 
 impl StateBackend for VerifiedRpc {
     fn capabilities(&self) -> Capabilities {
+        let name = self.rpc.endpoint.name();
         let name = match &self.change_lists {
-            Some(lists) => format!("{}, change lists from {}", self.rpc.name(), lists.name()),
-            None => self.rpc.name().into(),
+            Some(lists) => format!("{name}, change lists from {}", lists.endpoint.name()),
+            None => name.into(),
         };
         Capabilities { name, live: true }
     }
@@ -318,88 +567,64 @@ impl StateBackend for VerifiedRpc {
     }
 
     fn header(&self, id: BlockId) -> Result<Bytes, BackendError> {
-        self.header_rlp(&self.block_object(id, false)?)
+        self.one(Want::Header(id))
     }
 
     fn block(&self, hash: B256) -> Result<ServedBlock, BackendError> {
-        let rpc = self.rpc()?;
-        let lists = self.change_lists.as_ref().unwrap_or(rpc);
-        // Three requests that do not depend on each other. All are by hash,
-        // so a reorg in between cannot mix two blocks.
-        let (block, receipts, change_list) = thread::scope(|scope| {
-            let receipts = scope.spawn(|| {
-                rpc.find(
-                    "eth_getBlockReceipts",
-                    json!([hash]),
-                    "the block's receipts",
-                )
-            });
-            let change_list = scope.spawn(|| {
-                lists.find(
-                    "eth_getBlockAccessList",
-                    json!([hash]),
-                    "the block's change list",
-                )
-            });
-            let block = self.block_object(BlockId::Hash(hash), true);
-            let died = |_| Err(rpc.failed("the request stopped"));
-            (
-                block,
-                receipts.join().unwrap_or_else(died),
-                change_list.join().unwrap_or_else(died),
-            )
-        });
+        // All are by hash, so a reorg in between cannot mix two blocks.
+        let answers = self.ask(vec![
+            Call::header(BlockId::Hash(hash), true),
+            Call::receipts(hash),
+            Call::change_list(hash),
+        ]);
+        let [block, receipts, change_list] =
+            <[_; 3]>::try_from(answers).expect("each call has an answer");
         let block = block?;
+        let body: Body = serde_json::from_str(block.get())
+            .map_err(|_| self.rpc.endpoint.failed("a block without transactions"))?;
         Ok(ServedBlock {
-            header_rlp: self.header_rlp(&block)?,
-            change_list: bytes(&change_list?),
-            transactions: bytes(&block["transactions"]),
-            receipts: bytes(&receipts?),
+            header_rlp: self.rpc.header_rlp(block.get().as_bytes())?,
+            change_list: bytes(change_list?),
+            transactions: bytes(body.transactions),
+            receipts: bytes(receipts?),
         })
     }
 
+    fn change_list(&self, hash: B256) -> Result<Vec<u8>, BackendError> {
+        self.one(Want::ChangeList(hash)).map(Vec::from)
+    }
+
     fn proof(&self, account: Address, slots: &[U256], at: B256) -> Result<Vec<u8>, BackendError> {
-        let slots: Vec<B256> = slots.iter().map(|slot| B256::from(*slot)).collect();
-        self.rpc()?
-            .find(
-                "eth_getProof",
-                json!([account, slots, { "blockHash": at }]),
-                "that state",
-            )
-            .map(|proof| bytes(&proof))
+        let slots = slots.to_vec();
+        self.one(Want::Proof { account, slots, at }).map(Vec::from)
     }
 
     fn code(&self, _: B256, holder: Address, at: B256) -> Result<Bytes, BackendError> {
-        let code = self.rpc()?.find(
-            "eth_getCode",
-            json!([holder, { "blockHash": at }]),
-            "that code",
-        )?;
-        self.hex(&code, "code")
+        self.one(Want::Code { holder, at })
     }
 
     fn call(&self, to: Address, data: &[u8], at: B256) -> Result<Bytes, BackendError> {
         let call = json!({ "to": to, "data": hex::encode_prefixed(data) });
-        let result =
-            self.rpc()?
-                .find("eth_call", json!([call, { "blockHash": at }]), "that call")?;
-        self.hex(&result, "a call result")
+        let params = json!([call, { "blockHash": at }]);
+        let result = self.rpc.find(Call::new("eth_call", params, "that call"))?;
+        self.rpc.hex(&result, "a call result")
     }
 
     fn block_of(&self, transaction: B256) -> Result<Option<B256>, BackendError> {
-        let found = self.rpc()?.find(
-            "eth_getTransactionByHash",
-            json!([transaction]),
-            &format!("transaction {transaction}"),
-        )?;
-        match &found["blockHash"] {
-            Value::Null => Ok(None),
-            hash => hash
-                .as_str()
-                .and_then(|hash| hash.parse().ok())
-                .map(Some)
-                .ok_or_else(|| self.rpc.failed("a block hash that is not one")),
+        let method = "eth_getTransactionByHash";
+        let what = format!("transaction {transaction}");
+        let found = self
+            .rpc
+            .find(Call::new(method, json!([transaction]), what))?;
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Place {
+            #[serde(default)]
+            block_hash: Option<B256>,
         }
+        serde_json::from_str::<Place>(found.get())
+            .map(|place| place.block_hash)
+            .map_err(|_| self.rpc.endpoint.failed("a block hash that is not one"))
     }
 
     fn subscribe(&self, after: B256, wait: Duration) -> Result<B256, BackendError> {
@@ -413,11 +638,190 @@ impl StateBackend for VerifiedRpc {
             thread::sleep(left.min(POLL));
         }
     }
+
+    fn fetch_batch(&self, wants: &[Want]) -> Vec<Result<Bytes, BackendError>> {
+        let answers = self.ask(wants.iter().map(Call::of).collect());
+        let answers = wants.iter().zip(answers);
+        answers
+            .map(|(want, answer)| self.rpc.bytes(want, answer?))
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::served::Served;
+
+    /// A node that answers `eth_getCode` with the holder's address.
+    fn answer(call: &Value) -> Value {
+        let result = match call["method"].as_str().unwrap() {
+            "eth_chainId" => json!("0x88bb0"),
+            "eth_getCode" => call["params"][0].clone(),
+            other => panic!("{other}"),
+        };
+        json!({ "jsonrpc": "2.0", "id": call["id"], "result": result })
+    }
+
+    fn codes(count: u8) -> Vec<Want> {
+        let holder = Address::repeat_byte;
+        let at = B256::ZERO;
+        (1..=count)
+            .map(|of| Want::Code {
+                holder: holder(of),
+                at,
+            })
+            .collect()
+    }
+
+    /// Whether each code came from the account it was asked of.
+    fn right(answers: &[Result<Bytes, BackendError>]) -> bool {
+        let is_it = |(of, code): (u8, &Result<Bytes, BackendError>)| {
+            code.as_ref().is_ok_and(|code| code[..] == [of; 20])
+        };
+        (1..).zip(answers).all(is_it)
+    }
+
+    fn sizes(node: &Served) -> Vec<usize> {
+        let size = |body: Vec<u8>| match serde_json::from_slice(&body).unwrap() {
+            Value::Array(calls) => calls.len(),
+            _ => 0,
+        };
+        node.bodies().into_iter().map(size).collect()
+    }
+
+    #[test]
+    fn many_questions_are_one_request_with_the_greeting_in_it() {
+        let node = Served::by(|_, body| {
+            let calls: Vec<Value> = serde_json::from_slice(body).unwrap();
+            // A node may answer in any order.
+            let answers: Vec<Value> = calls.iter().rev().map(answer).collect();
+            (200, json!(answers).to_string())
+        });
+        let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        assert!(right(&rpc.fetch_batch(&codes(10))));
+        assert_eq!(sizes(&node), [11]);
+        // The node is known by now, and too much for one request is several.
+        assert!(right(&rpc.fetch_batch(&codes(60))));
+        let mut more = sizes(&node)[1..].to_vec();
+        more.sort_unstable();
+        assert_eq!(more, [12, 24, 24]);
+    }
+
+    /// Some nodes take one call at a time and say so in one answer.
+    #[test]
+    fn a_node_that_takes_no_batch_is_asked_one_by_one() {
+        let node = Served::by(|_, body| {
+            let said = match serde_json::from_slice(body).unwrap() {
+                Value::Array(_) => {
+                    json!({ "id": null, "error": { "code": -32600, "message": "no batches" } })
+                }
+                call => answer(&call),
+            };
+            (200, said.to_string())
+        });
+        let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        assert!(right(&rpc.fetch_batch(&codes(5))));
+        // It is not tried again: one refused batch, the greeting and five.
+        assert!(right(&rpc.fetch_batch(&codes(5))));
+        assert_eq!(sizes(&node).iter().filter(|size| **size > 0).count(), 1);
+        assert_eq!(node.bodies().len(), 12);
+    }
+
+    /// Answers that are too long together can each be short enough. One that
+    /// is too long by itself is refused, and the node is not to blame for it.
+    #[test]
+    fn a_batch_whose_answers_are_too_long_together_is_asked_one_by_one() {
+        let node = Served::by(|_, body| {
+            let said = match serde_json::from_slice(body).unwrap() {
+                Value::Array(calls) => json!(calls.iter().map(answer).collect::<Vec<_>>()),
+                call => answer(&call),
+            };
+            (200, said.to_string())
+        });
+        let mut rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        let one = answer(&Call::of(&codes(1)[0]).request(1)).to_string().len();
+        rpc.rpc.endpoint.most = one as u64;
+        assert!(right(&rpc.fetch_batch(&codes(5))));
+
+        rpc.rpc.endpoint.most -= 1;
+        for answer in rpc.fetch_batch(&codes(5)) {
+            let error = answer.unwrap_err().to_string();
+            assert!(error.contains("the answer is over"), "{error}");
+        }
+    }
+
+    /// One question of a batch is refused for the size of the others, one
+    /// for the moment, one is left out, and one has no answer at all.
+    #[test]
+    fn what_a_batch_was_too_much_for_is_asked_again_by_itself() {
+        let node = Served::by(|_, body| {
+            let error = |call: &Value, message: &str| json!({ "id": call["id"], "error": { "code": -32000, "message": message } });
+            let gone = |call: &Value| call["params"][0] == json!(Address::repeat_byte(4));
+            let said = match serde_json::from_slice(body).unwrap() {
+                Value::Array(calls) => json!(
+                    calls
+                        .iter()
+                        .enumerate()
+                        .filter(|(at, _)| *at != 2)
+                        .map(|(at, call)| match at {
+                            0 => error(call, "response too large"),
+                            1 => error(call, "rate limit reached"),
+                            _ if gone(call) => error(call, "header not found"),
+                            _ => answer(call),
+                        })
+                        .collect::<Vec<_>>()
+                ),
+                call => answer(&call),
+            };
+            (200, said.to_string())
+        });
+        let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        let mut answers = rpc.fetch_batch(&codes(6));
+        let gone = answers.remove(3).unwrap_err();
+        assert!(matches!(gone, BackendError::NotFound(_)), "{gone}");
+        answers.insert(3, Ok(Address::repeat_byte(4).0.into()));
+        assert!(right(&answers), "{answers:?}");
+        assert_eq!(node.bodies().len(), 4);
+    }
+
+    #[test]
+    fn a_node_of_another_chain_answers_nothing() {
+        let node = Served::by(|_, body| {
+            let calls: Vec<Value> = serde_json::from_slice(body).unwrap();
+            let mut answers: Vec<Value> = calls.iter().map(answer).collect();
+            answers.last_mut().unwrap()["result"] = json!("0x1");
+            (200, json!(answers).to_string())
+        });
+        let rpc = VerifiedRpc::new(Network::Hoodi, &node.url, None);
+        for answer in rpc.fetch_batch(&codes(3)) {
+            let error = answer.unwrap_err().to_string();
+            assert!(error.contains("is chain 1, and hoodi"), "{error}");
+        }
+    }
+
+    /// Change Lists can come from another node, in the same batch.
+    #[test]
+    fn each_question_goes_to_the_node_that_has_the_answer() {
+        let node = |list: &'static str| {
+            Served::by(move |_, body| {
+                let calls: Vec<Value> = serde_json::from_slice(body).unwrap();
+                let one = |call: &Value| match call["method"].as_str() {
+                    Some(LISTS) => json!({ "id": call["id"], "result": [list] }),
+                    _ => answer(call),
+                };
+                let answers: Vec<Value> = calls.iter().map(one).collect();
+                (200, json!(answers).to_string())
+            })
+        };
+        let (rpc, lists) = (node("wrong"), node("right"));
+        let rpc = VerifiedRpc::new(Network::Hoodi, &rpc.url, Some(&lists.url));
+        let mut wants = codes(2);
+        wants.insert(1, Want::ChangeList(B256::ZERO));
+        let mut answers = rpc.fetch_batch(&wants);
+        assert_eq!(answers.remove(1).unwrap()[..], *b"[\"right\"]");
+        assert!(right(&answers));
+    }
 
     /// A key in the path, the query or the user part is never printed.
     #[test]

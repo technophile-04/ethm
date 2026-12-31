@@ -1,6 +1,6 @@
 //! The Change List value and the grade of its values.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 use alloy_eip7928::{AccountChanges, BlockAccessIndex};
 use alloy_primitives::{B256, U256, keccak256};
@@ -19,12 +19,13 @@ pub enum ValueGrade {
 /// order the block committed to.
 ///
 /// The fields are private so that the grade cannot be forged: a list graded
-/// [`ValueGrade::Chain`] only comes out of [`verify::change_list`].
+/// [`ValueGrade::Chain`] only comes out of [`verify::change_list`]. A clone
+/// shares the changes.
 ///
 /// [`verify::change_list`]: crate::verify::change_list
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangeList {
-    accounts: Vec<AccountChanges>,
+    accounts: Arc<[AccountChanges]>,
     hash: B256,
     grade: ValueGrade,
 }
@@ -48,7 +49,7 @@ impl ChangeList {
         }
         one_change_per_place(&accounts)?;
         Ok(Self {
-            accounts,
+            accounts: accounts.into(),
             hash: keccak256(rlp),
             grade,
         })

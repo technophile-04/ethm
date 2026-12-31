@@ -1,0 +1,9 @@
+{
+  "about": "A search for one account forgets the others that have a layout, so a write that shows it wrong takes no name away.",
+  "file": "crates/ethm-core/src/decode.rs",
+  "find": "asked.iter().copied().chain(layouts.accounts()).collect()",
+  "replace": "asked.clone()",
+  "package": "ethm-core",
+  "test": "decode",
+  "caught_by": "a_contradiction_reaches_every_account_that_uses_the_file"
+}

@@ -13,14 +13,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_primitives::{B256, Bytes, U256, keccak256};
 use ethm_eip8317::{BytesKeyEnc, HashOrder, SlotPath};
 use ethm_state::StateReader;
 
 use crate::{
     env::BlockEnv,
-    record::Within,
-    run::{Outcome, ViewError, ViewEval, ViewSpec, eval, trial},
+    run::{Outcome, ViewError, ViewEval, ViewSpec, eval},
+    trial::{Place, Trials},
 };
 
 /// Random values per slot. One range of bits out of 256 agrees with a `bool`
@@ -143,13 +143,9 @@ fn test(
         return Ok(Err(NotGetter::MoreThanStorage));
     }
     let seed = state.point().block;
-    let within = Within {
-        accounts: reads.accounts(),
-        slots: &reads.slots,
-    };
-    let run = |changed: &[((Address, U256), U256)]| -> Result<Said, ViewError> {
-        let slots = changed.iter().copied().collect();
-        Ok(match trial(state, env, call, slots, &within)? {
+    let mut trials = Trials::new(state, env, call, reads);
+    let mut run = |changed: &[(Place, U256)]| -> Result<Said, ViewError> {
+        Ok(match trials.run(changed)? {
             Some(Outcome::Returned(bytes)) if bytes.is_empty() => Said::Nothing,
             Some(ref returned @ Outcome::Returned(_)) => {
                 word(returned).map_or(Said::Other, Said::Word)
@@ -180,7 +176,7 @@ fn test(
     }
     let computed = NotGetter::Computed {
         slots: reads.slots.len(),
-        accounts: within.accounts.len(),
+        accounts: reads.accounts().len(),
     };
     let Some((slot, lo, bits)) = found else {
         return Ok(Err(computed));
@@ -273,10 +269,10 @@ fn random(seed: B256, slot: U256, trial: u64) -> U256 {
     keccak256(bytes).into()
 }
 
-/// The ranges of bits that every trial so far agrees with, as the most bits
-/// there can be from each lowest bit.
+/// The ranges of bits that every trial so far agrees with: a lowest bit, and
+/// the most bits there can be from it.
 #[derive(Default)]
-struct Ranges(BTreeMap<u16, u16>);
+struct Ranges(Vec<(u16, u16)>);
 
 impl Ranges {
     fn all() -> Self {
@@ -284,7 +280,7 @@ impl Ranges {
     }
 
     fn keep(&mut self, value: U256, returned: U256) {
-        self.0.retain(|lo, bits| {
+        self.0.retain_mut(|(lo, bits)| {
             let differs = (value >> usize::from(*lo)) ^ returned;
             *bits = (*bits).min(differs.trailing_zeros() as u16);
             // What is returned has nothing above the range.

@@ -1,0 +1,9 @@
+{
+  "about": "What one trial of a getter loaded and wrote is still there in the next one.",
+  "file": "crates/ethm-views/src/trial.rs",
+  "find": "drop(self.evm.finalize());",
+  "replace": "",
+  "package": "ethm-views",
+  "test": "getters",
+  "caught_by": "a_getter_names_its_key_its_place_and_its_bits"
+}

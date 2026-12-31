@@ -5,6 +5,10 @@
 //! prior values would sharpen the answer, and decodes with whichever of them
 //! the caller got. So a caller that asks and then decodes searches once.
 //!
+//! [`prepare_for`] is the same for a few accounts. It may stop as soon as
+//! their writes have a place, and its [`AccountFacts`] hold what the whole
+//! stream says of those accounts, byte for byte.
+//!
 //! Decoding is total: it never fails on a block. Whatever it cannot place or
 //! name becomes a dark write, and a dark write is still a Fact.
 
@@ -14,6 +18,7 @@ use alloc::{
     vec::Vec,
 };
 
+use alloy_eip7928::AccountChanges;
 use alloy_primitives::{Address, B256, U256, keccak256};
 use ethm_eip8317::{
     Contradiction, Hit, LayoutEnvelope, LayoutId, Located, NameGrade, NameGrades, NamedValue,
@@ -23,12 +28,12 @@ use ethm_eip8317::{
 use crate::{
     canon::fact_order,
     fact::{
-        Coord, Coverage, FORMAT, Fact, FactKind, FactStream, KeyOrigin, Naming, PlaceGrade,
-        StorageFact, StreamHeader,
+        Coord, Coverage, CrossCheck, FORMAT, Fact, FactKind, FactStream, KeyOrigin, Naming,
+        PlaceGrade, StorageFact, StreamHeader,
     },
     hints::HintSet,
     input::BlockInput,
-    search::{Found, Search},
+    search::{Found, Scope, Search},
     sets::{Assignment, LayoutSet, Prestate},
     standards::cross_check,
 };
@@ -67,13 +72,84 @@ pub fn prepare<'a>(
     layouts: &'a LayoutSet,
     hints: &'a HintSet,
 ) -> PreparedBlock<'a> {
-    let (search, found) = Search::run(input, layouts, hints);
+    search(input, layouts, hints, Scope::Block)
+}
+
+/// [`prepare`] for the writes of `accounts` alone, which is far less work
+/// when their layouts or an early stage place all of them.
+pub fn prepare_for<'a>(
+    input: &'a BlockInput,
+    layouts: &'a LayoutSet,
+    hints: &'a HintSet,
+    accounts: &[Address],
+) -> PreparedAccounts<'a> {
+    let asked: BTreeSet<Address> = accounts.iter().copied().collect();
+    // A write of another account can show a layout wrong, and that takes
+    // names away from these.
+    let scope = asked.iter().copied().chain(layouts.accounts()).collect();
+    PreparedAccounts {
+        block: search(input, layouts, hints, Scope::Accounts(scope)),
+        asked,
+    }
+}
+
+fn search<'a>(
+    input: &'a BlockInput,
+    layouts: &'a LayoutSet,
+    hints: &'a HintSet,
+    scope: Scope,
+) -> PreparedBlock<'a> {
+    let (search, found) = Search::run(input, layouts, hints, scope);
     PreparedBlock {
         input,
         layouts,
         hints,
         search,
         found,
+    }
+}
+
+/// A block whose key search is done for some accounts, see [`prepare_for`].
+pub struct PreparedAccounts<'a> {
+    block: PreparedBlock<'a>,
+    asked: BTreeSet<Address>,
+}
+
+/// What a [`FactStream`] says of some accounts. It is no stream: it has no
+/// header, no digest and no encoding, so nobody can take it for the block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountFacts {
+    /// Their Facts, in the order of the stream.
+    pub facts: Vec<Fact>,
+    /// Everything the block showed wrong, as in the stream. The write can be
+    /// another account's.
+    pub contradictions: Vec<(LayoutId, Contradiction)>,
+    /// The checks of their events, in the order of the stream.
+    pub checks: Vec<CrossCheck>,
+}
+
+impl PreparedAccounts<'_> {
+    /// The part of [`PreparedBlock::needs`] that is about these accounts.
+    pub fn needs(&self) -> NeedSet {
+        let mut needs = self.block.needs();
+        needs
+            .slots
+            .retain(|(account, _)| self.asked.contains(account));
+        needs.codes.retain(|account| self.asked.contains(account));
+        needs
+    }
+
+    /// What [`PreparedBlock::decode`] says of these accounts with the same
+    /// prior values.
+    pub fn decode(&self, prestate: &Prestate) -> AccountFacts {
+        let holds = |account: Address| self.asked.contains(&account);
+        let (mut facts, contradictions) = self.block.facts(prestate);
+        facts.retain(|fact| holds(fact.account));
+        AccountFacts {
+            checks: cross_check(self.block.input, &facts, holds),
+            facts,
+            contradictions,
+        }
     }
 }
 
@@ -108,10 +184,16 @@ struct Reading<'a> {
 }
 
 impl PreparedBlock<'_> {
+    /// What the Change List has of the accounts in scope.
+    fn accounts(&self) -> impl Iterator<Item = &AccountChanges> {
+        let accounts = self.input.change_list().accounts().iter();
+        accounts.filter(|account| self.search.scope().holds(account.address))
+    }
+
     /// Lists the prior values that would sharpen the answer for this block.
     pub fn needs(&self) -> NeedSet {
         let mut slots: BTreeSet<(Address, U256)> = BTreeSet::new();
-        for account in self.input.change_list().accounts() {
+        for account in self.accounts() {
             for change in &account.storage_changes {
                 slots.insert((account.address, change.slot));
                 let Some((path, _)) = self.place(&self.found, account.address, change.slot) else {
@@ -147,12 +229,34 @@ impl PreparedBlock<'_> {
     /// The same block, layouts, hints and prior values always give the same
     /// bytes.
     pub fn decode(&self, prestate: &Prestate) -> FactStream {
+        let (facts, contradictions) = self.facts(prestate);
+        FactStream {
+            header: StreamHeader {
+                format: FORMAT,
+                chain_id: self.input.chain_id(),
+                block_number: self.input.number(),
+                block_hash: self.input.hash(),
+                value: self.input.value(),
+                change_list: self.input.change_list().hash(),
+                layout_set: self.layouts.root(),
+                hint_set: self.hints.root(),
+                prestate: prestate.root(),
+                coverage: Coverage::of(&facts),
+                checks: cross_check(self.input, &facts, |_| true),
+            },
+            facts,
+            contradictions,
+        }
+    }
+
+    /// The Facts of the accounts in scope, and what their writes show wrong.
+    fn facts(&self, prestate: &Prestate) -> (Vec<Fact>, Vec<(LayoutId, Contradiction)>) {
         let found: Cow<'_, Found> = self.search.with_code(&self.found, prestate);
         let mut drafts: Vec<Draft> = Vec::new();
         // What each layout was shown wrong about, by layout and Fact order.
         let mut wrong: Vec<((LayoutId, u32, Address, U256), Observation)> = Vec::new();
         let mut readings: Vec<Reading<'_>> = Vec::new();
-        for account in self.input.change_list().accounts() {
+        for account in self.accounts() {
             let address = account.address;
             for slot in &account.storage_changes {
                 let place = self.place(&found, address, slot.slot);
@@ -283,23 +387,7 @@ impl PreparedBlock<'_> {
         }
         let mut facts: Vec<Fact> = drafts.into_iter().map(|draft| draft.fact).collect();
         facts.sort_by_key(fact_order);
-        FactStream {
-            header: StreamHeader {
-                format: FORMAT,
-                chain_id: self.input.chain_id(),
-                block_number: self.input.number(),
-                block_hash: self.input.hash(),
-                value: self.input.value(),
-                change_list: self.input.change_list().hash(),
-                layout_set: self.layouts.root(),
-                hint_set: self.hints.root(),
-                prestate: prestate.root(),
-                coverage: Coverage::of(&facts),
-                checks: cross_check(self.input, &facts),
-            },
-            facts,
-            contradictions,
-        }
+        (facts, contradictions)
     }
 
     /// The place the search found for a slot an account wrote.

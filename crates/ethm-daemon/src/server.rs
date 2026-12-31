@@ -18,13 +18,13 @@ use ethm_registry::{Pinned, Registry};
 use ethm_state::{Endpoints, Network, OpenError, State, in_parallel};
 
 use crate::{
-    answer::{Reader, line},
+    answer::{Answered, Reader, line},
     home::Home,
     protocol::{
         Failed, FailedKind, NetworkLine, PROTOCOL, Read, RegistryAt, RegistryLine, Reply, Request,
         SessionLine, Status,
     },
-    session::{Session, check_name, usage},
+    session::{Note, Session, check_name, usage},
     wire::{MAX_REPLY, MAX_REQUEST, Wire},
 };
 
@@ -312,11 +312,9 @@ impl Server {
                 let session = self.session(&read.session)?;
                 let state = self.state(&read)?;
                 let registry = self.registry(&read)?;
-                let (registry, no_registry) = pinned(registry.as_deref())?;
-                let reader = Reader::new(&state, &session, &read, registry, no_registry)?;
-                let (answer, notes) = reader.answer()?;
-                let problem = state.head()?.problem;
-                let reply = encode(&Reply::Answer { answer, problem })?;
+                let registry = pinned(registry.as_deref())?;
+                let (reply, notes) = answered(&state, &session, &read, registry)?;
+                let reply = encode(&reply)?;
                 held(&session).keep(notes, &self.home.session(&read.session))?;
                 Ok(reply)
             }
@@ -462,4 +460,183 @@ fn encode(reply: &Reply) -> Result<Vec<u8>, Failed> {
     }
     bytes.push(b'\n');
     Ok(bytes)
+}
+
+/// The reply to one read, and what its session is to remember.
+///
+/// The answer comes with what was wrong with the head it was held against.
+/// To look again could take a request, and could fail an answer that is here
+/// already.
+fn answered(
+    state: &State,
+    session: &Mutex<Session>,
+    read: &Read,
+    (registry, no_registry): (Option<Arc<Pinned>>, Option<String>),
+) -> Result<(Reply, Vec<Note>), Failed> {
+    let reader = Reader::new(state, session, read, registry, no_registry)?;
+    let Answered {
+        answer,
+        problem,
+        notes,
+    } = reader.answer()?;
+    Ok((Reply::Answer { answer, problem }, notes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::Path,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread::{self, ThreadId},
+    };
+
+    use alloy_primitives::{Address, address};
+    use ethm_state::{
+        Anchor, BackendError, BlockId, FixtureBackend, HeadTrust, RecordedHead, Store, TrustError,
+        TrustedHead,
+    };
+
+    use super::*;
+    use crate::protocol::{Baseline, Target, Verb};
+
+    /// The proxy that the recording is about.
+    const PROXY: Address = address!("d5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d");
+
+    /// The heads of a recording, asked for `most` times and then refused.
+    struct Leaving {
+        heads: RecordedHead,
+        asked: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl TrustedHead for Leaving {
+        fn anchor(&self) -> Result<Option<Anchor>, TrustError> {
+            let asked = self.asked.fetch_add(1, Ordering::Relaxed);
+            if asked < self.most.load(Ordering::Relaxed) {
+                return self.heads.anchor();
+            }
+            Err(TrustError::Refused {
+                what: "a head",
+                why: "it was asked for after the answer".into(),
+            })
+        }
+
+        fn trust(&self) -> HeadTrust {
+            self.heads.trust()
+        }
+    }
+
+    /// The heads of a recording for one thread. Every other one is told that
+    /// the source is away.
+    struct OnlyFor {
+        heads: RecordedHead,
+        thread: ThreadId,
+    }
+
+    impl TrustedHead for OnlyFor {
+        fn anchor(&self) -> Result<Option<Anchor>, TrustError> {
+            if thread::current().id() == self.thread {
+                return self.heads.anchor();
+            }
+            Err(TrustError::Backend(BackendError::Unreachable {
+                endpoint: "the beacon node".into(),
+                problem: "HTTP 429".into(),
+            }))
+        }
+
+        fn trust(&self) -> HeadTrust {
+            self.heads.trust()
+        }
+    }
+
+    fn recording() -> Arc<FixtureBackend> {
+        let dir = "../../fixtures/chains/hoodi-upgrade";
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+        Arc::new(FixtureBackend::open(dir, Network::Hoodi).unwrap())
+    }
+
+    fn over(chain: Arc<FixtureBackend>, trust: Arc<dyn TrustedHead>) -> State {
+        let nowhere = Store::new("/nowhere");
+        State::new(Network::Hoodi, chain.clone(), trust, chain, nowhere)
+    }
+
+    /// Asks what the proxy did in the newest block.
+    fn tail() -> Read {
+        Read {
+            session: "test".into(),
+            network: Network::Hoodi,
+            endpoints: Endpoints::default(),
+            registry: None,
+            layouts: Vec::new(),
+            block: BlockId::Latest,
+            delta: Baseline::Ignore,
+            verb: Verb::Tail {
+                contracts: vec![Target::Account(PROXY)],
+                from: None,
+                after: None,
+                wait_ms: 0,
+            },
+        }
+    }
+
+    /// Two sessions read one network. The trouble that one of them had with
+    /// the head is told in its own answer, whatever the other one sees.
+    #[test]
+    fn the_trouble_with_a_head_is_told_to_who_had_it() {
+        let chain = recording();
+        let trust = Arc::new(OnlyFor {
+            heads: RecordedHead(chain.clone()),
+            thread: thread::current().id(),
+        });
+        let state = over(chain, trust);
+        let (session, read) = (Mutex::default(), tail());
+        thread::scope(|scope| {
+            let troubled = scope.spawn(|| {
+                let told = |_: &i32| {
+                    let answer = answered(&state, &session, &read, (None, None));
+                    matches!(
+                        answer.unwrap().0,
+                        Reply::Answer {
+                            problem: Some(_),
+                            ..
+                        }
+                    )
+                };
+                (0..200).filter(told).count()
+            });
+            while !troubled.is_finished() {
+                assert_eq!(state.head().unwrap().problem, None);
+            }
+            assert_eq!(troubled.join().unwrap(), 200);
+        });
+    }
+
+    /// An answer that is ready is sent, whatever becomes of the head.
+    #[test]
+    fn nobody_asks_for_the_head_after_the_answer() {
+        let chain = recording();
+        let trust = Arc::new(Leaving {
+            heads: RecordedHead(chain.clone()),
+            asked: AtomicUsize::new(0),
+            most: AtomicUsize::new(usize::MAX),
+        });
+        let state = over(chain, trust.clone());
+        let (session, read) = (Mutex::default(), tail());
+        // The second time everything is known, so each time after it asks
+        // for the head as often.
+        let asks = || {
+            let before = trust.asked.load(Ordering::Relaxed);
+            Reader::new(&state, &session, &read, None, None)?.answer()?;
+            Ok::<_, Failed>(trust.asked.load(Ordering::Relaxed) - before)
+        };
+        asks().unwrap();
+        let takes = asks().unwrap();
+
+        let so_far = trust.asked.load(Ordering::Relaxed);
+        trust.most.store(so_far + takes, Ordering::Relaxed);
+        let (reply, _) = answered(&state, &session, &read, (None, None)).unwrap();
+        assert!(matches!(reply, Reply::Answer { problem: None, .. }));
+        // The next one does need the head.
+        assert!(answered(&state, &session, &read, (None, None)).is_err());
+    }
 }

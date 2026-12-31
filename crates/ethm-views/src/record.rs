@@ -5,7 +5,10 @@
 //! sees each instruction, so it knows what of an account was asked for, what
 //! was asked of the block, and what was hashed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Mutex, PoisonError},
+};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 use ethm_state::{StateError, StateReader};
@@ -30,25 +33,9 @@ use crate::{
 const PREIMAGE: usize = 1_024;
 /// The most hashes kept of one run.
 const PREIMAGES: usize = 10_000;
-
-/// What a run takes for true that the state does not say.
-#[derive(Default)]
-pub(crate) struct Assumed<'a> {
-    /// Slots read as another value than the one they have.
-    pub(crate) slots: BTreeMap<(Address, U256), U256>,
-    /// What the run has to do with. A made-up value can lead it anywhere,
-    /// and nothing is fetched for that.
-    pub(crate) within: Option<&'a Within<'a>>,
-}
-
-/// What an earlier run read.
-pub(crate) struct Within<'a> {
-    /// A run that loads another account ends there.
-    pub(crate) accounts: BTreeSet<Address>,
-    /// Another slot of these accounts holds a made-up value too, so an answer
-    /// that is taken from it is seen to be another one.
-    pub(crate) slots: &'a BTreeSet<(Address, U256)>,
-}
+/// Codes kept ready to run. One is at most 64 KiB, and an eighth of that says
+/// where it can jump to.
+const CODES: usize = 256;
 
 /// A failed read, on its way through the EVM.
 #[derive(Debug, thiserror::Error)]
@@ -65,11 +52,66 @@ pub(crate) enum Unread {
 
 impl DBErrorMarker for Unread {}
 
+/// An account as the EVM takes it, without its code.
+pub(crate) fn account(
+    state: &StateReader<'_>,
+    address: Address,
+) -> Result<Option<AccountInfo>, Unread> {
+    let info = AccountInfo {
+        balance: state.balance(address)?,
+        nonce: state.nonce(address)?,
+        code_hash: state.code_hash(address)?,
+        code: None,
+        account_id: None,
+    };
+    // Since EIP-161 an account with nothing in it is not there.
+    Ok((!info.is_empty()).then_some(info))
+}
+
+/// The hash of an ancestor of the block that a run is in.
+pub(crate) fn ancestor(
+    state: &StateReader<'_>,
+    env: &BlockEnv,
+    number: u64,
+) -> Result<B256, Unread> {
+    Ok(state.state().ancestor(&env.header, number)?)
+}
+
+/// The code with this hash, ready to run. Only code of an account that the
+/// run has loaded is asked for, and `holder` is that account.
+///
+/// To find where code can jump to takes longer than most runs, and it is a
+/// fact about the bytes alone, so it is kept by their hash.
+pub(crate) fn code(
+    state: &StateReader<'_>,
+    code_hash: B256,
+    holder: Option<Address>,
+) -> Result<Bytecode, Unread> {
+    static READY: Mutex<BTreeMap<B256, Bytecode>> = Mutex::new(BTreeMap::new());
+    let ready = || READY.lock().unwrap_or_else(PoisonError::into_inner);
+
+    if code_hash == KECCAK256_EMPTY {
+        return Ok(Bytecode::default());
+    }
+    let unusable = |problem: String| Unread::Code { code_hash, problem };
+    let holder = holder.ok_or_else(|| unusable("no account that was read has it".into()))?;
+    if let Some(known) = ready().get(&code_hash) {
+        return Ok(known.clone());
+    }
+    let code = Bytecode::new_raw_checked(state.code(holder)?)
+        .map_err(|error| unusable(error.to_string()))?;
+    let mut ready = ready();
+    if ready.len() >= CODES {
+        ready.clear();
+    }
+    ready.insert(code_hash, code.clone());
+    Ok(code)
+}
+
 /// State for one run.
 pub(crate) struct Recorded<'a> {
     state: StateReader<'a>,
     env: &'a BlockEnv,
-    assumed: &'a Assumed<'a>,
     slots: BTreeSet<(Address, U256)>,
     /// Each account that was loaded, with its code hash, or `None` when it
     /// was not there.
@@ -79,11 +121,10 @@ pub(crate) struct Recorded<'a> {
 }
 
 impl<'a> Recorded<'a> {
-    pub(crate) fn new(state: StateReader<'a>, env: &'a BlockEnv, assumed: &'a Assumed<'a>) -> Self {
+    pub(crate) fn new(state: StateReader<'a>, env: &'a BlockEnv) -> Self {
         Self {
             state,
             env,
-            assumed,
             slots: BTreeSet::new(),
             accounts: BTreeMap::new(),
             delegates: BTreeMap::new(),
@@ -126,39 +167,16 @@ impl Database for Recorded<'_> {
     type Error = Unread;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Unread> {
-        if self
-            .assumed
-            .within
-            .is_some_and(|known| !known.accounts.contains(&address))
-        {
-            return Err(Unread::Outside);
-        }
-        let info = AccountInfo {
-            balance: self.state.balance(address)?,
-            nonce: self.state.nonce(address)?,
-            code_hash: self.state.code_hash(address)?,
-            code: None,
-            account_id: None,
-        };
-        // Since EIP-161 an account with nothing in it is not there.
-        let exists = !info.is_empty();
-        self.accounts
-            .insert(address, exists.then_some(info.code_hash));
-        Ok(exists.then_some(info))
+        let info = account(&self.state, address)?;
+        let code_hash = info.as_ref().map(|info| info.code_hash);
+        self.accounts.insert(address, code_hash);
+        Ok(info)
     }
 
     fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Unread> {
-        if code_hash == KECCAK256_EMPTY {
-            return Ok(Bytecode::default());
-        }
-        let unusable = |problem: String| Unread::Code { code_hash, problem };
-        // Only code of an account that was loaded is asked for.
         let mut loaded = self.accounts.iter();
-        let (holder, _) = loaded
-            .find(|(_, hash)| **hash == Some(code_hash))
-            .ok_or_else(|| unusable("no account that was read has it".into()))?;
-        let code = Bytecode::new_raw_checked(self.state.code(*holder)?)
-            .map_err(|error| unusable(error.to_string()))?;
+        let holder = loaded.find(|(_, hash)| **hash == Some(code_hash));
+        let code = code(&self.state, code_hash, holder.map(|(account, _)| *account))?;
         if let Some(delegate) = code.eip7702_address() {
             self.delegates.insert(code_hash, delegate);
         }
@@ -167,21 +185,11 @@ impl Database for Recorded<'_> {
 
     fn storage(&mut self, address: Address, slot: U256) -> Result<U256, Unread> {
         self.slots.insert((address, slot));
-        if let Some(value) = self.assumed.slots.get(&(address, slot)) {
-            return Ok(*value);
-        }
-        if let Some(known) = self.assumed.within
-            && !known.slots.contains(&(address, slot))
-        {
-            let place = [address.into_word(), slot.into()].concat();
-            return Ok(keccak256(place).into());
-        }
         Ok(self.state.slot(address, slot)?)
     }
 
     fn block_hash(&mut self, number: u64) -> Result<B256, Unread> {
-        let state = self.state.state();
-        Ok(state.ancestor(&self.env.header, number)?)
+        ancestor(&self.state, self.env, number)
     }
 }
 
@@ -276,9 +284,8 @@ mod tests {
         let state = State::new(Network::Hoodi, chain.clone(), trust, chain, nowhere);
         let header = state.find(BlockId::Latest).unwrap();
         let env = BlockEnv::of(&state, &header).unwrap();
-        let assumed = Assumed::default();
         let at = state.at(StatePoint::end(header.hash())).unwrap();
-        let mut recorded = Recorded::new(at, &env, &assumed);
+        let mut recorded = Recorded::new(at, &env);
         let hash = keccak256([1]);
         let found = recorded.code_by_hash(hash);
         assert!(

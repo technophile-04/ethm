@@ -11,6 +11,7 @@
 //! [`BlockInput`], and [`RawBlock::check`] is the whole way there from what a
 //! node served. [`prepare`] searches it once, and the [`PreparedBlock`]
 //! says which prior values it could use and decodes into a [`FactStream`].
+//! [`prepare_for`] does the same for a few accounts of the block.
 //! [`json`] shows one to a reader.
 
 #![no_std]
@@ -37,7 +38,9 @@ pub mod wire;
 
 pub use canon::CanonError;
 pub use change_list::{ChangeList, ValueGrade};
-pub use decode::{NeedSet, PreparedBlock, decode, prepare};
+pub use decode::{
+    AccountFacts, NeedSet, PreparedAccounts, PreparedBlock, decode, prepare, prepare_for,
+};
 pub use fact::{
     Class, Coord, Coverage, CrossCheck, Event, FORMAT, Fact, FactKind, FactStream, KeyOrigin,
     Naming, PlaceGrade, StorageFact, StreamHeader, TrustGrade, Verdict,

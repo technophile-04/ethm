@@ -69,7 +69,17 @@ pub trait SourceRepo: Send + Sync {
         address: Address,
         code_hash: B256,
     ) -> Result<Option<Vec<u8>>, BackendError>;
+
+    /// The same before the code hash is known, from a repository that is
+    /// asked by address and does not need it. The reader compares the answer
+    /// with the hash once that is proven.
+    fn fetch_ahead(&self, _chain_id: u64, _address: Address) -> Option<Fetched> {
+        None
+    }
 }
+
+/// What a repository answered.
+pub type Fetched = Result<Option<Vec<u8>>, BackendError>;
 
 /// The Sourcify API, version 2.
 pub struct Sourcify(Endpoint);
@@ -90,6 +100,10 @@ impl SourceRepo for Sourcify {
         self.0.get(&format!(
             "/v2/contract/{chain_id}/{address}?fields=abi,storageLayout,sources,compilation,runtimeBytecode.onchainBytecode"
         ))
+    }
+
+    fn fetch_ahead(&self, chain_id: u64, address: Address) -> Option<Fetched> {
+        Some(self.fetch(chain_id, address, B256::ZERO))
     }
 }
 

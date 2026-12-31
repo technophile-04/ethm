@@ -141,6 +141,11 @@ impl LayoutSet {
             .filter(|a| a.account == account)
     }
 
+    /// Every account with a layout. One can come up more than once.
+    pub(crate) fn accounts(&self) -> impl Iterator<Item = Address> {
+        self.assignments.iter().map(|a| a.account)
+    }
+
     /// Every layout assigned to `account`, earliest first.
     pub(crate) fn of(&self, account: Address) -> impl Iterator<Item = &Layout> {
         let from = self.assignments.partition_point(|a| a.account < account);

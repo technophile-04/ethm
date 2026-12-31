@@ -19,6 +19,7 @@ ethm-views.workspace = true
 flate2.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
 ureq = { workspace = true, features = ["json"] }
 wasm-bindgen-cli-support.workspace = true
 

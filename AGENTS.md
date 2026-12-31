@@ -50,6 +50,12 @@ Measure the key search on blocks kept outside the repo. It may get faster and mu
 cargo xtask bench --blocks <dir> [--codes <file>]
 ```
 
+Time what a warm daemon does, on the recorded chains. The hash on each line must stay the same:
+
+```sh
+cargo xtask bench-state
+```
+
 ## Layers
 
 ```text

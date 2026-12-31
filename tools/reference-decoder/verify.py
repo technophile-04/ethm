@@ -332,12 +332,25 @@ def layout_cases(mainnet):
         },
         vyper=True,
     )
+    d["layouts"][0][2][0][0]["compiler"]["version"] = "v0.4.0"
     # The only changed bits are in the sign extension.
     d["prior"] = [[d["change_list"][0]["address"], "0x1", "0xfffe"]]
     data = compare("Vyper in-place values and DynArray", d)
     require(
         all(k[4] for k in storage(data)), "valid Vyper value contradicted its layout"
     )
+    head = hashed(word(3))
+    d = sample(
+        mainnet,
+        {"b": field("Bytes[32]", 32, "bytes", decodeAs="bytes")},
+        {3: "b"},
+        {3: 1, head: 32, head + 1: chunk},
+        vyper=True,
+    )
+    d["layouts"][0][2][0][0]["compiler"]["version"] = "0.2.12"
+    data = compare("legacy Vyper bytes length after dereference", d)
+    tags = {uint(k[1]): uint(k[4][0][4][0][1][0]) for k in storage(data) if k[4]}
+    require(tags == {head: 6, head + 1: 4}, "misplaced Vyper length or data")
     invalid = sample(
         mainnet, types, {1: "signed", 2: "prefix"}, {1: 0xFFFE, 2: 1}, vyper=True
     )
@@ -428,6 +441,96 @@ def untied_case(mainnet):
     require(storage(data)[0][2], "lowest untied address was skipped")
 
 
+def rust_reject(bad, reason):
+    result = subprocess.run(
+        [BUILD / "examples/stream"],
+        input=json.dumps(bad).encode(),
+        capture_output=True,
+        check=False,
+    )
+    require(
+        result.returncode != 0
+        and not result.stdout
+        and reason.lower().replace(b" ", b"")
+        in result.stderr.lower().replace(b" ", b""),
+        f"expected Rust rejection containing {reason!r}, got {result.stderr!r}",
+    )
+
+
+def change_cases(mainnet):
+    u = field("uint128", 16, decodeAs="uint")
+    d = sample(mainnet, {"u": u}, {3: "u"}, {3: 1})
+    accounts = d["change_list"]
+    a = accounts[0]
+    slots = a["storageChanges"]
+    writes = slots[0]["changes"]
+    a["balanceChanges"].append(dict(writes[0]))
+    a["nonceChanges"].append(dict(writes[0]))
+    a["codeChanges"].append({"index": "0x1", "code": "0x60"})
+    changes = [writes, a["balanceChanges"], a["nonceChanges"], a["codeChanges"]]
+
+    for rows in [accounts, slots, *changes]:
+        rows.append(rows[0])
+        mutants.reject("duplicate Change List entry", stream, d)
+        rust_reject(d, b"given twice")
+        rows.pop()
+    for rows in changes:
+        rows.insert(0, dict(rows[0], index="0x100000000"))
+        mutants.reject("block access index exceeds 32 bits", stream, d)
+        rust_reject(d, b"Overflow")
+        rows[0]["index"] = "0xffffffff"
+        if "value" in rows[0]:
+            rows[0]["value"] = "0x2"
+
+    data = compare("reverse changes through the last 32-bit index", d)
+    later = [f for f in decode(data)[1] if uint(f[0][3]) == 0xFFFFFFFF]
+    require([f[3] for f in later] == [[b"\x01"]] * 3 + [[]], "wrong preceding change")
+    value = storage(data)[-1][4][0][4][0]
+    require(value[5] == [word(1)[16:]], "wrong preceding named value")
+
+
+def inside_case(mainnet):
+    constant = digest(b"decoder test")
+    place = hashed(word(7) + constant)
+    derived = hashed(word(place))
+    d = sample(mainnet, {}, {}, {place: 1})
+    del d["layouts"]
+    owner = d["change_list"][0]
+    d["code"] = [[owner["address"], "0x7f" + constant.hex()]]
+    reader = dict(
+        owner,
+        address="0x" + "11" * 20,
+        storageReads=[hex(place)],
+        storageChanges=[
+            {"key": hex(derived), "changes": [{"index": "0x1", "value": "0x3"}]}
+        ],
+    )
+    d["change_list"].insert(0, reader)
+    data = compare("Inside from another account's code hit", d)
+    require(all(k[2] for k in storage(data)), "reader lost the derived path")
+    reader["storageReads"] = []
+    data = compare("Inside without the read", d)
+    require(
+        not next(k[2] for k in storage(data) if uint(k[1]) == derived),
+        "unrelated account got a path",
+    )
+
+
+def joined_cases(mainnet):
+    u = field("uint128", 16, decodeAs="uint")
+    d = sample(mainnet, {"u": u}, {3: "u"}, {3: 1})
+    second = sample(mainnet, {"alias": u}, {3: "alias"}, {3: 1})["layouts"][0]
+    d["layouts"].append(second)
+    data = compare("replace assignment at the same index", d)
+    require(storage(data)[0][4][0][4][0][0] == [b"alias"], "first assignment survived")
+    d["layouts"].pop()
+    d["layouts"][0][2].extend(second[2])
+    data = compare("joined scalar under a different label", d)
+    require(
+        storage(data)[0][4][0][4][0][0] == [b"u"], "restatement replaced first label"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -444,18 +547,7 @@ def main():
         streams[path.name] = compare(path.stem, d, [])
     mutants.verify(FIXTURES, streams)
     for bad in mutants.wrong_chain(blocks["mainnet"]):
-        result = subprocess.run(
-            [BUILD / "examples/stream"],
-            input=json.dumps(bad).encode(),
-            capture_output=True,
-            check=False,
-        )
-        require(
-            result.returncode != 0
-            and not result.stdout
-            and b"chainid" in result.stderr.lower().replace(b" ", b""),
-            "Rust did not reject a wrong transaction chain id",
-        )
+        rust_reject(bad, b"ChainId")
     for path in sorted((FIXTURES / "chains").glob("*/blocks/*.json")):
         d = recording(path)
         if "change_list" not in d:
@@ -468,6 +560,9 @@ def main():
         if supplied["code"] or supplied["prior"]:
             compare(label + " with prior state", supplied)
     assisted(**blocks)
+    change_cases(blocks["mainnet"])
+    inside_case(blocks["mainnet"])
+    joined_cases(blocks["mainnet"])
     layout_cases(blocks["mainnet"])
     envelope_cases(blocks["mainnet"])
     untied_case(blocks["mainnet"])

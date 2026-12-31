@@ -133,19 +133,35 @@ def change_list(data, fields):
     if len(fields) > 21:
         check(data, fields[21], "change_list_hash")
 
+    def unique(items):
+        seen = set()
+        for item in items:
+            if item[0] in seen:
+                raise ValueError("duplicate Change List entry")
+            seen.add(item[0])
+            yield item
+
     def rows(items, code=False):
-        return [(uint(i), v if code else uint(v)) for i, v in items]
+        changes = []
+        for i, value in unique(items):
+            index = uint(i)
+            if index > 0xFFFFFFFF:
+                raise ValueError("block access index exceeds 32 bits")
+            changes.append((index, value if code else uint(value)))
+        # Both Fact construction and naming need the preceding write. Only
+        # order the decoded changes, leaving the committed bytes untouched.
+        return sorted(changes)
 
     return [
         (
             a,
-            [(uint(slot), rows(values)) for slot, values in writes],
+            [(uint(slot), rows(values)) for slot, values in unique(writes)],
             list(map(uint, reads)),
             rows(balances),
             rows(nonces),
             rows(codes, True),
         )
-        for a, writes, reads, balances, nonces, codes in decode(data)
+        for a, writes, reads, balances, nonces, codes in unique(decode(data))
     ]
 
 

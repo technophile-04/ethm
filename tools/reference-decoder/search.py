@@ -270,13 +270,9 @@ def search(block, code):
         hits = []
 
         def record(h, path, txs, owners):
-            touched = [
-                (a, s)
-                for a, s in buckets.get(h >> 24, ())
-                if h <= s < h + SPAN and (owners is None or a in owners)
-            ]
+            touched = [(a, s) for a, s in buckets.get(h >> 24, ()) if h <= s < h + SPAN]
             if touched:
-                hits.append((-h, rank(path), path, txs, touched))
+                hits.append((-h, rank(path), path, txs, touched, owners))
 
         def starts():
             if start == "Roots":
@@ -370,11 +366,16 @@ def search(block, code):
             else:
                 for i in txs:
                     mapping(word(p), path, levels[i], {i}, owners)
-        for neg, _, path, txs, touched in sorted(hits, key=lambda hit: hit[:2]):
+        for neg, _, path, txs, touched, allowed in sorted(
+            hits, key=lambda hit: hit[:2]
+        ):
             _, seen, owners = places.setdefault(-neg, (path, set(), set()))
             seen.update(txs)
             for a, s in touched:
+                # Later Inside stages can start from any account in reach.
                 owners.add(a)
+                if allowed is not None and a not in allowed:
+                    continue
                 target = (a, s)
                 if target in block.targets and (
                     stage < 3 or txs & block.targets[target]

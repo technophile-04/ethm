@@ -34,6 +34,8 @@ code         [index, new code bytes]
 
 The address is 20 bytes. Every other scalar except code is an integer, including a slot or value received as padded hex. The RPC spellings `slot/slotChanges/blockAccessIndex` and `key/changes/index` give the same triple. `postValue`, `postBalance` and `postNonce` also appear as `value`, and `newCode` as `code`. Keep every empty list. Check the hash against field 21 before interpreting the list. A mismatch is an error. A match gives grade `chain`. An explicitly accepted list without a commitment gives grade `unverified` and still contributes its computed hash to the Stream.
 
+Hash the lists in the order received. With or without a commitment, reject repeated account addresses, repeated storage change slots within an account and repeated indices within any one slot's changes or any one balance, nonce or code list. Each index is an unsigned 32-bit integer. Read changes within each such list in increasing index order when finding the preceding value, including for named values.
+
 Check the two ordered Ethereum trie roots before using the transactions and logs. Each key is the RLP of the zero-based transaction number. Each value is the signed transaction or receipt in its block encoding, including the type byte for typed envelopes.
 
 A transaction that declares a chain id must agree with the caller's chain id. For a legacy transaction with `v >= 35`, check the chain id `floor((v - 35) / 2)` even when the RPC response omits `chainId`. Legacy signatures with `v` of 27 or 28 carry no chain id.
@@ -74,7 +76,7 @@ An `open` stage runs only for transactions that wrote a target with no place whe
 
 A target written only at index 0 or after the last transaction belongs to no transaction. The `all` stages place it like any other, and no `open` stage does. In a block with no transactions the `all` stages still run, with what needs none: the roots, the arrays, and the keys of `Small`. No `open` stage runs there.
 
-A hit found from `Inside` or `Code` places only writes of the accounts its starting place belongs to.
+A hit found from `Inside` or `Code` places only writes of the accounts its starting place belongs to. This restriction applies to that stage alone. For a later `Inside` stage, remember every account that read or wrote a slot the new hash reaches, even if another account supplied the code.
 
 ### The stages
 
@@ -249,7 +251,7 @@ A type is **hashed** when its contents sit behind a hash of its slot:
 | Vyper from 0.2.13 | mapping | slot first | hashed |
 | Vyper before 0.2.13 | mapping, struct, fixed array, `string`, `bytes` | slot first | hashed |
 
-From 0.2.13 on, Vyper keeps a dynamic array in place: its length, and its elements from the next slot on. Before 0.2.13 a variable, a struct member and an array element each take one slot.
+Ignore a leading `v` in a Vyper compiler version. From 0.2.13 on, Vyper keeps a dynamic array in place with its length first and its elements from the next slot on. Before 0.2.13 a variable, a struct member and an array element each take one slot. For a `string` or `bytes` declared at slot `p` before 0.2.13, the length is at `keccak256(word(p))` and the data starts one slot after the length. The declaration slot itself holds no named length.
 
 Both `inplace_array` and `dynamic_array` name the element type in `value`. A fixed array supplies `length`. Solidity packs consecutive small scalar elements into a slot, lowest bits first, without splitting an element across slots. Vyper gives each element at least one slot. For an in-place Vyper `DynArray`, `String` or `Bytes`, the region of `numberOfBytes` includes the length slot. The next entry beyond that region is outside the value. A `custom` base slot derivation uses the entry's explicit `slot`.
 
@@ -258,7 +260,7 @@ A **walk** starts at a place and collects the hashed types it can get to with no
 - The **roots** of a layout are what the walks from its entries find, in file order. A root is the entry's own position and the distance walked.
 - The **levels** of a hashed type are what the walk from its contents finds, in walk order, each with its distance from the hash. The contents of a mapping are its value, and those of any other hashed type are its members or elements.
 
-Every hashed type of the file has levels, used by an entry or not. The types are taken by identifier, lowest bytes first. A layout joined from several files has their entries and types one file after the other, in the order they were joined, and leaves out an entry that restates an earlier one.
+Every hashed type of the file has levels, used by an entry or not. The types are taken by identifier, lowest bytes first. A layout joined from several files has their entries and types one file after the other, in the order they were joined, and leaves out an entry that restates an earlier one. For an in-place scalar, compare the resolved slot, byte offset, storage convention, width, value kind and enum names. Keep the first entry and its evidence even if the later file uses a different label or type identifier.
 
 - An entry and the value of a mapping are at depth 0, and what is directly behind any other hash is at depth 1. A member or an element is one deeper than what holds it. Nothing deeper than `PLAN_DEPTH` is entered.
 - The walks for the roots enter at most `VISIT_LIMIT` types together. The walks for the levels share a second count of `VISIT_LIMIT`, over all types in the order above.
@@ -298,7 +300,7 @@ A hit counts when it reaches a target of the account and the layout holds a valu
 There is one Fact per entry of the Change List: per slot and index for storage, and per index for a balance, a nonce or code. `new` is the value the list gives, or `keccak256` of the code.
 
 - **`old`** is the supplied prior value for the first write of a slot, and the write before it for each later one. A balance or a nonce has the change before it in the block, and nothing for the first. Code never has one. Nothing is guessed.
-- **Naming.** The layout in use for the account at that index is asked for the values at the found path. When it holds none there, it is asked for the values at the slot as a fixed position, and its answer then gives the path. A slot it says nothing about has no naming. A naming has the layout id of the file its first value was read from, which for a joined layout is one of the files and not the joined id.
+- **Naming.** Use the assignment for the account with the greatest starting index at or before the write. Assigning again at the same account and starting index replaces the earlier assignment for the search, naming and layout root. Ask that layout for the values at the found path. When it holds none there, it is asked for the values at the slot as a fixed position, and its answer then gives the path. A slot it says nothing about has no naming. A naming has the layout id of the file its first value was read from, which for a joined layout is one of the files and not the joined id.
 - **Name grades** are the ones every value named in the slot has earned from the evidence of its own Layout File, under the assignment in use at that index. A file with no evidence has earned none. See below.
 - **`unexplained`** is the changed bits (`old ^ new`, or `new` when `old` is unknown) that no named value covers or that more than one covers. With no naming it is all changed bits.
 - **Key origin** is `supplied` when the path is the one a hint gave, `committed` when any other path has a key, and `none` otherwise. A path the layout answered with, because it held nothing at the hint's, is not supplied.

@@ -118,6 +118,7 @@ class Layout:
         self.evidence = {}
         ids = []
         seen = []
+        scalars = set()
         for index, (file, evidence) in enumerate(parts):
             file_id = identity(file)
             ids.append(file_id)
@@ -126,11 +127,8 @@ class Layout:
             self.evidence[file_id] = evidence or {}
             compiler = file["compiler"]
             vyper = compiler["language"].lower() == "vyper"
-            legacy = vyper and tuple(map(int, compiler["version"].split("."))) < (
-                0,
-                2,
-                13,
-            )
+            version = compiler.get("version", "").removeprefix("v")
+            legacy = vyper and tuple(map(int, version.split("."))) < (0, 2, 13)
             # Type identifiers are local to one file. Include its ordinal in
             # references so lexicographic order still gives the plan order.
             for name, t in deepcopy(file["types"]).items():
@@ -142,9 +140,25 @@ class Layout:
                     m["type"] = (index, m["type"])
                 self.types[index, name] = t
             for entry in file["storage"]:
-                if entry in seen:
-                    continue
-                seen.append(entry)
+                t = self.types[index, entry["type"]]
+                if t["encoding"] == "inplace":
+                    # File-local identifiers and labels can differ between
+                    # the proxy and the implementation.
+                    scalar = (
+                        position(base(entry)),
+                        entry.get("offset", 0),
+                        vyper,
+                        width(t),
+                        kind(t),
+                        tuple(t.get("enumValues", [])),
+                    )
+                    if scalar in scalars:
+                        continue
+                    scalars.add(scalar)
+                else:
+                    if entry in seen:
+                        continue
+                    seen.append(entry)
                 self.entries.append(
                     dict(entry, type=(index, entry["type"]), source=file_id)
                 )
@@ -265,6 +279,15 @@ class Layout:
                     indices,
                     kinds + [[kind(kt)]],
                 )
+                return
+            # Legacy Vyper hashes the entire bytes region, including its head.
+            if t["legacy"] and enc == "bytes":
+                if distance or not steps or steps[0][0] != 1:
+                    return
+                distance, steps = split(steps[1:])
+                if not steps:
+                    value = {"decodeAs": "bytes" if distance else "length"}
+                    yield labels, 0, 256, value, indices, kinds
                 return
             if enc in ("dynamic_array", "bytes") and not distance and not steps:
                 yield (
@@ -549,8 +572,8 @@ def decorate(block, assignments, paths, supplied, prior):
     roots = []
     layouts = defaultdict(list)
     bad = set()
-    for account, index, parts in assignments:
-        a = raw(account)
+    effective = {(raw(a), index): parts for a, index, parts in assignments}
+    for (a, index), parts in effective.items():
         layout = Layout(parts)
         layouts[a].append((index, layout))
         roots.append((a, index, layout.id, layout.envelope))

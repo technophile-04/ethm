@@ -59,7 +59,8 @@ For a local mainnet corpus, add `--blocks /path/to/directory`. The directory sho
 - Every complete block in the standalone and chain recordings gets a bare comparison. Header-only files get a hash check. They cannot produce Streams.
 - The chain cases also use code and prior values from recorded parent state. The suite checks each supplied code hash. It treats prior values as caller inputs.
 - Layout cases exercise real packed fields, bit ranges, multiple assignments, a proxy joined to an implementation, and an envelope augmented in memory to exercise the getter and tested thresholds. The shifted-offset mutant must lose the contradicted entry across the block. The CLI must reject it.
-- A second in-memory case adds one write to a mainnet Change List without a commitment. It must stay dark until a code constant or layout places it. A hint cannot displace the layout. The original recordings stay intact.
+- Controlled Change Lists check duplicate accounts, slots and indices, the 32-bit index limit and preceding values for reversed changes. The two decoders must reject the same malformed inputs. Other cases check a second account reading a code hit, joined scalar names, replacement assignments and the location of a Vyper bytes length before 0.2.13.
+- Another case adds one write to a mainnet Change List without a commitment. It must stay dark until a code constant or layout places it. A hint cannot displace the layout. The original recordings stay intact.
 - [mutants.py](mutants.py) checks corrupt headers, Change Lists, transactions, receipts, proof nodes and a dropped Dark Write. Run `cargo xtask guardrails` for the complete set, including the source, text and budget mutants that exercise other parts of the product.
 
 A match establishes agreement on the inputs exercised. For a new edge case, add a recording or a controlled input and require the specific behavior as well as byte equality.

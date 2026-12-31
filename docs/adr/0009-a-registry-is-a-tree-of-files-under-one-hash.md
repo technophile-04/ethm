@@ -36,4 +36,4 @@ Layouts, evidence, Key Hints, archived blocks and scoreboard rows are plain file
 - A mirror has to upload `snapshots/latest.json` last.
 - Rules for proxies no standard slot tells are in the tree too, and `snapshot` adds those of the build when there are none. A rule of a pattern this build does not know is refused.
 - The export's own hash of a contract's code is taken as it is. The same party says that the source matches, so checking the one would not remove the trust in the other.
-- The daemon names writes from a registry and does not take its Key Hints yet. The jobs do.
+- The daemon and the jobs take recipes and Key Hints from the same Snapshot, see [ADR 0010](0010-a-recipe-is-data-that-makes-key-hints.md).

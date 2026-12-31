@@ -1,0 +1,9 @@
+{
+  "about": "A write counts toward `tested` whatever the type, so a file of plain numbers earns the grade.",
+  "file": "crates/ethm-eip8317/src/envelope.rs",
+  "find": "telling: decoded.telling(located),",
+  "replace": "telling: entries.clone(),",
+  "package": "ethm-eip8317",
+  "test": "envelope",
+  "caught_by": "tested_takes_twenty_explained_writes_with_known_old_values_from_five_blocks"
+}

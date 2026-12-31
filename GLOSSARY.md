@@ -18,6 +18,10 @@ _Avoid_: Storage key, variable path
 A storage slot paired with the **Slot Path** that hashes to it. It names no account and is valid whoever supplied it, because one `keccak256` per step checks it.
 _Avoid_: Slot guess, preimage cache, mapping label
 
+**Recipe**:
+A file that says how a protocol or a library makes the slots of one pattern from what a transaction shows. What it gives are **Key Hints**, each checked by its own hash, so a wrong Recipe names nothing.
+_Avoid_: Rule, plugin, heuristic, decoder
+
 **Layout File**:
 An [EIP-8317](https://eips.ethereum.org/EIPS/eip-8317) description of a contract's storage: each variable's name, type, slot, offset and slot formula, bound to a code hash, a factory or a deployment. Its evidence sits beside it in a separate envelope, never inside the file.
 _Avoid_: ABI, storage map, schema dump
@@ -31,8 +35,16 @@ One of two different **Layout Files** a compiler gave for the same code hash. Th
 _Avoid_: Duplicate, conflict, collision
 
 **Registry**:
-A directory of **Layout Files**, their evidence, **Key Hints**, archived blocks and rows that any static web server can hand out. Nothing in it is trusted for where it came from.
+A directory of **Layout Files**, their evidence, **Recipes**, **Key Hints**, archived blocks and rows that any static web server can hand out. Nothing in it is trusted for where it came from.
 _Avoid_: Database, index, API
+
+**Gate**:
+The test that a **Layout File** no compiler made has to pass for the grade `tested`. It reads real writes and refuses the file with reasons.
+_Avoid_: Review, approval, linter
+
+**Telling write**:
+A write that could have shown an entry of a **Layout File** wrong and did not. Only these count toward `tested`. A plain number agrees with every write, so its writes never tell.
+_Avoid_: Good write, match, hit
 
 **Snapshot**:
 The numbered root hash over every file of a **Registry**. A reader answers from one Snapshot, and a **Stream** or a **Row** can be made again from the same one.
@@ -95,5 +107,5 @@ One point where a **View** moved: another block with its clock, or the writes at
 _Avoid_: Contribution, share, diff
 
 **Row**:
-One block of the scoreboard: how many storage writes get a place with the block alone, with code, with recipes and with **Key Hints**, how many get a graded name, and how many are **Dark Writes**. It says `named and checked` or `named (unverified)`, and which **Snapshot** it was made with.
+One block of the scoreboard: how many storage writes get a place with the block alone, with code, with **Recipes** and with **Key Hints**, how many get a graded name, and how many are **Dark Writes**. It says `named and checked` or `named (unverified)`, and which **Snapshot** it was made with.
 _Avoid_: Coverage score, benchmark result

@@ -61,7 +61,7 @@ cargo xtask bench-state
 ```text
 ethm-cli        the `ethm` binary: arguments, text, JSON, skills, MCP
 ethm-daemon     sessions, handles, baselines, head and reorg feed
-ethm-registry   layouts, evidence, hints, archive, rows; `ethm-registry` binary
+ethm-registry   layouts, evidence, recipes, hints, archive, gate; `ethm-registry` binary
 ethm-views      local revm, Read Sets, why, the getter probe
 ethm-state      backends, trusted headers, slot journal, code identity
 ethm-core       checks, key search, Facts, canonical bytes         <- ethm-wasm
@@ -90,6 +90,8 @@ A crate depends only on crates below it. `ethm-wasm` binds the bottom two. `xtas
 - Docs show output that a real binary printed.
 - Nothing a `StateBackend` serves is used before `ethm_core::verify` passed it. `State` is the only reader of a backend.
 - A file of a registry is used only after it hashes to what the Snapshot says. What a Snapshot claims is used only when it is in a directory or the reader gave its root. A kind of file that a job writes over is listed in `tree::path::changes`.
+- A recipe only makes Key Hints. It adds no grade and no stage, and `ethm_core` checks each result by its hash.
+- Only a telling write counts toward `tested`. The rule is in `ethm-eip8317/src/envelope.rs`, and `gate` adds what a file may not be.
 - The jobs of `ethm-registry` are behind its feature `ops`, and `ethm` never links them.
 - A View that is skipped over a block gives what a run there gives (P8), and the steps of its change join up (P9). Anything a run can read goes into its Read Set.
 - The daemon returns typed data and never text. A session's answers do not depend on other sessions.

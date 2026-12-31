@@ -22,7 +22,7 @@ use ethm_daemon::{
     Answer, Baseline, Build, Client, Home, Read, Reply, Request, SourceWant, Target, Thing, Verb,
     Why, serve,
 };
-use ethm_state::{BlockId, Endpoints, FixtureBackend, Network};
+use ethm_state::{BlockId, Chain, Endpoints, FixtureBackend};
 use serde_json::json;
 
 const PROXY: Address = address!("d5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d");
@@ -77,18 +77,18 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// A chain with two branches after its recorded head.
-struct Chain {
+struct Branches {
     dir: PathBuf,
     backend: FixtureBackend,
     heads: [B256; 4],
     finalized: B256,
 }
 
-impl Chain {
+impl Branches {
     fn new(dir: PathBuf) -> Self {
         let recorded = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/chains");
         copy(&recorded.join("hoodi-upgrade"), &dir);
-        let backend = FixtureBackend::open(&dir, Network::Hoodi).unwrap();
+        let backend = FixtureBackend::open(&dir, Chain::Hoodi).unwrap();
         let (latest, finalized) = backend.heads().unwrap();
         // Slot 0x65 is one that the recording proves at every block a
         // question here can compare with.
@@ -163,7 +163,7 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(home: &Home, chain: &Chain, session: String, seed: u64) -> Self {
+    fn new(home: &Home, chain: &Branches, session: String, seed: u64) -> Self {
         Self {
             client: Client::connect(home.clone(), build(), None).unwrap(),
             session,
@@ -223,7 +223,7 @@ impl Reader {
         ];
         let read = Read {
             session: self.session.clone(),
-            network: Network::Hoodi,
+            chain: Chain::Hoodi,
             endpoints: Endpoints {
                 rpc: Some(self.rpc.clone()),
                 ..Endpoints::default()
@@ -261,7 +261,7 @@ impl Reader {
         };
         let handles = self
             .client
-            .mint(&self.session, Network::Hoodi, printed)
+            .mint(&self.session, Chain::Hoodi, printed)
             .unwrap();
         self.told.push(format!(
             "{asked}\n{}\n{handles:?}",
@@ -273,7 +273,7 @@ impl Reader {
 
 /// What each of `readers` is told, all of them at once on one daemon.
 fn together(
-    chain: &Chain,
+    chain: &Branches,
     seed: u64,
     readers: &[usize],
     name: impl Fn(usize) -> String,
@@ -316,7 +316,7 @@ fn what_a_session_is_told_does_not_depend_on_the_others() {
     let mut views = 0;
     for seed in 0..SEEDS {
         let scratch = Scratch::new();
-        let chain = Chain::new(scratch.0.join("chain"));
+        let chain = Branches::new(scratch.0.join("chain"));
         let at_once = together(&chain, seed, &everyone, own);
         let alone: Vec<Vec<String>> = everyone
             .iter()
@@ -357,7 +357,7 @@ fn what_a_session_is_told_does_not_depend_on_the_others() {
 fn connections_over_the_limit_wait_for_a_place() {
     with_daemon(|home| {
         // <home>/cache/hoodi
-        let cache = home.network(Network::Hoodi);
+        let cache = home.chain(Chain::Hoodi);
         let socket = cache.ancestors().nth(2).unwrap().join("run/ethm.sock");
         // The first client of `with_daemon` has a place too.
         let mut silent: Vec<UnixStream> = (0..127)

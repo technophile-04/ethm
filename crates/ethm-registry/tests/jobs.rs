@@ -169,7 +169,14 @@ fn a_row_is_the_same_each_time() {
 #[test]
 fn what_fails_a_check_is_told_from_what_is_missing() {
     let me = Operator::new();
-    me.refused("score --network nowhere", 2);
+    // Both names of the flag are read by one rule.
+    for flag in ["--chain", "--network"] {
+        let error = me.refused(&format!("score {flag} nowhere"), 2);
+        assert!(
+            error.contains("not one of mainnet, sepolia, hoodi"),
+            "{error}"
+        );
+    }
     me.refused("probe --network hoodi --rpc none", 2);
     me.refused("snapshot --verify", 5);
     me.refused("score --block-file nowhere.json", 5);
@@ -240,7 +247,7 @@ fn an_archive_goes_through_the_fork_and_agrees_with_another() {
     );
     assert!(error.contains("--bal-rpc <bal-node>") && error.contains("of hoodi"));
 
-    // An archive of another network, and a range that is still to come.
+    // An archive of another chain, and a range that is still to come.
     let compare = format!("compare {} --network mainnet", tree.display());
     let error = one.refused(&compare, 5);
     assert!(

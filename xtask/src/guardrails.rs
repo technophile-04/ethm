@@ -13,15 +13,24 @@ use crate::{Result, root};
 
 /// The layered crates, top to bottom. A crate may depend only on crates
 /// listed after it.
-const LAYERS: [&str; 7] = [
+const LAYERS: [&str; 8] = [
     "ethm-cli",
     "ethm-daemon",
     "ethm-registry",
     "ethm-views",
     "ethm-state",
+    TOLD,
     "ethm-core",
     "ethm-eip8317",
 ];
+
+/// The crate of what somebody else said. It stands above the kernel and may
+/// still link none of it: what is told then has no way to become a checked
+/// input, whatever its code does.
+const TOLD: &str = "ethm-providers";
+
+/// The crates that check, decode and choose layouts.
+const KERNEL: [&str; 3] = ["ethm-registry", "ethm-core", "ethm-eip8317"];
 
 /// Crates that stay pure: no async runtime, no EVM and no network client in
 /// anything they link.
@@ -40,7 +49,15 @@ const JOBS_ONLY: [&str; 1] = ["parquet"];
 const AGENTS_MD_LIMIT: usize = 8 * 1024;
 
 pub(crate) fn run() -> Result {
-    let metadata = cargo(&["metadata", "--format-version", "1", "--locked"])?;
+    // With all features, so that a crate behind one is in the graph and what
+    // it links is seen too.
+    let metadata = cargo(&[
+        "metadata",
+        "--format-version",
+        "1",
+        "--locked",
+        "--all-features",
+    ])?;
     let mut violations = layer_violations(&serde_json::from_str(&metadata)?);
 
     for krate in PURE {
@@ -167,7 +184,8 @@ fn agents_md_violation(bytes: usize) -> Option<String> {
 }
 
 /// Checks the layer rule against `cargo metadata` output. Every kind of
-/// dependency counts, so a test helper cannot reach upward either.
+/// dependency counts, so a test helper cannot reach upward either, and so does
+/// one behind a feature that is off.
 fn layer_violations(metadata: &Value) -> Vec<String> {
     let names: BTreeMap<&str, &str> = metadata["packages"]
         .as_array()
@@ -192,15 +210,31 @@ fn layer_violations(metadata: &Value) -> Vec<String> {
         }
     }
 
+    // Cargo resolves an optional dependency only when its feature is on.
+    for package in metadata["packages"].as_array().into_iter().flatten() {
+        let Some(from) = package["name"].as_str() else {
+            continue;
+        };
+        for dep in package["dependencies"].as_array().into_iter().flatten() {
+            deps.entry(from).or_default().extend(dep["name"].as_str());
+        }
+    }
+
     let mut violations = Vec::new();
 
     for (layer, krate) in LAYERS.iter().enumerate() {
         for dep in deps.get(krate).into_iter().flatten() {
+            // `told_violations` has the stricter rule for these.
+            if *krate == TOLD && KERNEL.contains(dep) {
+                continue;
+            }
             if dep.starts_with("ethm-") && !LAYERS[layer + 1..].contains(dep) {
                 violations.push(format!("{krate} depends on {dep}, which is not below it"));
             }
         }
     }
+
+    violations.extend(told_violations(&deps));
 
     for dep in deps.get("ethm-wasm").into_iter().flatten() {
         if dep.starts_with("ethm-") && !WASM_BINDS.contains(dep) {
@@ -216,6 +250,31 @@ fn layer_violations(metadata: &Value) -> Vec<String> {
         ));
     }
 
+    violations
+}
+
+/// Checks that no path leads from what is told to a kernel crate. A crate on
+/// the way may be in no layer, so the whole graph below is walked.
+fn told_violations(deps: &BTreeMap<&str, BTreeSet<&str>>) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut seen = BTreeSet::from([TOLD]);
+    let mut open = vec![TOLD];
+    while let Some(krate) = open.pop() {
+        for dep in deps.get(krate).into_iter().flatten() {
+            if KERNEL.contains(dep) {
+                let link = if krate == TOLD {
+                    format!("depends on {dep}")
+                } else {
+                    format!("links {dep} through {krate}")
+                };
+                violations.push(format!(
+                    "{TOLD} {link}, and what is told must link no kernel crate"
+                ));
+            } else if seen.insert(dep) {
+                open.push(dep);
+            }
+        }
+    }
     violations
 }
 
@@ -300,12 +359,14 @@ mod tests {
     }
 
     /// Edges the layer rule allows, used as the base that every mutant changes.
-    const SOUND: [(&str, &str); 8] = [
+    const SOUND: [(&str, &str); 10] = [
         ("ethm-cli", "ethm-daemon"),
         ("ethm-daemon", "serde_json"),
         ("ethm-views", "revm"),
         ("ethm-views", "ethm-state"),
         ("ethm-state", "ethm-core"),
+        ("ethm-state", "ethm-providers"),
+        ("ethm-providers", "ureq"),
         ("ethm-core", "ethm-eip8317"),
         ("ethm-core", "alloy-primitives"),
         ("ethm-wasm", "ethm-core"),
@@ -333,6 +394,65 @@ mod tests {
         assert_eq!(
             layer_violations_with(&[("ethm-eip8317", "ethm-core")]),
             ["ethm-eip8317 depends on ethm-core, which is not below it"]
+        );
+    }
+
+    /// The layer rule alone lets the first two pass: they are below.
+    #[test]
+    fn what_is_told_linking_a_kernel_crate_is_caught() {
+        for kernel in ["ethm-core", "ethm-eip8317", "ethm-registry"] {
+            assert_eq!(
+                layer_violations_with(&[("ethm-providers", kernel)]),
+                [format!(
+                    "ethm-providers depends on {kernel}, and what is told must link no kernel crate"
+                )]
+            );
+        }
+    }
+
+    /// `adapter` is in no layer, so only a walk from the provider sees it.
+    #[test]
+    fn what_is_told_reaching_a_kernel_crate_through_another_is_caught() {
+        assert_eq!(
+            layer_violations_with(&[
+                ("ethm-providers", "adapter"),
+                ("adapter", "adapter-core"),
+                ("adapter-core", "adapter"),
+                ("adapter-core", "ethm-core"),
+            ]),
+            [
+                "ethm-providers links ethm-core through adapter-core, and what is told must link no kernel crate"
+            ]
+        );
+    }
+
+    /// Cargo resolves no optional dependency whose feature is off. Its package
+    /// still declares it.
+    #[test]
+    fn an_optional_dependency_that_is_off_is_caught() {
+        for (from, link) in [
+            ("ethm-providers", "depends on ethm-core"),
+            ("ureq", "links ethm-core through ureq"),
+        ] {
+            let mut graph = metadata(&SOUND);
+            let packages = graph["packages"].as_array_mut().unwrap();
+            let package = packages.iter_mut().find(|it| it["name"] == from).unwrap();
+            package["dependencies"] =
+                json!([{ "name": "ethm-core", "rename": "checks", "optional": true }]);
+            assert_eq!(
+                layer_violations(&graph),
+                [format!(
+                    "ethm-providers {link}, and what is told must link no kernel crate"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn the_core_asking_a_provider_is_caught() {
+        assert_eq!(
+            layer_violations_with(&[("ethm-core", "ethm-providers")]),
+            ["ethm-core depends on ethm-providers, which is not below it"]
         );
     }
 

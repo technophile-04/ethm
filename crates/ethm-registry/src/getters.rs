@@ -12,7 +12,8 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, FixedBytes, keccak256};
-use ethm_state::{CodeIdentity, State, StateError, StatePoint, in_parallel};
+use ethm_providers::in_parallel;
+use ethm_state::{CodeIdentity, State, StateError, StatePoint};
 use ethm_views::{
     BlockEnv, CallError, NotGetter, ProbeError, ViewCall, ViewError, function, probe_getter,
     probe_layout,
@@ -33,7 +34,7 @@ const AGAIN: Duration = Duration::from_secs(60);
 /// Contracts whose answer is kept.
 const KEPT: usize = 256;
 
-/// The layouts that contracts of one network gave of themselves, made when
+/// The layouts that contracts of one chain gave of themselves, made when
 /// nothing else describes the code they run.
 ///
 /// Whether a function is a getter is about its code, so what was found is kept

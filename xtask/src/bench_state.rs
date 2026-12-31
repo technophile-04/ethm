@@ -13,7 +13,7 @@ use std::{
 use alloy_primitives::{Address, B256, U256, address, keccak256};
 use ethm_core::{ChangeList, Fact, HintSet, LayoutSet, Prestate, prepare_for, wire};
 use ethm_state::{
-    BlockId, DelegationRules, FixtureBackend, Journal, Listed, Network, ProofBudget, RecordedHead,
+    BlockId, Chain, DelegationRules, FixtureBackend, Journal, Listed, ProofBudget, RecordedHead,
     State, StateError, StatePoint, Store,
 };
 use ethm_views::{
@@ -33,12 +33,18 @@ const MOVED: u64 = 4_320_594;
 const BLOCKS: u64 = 512;
 const SLOTS: u64 = 1_000;
 
-fn state(name: &str, network: Network) -> Result<State> {
+fn state(name: &str, chain: Chain) -> Result<State> {
     let dir = root().join("fixtures/chains").join(name);
-    let chain = Arc::new(FixtureBackend::open(dir, network)?);
-    let trust = Arc::new(RecordedHead(chain.clone()));
+    let recording = Arc::new(FixtureBackend::open(dir, chain)?);
+    let trust = Arc::new(RecordedHead(recording.clone()));
     let nowhere = Store::new(Path::new("/nowhere"));
-    Ok(State::new(network, chain.clone(), trust, chain, nowhere))
+    Ok(State::new(
+        chain,
+        recording.clone(),
+        trust,
+        recording,
+        nowhere,
+    ))
 }
 
 /// The median time of `work` over `runs`, after one run that is not counted.
@@ -72,7 +78,7 @@ fn call(target: Address, text: &str) -> Result<ViewCall> {
 fn probes() -> Result {
     let dir = root().join("fixtures/chains/mainnet-legacy");
     let plan: Value = serde_json::from_slice(&std::fs::read(dir.join("recording.json"))?)?;
-    let state = state("mainnet-legacy", Network::Mainnet)?;
+    let state = state("mainnet-legacy", Chain::Mainnet)?;
     let header = state.find(BlockId::Latest)?;
     let env = BlockEnv::of(&state, &header)?;
     let at = StatePoint::end(header.hash());
@@ -138,7 +144,7 @@ enum Failed {
 }
 
 fn views() -> Result {
-    let state = state("hoodi-views", Network::Hoodi)?;
+    let state = state("hoodi-views", Chain::Hoodi)?;
     let last = state.find(BlockId::Latest)?;
     let chain = state.range(last.number() - 7, &last)?;
     let tokens = call(TOKEN, &format!("balanceOf(address)(uint256) {HOLDER}"))?;

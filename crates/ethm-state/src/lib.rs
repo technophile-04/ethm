@@ -1,7 +1,7 @@
 //! Where chain data comes from, and what makes it safe to use.
 //!
 //! This crate owns the backend seam ([`StateBackend`]), which block hashes
-//! are trusted ([`TrustedHead`]), the per-network constants ([`Network`]),
+//! are trusted ([`TrustedHead`]), the per-chain constants ([`Chain`]),
 //! the slot journal, prior values, and what code an account runs at a point
 //! inside a block ([`CodeIdentity`]).
 //!
@@ -21,17 +21,18 @@
 
 mod backend;
 mod beacon;
+mod chain;
 mod endpoints;
 mod fixture;
 mod identity;
 mod journal;
 mod known;
-mod network;
 mod private;
 mod reader;
 mod recorded;
 mod rpc;
 #[cfg(test)]
+#[path = "../../ethm-providers/src/served.rs"]
 mod served;
 mod source;
 mod state;
@@ -40,16 +41,16 @@ mod trust;
 
 pub use backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend, Want};
 pub use beacon::BeaconLightClient;
+pub use chain::{Chain, ChainConfig, UnknownChain};
 pub use endpoints::{Endpoints, OpenError, Opened};
 pub use fixture::FixtureBackend;
 pub use identity::{CodeIdentity, Delegate, DelegationRules, ProxyPattern, RulesError, Target};
 pub use journal::{Advance, Field, Journal};
-pub use network::{Network, NetworkConfig, UnknownNetwork};
 pub use private::{private_dir, write_private};
 pub use reader::StateReader;
 pub use recorded::{HeaderFrom, RecordedBlock, RecordedError};
-pub use rpc::{Endpoint, VerifiedRpc};
+pub use rpc::VerifiedRpc;
 pub use source::{Fetched, Source, SourceMatch, SourceRepo, Sourcify};
-pub use state::{Block, HeadView, Listed, ProofBudget, State, StateError, StatePoint, in_parallel};
+pub use state::{Block, HeadView, Listed, ProofBudget, State, StateError, StatePoint};
 pub use store::Store;
 pub use trust::{Anchor, HeadTrust, RecordedHead, RpcUntrusted, TrustError, TrustedHead};

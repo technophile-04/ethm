@@ -12,7 +12,7 @@ use ethm_daemon::{
     BlockLine, Changes, RangeDiff, Since, Standing, TAIL, Tail, TailBlock, Thing, Upgrade,
 };
 use ethm_eip8317::Contradiction;
-use ethm_state::{CodeIdentity, Delegate, Network};
+use ethm_state::{Chain, CodeIdentity, Delegate};
 
 use crate::{
     line::{Line, Page, Style},
@@ -126,13 +126,13 @@ fn when(scope: &Scope, position: usize) -> Line {
         }
     };
     match hash {
-        Some(hash) if scope.handles => Line::new().transaction(scope.network, text, hash),
+        Some(hash) if scope.handles => Line::new().transaction(scope.chain, text, hash),
         _ => text.into(),
     }
 }
 
 fn account(scope: &Scope, account: Address) -> Line {
-    Line::new().account(scope.network, account, scope.handles)
+    Line::new().account(scope.chain, account, scope.handles)
 }
 
 /// The lines of one storage write: one per value a layout names in it, or
@@ -310,23 +310,23 @@ pub(crate) fn since(since: Option<Since>) -> Line {
 
 /// A change of the code an account runs. The line says in which block and of
 /// which account only when the lines around it do not.
-pub(crate) fn upgrade(network: Network, found: &Upgrade, block: bool, account: bool) -> Line {
+pub(crate) fn upgrade(chain: Chain, found: &Upgrade, block: bool, account: bool) -> Line {
     let mut line = Line::new().styled(Style::Bad, "!! ");
     if block {
         line = line.text(format!("block {} ", grouped(&found.block.to_string())));
     }
     line = match found.transaction {
-        Some(hash) => line.transaction(network, format!("tx {}", found.idx - 1), hash),
+        Some(hash) => line.transaction(chain, format!("tx {}", found.idx - 1), hash),
         None => line.text(if found.idx == 0 { "pre" } else { "post" }),
     };
     if account {
-        line = line.text("  ").account(network, found.after.account, true);
+        line = line.text("  ").account(chain, found.after.account, true);
     }
     let runs = |line: Line, identity: &CodeIdentity| match identity.delegate {
-        Delegate::To(target) => line.account(network, target.address, true),
+        Delegate::To(target) => line.account(chain, target.address, true),
         Delegate::Unresolved { ask, .. } => line
             .text("what its beacon names, ")
-            .account(network, ask, true),
+            .account(chain, ask, true),
         Delegate::None if identity.has_code() => {
             line.text(format!("code {}", word(identity.code_hash.into())))
         }
@@ -540,7 +540,7 @@ fn header(scope: &Scope) -> Line {
         Style::Strong,
         format!(
             "{} block {}",
-            scope.network.name(),
+            scope.chain.name(),
             grouped(&scope.block.number.to_string())
         ),
     );
@@ -548,7 +548,7 @@ fn header(scope: &Scope) -> Line {
         let text = format!("tx {tx}");
         header = header.text(" ");
         header = match transactions.get(tx as usize) {
-            Some(hash) if scope.handles => header.transaction(scope.network, text, *hash),
+            Some(hash) if scope.handles => header.transaction(scope.chain, text, *hash),
             _ => header.text(text),
         };
     }
@@ -619,8 +619,8 @@ pub(crate) fn changes(scope: &Scope, changes: &Changes, limits: Limits) -> Vec<L
 }
 
 /// The first line of a `tail`.
-fn tail_header(network: Network, tail: &Tail) -> Line {
-    let mut header = Line::new().styled(Style::Strong, network.name());
+fn tail_header(chain: Chain, tail: &Tail) -> Line {
+    let mut header = Line::new().styled(Style::Strong, chain.name());
     if let (Some(first), Some(last)) = (tail.blocks.first(), tail.blocks.last()) {
         let (first, last) = (first.block.number, last.block.number);
         header = header.styled(
@@ -645,7 +645,7 @@ fn tail_header(network: Network, tail: &Tail) -> Line {
         }
         header = header
             .text(if position == 0 { " · " } else { ", " })
-            .account(network, *contract, true);
+            .account(chain, *contract, true);
         if let Some(name) = tail.names.get(contract) {
             header = header.text(format!(" {}", label(name)));
         }
@@ -700,13 +700,13 @@ fn tail_breaks(tail: &Tail) -> Vec<Line> {
 
 /// The lines of one block of a `tail`: the changes of code, then the rest.
 fn tail_block(
-    network: Network,
+    chain: Chain,
     tail: &Tail,
     block: &TailBlock,
     page: &mut Page,
     limits: Limits,
 ) -> Cut {
-    let scope = Scope::tail(network, block, tail);
+    let scope = Scope::tail(chain, block, tail);
     let mut cut = Cut::default();
     let mut warn = |page: &mut Page, line: Line| {
         if !page.offer(vec![line]) {
@@ -714,7 +714,7 @@ fn tail_block(
         }
     };
     for found in &block.upgrades {
-        warn(page, upgrade(network, found, false, scope.alone.is_none()));
+        warn(page, upgrade(chain, found, false, scope.alone.is_none()));
     }
     if block.failed_checks > 0 {
         let line = format!(
@@ -729,9 +729,9 @@ fn tail_block(
 }
 
 /// Renders the daemon's answer to `tail`.
-pub(crate) fn tail(network: Network, tail: &Tail, limits: Limits) -> Vec<Line> {
+pub(crate) fn tail(chain: Chain, tail: &Tail, limits: Limits) -> Vec<Line> {
     let mut page = Page::new(limits.cap);
-    let header = tail_header(network, tail);
+    let header = tail_header(chain, tail);
     let Some(newest) = tail.blocks.last() else {
         let head = grouped(&tail.head.number.to_string());
         page.push(header.text(format!(" · no new block since {head}")));
@@ -792,7 +792,7 @@ pub(crate) fn tail(network: Network, tail: &Tail, limits: Limits) -> Vec<Line> {
                 continue;
             }
         }
-        cut.add(tail_block(network, tail, block, &mut section, limits));
+        cut.add(tail_block(chain, tail, block, &mut section, limits));
         page.room = page
             .room
             .map(|room| room - (part.unwrap_or_default() - section.room.unwrap_or_default()));
@@ -817,13 +817,13 @@ pub(crate) fn tail(network: Network, tail: &Tail, limits: Limits) -> Vec<Line> {
 }
 
 /// Renders the daemon's answer to `diff` for a contract.
-pub(crate) fn range(network: Network, range: &RangeDiff, limits: Limits) -> Vec<Line> {
-    let scope = Scope::range(network, range);
+pub(crate) fn range(chain: Chain, range: &RangeDiff, limits: Limits) -> Vec<Line> {
+    let scope = Scope::range(chain, range);
     let (after, to) = (range.after.number, range.to.number);
     let mut header = Line::new()
-        .styled(Style::Strong, network.name())
+        .styled(Style::Strong, chain.name())
         .text(" ")
-        .account(network, range.account, true);
+        .account(chain, range.account, true);
     if let Some(name) = scope.name_of(range.account) {
         header = header.text(format!(" {name}"));
     }
@@ -868,7 +868,7 @@ pub(crate) fn range(network: Network, range: &RangeDiff, limits: Limits) -> Vec<
         .map(|left| left.saturating_sub(120 + RERUN.len() + room(&last)));
     let mut cut = Cut::default();
     for found in &range.upgrades {
-        if !page.offer(vec![upgrade(network, found, true, false)]) {
+        if !page.offer(vec![upgrade(chain, found, true, false)]) {
             cut.lines += 1;
         }
     }

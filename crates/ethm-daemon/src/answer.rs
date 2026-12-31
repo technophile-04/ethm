@@ -16,10 +16,11 @@ use ethm_core::{
     Verdict, prepare, prepare_for,
 };
 use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId};
+use ethm_providers::in_parallel;
 use ethm_registry::{ChooseError, Described, Getters, Given, Layouts, Pinned, from_source};
 use ethm_state::{
     Block, BlockId, CodeIdentity, HeadView, Listed, ProofBudget, Source, State, StateError,
-    StatePoint, in_parallel,
+    StatePoint,
 };
 use ethm_views::ViewCall;
 use serde_json::json;
@@ -96,9 +97,9 @@ pub(crate) struct Answered {
     pub(crate) notes: Vec<Note>,
 }
 
-/// One network as the daemon reads it, and what its contracts said of
+/// One chain as the daemon reads it, and what its contracts said of
 /// themselves.
-pub(crate) struct Chain {
+pub(crate) struct OpenChain {
     pub(crate) state: State,
     pub(crate) getters: Getters,
 }
@@ -129,7 +130,7 @@ enum Subject {
 
 impl<'a> Reader<'a> {
     pub(crate) fn new(
-        Chain { state, getters }: &'a Chain,
+        OpenChain { state, getters }: &'a OpenChain,
         session: &'a Mutex<Session>,
         read: &'a Read,
         registry: Option<Arc<Pinned>>,
@@ -188,7 +189,7 @@ impl<'a> Reader<'a> {
                     let block = self.state.block(fact.at.block_hash)?;
                     let of = format!(
                         "write {}",
-                        key(self.read.network, &Thing::Write(fact.clone()))
+                        key(self.read.chain, &Thing::Write(fact.clone()))
                     );
                     let shown = self.changes(&block, None, Some(*fact))?;
                     Shown::Changes(Box::new(self.compared(shown, &of)?))
@@ -238,7 +239,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The head, whose trouble is told with the answer. Others read the same
-    /// network at the same time, so it is kept here and not with the network.
+    /// chain at the same time, so it is kept here and not with the chain.
     fn head(&self) -> Result<HeadView> {
         Ok(self.used(self.state.head()?))
     }
@@ -268,7 +269,7 @@ impl<'a> Reader<'a> {
                 let found = self.state.resolve_name(name, at)?.ok_or_else(|| {
                     missing(format!(
                         "{name} points to no address on {}",
-                        self.read.network
+                        self.read.chain
                     ))
                 })?;
                 Subject::Account(found, Some(name.clone()))
@@ -276,7 +277,7 @@ impl<'a> Reader<'a> {
             Target::Transaction(hash) => Subject::Transaction(*hash),
             Target::Block => Subject::Block,
             Target::Handle(handle) => {
-                let thing = self.session().resolve(handle, self.read.network)?;
+                let thing = self.session().resolve(handle, self.read.chain)?;
                 match thing {
                     Thing::Account(account) => Subject::Account(account, None),
                     Thing::Transaction(hash) => {
@@ -538,7 +539,7 @@ impl<'a> Reader<'a> {
             .unwrap_or_default(),
         );
         let digest = Bytes::from(digest);
-        let of = format!("show {} {of}", self.read.network);
+        let of = format!("show {} {of}", self.read.chain);
         let (before, reorged) = self.baseline(&of)?;
         changes.since = Some(Since {
             block: before.as_ref().map(|mark| mark.at.number),
@@ -620,7 +621,7 @@ impl<'a> Reader<'a> {
             .collect();
 
         let running = identity.running().map_or(B256::ZERO, |(_, code)| code);
-        let of = format!("{} {account:#x}", self.read.network);
+        let of = format!("{} {account:#x}", self.read.chain);
         let looked = self.session().ran(&of, header.number(), running);
         self.note(Note::Ran(of.clone(), header.number(), running));
         let compared = self.since(&format!("show {of}"), &header, running, &mut values)?;
@@ -921,7 +922,7 @@ impl<'a> Reader<'a> {
         asked.sort_unstable();
         asked.dedup();
         // A reader who looks at one contract has not looked at another.
-        let of = std::iter::once(self.read.network.to_string())
+        let of = std::iter::once(self.read.chain.to_string())
             .chain(asked.iter().map(|account| format!("{account:#x}")))
             .collect::<Vec<_>>()
             .join(" ");
@@ -1076,7 +1077,7 @@ impl<'a> Reader<'a> {
     ) -> Result<RangeDiff> {
         let (account, _) = self.account(contract)?;
         let to = self.state.find(self.read.block)?;
-        let of = format!("diff {} {account:#x}", self.read.network);
+        let of = format!("diff {} {account:#x}", self.read.chain);
         let (mark, reorged) = self.baseline(&of)?;
         let before_all = || usage("there is no block before the first one");
         let start = match (after, last_blocks, &mark) {
@@ -1332,7 +1333,7 @@ impl<'a> Reader<'a> {
                 "no verified source for {running}, whose code hash is {code_hash}"
             ))
         })?;
-        let of = format!("source {} {account:#x} {want:?}", self.read.network);
+        let of = format!("source {} {account:#x} {want:?}", self.read.chain);
         let (mut unchanged_since, mut since) = (None, None);
         if self.read.delta != Baseline::Ignore {
             let ran = Bytes::copy_from_slice(code_hash.as_slice());

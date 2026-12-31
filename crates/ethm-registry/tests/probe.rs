@@ -10,7 +10,7 @@ use common::{Scratch, fixtures};
 use ethm_eip8317::{NameGrade, Status};
 use ethm_registry::{LocalTree, Probed, from_source, plan, probe, seal};
 use ethm_state::{
-    BlockId, FixtureBackend, Network, RecordedHead, Source, SourceMatch, State, StatePoint, Store,
+    BlockId, Chain, FixtureBackend, RecordedHead, Source, SourceMatch, State, StatePoint, Store,
 };
 use serde_json::{Value, json};
 
@@ -39,9 +39,9 @@ fn source(code_hash: B256, name: &str) -> Source {
 #[test]
 fn a_getter_settles_what_twins_cannot() {
     let recording = fixtures().join("chains/mainnet-legacy");
-    let chain = Arc::new(FixtureBackend::open(&recording, Network::Mainnet).unwrap());
+    let chain = Arc::new(FixtureBackend::open(&recording, Chain::Mainnet).unwrap());
     let state = State::new(
-        Network::Mainnet,
+        Chain::Mainnet,
         chain.clone(),
         Arc::new(RecordedHead(chain.clone())),
         chain,

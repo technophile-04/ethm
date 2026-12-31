@@ -9,9 +9,10 @@ use std::{
 use alloy_primitives::{Address, B256};
 use ethm_core::{HintSet, LayoutSet, Unplaced};
 use ethm_eip8317::{ComposeError, Layout, LayoutEnvelope, LayoutPart, PartRole, Strength};
+use ethm_providers::in_parallel;
 use ethm_state::{
     Block, CodeIdentity, DelegationRules, Listed, Source, SourceMatch, State, StateError,
-    StatePoint, in_parallel,
+    StatePoint,
 };
 use serde_json::json;
 
@@ -81,7 +82,7 @@ pub struct Described {
     pub grade: LayoutGrade,
 }
 
-/// Chooses layouts for one network.
+/// Chooses layouts for one chain.
 ///
 /// A source repository or a registry that does not answer takes names away
 /// and nothing else, so it is not an error here. [`problem`](Self::problem)
@@ -90,7 +91,7 @@ pub struct Described {
 ///
 /// Which code an account runs is asked here too, for the registry has the
 /// rules for proxies no standard tells. One answer so has its layouts and its
-/// rules from one snapshot, whatever another reader of the network uses.
+/// rules from one snapshot, whatever another reader of the chain uses.
 pub struct Layouts<'a> {
     state: &'a State,
     given: Vec<Given>,
@@ -227,7 +228,7 @@ impl<'a> Layouts<'a> {
     /// Whether a given file is for an account and the code it runs. A file
     /// for a proxy and one for its implementation both are.
     fn is_for(&self, given: &Given, identity: &CodeIdentity) -> bool {
-        let chain_id = self.state.network().chain_id();
+        let chain_id = self.state.chain().chain_id();
         let running = identity.running().map(|(_, code_hash)| code_hash);
         [Some(identity.code_hash), running].iter().any(|code| {
             given
@@ -242,7 +243,7 @@ impl<'a> Layouts<'a> {
     /// so the code of each is looked up, which takes some requests for each.
     /// One whose state is not served is left out.
     pub fn given_in(&self, block: &Listed) -> Result<Vec<Address>, StateError> {
-        let chain_id = self.state.network().chain_id();
+        let chain_id = self.state.chain().chain_id();
         let wrote = block.change_list.accounts().iter();
         let accounts: Vec<Address> = wrote
             .filter(|changed| !changed.storage_changes.is_empty())
@@ -465,7 +466,7 @@ impl<'a> Layouts<'a> {
         let Some(registry) = &self.registry else {
             return Ok(None);
         };
-        match registry.layout(self.state.network().chain_id(), holder, code_hash) {
+        match registry.layout(self.state.chain().chain_id(), holder, code_hash) {
             Err(error) if error.is_missing() && !self.whole => {
                 self.note(&error);
                 Ok(None)

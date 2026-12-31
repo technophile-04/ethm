@@ -9,9 +9,10 @@
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, hex, keccak256};
+use ethm_providers::Endpoint;
 use serde_json::Value;
 
-use crate::{backend::BackendError, rpc::Endpoint};
+use crate::backend::BackendError;
 
 /// The public Sourcify server.
 const SOURCIFY: &str = "https://sourcify.dev/server";
@@ -97,9 +98,9 @@ impl SourceRepo for Sourcify {
         address: Address,
         _: B256,
     ) -> Result<Option<Vec<u8>>, BackendError> {
-        self.0.get(&format!(
+        Ok(self.0.get(&format!(
             "/v2/contract/{chain_id}/{address}?fields=abi,storageLayout,sources,compilation,runtimeBytecode.onchainBytecode"
-        ))
+        ))?)
     }
 
     fn fetch_ahead(&self, chain_id: u64, address: Address) -> Option<Fetched> {

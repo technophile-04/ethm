@@ -1,5 +1,7 @@
 # The backend seam is blocking, and headers are trusted through a light client
 
+Amended by [ADR 0016](0016-a-chain-is-data.md): a chain is a profile and not a variant of a type.
+
 `ethm-state` reads chain data through one trait, `StateBackend`, that hands over raw bytes. It has two adapters: a live node and a recorded chain. Which block hashes are trusted is a second, separate question, `TrustedHead`, so a node that serves data never vouches for itself.
 
 **Everything blocks.** A reader that waits on the network waits in its own thread. The daemon has a thread per connection, and one question fetches a few things at once with scoped threads. There are a handful of readers and a few requests each, so an async runtime would add a scheduler and a second kind of function, and save nothing a user can measure.
@@ -22,5 +24,5 @@
 - A committee signs a head some seconds before every node serves it. The last head that was served stands in for at most eight signed heads, and only while the same block is final. After that it is the final block, and a final block may be at most a day and some hours old (8,192 slots).
 - Trust follows the chain. A block is trusted because the trusted head descends from it, so a block that lost to its sibling is not trusted any more. Only final blocks stay trusted. A node that does not answer proves nothing about a block, and is not a reorg.
 - What a beacon answers is a function's result and not a slot, so a beacon proxy's code is unknown until that function can be run on proven state. Reading a variable called `_implementation` would be a guess.
-- A header after the fork must commit to a Change List. A local fork of a network can go past that fork with headers that do not. When there is a backend for one, it needs a `Network` of its own with its own fork time, and not an exception in `State::admit`.
+- A header after the fork must commit to a Change List. A local fork of a network can go past that fork with headers that do not. `State::admit` makes no exception for one. ADR 0016 says how it is read.
 - The daemon speaks one JSON object per line on a Unix socket, and a client that asks waits for its answer. Nothing is pushed, and `tail --follow` is a question that waits.

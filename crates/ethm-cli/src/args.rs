@@ -6,7 +6,7 @@ use alloy_primitives::{Address, B256, U256};
 use clap::{Parser, Subcommand, ValueEnum};
 use ethm_core::Class;
 use ethm_daemon::Target;
-use ethm_state::{BlockId, Network};
+use ethm_state::{BlockId, Chain};
 
 use crate::{Failure, line::Color, scope::Strict, text, words};
 
@@ -203,9 +203,10 @@ pub(crate) struct Given {
 #[derive(Clone, clap::Args)]
 #[command(next_help_heading = "Global options")]
 pub(crate) struct Globals {
-    /// mainnet, sepolia or hoodi. [env: ETHM_NETWORK] [default: mainnet]
-    #[arg(long, global = true, value_name = "NAME")]
-    pub(crate) network: Option<Network>,
+    /// mainnet, sepolia or hoodi. [env: ETHM_CHAIN, or ETHM_NETWORK]
+    /// [default: mainnet]
+    #[arg(long, visible_alias = "network", global = true, value_name = "NAME")]
+    pub(crate) chain: Option<Chain>,
     /// The session that keeps handles and places. [env: ETHM_SESSION]
     /// [default: default]
     #[arg(long, global = true, value_name = "NAME")]
@@ -307,7 +308,7 @@ impl Globals {
             ));
         }
         Ok(Self {
-            network: call.network.or(self.network),
+            chain: call.chain.or(self.chain),
             session: call.session.or_else(|| self.session.clone()),
             block: call.block.or(self.block),
             strict: self.strict.or(call.strict),

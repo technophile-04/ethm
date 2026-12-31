@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{BlockError, BlockInput, RawBlock, verify::Transactions};
+use ethm_providers::EndpointError;
 
 /// Which block to ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +108,18 @@ pub enum BackendError {
         /// What went wrong.
         problem: String,
     },
+}
+
+impl From<EndpointError> for BackendError {
+    fn from(error: EndpointError) -> Self {
+        match error {
+            EndpointError::NotFound(why) => Self::NotFound(why),
+            EndpointError::TooOld(why) => Self::TooOld(why),
+            EndpointError::Unreachable { endpoint, problem } => {
+                Self::Unreachable { endpoint, problem }
+            }
+        }
+    }
 }
 
 /// A source of chain data.

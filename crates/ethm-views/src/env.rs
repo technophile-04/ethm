@@ -6,7 +6,7 @@ use alloy_eips::{eip7840::BlobParams, eip7892::BlobScheduleBlobParams};
 use alloy_evm::EvmEnv;
 use alloy_hardforks::{EthereumChainHardforks, EthereumHardforks};
 use ethm_core::{Header, ValueGrade};
-use ethm_state::{Network, State};
+use ethm_state::{Chain, State};
 use revm::primitives::hardfork::SpecId;
 
 use crate::run::ViewError;
@@ -23,15 +23,14 @@ impl BlockEnv {
     /// The environment of the block with this header.
     pub fn of(state: &State, header: &Header) -> Result<Self, ViewError> {
         let trusted = state.is_trusted(header)?;
-        Ok(Self::new(state.network(), header, trusted))
+        Ok(Self::new(state.chain(), header, trusted))
     }
 
     /// The same for a header of which it is known whether it is trusted.
-    pub(crate) fn new(network: Network, header: &Header, trusted: bool) -> Self {
-        let forks = forks(network);
+    pub(crate) fn new(chain: Chain, header: &Header, trusted: bool) -> Self {
+        let forks = forks(chain);
         let blobs = blobs(forks, header.timestamp());
-        let mut evm =
-            EvmEnv::for_eth_block(header.fields(), forks, network.chain_id(), Some(blobs));
+        let mut evm = EvmEnv::for_eth_block(header.fields(), forks, chain.chain_id(), Some(blobs));
         // The cap is for transactions. A run here has its own.
         evm.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
         Self {
@@ -57,18 +56,18 @@ impl BlockEnv {
     }
 }
 
-/// When each fork of a network was. It is a long table, and it is asked for
+/// When each fork of a chain was. It is a long table, and it is asked for
 /// every block that a View is followed over.
-fn forks(network: Network) -> &'static EthereumChainHardforks {
+fn forks(chain: Chain) -> &'static EthereumChainHardforks {
     static MAINNET: LazyLock<EthereumChainHardforks> =
         LazyLock::new(EthereumChainHardforks::mainnet);
     static SEPOLIA: LazyLock<EthereumChainHardforks> =
         LazyLock::new(EthereumChainHardforks::sepolia);
     static HOODI: LazyLock<EthereumChainHardforks> = LazyLock::new(EthereumChainHardforks::hoodi);
-    match network {
-        Network::Mainnet => &MAINNET,
-        Network::Sepolia => &SEPOLIA,
-        Network::Hoodi => &HOODI,
+    match chain {
+        Chain::Mainnet => &MAINNET,
+        Chain::Sepolia => &SEPOLIA,
+        Chain::Hoodi => &HOODI,
     }
 }
 

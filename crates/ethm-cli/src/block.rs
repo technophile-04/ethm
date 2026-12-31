@@ -6,13 +6,13 @@ use std::{fs, path::Path};
 use alloy_primitives::B256;
 use ethm_core::{BlockError, BlockInput, LayoutSet, ValueGrade};
 use ethm_eip8317::{Layout, LayoutEnvelope};
-use ethm_state::{Network, RecordedBlock, RecordedError, StateError};
+use ethm_state::{Chain, RecordedBlock, RecordedError, StateError};
 
 use crate::{Failure, words};
 
 /// A recorded block whose parts were checked against its header.
 pub(crate) struct Block {
-    pub(crate) network: Network,
+    pub(crate) chain: Chain,
     pub(crate) input: BlockInput,
     /// The hash of each transaction, in block order.
     pub(crate) transactions: Vec<B256>,
@@ -35,7 +35,7 @@ pub(crate) fn load(path: &Path) -> Result<Block, Failure> {
     let recorded = RecordedBlock::read(&bytes).map_err(|error| match error {
         // The name is printed in the first line of every answer, so it is one
         // of the known words and never text from the fixture.
-        RecordedError::Network(name) => Failure::usage(format!(
+        RecordedError::UnknownChain(name) => Failure::usage(format!(
             "the fixture's `network` is {}, not one of mainnet, sepolia, hoodi",
             words::quoted(&name)
         )),
@@ -43,7 +43,7 @@ pub(crate) fn load(path: &Path) -> Result<Block, Failure> {
         error => Failure::usage(error.to_string()),
     })?;
     let (input, transactions) = recorded.check().map_err(|error| match error {
-        StateError::NoCommitment { number, network } => Failure::no_commitment(number, network),
+        StateError::NoCommitment { number, chain } => Failure::no_commitment(number, chain),
         StateError::Block { source, .. } => match source {
             // Bytes no client serves are a broken file. Bytes that do not
             // match what the block committed to are a failed check.
@@ -53,7 +53,7 @@ pub(crate) fn load(path: &Path) -> Result<Block, Failure> {
         error => Failure::check(error),
     })?;
     Ok(Block {
-        network: recorded.network,
+        chain: recorded.chain,
         transactions: transactions.txs().iter().map(|tx| tx.hash).collect(),
         input,
     })

@@ -15,7 +15,7 @@ use ethm_daemon::{
     RegistryAt, Reply, Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb, Why,
 };
 use ethm_registry::{Pinned, Registry};
-use ethm_state::{BlockId, Endpoints, Network};
+use ethm_state::{BlockId, Chain, Endpoints};
 use serde_json::{Value, json};
 
 use crate::{
@@ -39,7 +39,7 @@ const RETRIES: u32 = 10;
 /// One session of a daemon, for one command.
 pub(crate) struct Ask<'a> {
     globals: &'a Globals,
-    network: Network,
+    chain: Chain,
     session: String,
     client: Client,
     /// Why the head of the last answer is not the newest trusted one.
@@ -63,9 +63,20 @@ fn variable(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+/// The chain in `ETHM_CHAIN`, or in `ETHM_NETWORK`, its older name.
+fn chain_of_environment() -> Result<Chain, Failure> {
+    let named = |name| Some((name, variable(name)?));
+    let Some((name, value)) = named("ETHM_CHAIN").or_else(|| named("ETHM_NETWORK")) else {
+        return Ok(Chain::Mainnet);
+    };
+    value
+        .parse()
+        .map_err(|error| Failure::usage(format!("{name}: {error}")))
+}
+
 /// The endpoint in the flag, or in `ETHM_<what>_<NETWORK>`.
-fn endpoint(flag: Option<&String>, what: &str, network: Network) -> Option<String> {
-    let name = format!("ETHM_{what}_{}", network.name().to_uppercase());
+fn endpoint(flag: Option<&String>, what: &str, chain: Chain) -> Option<String> {
+    let name = format!("ETHM_{what}_{}", chain.name().to_uppercase());
     flag.cloned().or_else(|| variable(&name))
 }
 
@@ -150,12 +161,9 @@ fn given(files: &[PathBuf]) -> Result<Vec<GivenLayout>, Failure> {
 
 impl<'a> Ask<'a> {
     pub(crate) fn new(globals: &'a Globals) -> Result<Self, Failure> {
-        let network = match (globals.network, variable("ETHM_NETWORK")) {
-            (Some(network), _) => network,
-            (None, Some(name)) => name
-                .parse()
-                .map_err(|error| Failure::usage(format!("ETHM_NETWORK: {error}")))?,
-            (None, None) => Network::Mainnet,
+        let chain = match globals.chain {
+            Some(chain) => chain,
+            None => chain_of_environment()?,
         };
         let idle = match (globals.idle_timeout, variable("ETHM_IDLE_TIMEOUT_MS")) {
             (Some(idle), _) => Some(idle),
@@ -167,7 +175,7 @@ impl<'a> Ask<'a> {
         let (home, build) = here()?;
         Ok(Self {
             globals,
-            network,
+            chain,
             session: globals
                 .session
                 .clone()
@@ -246,7 +254,7 @@ impl<'a> Ask<'a> {
 
     fn read(&self, verb: Verb, block: Option<BlockId>, files: &[PathBuf]) -> Result<Read, Failure> {
         let globals = self.globals;
-        let rpc = endpoint(globals.rpc.as_ref(), "RPC", self.network)
+        let rpc = endpoint(globals.rpc.as_ref(), "RPC", self.chain)
             .map(recording)
             .transpose()?;
         if let (Some(_), Some(_)) = (block, globals.block) {
@@ -256,11 +264,11 @@ impl<'a> Ask<'a> {
         }
         Ok(Read {
             session: self.session.clone(),
-            network: self.network,
+            chain: self.chain,
             endpoints: Endpoints {
                 rpc,
-                bal_rpc: endpoint(globals.bal_rpc.as_ref(), "BAL_RPC", self.network),
-                beacon: endpoint(globals.beacon.as_ref(), "BEACON", self.network),
+                bal_rpc: endpoint(globals.bal_rpc.as_ref(), "BAL_RPC", self.chain),
+                beacon: endpoint(globals.beacon.as_ref(), "BEACON", self.chain),
                 checkpoint: globals.checkpoint,
             },
             registry: registry(globals)?,
@@ -304,7 +312,7 @@ impl<'a> Ask<'a> {
     /// Prints lines, with a handle for each thing they show.
     fn print(&mut self, lines: &[Line]) -> Result<(), Failure> {
         let things = line::things(lines);
-        let handles = self.client.mint(&self.session, self.network, things)?;
+        let handles = self.client.mint(&self.session, self.chain, things)?;
         emit(&line::write(lines, &handles, self.globals.color.decorate()));
         Ok(())
     }
@@ -312,13 +320,10 @@ impl<'a> Ask<'a> {
     fn print_json(&mut self, answer: Value, things: Vec<Thing>) -> Result<(), Failure> {
         let handles = self
             .client
-            .mint(&self.session, self.network, things.clone())?;
+            .mint(&self.session, self.chain, things.clone())?;
         let answer = json::with_problem(answer, self.problem.as_deref());
         emit(&json::line(&json::with_refs(
-            self.network,
-            answer,
-            &things,
-            &handles,
+            self.chain, answer, &things, &handles,
         )));
         Ok(())
     }
@@ -343,11 +348,11 @@ impl<'a> Ask<'a> {
             let things = line::things(&lines);
             let handles = self
                 .client
-                .mint(&self.session, self.network, things.clone())?;
+                .mint(&self.session, self.chain, things.clone())?;
             let object = json::with_problem(answer(refusal.as_ref()), self.problem.as_deref());
             self.kept = Some(Kept {
                 text: line::write(&lines, &handles, false),
-                object: json::with_refs(self.network, object, &things, &handles),
+                object: json::with_refs(self.chain, object, &things, &handles),
                 has_answer: true,
             });
         } else if self.globals.json {
@@ -378,7 +383,7 @@ impl<'a> Ask<'a> {
         let Answer::Shown(shown) = self.ask(self.read(verb, block, files)?)? else {
             return Err(unexpected().into());
         };
-        let (network, strict, limits) = (self.network, self.globals.strict, self.limits());
+        let (chain, strict, limits) = (self.chain, self.globals.strict, self.limits());
         match shown {
             Shown::Contract(card) => {
                 let mismatch = card
@@ -405,14 +410,14 @@ impl<'a> Ask<'a> {
                     things
                 };
                 self.finish(
-                    || cards::card(network, &card, limits.cap),
-                    |refusal| json::card(network, &card, refusal),
+                    || cards::card(chain, &card, limits.cap),
+                    |refusal| json::card(chain, &card, refusal),
                     things,
                     refusal,
                 )
             }
             Shown::Changes(changes) => {
-                let scope = Scope::changes(network, &changes);
+                let scope = Scope::changes(chain, &changes);
                 self.finish(
                     || text::changes(&scope, &changes, limits),
                     |refusal| json::changes(&scope, &changes, refusal),
@@ -446,12 +451,12 @@ impl<'a> Ask<'a> {
         let Answer::Diff(range) = self.ask(self.read(verb, to, files)?)? else {
             return Err(unexpected().into());
         };
-        let (network, limits) = (self.network, self.limits());
-        let refusal = scope::refusal([&Scope::range(network, &range)], self.globals.strict);
+        let (chain, limits) = (self.chain, self.limits());
+        let refusal = scope::refusal([&Scope::range(chain, &range)], self.globals.strict);
         let facts: Vec<&Fact> = range.facts.iter().collect();
         self.finish(
-            || text::range(network, &range, limits),
-            |refusal| json::range(network, &range, refusal),
+            || text::range(chain, &range, limits),
+            |refusal| json::range(chain, &range, refusal),
             || handled(&facts, range.by.iter().copied()),
             refusal,
         )
@@ -474,10 +479,10 @@ impl<'a> Ask<'a> {
         // Who inspects a line wants to check it, so nothing is left out unless
         // they say how long it may be.
         let cap = self.globals.max_chars.and(self.limits().cap);
-        let network = self.network;
+        let chain = self.chain;
         self.finish(
-            || cards::inspected(network, handle, &found, cap),
-            |refusal| json::inspected(network, &found, refusal),
+            || cards::inspected(chain, handle, &found, cap),
+            |refusal| json::inspected(chain, &found, refusal),
             Vec::new,
             scope::inspect_refusal(&found, self.globals.strict),
         )
@@ -499,10 +504,10 @@ impl<'a> Ask<'a> {
         let Answer::Source(found) = self.ask(self.read(verb, None, &[])?)? else {
             return Err(unexpected().into());
         };
-        let (network, cap) = (self.network, self.limits().cap);
+        let (chain, cap) = (self.chain, self.limits().cap);
         self.finish(
-            || cards::source(network, &found, cap, lines),
-            |refusal| json::source(network, &found, lines, refusal),
+            || cards::source(chain, &found, cap, lines),
+            |refusal| json::source(chain, &found, lines, refusal),
             Vec::new,
             scope::source_refusal(found.block, self.globals.strict),
         )
@@ -536,20 +541,20 @@ impl<'a> Ask<'a> {
                 .into());
             }
         };
-        let (network, strict) = (self.network, self.globals.strict);
+        let (chain, strict) = (self.chain, self.globals.strict);
         match self.ask(self.read(Verb::Why(question), None, files)?)? {
             Answer::Viewed(viewed) => {
                 let cap = self.limits().cap;
                 self.finish(
-                    || why::viewed(network, &viewed, cap),
-                    |refusal| json::viewed(network, &viewed, refusal),
+                    || why::viewed(chain, &viewed, cap),
+                    |refusal| json::viewed(chain, &viewed, refusal),
                     || why::things(&viewed),
                     scope::viewed_refusal(&viewed, strict),
                 )
             }
             Answer::Written(written) => self.finish(
-                || why::written(network, &written),
-                |refusal| json::written(network, &written, refusal),
+                || why::written(chain, &written),
+                |refusal| json::written(chain, &written, refusal),
                 || {
                     let by = written.by.as_ref();
                     let mut things = vec![Thing::Account(written.fact.account)];
@@ -674,12 +679,12 @@ impl<'a> Ask<'a> {
     fn scopes<'t>(&self, tail: &'t Tail) -> Vec<Scope<'t>> {
         tail.blocks
             .iter()
-            .map(|block| Scope::tail(self.network, block, tail))
+            .map(|block| Scope::tail(self.chain, block, tail))
             .collect()
     }
 
     fn tail_once(&mut self, tail: Tail, only: Option<Class>) -> Result<(), Reported> {
-        let network = self.network;
+        let chain = self.chain;
         let refusal = scope::refusal(&self.scopes(&tail), self.globals.strict);
         let limits = Limits {
             only,
@@ -688,8 +693,8 @@ impl<'a> Ask<'a> {
         let part = only.map(|class| scope::only(tail.clone(), class));
         let part = part.as_ref().unwrap_or(&tail);
         self.finish(
-            || text::tail(network, &tail, limits),
-            |refusal| json::tail(network, part, refusal),
+            || text::tail(chain, &tail, limits),
+            |refusal| json::tail(chain, part, refusal),
             || tail_things(part),
             refusal,
         )
@@ -702,7 +707,7 @@ impl<'a> Ask<'a> {
                 only,
                 ..self.limits()
             };
-            return self.print(&text::tail(self.network, &tail, limits));
+            return self.print(&text::tail(self.chain, &tail, limits));
         }
         // Text leaves out the same writes line by line, since it counts them
         // for each contract.
@@ -716,7 +721,7 @@ impl<'a> Ask<'a> {
             .flat_map(|block| json::named(&block.facts))
             .map(|fact| Thing::Write(Box::new(fact.clone())))
             .collect();
-        let handles = self.client.mint(&self.session, self.network, writes)?;
+        let handles = self.client.mint(&self.session, self.chain, writes)?;
         let lines = json::events(&tail, handles);
         emit(&lines.iter().map(json::line).collect::<String>());
         Ok(())

@@ -7,7 +7,7 @@ use std::fs;
 
 use common::{HOODI, User, root};
 use ethm_registry::{LocalTree, RecordedTraces, collect_hints, seal};
-use ethm_state::{BlockId, Endpoints, Network, RecordedBlock};
+use ethm_state::{BlockId, Chain, Endpoints, RecordedBlock};
 use serde_json::Value;
 
 /// Two contracts keep a list of accounts here with a mapping to its places.
@@ -28,7 +28,7 @@ fn registry(user: &User) -> String {
         rpc: Some(format!("fixture:{}", recording.display())),
         ..Endpoints::default()
     };
-    let state = endpoints.open(Network::Hoodi, &user.home).unwrap();
+    let state = endpoints.open(Chain::Hoodi, &user.home).unwrap();
     let block = state.find(BlockId::Number(BLOCK)).unwrap();
     let block = state.block(block.hash()).unwrap();
     let traces = RecordedTraces::new(recording);

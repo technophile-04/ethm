@@ -5,7 +5,7 @@ use std::{path::Path, sync::Arc};
 
 use alloy_primitives::{Address, B256};
 use ethm_state::{
-    BlockId, DelegationRules, FixtureBackend, Network, RecordedHead, RpcUntrusted, Sourcify, State,
+    BlockId, Chain, DelegationRules, FixtureBackend, RecordedHead, RpcUntrusted, Sourcify, State,
     StatePoint, Store, VerifiedRpc,
 };
 use ethm_views::{BlockEnv, ViewCall, function, probe_getter, probe_layout};
@@ -28,14 +28,14 @@ pub(crate) fn run(args: &Args) -> Result {
 
 /// Runs the probes on a recording.
 pub(crate) fn recorded(plan: &Value, dir: &Path) -> Result {
-    let network: Network = plan["network"].as_str().ok_or("no `network`")?.parse()?;
-    let chain = Arc::new(FixtureBackend::open(dir, network)?);
-    let trust = Arc::new(RecordedHead(chain.clone()));
+    let chain: Chain = plan["network"].as_str().ok_or("no `network`")?.parse()?;
+    let recording = Arc::new(FixtureBackend::open(dir, chain)?);
+    let trust = Arc::new(RecordedHead(recording.clone()));
     // Nothing is kept, so it reads the recording and nothing else.
     let nowhere = Store::new(Path::new("/nowhere"));
     probe(
         plan,
-        &State::new(network, chain.clone(), trust, chain, nowhere),
+        &State::new(chain, recording.clone(), trust, recording, nowhere),
         BlockId::Latest,
     )
 }
@@ -43,11 +43,11 @@ pub(crate) fn recorded(plan: &Value, dir: &Path) -> Result {
 /// Runs the probes on the node of a plan, and keeps what it served in
 /// `cache`.
 pub(crate) fn live(plan: &Value, cache: &Path, latest: B256) -> Result {
-    let network: Network = plan["network"].as_str().ok_or("no `network`")?.parse()?;
+    let chain: Chain = plan["network"].as_str().ok_or("no `network`")?.parse()?;
     let rpc = plan["rpc"].as_str().ok_or("no `rpc`")?;
     let state = State::new(
-        network,
-        Arc::new(VerifiedRpc::new(network, rpc, None)),
+        chain,
+        Arc::new(VerifiedRpc::new(chain, rpc, None)),
         Arc::new(RpcUntrusted),
         Arc::new(Sourcify::default()),
         Store::new(cache),
@@ -62,7 +62,7 @@ fn probe(plan: &Value, state: &State, at: BlockId) -> Result {
     let reader = state.at(StatePoint::end(header.hash()))?;
     for one in plan["probes"].as_array().into_iter().flatten() {
         let contract: Address = one["contract"].as_str().ok_or("no `contract`")?.parse()?;
-        println!("{} {contract} at block {number}", state.network());
+        println!("{} {contract} at block {number}", state.chain());
         let mut calls = Vec::new();
         for call in one["calls"].as_array().into_iter().flatten() {
             let mut words = call.as_str().ok_or("a call is not text")?.split(' ');

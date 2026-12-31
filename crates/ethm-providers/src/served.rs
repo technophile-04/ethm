@@ -1,4 +1,5 @@
-//! A small HTTP server for the tests of what is asked over a network.
+//! A small HTTP server for the tests of what is asked over a network. The
+//! tests of `ethm-state` use it too.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -18,6 +19,7 @@ pub(crate) struct Served {
     asked: Arc<Mutex<Vec<Asked>>>,
 }
 
+#[allow(dead_code, reason = "each crate that has this file uses a part of it")]
 impl Served {
     /// Answers each request with the status and the body `answer` gives for
     /// its path and body. Its threads end with the test process.

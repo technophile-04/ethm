@@ -1,6 +1,6 @@
 # ethm
 
-The language of reading live Ethereum state as named, checkable records. It covers the inputs a block commits to, the shared artifacts that give those inputs names, and the graded output a reader sees.
+The language of reading live Ethereum state as named, checkable records. It covers the inputs a block commits to, the shared artifacts that give those inputs names, what is asked of somebody else and not checked, and the output with its claims.
 
 ## Language
 
@@ -47,14 +47,32 @@ A write that could have shown an entry of a **Layout File** wrong and did not. O
 _Avoid_: Good write, match, hit
 
 **Snapshot**:
-The numbered root hash over every file of a **Registry**. A reader answers from one Snapshot, and a **Stream** or a **Row** can be made again from the same one.
+The numbered root hash over every file of a **Registry**. An answer comes from one Snapshot, and a **Stream** or a **Row** can be made again from the same one.
 _Avoid_: Version, release, backup
 
 **Archive**:
 The part of a **Registry** that keeps each block with its **Change List** as a node served it, since nodes drop the list about a day and a half later.
 _Avoid_: Archive node, history
 
+### Asking somebody else
+
+**Provider**:
+Something outside this machine that can be asked: a node, an ABI repository, a name resolver or a history index. Nothing it says is trusted, and only a node is required.
+_Avoid_: API, indexer, service
+
+**Told Value**:
+A value that a **Provider** said and nothing checked. It never becomes a checked input: a check starts again from bytes and a **Trusted Head**.
+_Avoid_: Unverified value, cached value
+
+**Label**:
+A name that the rules or a user's own files give an address. Only a Label, an ENS name or the **Handle** of an account can stand for an address in a question. A name read from the chain, such as a token's symbol, never does.
+_Avoid_: Tag, alias
+
 ### Reading a chain
+
+**Chain**:
+An EVM chain, known by its chain id, with a profile that says whom to ask about it.
+_Avoid_: Network (as a type), L2
 
 **Trusted Head**:
 The newest and the newest final block that something other than the data's own server vouches for: a sync committee, or whoever chose a recording. Every check starts from it.
@@ -65,17 +83,37 @@ Which code an account runs at a block and a block access index: its own, or the 
 _Avoid_: Current implementation, proxy target
 
 **Session**:
-One reader's memory: its **Handles**, its baselines for `--delta` and its place in `tail`. No session changes what another is told.
+The memory of one agent or person: its **Handles**, its baselines for `--delta` and its place in `tail`. No session changes what another is told.
 _Avoid_: User, connection, profile
 
 **Handle**:
-A short name such as `@c1`, `@tx1` or `@w1` that a **Session** gives to a contract, a transaction or a write it printed. It never comes to name something else.
+A short name that a **Session** gives to something it printed: `@c1` for an account, with code or without, `@tx1` for a transaction, `@v1` for a **View**, `@e1` for a **Decoded Event**, `@s1` for a **Simulation** and `@w1` for a storage write. It never comes to name something else.
 _Avoid_: Alias, index, id
+
+**Decoded Event**:
+A log with the names its ABI gives it.
+_Avoid_: Fact, write
+
+**Activity**:
+What happened in a stretch of blocks, as transactions, **Decoded Events** and token movements.
+_Avoid_: History, feed
+
+**Simulation**:
+A transaction, or several in order, run on the state of a block and never sent.
+_Avoid_: Dry run, trace, preview
+
+**Amount**:
+A quantity of a token: its whole number, the token's decimals and the token.
+_Avoid_: Value, balance
+
+**Unit Rule**:
+Data that says which token an output of a function, or a field of an event, is an **Amount** of. It is keyed by signature and never by contract. A number that no Unit Rule covers is printed whole.
+_Avoid_: Formatter, heuristic
 
 ### Output and trust
 
 **Fact**:
-One graded record of one state change at a chain, a block, a block access index, an account and a subject. Any reader who holds the same **Change List**, **Key Hints** and **Layout Files** computes the same bytes.
+One graded record of one state change at a chain, a block, a block access index, an account and a subject. Anyone who holds the same **Change List**, **Key Hints** and **Layout Files** computes the same bytes.
 _Avoid_: Event, decoded log, explorer row
 
 **Stream**:
@@ -84,7 +122,15 @@ _Avoid_: Block diff, event feed
 
 **Trust Grade**:
 A separate claim attached to a **Fact** or **View** line that says what was checked: `chain`, `hash`, `build`, `getter`, `tested`, `view` or `dark`. Grades are printed as a set and never blended into a score.
-_Avoid_: Confidence score, verified badge
+_Avoid_: Confidence score, blended badge
+
+**Trust Badge**:
+The one or two words at the top of an answer that say where its values and its names came from. The value word is `rpc`, `proven` or `simulated`, and the weakest one among the values shown. The name word is the **Name Origin**, and is left out for exact source. The two are separate claims.
+_Avoid_: Score, status
+
+**Name Origin**:
+Where a name came from: exact source, partial source, a local build artifact, a signature database or a **Label**. It is no **Trust Grade** and earns none.
+_Avoid_: Confidence
 
 **Located Write**:
 A storage write whose **Slot Path** is checked by hashing and which has no graded name yet.
@@ -95,7 +141,7 @@ A storage write that is neither named nor located, including a low fixed slot wi
 _Avoid_: Unknown slot, ignored write
 
 **View**:
-A derived value computed by running a contract's own read function locally on checked state, kept with its **Read Set**.
+A derived value from a contract's own read function. Run here on checked state, it is kept with its **Read Set**. Asked of a node, it is a **Told Value**.
 _Avoid_: Slot name, cached call
 
 **Read Set**:

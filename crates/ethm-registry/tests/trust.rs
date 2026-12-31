@@ -17,7 +17,7 @@ use ethm_registry::{
     RegistrySource, from_source, ingest_answers, score, seal,
 };
 use ethm_state::{
-    Delegate, DelegationRules, FixtureBackend, Network, RecordedHead, Source, State, StateBackend,
+    Chain, Delegate, DelegationRules, FixtureBackend, RecordedHead, Source, State, StateBackend,
     StatePoint, Store,
 };
 use serde_json::json;
@@ -211,14 +211,14 @@ fn a_layout_bound_to_an_account_is_for_no_other_one() {
     assert!(!is_for(560_048, bound));
 }
 
-/// Two readers of one network at once, each with a registry of their own.
+/// Two readers of one chain at once, each with a registry of their own.
 /// Each has the rules of theirs from the first answer to the last.
 #[test]
 fn two_readers_of_a_network_do_not_mix_their_rules() {
     let chain = fixtures().join("chains/sepolia-proxies");
-    let chain = Arc::new(FixtureBackend::open(&chain, Network::Sepolia).unwrap());
+    let chain = Arc::new(FixtureBackend::open(&chain, Chain::Sepolia).unwrap());
     let state = State::new(
-        Network::Sepolia,
+        Chain::Sepolia,
         chain.clone(),
         Arc::new(RecordedHead(chain.clone())),
         chain.clone(),

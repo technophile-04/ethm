@@ -9,7 +9,7 @@ use ethm_daemon::{
 };
 use ethm_eip8317::{Contradiction, HashOrder, KeyEnc, SlotPath, Step, ValueKind};
 use ethm_registry::LayoutGrade;
-use ethm_state::{CodeIdentity, Delegate, HeadTrust, Network, ProxyPattern, SourceMatch};
+use ethm_state::{Chain, CodeIdentity, Delegate, HeadTrust, ProxyPattern, SourceMatch};
 use serde_json::Value;
 
 use crate::{
@@ -42,7 +42,7 @@ fn matched(source: &SourceLine) -> &'static str {
 }
 
 /// The code an account runs, on one line.
-fn code(network: Network, identity: &CodeIdentity, proxy: Option<&SourceLine>) -> Line {
+fn code(chain: Chain, identity: &CodeIdentity, proxy: Option<&SourceLine>) -> Line {
     let line = Line::from("code    ");
     let own = |line: Line| {
         let name = name(proxy)
@@ -54,7 +54,7 @@ fn code(network: Network, identity: &CodeIdentity, proxy: Option<&SourceLine>) -
         Delegate::None => line.text(short(identity.code_hash)),
         Delegate::To(target) => {
             let line = line.text(format!("{} → ", target.pattern.name())).account(
-                network,
+                chain,
                 target.address,
                 true,
             );
@@ -68,7 +68,7 @@ fn code(network: Network, identity: &CodeIdentity, proxy: Option<&SourceLine>) -
         }
         Delegate::Unresolved { pattern, ask } => own(line
             .text(format!("{} → unknown: ", pattern.name()))
-            .account(network, ask, true)
+            .account(chain, ask, true)
             .text(" names it, and nothing proven says what it answers")),
     }
 }
@@ -179,14 +179,14 @@ pub(crate) fn slot_check(check: &SlotCheck) -> String {
 }
 
 /// Renders the daemon's answer to `show` for an account.
-pub(crate) fn card(network: Network, card: &Card, cap: Option<usize>) -> Vec<Line> {
+pub(crate) fn card(chain: Chain, card: &Card, cap: Option<usize>) -> Vec<Line> {
     // Every value here is proven against the header's state root, which a
     // header from before the fork has too.
     let checked = card.block.standing != Standing::UntrustedHeader;
     let mut header = Line::new()
-        .styled(Style::Strong, network.name())
+        .styled(Style::Strong, chain.name())
         .text(" ")
-        .account(network, card.account, true);
+        .account(chain, card.account, true);
     if let Some(name) = name(card.source.as_ref()) {
         header = header.styled(Style::Strong, format!(" {name}"));
     }
@@ -226,7 +226,7 @@ pub(crate) fn card(network: Network, card: &Card, cap: Option<usize>) -> Vec<Lin
         return page.lines;
     }
     for found in &card.upgrades {
-        page.push(text::upgrade(network, found, true, false));
+        page.push(text::upgrade(chain, found, true, false));
     }
     if let Some((block, before)) = card.ran_before
         && card.upgrades.is_empty()
@@ -244,7 +244,7 @@ pub(crate) fn card(network: Network, card: &Card, cap: Option<usize>) -> Vec<Lin
         page.push(Line::new().styled(Style::Bad, format!("!! {}", text::wrong_entry(found))));
     }
     if !compared {
-        page.push(code(network, &card.identity, card.proxy_source.as_ref()));
+        page.push(code(chain, &card.identity, card.proxy_source.as_ref()));
         page.push(match &card.source {
             Some(source) => {
                 let name = match source.name.as_str() {
@@ -395,7 +395,7 @@ fn proof(place: &SlotPath, slot: U256) -> Vec<Line> {
     lines
 }
 
-fn ran(network: Network, identity: &CodeIdentity) -> Vec<Line> {
+fn ran(chain: Chain, identity: &CodeIdentity) -> Vec<Line> {
     let mut lines = vec![Line::from(format!("code        {}", identity.code_hash))];
     match identity.delegate {
         Delegate::None => {}
@@ -409,16 +409,16 @@ fn ran(network: Network, identity: &CodeIdentity) -> Vec<Line> {
         }
         Delegate::Unresolved { pattern, ask } => lines.push(
             Line::from(format!("runs        unknown: {} asks ", pattern.name()))
-                .account(network, ask, true),
+                .account(chain, ask, true),
         ),
     }
     lines
 }
 
-fn block_of(network: Network, block: BlockLine) -> Line {
+fn block_of(chain: Chain, block: BlockLine) -> Line {
     Line::from(format!(
         "{} block {} {} · ",
-        network.name(),
+        chain.name(),
         grouped(&block.number.to_string()),
         block.hash
     ))
@@ -545,14 +545,14 @@ fn not_shown(what: &str) -> Line {
 /// reader is here to check. What does not fit is left out whole, and the way
 /// from a key to the slot goes before what can be read elsewhere.
 pub(crate) fn inspected(
-    network: Network,
+    chain: Chain,
     handle: &str,
     found: &Inspected,
     cap: Option<usize>,
 ) -> Vec<Line> {
     let header = |block: &BlockLine| {
         let handle = Line::new().styled(Style::Strong, handle).text(" · ");
-        part("block", 0, handle.then(block_of(network, *block)))
+        part("block", 0, handle.then(block_of(chain, *block)))
     };
     let mut parts = Vec::new();
     match found {
@@ -586,7 +586,7 @@ pub(crate) fn inspected(
                 name: "code",
                 rank: 2,
                 lines: match identity {
-                    Some(identity) => ran(network, identity),
+                    Some(identity) => ran(chain, identity),
                     None => {
                         vec!["code        not known: the node does not serve the state then".into()]
                     }
@@ -621,7 +621,7 @@ pub(crate) fn inspected(
                 Part {
                     name: "code",
                     rank: 0,
-                    lines: ran(network, identity),
+                    lines: ran(chain, identity),
                 },
                 part("source", 0, source),
             ]);
@@ -815,7 +815,7 @@ pub(crate) fn part_of(lines: Option<(usize, usize)>, all: usize) -> (usize, usiz
 /// Renders the daemon's answer to `source`. `lines` are the first and the
 /// last line of a file to print.
 pub(crate) fn source(
-    network: Network,
+    chain: Chain,
     answer: &SourceAnswer,
     cap: Option<usize>,
     lines: Option<(usize, usize)>,
@@ -825,11 +825,11 @@ pub(crate) fn source(
         .running()
         .unwrap_or((answer.identity.account, answer.identity.code_hash));
     let mut header = Line::new()
-        .styled(Style::Strong, network.name())
+        .styled(Style::Strong, chain.name())
         .text(" ")
-        .account(network, answer.identity.account, true);
+        .account(chain, answer.identity.account, true);
     if address != answer.identity.account {
-        header = header.text(" runs ").account(network, address, true);
+        header = header.text(" runs ").account(chain, address, true);
     }
     header = header
         .text(at_block(answer.block))
@@ -970,20 +970,20 @@ pub(crate) fn status(status: &Status) -> Vec<Line> {
             .into(),
         );
     }
-    if status.networks.is_empty() {
+    if status.chains.is_empty() {
         lines.push("networks  none read yet".into());
     }
-    for network in &status.networks {
+    for chain in &status.chains {
         lines.push(
             format!(
                 "network   {}  from {} · {} KB kept",
-                network.network.name(),
-                escaped(&network.backend),
-                network.store / 1024
+                chain.chain.name(),
+                escaped(&chain.backend),
+                chain.store / 1024
             )
             .into(),
         );
-        lines.push(match &network.head {
+        lines.push(match &chain.head {
             Ok(head) => Line::from(format!(
                 "  head    {} {} · ",
                 grouped(&head.number.to_string()),
@@ -992,7 +992,7 @@ pub(crate) fn status(status: &Status) -> Vec<Line> {
             .then(standing(*head)),
             Err(problem) => Line::from("  head    ").styled(Style::Bad, escaped(problem)),
         });
-        lines.push(match &network.trust {
+        lines.push(match &chain.trust {
             HeadTrust::Unchecked => "  trust   none: headers are what the node says".into(),
             HeadTrust::Recorded => "  trust   the recording's own HEAD file".into(),
             HeadTrust::SyncCommittee { checkpoint, slot } => format!(
@@ -1002,7 +1002,7 @@ pub(crate) fn status(status: &Status) -> Vec<Line> {
             )
             .into(),
         });
-        if let Some(problem) = &network.problem {
+        if let Some(problem) = &chain.problem {
             lines.push(Line::from("  problem ").styled(Style::Bad, escaped(problem)));
         }
     }

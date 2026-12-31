@@ -10,7 +10,7 @@ use std::{
 use alloy_primitives::B256;
 use common::{FIRST_AFTER, Fork, LAST_BEFORE, NEXT, Partly, Scratch};
 use ethm_registry::{LocalTree, compare};
-use ethm_state::{Network, ServedBlock, StateBackend};
+use ethm_state::{Chain, ServedBlock, StateBackend};
 
 fn partly(
     fork: &Fork,
@@ -204,20 +204,20 @@ fn the_same_damage_on_both_sides_is_a_difference() {
     };
     archive(&one);
     archive(&other);
-    let found = |network| {
-        let compared = compare(&one, &other, network, None, None).unwrap();
+    let found = |chain| {
+        let compared = compare(&one, &other, chain, None, None).unwrap();
         let said = compared.differences.into_iter();
         (
             compared.same,
             said.map(|(_, what)| what).collect::<Vec<_>>(),
         )
     };
-    assert_eq!(found(Network::Hoodi), (3, vec![]));
+    assert_eq!(found(Chain::Hoodi), (3, vec![]));
 
     for scratch in &trees {
         fs::remove_dir_all(scratch.0.join("hints/560048")).unwrap();
     }
-    let (same, said) = found(Network::Hoodi);
+    let (same, said) = found(Chain::Hoodi);
     assert_eq!((same, said.len()), (0, 6));
     assert!(said.iter().all(|what| what.contains("has no hints")));
 
@@ -231,7 +231,7 @@ fn the_same_damage_on_both_sides_is_a_difference() {
         )
         .unwrap();
     }
-    let (_, said) = found(Network::Hoodi);
+    let (_, said) = found(Chain::Hoodi);
     let wrong = said
         .iter()
         .filter(|what| what.contains("it is block 4219718 of chain 560048"));
@@ -240,7 +240,7 @@ fn the_same_damage_on_both_sides_is_a_difference() {
         let blocks = scratch.0.join("blocks");
         fs::rename(blocks.join("560048"), blocks.join("1")).unwrap();
     }
-    let (same, said) = found(Network::Mainnet);
+    let (same, said) = found(Chain::Mainnet);
     assert_eq!(same, 0);
     assert!(said.iter().any(|what| what.contains("of chain 560048")));
 }
@@ -269,7 +269,7 @@ fn a_comparison_finds_each_difference() {
     fs::write(&before, block.to_string()).unwrap();
     fs::write(trees[1].0.join(format!("hints/560048/{NEXT}.rlp")), [0xc0]).unwrap();
 
-    let found = compare(&one, &other, Network::Hoodi, None, None).unwrap();
+    let found = compare(&one, &other, Chain::Hoodi, None, None).unwrap();
     assert_eq!(found.same, 0);
     let found: Vec<(u64, bool)> = found
         .differences

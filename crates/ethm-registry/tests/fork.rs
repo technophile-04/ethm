@@ -23,7 +23,7 @@ use ethm_registry::{
     ingest_answers, score, seal, verify as whole,
 };
 use ethm_state::{
-    BackendError, BlockId, Network, RecordedBlock, RecordedHead, ServedBlock, State, StateBackend,
+    BackendError, BlockId, Chain, RecordedBlock, RecordedHead, ServedBlock, State, StateBackend,
     StateError, Store, Want,
 };
 use serde_json::{Value, json};
@@ -76,7 +76,7 @@ fn the_label_changes_with_the_first_committed_block_and_nothing_else() {
     after.keep(&tree).unwrap();
     seal(&tree).unwrap();
     whole(&tree, None).unwrap();
-    let node = Archived::new(scratch.read().unwrap(), Network::Hoodi, fork.chain.clone());
+    let node = Archived::new(scratch.read().unwrap(), Chain::Hoodi, fork.chain.clone());
     let again = fork.state(Arc::new(node));
     let block = again.block(NEXT).unwrap();
     assert_eq!(score(&again, Some(&pinned), &block).unwrap(), after);
@@ -105,7 +105,7 @@ fn left_behind(fork: &Fork, refuses: fn(&Want) -> bool) -> (Arc<Partly>, State) 
     (node, state)
 }
 
-/// A block of a busy network writes to hundreds of accounts. A node that
+/// A block of a busy chain writes to hundreds of accounts. A node that
 /// keeps no state from then refuses each of them, and a row that says so of
 /// all of them counts nothing: it is an error, after the first refusals. It
 /// is one too when only the code is gone.
@@ -195,7 +195,7 @@ fn a_batch_asks_the_node_only_for_what_the_snapshot_lacks() {
         refuses: |_| false,
         refused: AtomicUsize::new(0),
     };
-    let archived = Archived::new(scratch.read().unwrap(), Network::Hoodi, Arc::new(node));
+    let archived = Archived::new(scratch.read().unwrap(), Chain::Hoodi, Arc::new(node));
     let list = |hash| Ok(fork.chain.block(hash).unwrap().change_list.into());
     let header = |hash| fork.chain.header(BlockId::Hash(hash));
     let wants = [
@@ -298,7 +298,7 @@ fn two_archives_of_the_fork_are_the_same() {
             .unwrap();
     }
     assert_eq!(trees[0].files(), trees[1].files());
-    let same = compare(&one, &other, Network::Hoodi, None, None).unwrap();
+    let same = compare(&one, &other, Chain::Hoodi, None, None).unwrap();
     assert_eq!(same.range, Some((4_219_716, 4_219_718)));
     assert_eq!((same.same, same.differences.len()), (3, 0));
 }
@@ -314,7 +314,7 @@ fn a_row_has_the_writes_the_snapshot_has() {
     seal(&tree).unwrap();
     let first = scratch.read().unwrap();
     let row = |pinned: &Arc<Pinned>| {
-        let node = Archived::new(pinned.clone(), Network::Hoodi, fork.chain.clone());
+        let node = Archived::new(pinned.clone(), Chain::Hoodi, fork.chain.clone());
         let state = fork.state(Arc::new(node));
         let block = state.block(LAST_BEFORE).unwrap();
         score(&state, Some(pinned), &block).unwrap()
@@ -340,7 +340,7 @@ fn a_row_has_the_writes_the_snapshot_has() {
 
     // The snapshot no longer has its file, and says so. It is not read as
     // the block it was.
-    let node = Archived::new(first.clone(), Network::Hoodi, fork.chain.clone());
+    let node = Archived::new(first.clone(), Chain::Hoodi, fork.chain.clone());
     let state = fork.state(Arc::new(node));
     let block = state.block(LAST_BEFORE).unwrap();
     assert!(score(&state, Some(&first), &block).is_err());
@@ -368,7 +368,7 @@ fn a_block_that_was_read_before_does_not_stand_in() {
     let writes = |serves: fn(B256, ServedBlock) -> Option<ServedBlock>, kept: bool| {
         let store = Store::new(&disk.0);
         let state = State::new(
-            Network::Hoodi,
+            Chain::Hoodi,
             Arc::new(Partly {
                 node: fork.chain.clone(),
                 name: "node",

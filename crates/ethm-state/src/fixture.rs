@@ -15,7 +15,7 @@ use ethm_core::wire;
 
 use crate::{
     backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend},
-    network::Network,
+    chain::Chain,
     source::SourceRepo,
     store::Store,
 };
@@ -37,19 +37,19 @@ pub struct FixtureBackend {
 
 impl FixtureBackend {
     /// Opens the recording in `dir`, which must say in `recording.json` that
-    /// it is of `network`. Its blocks would pass their checks under another
+    /// it is of `chain`. Its blocks would pass their checks under another
     /// name too, and then the answer would be about the wrong chain.
-    pub fn open(dir: impl Into<PathBuf>, network: Network) -> Result<Self, BackendError> {
+    pub fn open(dir: impl Into<PathBuf>, chain: Chain) -> Result<Self, BackendError> {
         let fixture = Self {
             store: Store::new(dir),
             headers: Mutex::default(),
         };
         let of = fixture
             .store
-            .recorded_network()
+            .recorded_chain()
             .ok_or_else(|| missing("a recording.json that names its `network`"))?;
-        if of != network.name() {
-            return Err(missing(&format!("{network}, it is of {of}")));
+        if of != chain.name() {
+            return Err(missing(&format!("{chain}, it is of {of}")));
         }
         fixture.heads()?;
         Ok(fixture)

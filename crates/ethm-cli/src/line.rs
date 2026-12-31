@@ -9,7 +9,7 @@ use std::{env, io::IsTerminal};
 use alloy_primitives::{Address, B256};
 use clap::ValueEnum;
 use ethm_daemon::Thing;
-use ethm_state::Network;
+use ethm_state::Chain;
 
 use crate::words;
 
@@ -129,8 +129,8 @@ impl Line {
         self
     }
 
-    pub(crate) fn account(self, network: Network, account: Address, handle: bool) -> Self {
-        let url = format!("{}/address/{account:#x}", explorer(network));
+    pub(crate) fn account(self, chain: Chain, account: Address, handle: bool) -> Self {
+        let url = format!("{}/address/{account:#x}", explorer(chain));
         let line = self.linked(words::address(account), url);
         if handle {
             line.handle(Thing::Account(account))
@@ -139,8 +139,8 @@ impl Line {
         }
     }
 
-    pub(crate) fn transaction(self, network: Network, text: String, hash: B256) -> Self {
-        let url = format!("{}/tx/{hash:#x}", explorer(network));
+    pub(crate) fn transaction(self, chain: Chain, text: String, hash: B256) -> Self {
+        let url = format!("{}/tx/{hash:#x}", explorer(chain));
         self.linked(text, url).handle(Thing::Transaction(hash))
     }
 
@@ -179,12 +179,12 @@ impl<T: Into<String>> From<T> for Line {
     }
 }
 
-/// The explorer of a network, for links.
-fn explorer(network: Network) -> &'static str {
-    match network {
-        Network::Mainnet => "https://etherscan.io",
-        Network::Sepolia => "https://sepolia.etherscan.io",
-        Network::Hoodi => "https://hoodi.etherscan.io",
+/// The explorer of a chain, for links.
+fn explorer(chain: Chain) -> &'static str {
+    match chain {
+        Chain::Mainnet => "https://etherscan.io",
+        Chain::Sepolia => "https://sepolia.etherscan.io",
+        Chain::Hoodi => "https://hoodi.etherscan.io",
     }
 }
 
@@ -354,13 +354,13 @@ mod tests {
         let mut lines = vec![
             Line::new()
                 .styled(Style::Strong, "hoodi")
-                .account(Network::Hoodi, account, true)
+                .account(Chain::Hoodi, account, true)
                 .styled(Style::Warn, " dark")
                 .styled(Style::Bad, " !!")
                 .styled(Style::Faint, " chain"),
             Line::new()
-                .account(Network::Hoodi, account, true)
-                .transaction(Network::Hoodi, "tx 1".into(), B256::ZERO),
+                .account(Chain::Hoodi, account, true)
+                .transaction(Chain::Hoodi, "tx 1".into(), B256::ZERO),
         ];
         lines.extend(HOSTILE.map(Line::from));
         let handles = ["@c1".to_owned(), "@tx1".to_owned()];

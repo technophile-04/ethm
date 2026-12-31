@@ -271,17 +271,17 @@ impl<CTX> Inspector<CTX, EthInterpreter> for Watch {
 mod tests {
     use std::{path::Path, sync::Arc};
 
-    use ethm_state::{BlockId, FixtureBackend, Network, RecordedHead, State, StatePoint, Store};
+    use ethm_state::{BlockId, Chain, FixtureBackend, RecordedHead, State, StatePoint, Store};
 
     use super::*;
 
     #[test]
     fn code_of_no_account_that_was_read_is_an_error() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/chains/hoodi-views");
-        let chain = Arc::new(FixtureBackend::open(dir, Network::Hoodi).unwrap());
+        let chain = Arc::new(FixtureBackend::open(dir, Chain::Hoodi).unwrap());
         let trust = Arc::new(RecordedHead(chain.clone()));
         let nowhere = Store::new("/nowhere");
-        let state = State::new(Network::Hoodi, chain.clone(), trust, chain, nowhere);
+        let state = State::new(Chain::Hoodi, chain.clone(), trust, chain, nowhere);
         let header = state.find(BlockId::Latest).unwrap();
         let env = BlockEnv::of(&state, &header).unwrap();
         let at = state.at(StatePoint::end(header.hash())).unwrap();

@@ -90,7 +90,7 @@ pub fn advance<E: From<ViewError>>(
     let from = StatePoint::end(block.header.parent_hash());
     let to = StatePoint::end(block.header.hash());
     debug_assert_eq!(prev.at, from, "a View goes one block at a time");
-    let env = BlockEnv::new(state.network(), &block.header, block.trusted);
+    let env = BlockEnv::new(state.chain(), &block.header, block.trusted);
     let before = state.at(from).map_err(ViewError::from)?;
     let inside = state.at(to).map_err(ViewError::from)?;
     // It mostly reads what it read last time.
@@ -188,13 +188,13 @@ pub fn follow<E: From<ViewError>>(
     let mut unproven: Option<StatePoint> = None;
     let mut rules = None;
     for block in blocks {
-        let env = BlockEnv::new(state.network(), &block.header, block.trusted);
+        let env = BlockEnv::new(state.chain(), &block.header, block.trusted);
         let same_rules = match &rules {
             Some(before) => env.same_rules(before),
             None => {
                 let before = state.header(block.header.parent_hash());
                 let before = before.map_err(ViewError::from)?;
-                env.same_rules(&BlockEnv::new(state.network(), &before, block.trusted))
+                env.same_rules(&BlockEnv::new(state.chain(), &before, block.trusted))
             }
         };
         rules = Some(env);

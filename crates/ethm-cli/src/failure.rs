@@ -4,7 +4,7 @@ use std::fmt::Display;
 
 use ethm_daemon::{ConnectError, Failed, FailedKind};
 use ethm_registry::RegistryError;
-use ethm_state::Network;
+use ethm_state::Chain;
 
 use crate::words;
 
@@ -65,9 +65,9 @@ impl Failure {
         )
     }
 
-    pub(crate) fn no_commitment(number: u64, network: Network) -> Self {
+    pub(crate) fn no_commitment(number: u64, chain: Chain) -> Self {
         Self::check(format!(
-            "block {number} is after the {network} fork, and its header commits to no change list"
+            "block {number} is after the {chain} fork, and its header commits to no change list"
         ))
     }
 

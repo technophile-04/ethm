@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ethm_state::{Network, private_dir};
+use ethm_state::{Chain, private_dir};
 
 /// The most bytes a Unix socket path may have on every system this runs on:
 /// macOS allows 104 with the end mark.
@@ -114,9 +114,9 @@ impl Home {
         self.state.join("sessions").join(file + ".json")
     }
 
-    /// Where the bytes served for a network are kept. The directory is a
+    /// Where the bytes served for a chain are kept. The directory is a
     /// recording that `fixture:` can read.
-    pub fn network(&self, network: Network) -> PathBuf {
-        self.cache.join(network.name())
+    pub fn chain(&self, chain: Chain) -> PathBuf {
+        self.cache.join(chain.name())
     }
 }

@@ -8,7 +8,8 @@ use std::{
 use alloy_primitives::{Address, B256};
 use ethm_core::{Fact, Header, ValueGrade, Verdict};
 use ethm_eip8317::Contradiction;
-use ethm_state::{BlockId, CodeIdentity, StatePoint, in_parallel};
+use ethm_providers::in_parallel;
+use ethm_state::{BlockId, CodeIdentity, StatePoint};
 use ethm_views::{
     BlockEnv, CallError, Cause, JsonAbi, ReadSet, StateMutability, Value, ViewCall, ViewDelta,
     ViewError, ViewEval, called, eval, eval_at, follow, function, probe_getter,
@@ -133,7 +134,7 @@ impl Reader<'_> {
                 if !arg.starts_with('@') {
                     return Ok(arg.clone());
                 }
-                match self.session().resolve(arg, self.read.network)? {
+                match self.session().resolve(arg, self.read.chain)? {
                     Thing::Account(account) => Ok(account.to_string()),
                     _ => Err(usage(format!("{arg} is no address, so it is no argument"))),
                 }
@@ -151,7 +152,7 @@ impl Reader<'_> {
     fn viewed(&self, call: ViewCall, resumes: bool) -> Result<Viewed> {
         let to = self.state.find(self.read.block)?;
         let view = Thing::View(Box::new(call.clone()));
-        let of = format!("{} {}", self.read.network, key(self.read.network, &view));
+        let of = format!("{} {}", self.read.chain, key(self.read.chain, &view));
         let seen = self.session().watched(&of).cloned();
         let mut reorg = None;
         let mut start: Option<(Header, Option<ViewEval>)> = None;

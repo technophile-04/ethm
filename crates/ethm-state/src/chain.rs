@@ -1,4 +1,4 @@
-//! What is different between networks: names, ids, times and endpoints.
+//! What is different between chains: names, ids, times and endpoints.
 //!
 //! No constant here decides a grade. The fork time turns a missing Change
 //! List commitment into an error, and the rest says whom to ask.
@@ -8,12 +8,12 @@ use std::{fmt, str::FromStr};
 use alloy_primitives::{B256, FixedBytes, b256};
 use ethm_core::Header;
 
-/// A network this build knows.
+/// A chain this build knows.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
-pub enum Network {
+pub enum Chain {
     /// Ethereum mainnet.
     Mainnet,
     /// The Sepolia testnet.
@@ -22,9 +22,9 @@ pub enum Network {
     Hoodi,
 }
 
-/// The constants of one network.
+/// The constants of one chain.
 #[derive(Clone, Copy, Debug)]
-pub struct NetworkConfig {
+pub struct ChainConfig {
     /// The chain id.
     pub chain_id: u64,
     /// The time from which every header commits to a Change List. A header
@@ -45,16 +45,16 @@ pub struct NetworkConfig {
     pub checkpoint_url: &'static str,
 }
 
-/// A name that is not one of [`Network::ALL`].
+/// A name that is not one of [`Chain::ALL`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("not one of mainnet, sepolia, hoodi")]
-pub struct UnknownNetwork;
+pub struct UnknownChain;
 
-impl Network {
-    /// Every network, mainnet first.
+impl Chain {
+    /// Every chain, mainnet first.
     pub const ALL: [Self; 3] = [Self::Mainnet, Self::Sepolia, Self::Hoodi];
 
-    /// The network's name, in lower case.
+    /// The chain's name, in lower case.
     pub fn name(self) -> &'static str {
         match self {
             Self::Mainnet => "mainnet",
@@ -74,13 +74,13 @@ impl Network {
     }
 
     /// Whether a header is after the fork and still commits to no Change
-    /// List. No block of the network's own chain is like that.
+    /// List. No block of the chain itself is like that.
     pub fn misses_commitment(self, header: &Header) -> bool {
         header.change_list_hash().is_none() && self.requires_commitment(header.timestamp())
     }
 
-    /// The network's constants.
-    pub fn config(self) -> &'static NetworkConfig {
+    /// The chain's constants.
+    pub fn config(self) -> &'static ChainConfig {
         match self {
             Self::Mainnet => &MAINNET,
             Self::Sepolia => &SEPOLIA,
@@ -89,20 +89,20 @@ impl Network {
     }
 }
 
-impl fmt::Display for Network {
+impl fmt::Display for Chain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
 }
 
-impl FromStr for Network {
-    type Err = UnknownNetwork;
+impl FromStr for Chain {
+    type Err = UnknownChain;
 
-    fn from_str(name: &str) -> Result<Self, UnknownNetwork> {
+    fn from_str(name: &str) -> Result<Self, UnknownChain> {
         Self::ALL
             .into_iter()
-            .find(|network| network.name() == name)
-            .ok_or(UnknownNetwork)
+            .find(|chain| chain.name() == name)
+            .ok_or(UnknownChain)
     }
 }
 
@@ -115,7 +115,7 @@ const fn version(bytes: [u8; 4]) -> FixedBytes<4> {
 // plus the Gloas epoch times 384 seconds.
 
 /// Gloas at epoch 505,600: 26 January 2027, 14:40:23 UTC.
-const MAINNET: NetworkConfig = NetworkConfig {
+const MAINNET: ChainConfig = ChainConfig {
     chain_id: 1,
     fork_time: 1_800_974_423,
     genesis_time: 1_606_824_023,
@@ -136,7 +136,7 @@ const MAINNET: NetworkConfig = NetworkConfig {
 };
 
 /// The first header with a commitment is block 11,856,337.
-const SEPOLIA: NetworkConfig = NetworkConfig {
+const SEPOLIA: ChainConfig = ChainConfig {
     chain_id: 11_155_111,
     fork_time: 1_791_294_816,
     genesis_time: 1_655_733_600,
@@ -157,7 +157,7 @@ const SEPOLIA: NetworkConfig = NetworkConfig {
 };
 
 /// The first header with a commitment is block 4,219,717.
-const HOODI: NetworkConfig = NetworkConfig {
+const HOODI: ChainConfig = ChainConfig {
     chain_id: 560_048,
     fork_time: 1_797_361_944,
     genesis_time: 1_742_213_400,
@@ -185,15 +185,15 @@ mod tests {
     /// times of the first headers seen with a commitment.
     #[test]
     fn the_fork_time_is_the_gloas_epoch() {
-        for network in Network::ALL {
-            let config = network.config();
+        for chain in Chain::ALL {
+            let config = chain.config();
             assert_eq!(
                 config.fork_time,
                 config.genesis_time + config.forks[7].0 * 384,
-                "{network}"
+                "{chain}"
             );
         }
-        assert!(!Network::Hoodi.requires_commitment(1_797_361_932));
-        assert!(Network::Hoodi.requires_commitment(1_797_361_944));
+        assert!(!Chain::Hoodi.requires_commitment(1_797_361_932));
+        assert!(Chain::Hoodi.requires_commitment(1_797_361_944));
     }
 }

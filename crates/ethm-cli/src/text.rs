@@ -476,7 +476,7 @@ pub(crate) fn notes(unread: usize, source_problem: Option<&str>) -> Vec<Line> {
     }
     if let Some(problem) = source_problem {
         let problem: String = escaped(problem).chars().take(120).collect();
-        notes.push(format!("note  some source was not looked up: {problem}"));
+        notes.push(format!("note  some names may be missing: {problem}"));
     }
     notes.into_iter().map(Line::from).collect()
 }

@@ -1,0 +1,9 @@
+{
+  "about": "Two compiler layouts for one code hash both keep the compiler's word on the entries they disagree on.",
+  "file": "crates/ethm-registry/src/publish.rs",
+  "find": "one.envelope = one.envelope.clone().with_twin(&one.layout, &other.layout);",
+  "replace": "",
+  "package": "ethm-registry",
+  "test": "ingest",
+  "caught_by": "two_layouts_for_one_code_hash_are_twins"
+}

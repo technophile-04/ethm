@@ -77,6 +77,8 @@ fn layout(layout: Option<&LayoutLine>, source: bool) -> String {
     let grade = match layout.map(|layout| layout.grade) {
         Some(LayoutGrade::Build) => "the compiler's own for this code",
         Some(LayoutGrade::PartialSource) => "from a partial match, so no name has a grade",
+        Some(LayoutGrade::Getter) => "from public getters, so it has their slots alone",
+        Some(LayoutGrade::Tested) => "it agrees with every live write that was seen",
         Some(LayoutGrade::Given) => "given with --layout",
         None if source => return "layout  none: the compiler gave none this build can read".into(),
         None => return "layout  none: nothing describes this code, so its writes stay dark".into(),
@@ -876,6 +878,17 @@ pub(crate) fn status(status: &Status) -> Vec<Line> {
             )
             .into(),
         });
+        if let Some(registry) = &network.registry {
+            let line = Line::from(format!("  layouts {} · ", escaped(&registry.name)));
+            lines.push(match &registry.snapshot {
+                Ok(id) => line.text(format!(
+                    "registry snapshot {} {}",
+                    grouped(&id.number.to_string()),
+                    short(id.id)
+                )),
+                Err(problem) => line.styled(Style::Bad, escaped(problem)),
+            });
+        }
         if let Some(problem) = &network.problem {
             lines.push(Line::from("  problem ").styled(Style::Bad, escaped(problem)));
         }

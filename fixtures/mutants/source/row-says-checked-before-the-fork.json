@@ -1,0 +1,9 @@
+{
+  "about": "A row of the scoreboard says that names are checked when the header commits to nothing.",
+  "file": "crates/ethm-registry/src/score.rs",
+  "find": "ValueGrade::Unverified => \"named (unverified)\"",
+  "replace": "ValueGrade::Unverified => \"named and checked\"",
+  "package": "ethm-registry",
+  "test": "fork",
+  "caught_by": "the_label_changes_with_the_first_committed_block_and_nothing_else"
+}

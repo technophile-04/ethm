@@ -4,7 +4,8 @@
 //! So a recording is made by asking a live node what the tests will ask, and
 //! copying what was kept. `recording.json` in the directory says what to ask:
 //! `commands` of the binary, and `probes` of getters. It names the blocks too,
-//! and a recording can be made again from it alone.
+//! and a recording can be made again from it alone. A block in `rebuilt` has a
+//! Change List no node served, see [`crate::rebuild`].
 
 use std::{
     collections::BTreeSet,
@@ -15,10 +16,10 @@ use std::{
 
 use alloy_primitives::B256;
 use ethm_core::{verify, wire};
-use ethm_state::Network;
+use ethm_state::{BlockId, Endpoints, Network};
 use serde_json::{Value, json};
 
-use crate::{Result, probe, record::call, root};
+use crate::{Result, probe, rebuild, record::call, root};
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -60,6 +61,21 @@ pub(crate) fn run(args: &Args) -> Result {
         return Err("ethm-cli does not build".into());
     }
     let home = Scratch(std::env::temp_dir().join(format!("ethm-record-{}", std::process::id())));
+    let kept = home.0.join("live/cache").join(network.name());
+    let numbers = |name: &str| -> Vec<u64> {
+        let list = plan[name].as_array().into_iter().flatten();
+        list.filter_map(Value::as_u64).collect()
+    };
+    // A block no node has a list for is put where the daemon keeps what it
+    // was served, so it asks for everything else about it as usual.
+    for number in numbers("rebuilt_checked_on") {
+        rebuild::check(rpc, number)?;
+    }
+    for number in numbers("rebuilt") {
+        let (hash, block) = rebuild::block(rpc, number)?;
+        fs::create_dir_all(kept.join("blocks"))?;
+        fs::write(kept.join(format!("blocks/{hash}.json")), block.to_string())?;
+    }
     ask(&commands, network, rpc, &home.0.join("live"))?;
 
     // A recording's head is a block of the past, and the node says which.
@@ -74,14 +90,9 @@ pub(crate) fn run(args: &Args) -> Result {
         Ok(hash)
     };
     let (latest, finalized) = (head(number("latest")?)?, head(number("finalized")?)?);
-    let kept = home.0.join("live/cache").join(network.name());
     probe::live(&plan, &kept, latest)?;
-    let whole: BTreeSet<u64> = plan["blocks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_u64)
-        .collect();
+    score(network, rpc, &kept, &numbers("scores"))?;
+    let whole: BTreeSet<u64> = numbers("blocks").into_iter().collect();
 
     // The new recording is made beside the old one, and takes its place only
     // once it answers everything it was made for. A run that fails halfway
@@ -99,8 +110,31 @@ pub(crate) fn run(args: &Args) -> Result {
     ask(&commands, network, &staged, &home.0.join("staged"))
         .map_err(|error| format!("the new recording was not used: {error}"))?;
     probe::recorded(&plan, &stage.0)?;
+    let nowhere = home.0.join("unused");
+    score(network, &staged, &nowhere, &numbers("scores"))?;
     swap(&stage.0, &dir)?;
     println!("{}: {:.0} KB", dir.display(), size as f64 / 1024.0);
+    Ok(())
+}
+
+/// Scores blocks, which reads the code of every account they wrote to. Each
+/// is read with nothing in memory: what one block proves about the next would
+/// not be asked for, and so not be in the recording.
+fn score(network: Network, rpc: &str, kept: &Path, blocks: &[u64]) -> Result {
+    let endpoints = Endpoints {
+        rpc: Some(rpc.into()),
+        beacon: Some("none".into()),
+        ..Endpoints::default()
+    };
+    for number in blocks {
+        println!("score {number}");
+        let state = endpoints.open(network, kept)?;
+        let block = state.block(state.find(BlockId::Number(*number))?.hash())?;
+        let row = ethm_registry::score(&state, None, &block)?;
+        if row.unread > 0 {
+            return Err(format!("{} accounts of block {number} were not read", row.unread).into());
+        }
+    }
     Ok(())
 }
 

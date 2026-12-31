@@ -20,6 +20,8 @@ ethm-views.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+# A test makes a registry to read.
+ethm-registry = { workspace = true, features = ["ops"] }
 tiktoken-rs.workspace = true
 
 [lints]

@@ -19,10 +19,10 @@ use std::{
 
 use alloy_primitives::{Address, B256, address};
 use ethm_daemon::{
-    Answer, Baseline, Build, Client, Endpoints, Home, Read, Reply, Request, SourceWant, Target,
-    Thing, Verb, Why, serve,
+    Answer, Baseline, Build, Client, Home, Read, Reply, Request, SourceWant, Target, Thing, Verb,
+    Why, serve,
 };
-use ethm_state::{BlockId, FixtureBackend, Network};
+use ethm_state::{BlockId, Endpoints, FixtureBackend, Network};
 use serde_json::json;
 
 const PROXY: Address = address!("d5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d");
@@ -228,6 +228,7 @@ impl Reader {
                 rpc: Some(self.rpc.clone()),
                 ..Endpoints::default()
             },
+            registry: None,
             layouts: Vec::new(),
             block: BlockId::Latest,
             delta: delta[self.numbers.next(4)],

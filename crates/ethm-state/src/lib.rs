@@ -17,12 +17,14 @@
 
 mod backend;
 mod beacon;
+mod endpoints;
 mod fixture;
 mod identity;
 mod journal;
 mod network;
 mod private;
 mod reader;
+mod recorded;
 mod rpc;
 mod source;
 mod state;
@@ -31,13 +33,15 @@ mod trust;
 
 pub use backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend};
 pub use beacon::BeaconLightClient;
+pub use endpoints::{Endpoints, OpenError, Opened};
 pub use fixture::FixtureBackend;
-pub use identity::{CodeIdentity, Delegate, ProxyPattern, Target};
+pub use identity::{CodeIdentity, Delegate, DelegationRules, ProxyPattern, RulesError, Target};
 pub use journal::{Advance, Field, Journal};
 pub use network::{Network, NetworkConfig, UnknownNetwork};
 pub use private::{private_dir, write_private};
 pub use reader::StateReader;
-pub use rpc::VerifiedRpc;
+pub use recorded::{RecordedBlock, RecordedError};
+pub use rpc::{Endpoint, VerifiedRpc};
 pub use source::{Source, SourceMatch, SourceRepo, Sourcify};
 pub use state::{Block, HeadView, ProofBudget, State, StateError, StatePoint, in_parallel};
 pub use store::Store;

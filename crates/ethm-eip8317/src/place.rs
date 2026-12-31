@@ -6,7 +6,7 @@
 //! going from a slot to its values, the overlap check and the
 //! [`SearchPlan`] all read this one table, so the four can never disagree.
 
-use alloc::{boxed::Box, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, string::String, vec, vec::Vec};
 
 use alloy_primitives::U256;
 
@@ -229,6 +229,62 @@ impl Place {
         matches!(&self.here[..], [Part::Leaf { leaf, .. }] if leaf.label.is_none())
             && self.shares.is_some()
     }
+}
+
+/// Whether two places of two tables say the same of every slot. The name of a
+/// struct's type is in no place, so two structs that differ only in that name
+/// are the same here.
+pub(crate) fn same(one: (&[Place], usize), other: (&[Place], usize)) -> bool {
+    // A struct can hold a mapping to itself. A pair met again adds nothing.
+    let mut met: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut next = vec![(one.1, other.1)];
+    while let Some(pair) = next.pop() {
+        if !met.insert(pair) {
+            continue;
+        }
+        let (a, b) = (&one.0[pair.0], &other.0[pair.1]);
+        // With its references taken out, a place is a value to compare.
+        let bare = |place: &Place| {
+            let mut to = Vec::new();
+            let mut parts = |parts: &[Part]| {
+                let mut parts = parts.to_vec();
+                for part in &mut parts {
+                    match part {
+                        Part::Leaf { .. } => {}
+                        Part::Member { place: at, .. } | Part::Elements { elem: at, .. } => {
+                            to.push(core::mem::take(at));
+                        }
+                    }
+                }
+                parts
+            };
+            let here = parts(&place.here);
+            let behind = match &place.behind {
+                Behind::Nothing => Behind::Nothing,
+                Behind::Data(data) => Behind::Data(parts(data)),
+                Behind::Mapping { key, value } => {
+                    to.push(*value);
+                    Behind::Mapping {
+                        key: *key,
+                        value: 0,
+                    }
+                }
+            };
+            let bare = Place {
+                slots: place.slots,
+                shares: place.shares,
+                here,
+                behind,
+            };
+            (bare, to)
+        };
+        let ((a, to_a), (b, to_b)) = (bare(a), bare(b));
+        if a != b {
+            return false;
+        }
+        next.extend(to_a.into_iter().zip(to_b));
+    }
+    true
 }
 
 /// The number of slots a value of type `ty` holds where it is declared.

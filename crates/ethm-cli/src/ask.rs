@@ -10,10 +10,10 @@ use std::{
 use alloy_primitives::B256;
 use ethm_core::{Class, Fact};
 use ethm_daemon::{
-    Answer, Baseline, Build, Client, Cursor, Endpoints, Failed, FailedKind, GivenLayout, Home,
-    Read, Reply, Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb, Why,
+    Answer, Baseline, Build, Client, Cursor, Failed, FailedKind, GivenLayout, Home, Read, Reply,
+    Request, Shown, SlotVerdict, SourceWant, Tail, Target, Thing, Verb, Why,
 };
-use ethm_state::{BlockId, Network};
+use ethm_state::{BlockId, Endpoints, Network};
 use serde_json::{Value, json};
 
 use crate::{
@@ -56,14 +56,25 @@ fn endpoint(flag: Option<&String>, what: &str, network: Network) -> Option<Strin
 
 /// A recording's path from the root: the daemon runs in another directory.
 fn recording(url: String) -> Result<String, Failure> {
-    let Some(dir) = url.strip_prefix("fixture:") else {
-        return Ok(url);
-    };
+    match url.strip_prefix("fixture:") {
+        Some(dir) => Ok(format!("fixture:{}", from_root(dir)?)),
+        None => Ok(url),
+    }
+}
+
+/// A registry's URL as it is, or its path from the root.
+fn registry(at: String) -> Result<String, Failure> {
+    match at.starts_with("http://") || at.starts_with("https://") {
+        true => Ok(at),
+        false => from_root(&at),
+    }
+}
+
+fn from_root(dir: &str) -> Result<String, Failure> {
     let dir = absolute(dir).map_err(|error| Failure::missing(format!("{dir}: {error}")))?;
-    let dir = dir
-        .to_str()
-        .ok_or_else(|| Failure::usage("the recording's path is not UTF-8".into()))?;
-    Ok(format!("fixture:{dir}"))
+    dir.into_os_string()
+        .into_string()
+        .map_err(|_| Failure::usage("the path of a directory is not UTF-8".into()))
 }
 
 /// The user's directories and this build, for a line to the daemon.
@@ -145,6 +156,12 @@ impl<'a> Ask<'a> {
                 beacon: endpoint(globals.beacon.as_ref(), "BEACON", self.network),
                 checkpoint: globals.checkpoint,
             },
+            registry: globals
+                .registry
+                .clone()
+                .or_else(|| variable("ETHM_REGISTRY"))
+                .map(registry)
+                .transpose()?,
             layouts: given(files)?,
             block: block.or(globals.block).unwrap_or(BlockId::Latest),
             delta: match (globals.delta, globals.full) {

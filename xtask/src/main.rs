@@ -7,6 +7,7 @@ mod chain;
 mod guardrails;
 mod mutants;
 mod probe;
+mod rebuild;
 mod record;
 mod wasm_size;
 

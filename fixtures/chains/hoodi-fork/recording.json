@@ -1,0 +1,32 @@
+{
+  "network": "hoodi",
+  "rpc": "https://rpc.hoodi.ethpandaops.io",
+  "about": "the first block of Hoodi whose header commits to its change list, 4219717, with the last block before it and the one after it. No node kept the change list of 4219716, so it is rebuilt from a trace of the block",
+  "latest": 4219718,
+  "finalized": 4219718,
+  "blocks": [
+    4219716,
+    4219717,
+    4219718
+  ],
+  "rebuilt": [
+    4219716
+  ],
+  "rebuilt_checked_on": [
+    4219718
+  ],
+  "commands": [
+    "show 0x4d0bd81f772b980ba7f07b6ce8b23d71a86e4b25 --block 4219716",
+    "show 0x0c0ab6480531589d99fd7d3a3608d6021ef969db --block 4219716",
+    "show 0xbc70b368b066235e23796441071bc4d0f6828647 --block 4219718",
+    "show 4219716",
+    "show 4219717",
+    "show 4219718",
+    "tail --from 4219716 --block 4219718"
+  ],
+  "scores": [
+    4219716,
+    4219717,
+    4219718
+  ]
+}

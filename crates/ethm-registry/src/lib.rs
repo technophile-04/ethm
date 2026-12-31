@@ -1,14 +1,40 @@
-//! Which layout describes an account.
+//! Which layout describes an account, and where shared layouts are kept.
 //!
 //! This crate owns the way from verified source to a Layout File
-//! ([`from_source`]) and the choice of a layout for the code an account runs
-//! at a point in a block ([`Layouts`]). The store and the scoring pipeline
-//! for shared layouts are built here next.
+//! ([`from_source`]), the choice of a layout for the code an account runs at
+//! a point in a block ([`Layouts`]), and the registry: a directory of files
+//! that any static web server can hand out ([`Registry`]). A registry has no
+//! service behind it. Every file is checked against one hash, so it does not
+//! matter who serves it.
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "ops")]
+mod archive;
 mod choose;
+#[cfg(feature = "ops")]
+mod ingest;
+#[cfg(feature = "ops")]
+mod probe;
+mod publish;
+mod registry;
+#[cfg(feature = "ops")]
+mod score;
+mod snapshot;
 mod solc;
+mod tree;
 
+#[cfg(feature = "ops")]
+pub use archive::{Archive, ArchiveError, Archived, Compared, Kept, Round, compare};
 pub use choose::{ChooseError, Described, Given, LayoutGrade, Layouts};
+#[cfg(feature = "ops")]
+pub use ingest::{IngestError, Ingested, ingest_answers, ingest_export};
+#[cfg(feature = "ops")]
+pub use probe::{ProbeFailed, Probed, plan, probe};
+pub use publish::Added;
+pub use registry::{Candidate, Pinned, Registry, select};
+#[cfg(feature = "ops")]
+pub use score::{Dark, NameCounts, Row, Tier, score, score_alone, worklist};
+pub use snapshot::{Snapshot, SnapshotId, TreeRoot, seal, verify};
 pub use solc::{Converted, SolcError, from_source};
+pub use tree::{HttpTree, LocalTree, RegistryError, RegistrySource};

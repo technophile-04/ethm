@@ -224,7 +224,7 @@ impl Reader<'_> {
             gap: path.gap,
             names: self.names(&accounts, end)?,
             contradictions: naming.wrong.into_inner(),
-            source_problem: self.layouts.problem(),
+            source_problem: self.problem(),
             call,
         })
     }
@@ -313,7 +313,7 @@ impl Reader<'_> {
         let followed = follow(self.state, &call.spec, prev, &blocks, |block, accounts| {
             let accounts: Vec<Address> = accounts.iter().copied().collect();
             let described = self.with_given(block, &accounts)?;
-            let layouts = self.layouts.assign(block, &described)?;
+            let layouts = self.layouts.assign(block, &described, &[])?;
             let stream = self.decode(block, &layouts, &accounts, ProofBudget::ASKED)?;
             let holds = |fact: &Fact| accounts.contains(&fact.account);
             if self.given_describes(&layouts, &accounts) {
@@ -403,7 +403,7 @@ impl Reader<'_> {
             by,
             names: shown.names,
             contradictions: shown.contradictions,
-            source_problem: self.layouts.problem(),
+            source_problem: self.problem(),
         })
     }
 

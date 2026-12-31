@@ -38,15 +38,17 @@ pub(crate) fn public_name(url: &str) -> String {
     }
 }
 
-/// One HTTP endpoint that answers JSON.
-pub(crate) struct Endpoint {
+/// One HTTP endpoint. What it says of itself and of its errors never has the
+/// part of its URL that may be a key.
+pub struct Endpoint {
     url: String,
     name: String,
     agent: ureq::Agent,
 }
 
 impl Endpoint {
-    pub(crate) fn new(url: &str) -> Self {
+    /// The endpoint at `url`. Nothing is sent yet.
+    pub fn new(url: &str) -> Self {
         Self {
             url: url.trim_end_matches('/').into(),
             name: public_name(url),
@@ -60,7 +62,8 @@ impl Endpoint {
         }
     }
 
-    pub(crate) fn name(&self) -> &str {
+    /// The scheme and the host.
+    pub fn name(&self) -> &str {
         &self.name
     }
 
@@ -111,7 +114,7 @@ impl Endpoint {
     }
 
     /// `GET`s a path. `None` is an answer of 404.
-    pub(crate) fn get(&self, path: &str) -> Result<Option<Vec<u8>>, BackendError> {
+    pub fn get(&self, path: &str) -> Result<Option<Vec<u8>>, BackendError> {
         match self.send(path, None)? {
             (200, body) => Ok(Some(body)),
             (404, _) => Ok(None),

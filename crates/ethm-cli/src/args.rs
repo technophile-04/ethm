@@ -234,6 +234,10 @@ pub(crate) struct Globals {
     /// The beacon block root to start the light client from.
     #[arg(long, global = true, value_name = "ROOT")]
     pub(crate) checkpoint: Option<B256>,
+    /// A registry to look layouts up in first: a directory or an `http(s)://`
+    /// URL. [env: ETHM_REGISTRY]
+    #[arg(long, global = true, value_name = "PATH|URL")]
+    pub(crate) registry: Option<String>,
     /// How long the daemon stays with nothing to do: `90s`, `60m`, `2h`, or
     /// 0 for ever. [env: ETHM_IDLE_TIMEOUT_MS] [default: 60m]
     #[arg(long, global = true, value_name = "TIME", value_parser = duration)]

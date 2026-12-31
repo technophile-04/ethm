@@ -1,0 +1,16 @@
+{
+  "delegation": 1,
+  "rules": [
+    {
+      "pattern": "safe",
+      "about": "Safe proxies 1.0.0, 1.1.1 and 1.3.0, as proxyRuntimeCode() of each factory on mainnet returns the code, and 1.4.1, whose factory has no such function: the code of a live proxy it made on Sepolia",
+      "slot": "0x0",
+      "code_hashes": [
+        "0xf8fffcb9b9c73fbc4ffb6dc52f0001fa998951e0d4177894b1b899f7732b6eaf",
+        "0xaea7d4252f6245f301e540cfbee27d3a88de543af8e49c5c62405d5499fab7e5",
+        "0xb89c1b3bdf2cf8827818646bce9a8f6e372885f8c55e5c07acbd307cb133b000",
+        "0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c"
+      ]
+    }
+  ]
+}

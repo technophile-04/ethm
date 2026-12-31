@@ -12,6 +12,7 @@ publish.workspace = true
 alloy-primitives = { workspace = true, features = ["std"] }
 clap.workspace = true
 ethm-core.workspace = true
+ethm-registry = { workspace = true, features = ["ops"] }
 ethm-state.workspace = true
 ethm-views.workspace = true
 serde = { workspace = true, features = ["std"] }

@@ -8,14 +8,33 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The jobs that make a registry, and their command. A reader has no use for
+# them, so `ethm` is built without.
+default = ["ops"]
+ops = ["dep:clap", "dep:ethm-views", "dep:parquet"]
+
+[[bin]]
+name = "ethm-registry"
+path = "src/main.rs"
+required-features = ["ops"]
+doc = false
+
 [dependencies]
 alloy-primitives = { workspace = true, features = ["std", "serde"] }
 ethm-core.workspace = true
 ethm-eip8317.workspace = true
 ethm-state.workspace = true
+ethm-views = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+parquet = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+alloy-consensus = { workspace = true, features = ["std"] }
+alloy-rlp = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

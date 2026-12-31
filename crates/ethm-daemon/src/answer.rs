@@ -14,7 +14,7 @@ use ethm_core::{
     Coverage, Fact, FactKind, FactStream, Header, HintSet, LayoutSet, Verdict, prepare,
 };
 use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId};
-use ethm_registry::{ChooseError, Described, Given, Layouts, from_source};
+use ethm_registry::{ChooseError, Described, Given, Layouts, Pinned, from_source};
 use ethm_state::{
     Block, BlockId, CodeIdentity, HeadView, ProofBudget, Source, State, StateError, StatePoint,
     in_parallel,
@@ -40,6 +40,9 @@ const TAIL: u64 = 32;
 const RANGE: u64 = 256;
 /// The most contracts of a transaction a layout is looked up for.
 const DESCRIBED: usize = 8;
+/// The most accounts of a whole block that are looked up in the registry.
+/// What code each of them runs takes a node some proofs.
+const REGISTERED: usize = 24;
 /// What a baseline calls the hash of the code that ran.
 const CODE: &str = "code";
 /// What a baseline calls the digest of a whole answer.
@@ -66,6 +69,10 @@ impl From<ChooseError> for Failed {
     fn from(error: ChooseError) -> Self {
         match error {
             ChooseError::State(error) => error.into(),
+            ChooseError::Registry(_) => Self {
+                kind: FailedKind::Check,
+                message: error.to_string(),
+            },
             ChooseError::Given(_) => usage(error.to_string()),
         }
     }
@@ -85,6 +92,8 @@ pub(crate) struct Reader<'a> {
     session: &'a Mutex<Session>,
     read: &'a Read,
     layouts: Layouts<'a>,
+    /// Why there is no registry, when the user named one.
+    no_registry: Option<String>,
     /// What the session is to remember when the answer is on its way.
     notes: Mutex<Vec<Note>>,
 }
@@ -103,6 +112,8 @@ impl<'a> Reader<'a> {
         state: &'a State,
         session: &'a Mutex<Session>,
         read: &'a Read,
+        registry: Option<Arc<Pinned>>,
+        no_registry: Option<String>,
     ) -> Result<Self> {
         let given = read
             .layouts
@@ -128,7 +139,8 @@ impl<'a> Reader<'a> {
             state,
             session,
             read,
-            layouts: Layouts::new(state, given),
+            layouts: Layouts::new(state, given, registry),
+            no_registry,
             notes: Mutex::default(),
         })
     }
@@ -304,6 +316,19 @@ impl<'a> Reader<'a> {
         Ok(described)
     }
 
+    /// More accounts to describe in a block nobody asked for one account of:
+    /// those the registry has a layout for, and that wrote most.
+    fn registered(&self, block: &Block, described: &[Address]) -> Result<Vec<Address>> {
+        let mut found = self.layouts.registered_in(block, REGISTERED)?;
+        found.retain(|account| !described.contains(account));
+        Ok(found)
+    }
+
+    /// Why some name may be missing that would be there otherwise.
+    fn problem(&self) -> Option<String> {
+        self.layouts.problem().or_else(|| self.no_registry.clone())
+    }
+
     /// Refuses a request whose given layouts are for other code: the reader
     /// would take the answer for one that used them.
     fn uses_given(&self, used: bool) -> Result<()> {
@@ -376,7 +401,11 @@ impl<'a> Reader<'a> {
             }
         }
         let described = self.with_given(block, &asked)?;
-        let layouts = self.layouts.assign(block, &described)?;
+        let others = match (tx, &write) {
+            (None, None) => self.registered(block, &described)?,
+            _ => Vec::new(),
+        };
+        let layouts = self.layouts.assign(block, &described, &others)?;
         // With no code to compare with, nothing says that it is for another.
         self.uses_given(!unread.is_empty() || self.given_describes(&layouts, &described))?;
         let stream = self.decode(block, &layouts, &asked, ProofBudget::ASKED)?;
@@ -399,7 +428,7 @@ impl<'a> Reader<'a> {
             }),
             names: self.names(&described, StatePoint::end(block.header.hash()))?,
             unread,
-            source_problem: self.layouts.problem(),
+            source_problem: self.problem(),
             stream,
             since: None,
             unchanged: false,
@@ -531,7 +560,7 @@ impl<'a> Reader<'a> {
             identity,
             source: source.as_deref().map(source_line),
             proxy_source: proxy_source.as_deref().map(source_line),
-            source_problem: self.layouts.problem(),
+            source_problem: self.problem(),
             layout: described.as_ref().map(layout_line),
             token: self.token(&identity, at)?,
             values,
@@ -733,7 +762,7 @@ impl<'a> Reader<'a> {
             if !wrote {
                 continue;
             }
-            let layouts = self.layouts.assign(block, &[account])?;
+            let layouts = self.layouts.assign(block, &[account], &[])?;
             let stream = self.decode(block, &layouts, &[account], ProofBudget::ASKED)?;
             add(
                 &mut coverage,
@@ -852,7 +881,7 @@ impl<'a> Reader<'a> {
             blocks,
             skipped,
             reorg,
-            source_problem: self.layouts.problem(),
+            source_problem: self.problem(),
         })
     }
 
@@ -874,9 +903,13 @@ impl<'a> Reader<'a> {
     }
 
     fn tail_block(&self, head: &HeadView, block: &Block, asked: &[Address]) -> Result<TailBlock> {
-        let layouts = self
-            .layouts
-            .assign(block, &self.with_given(block, asked)?)?;
+        let described = self.with_given(block, asked)?;
+        let others = if asked.is_empty() {
+            self.registered(block, &described)?
+        } else {
+            Vec::new()
+        };
+        let layouts = self.layouts.assign(block, &described, &others)?;
         let budget = if asked.is_empty() {
             ProofBudget::TAIL
         } else {
@@ -970,7 +1003,7 @@ impl<'a> Reader<'a> {
             restored: net.restored,
             upgrades: net.upgrades,
             contradictions: net.contradictions,
-            source_problem: self.layouts.problem(),
+            source_problem: self.problem(),
             since,
         })
     }
@@ -999,7 +1032,7 @@ impl<'a> Reader<'a> {
         let mut last: BTreeMap<(u8, U256), LastWrite> = BTreeMap::new();
         let mut used_given = false;
         for block in blocks {
-            let layouts = self.layouts.assign(block, &[account])?;
+            let layouts = self.layouts.assign(block, &[account], &[])?;
             used_given |= self.given_describes(&layouts, &[account]);
             let stream = self.decode(block, &layouts, &[account], ProofBudget::ASKED)?;
             net.contradictions

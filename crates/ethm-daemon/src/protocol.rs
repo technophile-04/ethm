@@ -9,13 +9,13 @@ use std::collections::BTreeMap;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use ethm_core::{Coverage, Fact, FactStream};
 use ethm_eip8317::{Contradiction, NameGrade, NameGrades, ValueKind};
-use ethm_registry::LayoutGrade;
-use ethm_state::{BlockId, CodeIdentity, HeadTrust, Network, SourceMatch};
+use ethm_registry::{LayoutGrade, SnapshotId};
+use ethm_state::{BlockId, CodeIdentity, Endpoints, HeadTrust, Network, SourceMatch};
 use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
 use serde::{Deserialize, Serialize};
 
 /// The version of the shapes below.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 
 /// One request of the CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,20 +47,6 @@ pub enum Request {
     Stop,
 }
 
-/// Where a network's data comes from. An address the user did not give is
-/// the network's default.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Endpoints {
-    /// A JSON-RPC URL, or `fixture:<absolute path>` for a recording.
-    pub rpc: Option<String>,
-    /// Where Change Lists come from when not from `rpc`.
-    pub bal_rpc: Option<String>,
-    /// A beacon node URL for the light client, or `none` to trust no head.
-    pub beacon: Option<String>,
-    /// The beacon block root to start the light client from.
-    pub checkpoint: Option<B256>,
-}
-
 /// A Layout File the user gave, as bytes: the daemon may not see the same
 /// files.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,6 +66,9 @@ pub struct Read {
     pub network: Network,
     /// Where its data comes from.
     pub endpoints: Endpoints,
+    /// The registry to look layouts up in: an absolute path or an
+    /// `http(s)://` URL.
+    pub registry: Option<String>,
     /// Layouts to try first.
     pub layouts: Vec<GivenLayout>,
     /// The block to read at, as the user named it.
@@ -884,6 +873,17 @@ pub struct NetworkLine {
     pub problem: Option<String>,
     /// The bytes kept on disk.
     pub store: u64,
+    /// The registry its layouts come from first, when there is one.
+    pub registry: Option<RegistryLine>,
+}
+
+/// A registry in `daemon status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryLine {
+    /// The directory, or the scheme and host.
+    pub name: String,
+    /// The snapshot in use, or why there is none.
+    pub snapshot: Result<SnapshotId, String>,
 }
 
 /// Something a handle can name.

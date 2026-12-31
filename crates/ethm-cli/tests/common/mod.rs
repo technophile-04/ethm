@@ -22,6 +22,9 @@ pub(crate) const VIEWS: (&str, &str) = ("hoodi", "fixtures/chains/hoodi-views");
 pub(crate) const LEGACY: (&str, &str) = ("mainnet", "fixtures/chains/mainnet-legacy");
 /// `ens.eth`, at block 26,745,351. The header has no commitment yet.
 pub(crate) const MAINNET: (&str, &str) = ("mainnet", "fixtures/chains/mainnet-ens");
+/// The first block of Hoodi whose header commits to its Change List,
+/// 4,219,717, with the one before it and the one after it.
+pub(crate) const FORK: (&str, &str) = ("hoodi", "fixtures/chains/hoodi-fork");
 
 pub(crate) const PROXY: &str = "0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d";
 

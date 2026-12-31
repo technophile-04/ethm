@@ -7,6 +7,8 @@
 //! itself. One that is found and cannot be followed is said to be
 //! unresolved, and nothing is guessed.
 
+use std::collections::BTreeMap;
+
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256, b256, hex};
 use ethm_eip8317::{Erc1967Role, Root};
 
@@ -104,16 +106,88 @@ impl CodeIdentity {
 /// `keccak256("org.zeppelinos.proxy.implementation")`.
 const ZEPPELINOS: B256 = b256!("7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3");
 
-/// The runtime code of Safe proxies, versions 1.0.0, 1.1.1 and 1.3.0, as
-/// `proxyRuntimeCode()` of each factory on mainnet returns it.
-const SAFE_PROXIES: [B256; 4] = [
-    b256!("f8fffcb9b9c73fbc4ffb6dc52f0001fa998951e0d4177894b1b899f7732b6eaf"),
-    b256!("aea7d4252f6245f301e540cfbee27d3a88de543af8e49c5c62405d5499fab7e5"),
-    b256!("b89c1b3bdf2cf8827818646bce9a8f6e372885f8c55e5c07acbd307cb133b000"),
-    // Version 1.4.1, whose factory has no such function: the code of a live
-    // proxy it made on Sepolia.
-    b256!("d7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c"),
-];
+/// The rules this build was made with.
+const BUILT_IN: &str = include_str!("../rules/delegation.json");
+
+/// Why bytes are not delegation rules.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("not delegation rules: {0}")]
+pub struct RulesError(String);
+
+/// Proxies that no standard slot tells, known by the hash of their code: each
+/// with the slot that holds the address of the code they run.
+///
+/// The standards are not in here. They hold for any code, so they are part of
+/// the program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegationRules(BTreeMap<B256, (ProxyPattern, U256)>);
+
+impl Default for DelegationRules {
+    fn default() -> Self {
+        Self::parse(BUILT_IN.as_bytes()).expect("a test reads the file in the program")
+    }
+}
+
+impl DelegationRules {
+    /// The file with the rules of this build.
+    pub fn built_in() -> &'static [u8] {
+        BUILT_IN.as_bytes()
+    }
+
+    /// Reads a rule file. A pattern this build does not know is refused: a
+    /// proxy that is followed the wrong way gives wrong names.
+    pub fn parse(json: &[u8]) -> Result<Self, RulesError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct File {
+            delegation: u64,
+            rules: Vec<Rule>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Rule {
+            pattern: ProxyPattern,
+            #[serde(default, rename = "about")]
+            _about: String,
+            slot: U256,
+            code_hashes: Vec<B256>,
+        }
+        let file: File =
+            serde_json::from_slice(json).map_err(|error| RulesError(error.to_string()))?;
+        if file.delegation != 1 {
+            return Err(RulesError(format!(
+                "`delegation` must be 1, found {}",
+                file.delegation
+            )));
+        }
+        let mut rules = BTreeMap::new();
+        for rule in file.rules {
+            if rule.pattern != ProxyPattern::Safe {
+                return Err(RulesError(format!(
+                    "`{}` is not told by a code hash",
+                    rule.pattern.name()
+                )));
+            }
+            for code_hash in rule.code_hashes {
+                let known = rules.insert(code_hash, (rule.pattern, rule.slot));
+                if known.is_some_and(|known| known != (rule.pattern, rule.slot)) {
+                    return Err(RulesError(format!("{code_hash} is in two rules")));
+                }
+            }
+        }
+        Ok(Self(rules))
+    }
+
+    /// How the code with this hash names the code it runs, and the slot.
+    pub(crate) fn of(&self, code_hash: B256) -> Option<(ProxyPattern, U256)> {
+        self.0.get(&code_hash).copied()
+    }
+
+    /// Every slot in the rules.
+    pub(crate) fn slots(&self) -> impl Iterator<Item = U256> {
+        self.0.values().map(|(_, slot)| *slot)
+    }
+}
 
 /// The slots that can name an implementation, in the order they are looked
 /// at. The first with an address in it decides.
@@ -129,10 +203,6 @@ pub(crate) fn proxy_slots() -> [(ProxyPattern, U256); 3] {
         ),
         (ProxyPattern::ZeppelinOs, U256::from_be_bytes(ZEPPELINOS.0)),
     ]
-}
-
-pub(crate) fn is_safe_proxy(code_hash: B256) -> bool {
-    SAFE_PROXIES.contains(&code_hash)
 }
 
 /// The address in the code itself: an EIP-7702 designator or a minimal
@@ -173,6 +243,29 @@ mod tests {
     #[test]
     fn the_zeppelinos_slot_is_the_hash_of_its_name() {
         assert_eq!(keccak256("org.zeppelinos.proxy.implementation"), ZEPPELINOS);
+    }
+
+    /// The code of a proxy that Safe's factory 1.4.1 made, and code that is
+    /// in no rule.
+    #[test]
+    fn a_rule_file_says_which_slot_names_the_code() {
+        let safe = b256!("d7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c");
+        let rules = DelegationRules::default();
+        assert_eq!(rules.of(safe), Some((ProxyPattern::Safe, U256::ZERO)));
+        assert_eq!(rules.of(KECCAK256_EMPTY), None);
+
+        let file = |pattern: &str, slot: &str| {
+            format!(
+                r#"{{"delegation":1,"rules":[
+                    {{"pattern":"safe","slot":"0x0","code_hashes":["{safe}"]}},
+                    {{"pattern":"{pattern}","slot":"{slot}","code_hashes":["{safe}"]}}]}}"#
+            )
+        };
+        assert!(DelegationRules::parse(file("safe", "0x0").as_bytes()).is_ok());
+        for (pattern, slot) in [("safe", "0x1"), ("beacon", "0x0"), ("diamond", "0x0")] {
+            let read = DelegationRules::parse(file(pattern, slot).as_bytes());
+            assert!(read.is_err(), "{pattern} {slot}");
+        }
     }
 
     /// The example code of EIP-1167, and the designator form of EIP-7702.

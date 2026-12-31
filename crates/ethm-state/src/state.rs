@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     hash::Hash,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::{BackendError, BlockId, Capabilities, ServedBlock, StateBackend},
-    identity::{self, CodeIdentity, Delegate, ProxyPattern, Target},
+    identity::{self, CodeIdentity, Delegate, DelegationRules, ProxyPattern, Target},
     journal::{Field, Journal},
     network::Network,
     reader::StateReader,
@@ -242,6 +242,7 @@ pub struct State {
     backend: Arc<dyn StateBackend>,
     trust: Arc<dyn TrustedHead>,
     sources: Arc<dyn SourceRepo>,
+    rules: RwLock<DelegationRules>,
     /// Where served bytes are kept. A recording is on disk already.
     store: Option<Store>,
     memory: Mutex<Memory>,
@@ -264,9 +265,19 @@ impl State {
             backend,
             trust,
             sources,
+            rules: RwLock::default(),
             store,
             memory: Mutex::default(),
         }
+    }
+
+    /// Uses other rules for the proxies no standard tells from here on.
+    pub fn use_rules(&self, rules: DelegationRules) {
+        *self.rules.write().unwrap_or_else(PoisonError::into_inner) = rules;
+    }
+
+    fn rules(&self) -> RwLockReadGuard<'_, DelegationRules> {
+        self.rules.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The network.
@@ -1164,10 +1175,8 @@ impl State {
         }
         let named = identity::proxy_slots();
         let mut slots: Vec<U256> = named.iter().map(|(_, slot)| *slot).collect();
-        let safe = identity::is_safe_proxy(code_hash);
-        if safe {
-            slots.push(U256::ZERO);
-        }
+        let rule = self.rules().of(code_hash);
+        slots.extend(rule.map(|(_, slot)| slot));
         let values = self.slots(account, &slots, at)?;
         for ((pattern, _), value) in named.iter().zip(&values) {
             let Some(address) = identity::as_address(*value) else {
@@ -1183,8 +1192,10 @@ impl State {
                 pattern => target(*pattern, address)?,
             }));
         }
-        if safe && let Some(address) = values.last().copied().and_then(identity::as_address) {
-            return Ok(identity(target(ProxyPattern::Safe, address)?));
+        if let Some((pattern, _)) = rule
+            && let Some(address) = values.last().copied().and_then(identity::as_address)
+        {
+            return Ok(identity(target(pattern, address)?));
         }
         Ok(identity(Delegate::None))
     }
@@ -1206,7 +1217,7 @@ impl State {
         let proxy_slots: BTreeSet<U256> = identity::proxy_slots()
             .iter()
             .map(|(_, slot)| *slot)
-            .chain([U256::ZERO])
+            .chain(self.rules().slots())
             .collect();
         let mut asked: BTreeSet<u32> = BTreeSet::new();
         loop {

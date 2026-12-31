@@ -1,0 +1,9 @@
+{
+  "about": "A file of a registry is used whatever it hashes to.",
+  "file": "crates/ethm-registry/src/tree.rs",
+  "find": "if found != hash {",
+  "replace": "if found != hash && path.is_empty() {",
+  "package": "ethm-registry",
+  "test": "store",
+  "caught_by": "a_changed_byte_in_any_file_is_refused"
+}

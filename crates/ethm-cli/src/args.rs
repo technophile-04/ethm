@@ -82,7 +82,7 @@ pub(crate) enum Reading {
     /// What does this function return? One call, or many at one block.
     Call {
         /// The contract, or a View such as @v1 to run it again.
-        #[arg(required_unless_present = "batch", conflicts_with = "batch")]
+        #[arg(required_unless_present_any = ["batch", "calls"], conflicts_with_all = ["batch", "calls"])]
         target: Option<String>,
         /// The function: its name when the contract has an ABI, or
         /// `name(types)(returns)`.
@@ -103,6 +103,10 @@ pub(crate) enum Reading {
         /// function and its arguments. All go out together.
         #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "-")]
         batch: Option<PathBuf>,
+        /// The same with no file: one call in the words of such a line.
+        /// Repeatable, and all go out together.
+        #[arg(long, value_name = "CALL", conflicts_with = "batch")]
+        calls: Vec<String>,
         #[command(flatten)]
         named: Named,
     },

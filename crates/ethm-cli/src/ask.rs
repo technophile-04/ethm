@@ -330,6 +330,7 @@ impl<'a> Ask<'a> {
                 from,
                 unit,
                 batch: file,
+                calls: lines,
                 named,
             } => {
                 let calls = match (target, file) {
@@ -338,7 +339,10 @@ impl<'a> Ask<'a> {
                         target,
                         function: function.map(|signature| Function { signature, args }),
                     })],
-                    (None, None) => return Err(Failure::usage("call what?".into()).into()),
+                    (None, None) if lines.is_empty() => {
+                        return Err(Failure::usage("call what?".into()).into());
+                    }
+                    (None, None) => lines.iter().map(|it| CallText::read(it)).collect(),
                 };
                 let calls = Calls {
                     calls,

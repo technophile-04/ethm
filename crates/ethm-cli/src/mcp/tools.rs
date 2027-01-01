@@ -94,7 +94,6 @@ const STRICT: Arg = option(
 /// A command as a tool.
 struct Tool {
     command: &'static str,
-    title: &'static str,
     about: &'static str,
     args: &'static [Arg],
     /// How many of the first arguments have to be there.
@@ -104,7 +103,6 @@ struct Tool {
 const CORE: [Tool; 9] = [
     Tool {
         command: "show",
-        title: "Show",
         about: "What is this? With writes, what a transaction or block wrote.",
         args: &[
             placed(
@@ -124,12 +122,12 @@ const CORE: [Tool; 9] = [
     },
     Tool {
         command: "call",
-        title: "Call",
         about: "Decoded outputs, or why it reverted.",
         args: &[
             placed("target", Kind::Text, "contract, label or @v1"),
             placed("function", Kind::Text, "name, or name(types)(returns)"),
             placed("args", Kind::Texts, "10ether, [1,2], USDC"),
+            option("calls", Kind::Texts, "or one batch: \"USDC decimals\""),
             option("from", Kind::Text, ""),
             option("unit", Kind::Texts, "OUTPUT=TOKEN"),
             CHAIN,
@@ -138,11 +136,10 @@ const CORE: [Tool; 9] = [
             STRICT,
             ALL,
         ],
-        needs: 1,
+        needs: 0,
     },
     Tool {
         command: "sim",
-        title: "Simulate",
         about: "What would a transaction do? Moves, approvals, writes or the revert. Never sent.",
         args: &[
             placed("target", Kind::Text, "contract, label or @v1"),
@@ -152,6 +149,7 @@ const CORE: [Tool; 9] = [
             option("value", Kind::Text, "0.1ether"),
             option("to", Kind::Text, "for data"),
             option("data", Kind::Text, ""),
+            option("tx", Kind::Text, "signed hex"),
             option(
                 "override",
                 Kind::Texts,
@@ -168,7 +166,6 @@ const CORE: [Tool; 9] = [
     },
     Tool {
         command: "logs",
-        title: "Events",
         about: "What did contracts emit?",
         args: &[
             placed("what", Kind::Texts, "contracts, then an event"),
@@ -178,7 +175,7 @@ const CORE: [Tool; 9] = [
             option("where", Kind::Texts, "FIELD=VALUE"),
             option("involving", Kind::Text, "account"),
             option("group", Kind::Texts, "fields or contract"),
-            option("net", Kind::Switch, "flows by account"),
+            option("net", Kind::Switch, "by account"),
             option("tx", Kind::Switch, ""),
             option("top", Kind::Count, ""),
             option("by", Kind::Text, "field or count"),
@@ -192,7 +189,6 @@ const CORE: [Tool; 9] = [
     },
     Tool {
         command: "diff",
-        title: "Diff",
         about: "What changed in a contract between two blocks?",
         args: &[
             placed("target", Kind::Text, "contract or @handle"),
@@ -209,8 +205,7 @@ const CORE: [Tool; 9] = [
     },
     Tool {
         command: "why",
-        title: "Why",
-        about: "What moved a view, why a transaction reverted, or who made a write.",
+        about: "What moved a view, why a tx reverted, or who made a write.",
         args: &[
             placed("target", Kind::Text, "contract, tx, @v1 or @w1"),
             placed("function", Kind::Text, "name, or name(types)(returns)"),
@@ -226,12 +221,11 @@ const CORE: [Tool; 9] = [
     },
     Tool {
         command: "inspect",
-        title: "Inspect",
-        about: "Proven values of a contract, or all behind a handle.",
+        about: "Proven values of a contract, or all of a handle.",
         args: &[
-            placed("target", Kind::Text, "contract, tx hash or @handle"),
+            placed("target", Kind::Text, "contract, tx or @handle"),
             DELTA,
-            NETWORK,
+            CHAIN,
             SESSION,
             BLOCK,
             STRICT,
@@ -241,15 +235,15 @@ const CORE: [Tool; 9] = [
     },
     Tool {
         command: "source",
-        title: "Source",
-        about: "Verified files of the code a contract runs, or a part.",
+        about: "Files of the code a contract runs, or a part.",
         args: &[
             placed("contract", Kind::Text, "contract or @handle"),
+            option("fn", Kind::Text, "function name"),
             option("file", Kind::Text, "path or its end"),
             option("lines", Kind::Text, "FROM-TO of file"),
             option("abi", Kind::Switch, ""),
             option("layout", Kind::Switch, ""),
-            NETWORK,
+            CHAIN,
             SESSION,
             BLOCK,
             STRICT,
@@ -259,7 +253,6 @@ const CORE: [Tool; 9] = [
     },
     Tool {
         command: "tail",
-        title: "Tail",
         about: "What happened since this session's last tail?",
         args: &[
             placed("contracts", Kind::Texts, "all if empty"),
@@ -361,7 +354,8 @@ impl Tool {
     /// The tool for a list. It has no schema of its answer, and that is meant:
     /// a host puts the list before its model, 18 tokens for each tool would
     /// take the room of what the arguments are, and the skill says what is in
-    /// every answer.
+    /// every answer. It has no title either: `ethm_show` is what a person calls
+    /// it, and "Show" says less.
     fn definition(&self) -> Value {
         let required = |names: &[&str]| json!(names);
         let args: Map<String, Value> = self
@@ -380,7 +374,6 @@ impl Tool {
         }
         json!({
             "name": self.name(),
-            "title": self.title,
             "description": self.about,
             "inputSchema": input,
             "annotations": annotations(true),

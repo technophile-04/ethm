@@ -18,7 +18,7 @@ use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
 use wasm_bindgen_cli_support::Bindgen;
 
-use crate::{Result, root};
+use crate::{Result, root, wasm_simulation};
 
 /// The most the module may weigh, raw and gzipped. A change that needs more
 /// raises these in the same diff, so the growth is seen.
@@ -142,12 +142,16 @@ pub(crate) fn test() -> Result {
     let cases: Vec<Value> = serde_json::from_slice(&fs::read(tests.join("cases.json"))?)?;
     let answers = cases.iter().map(answer).collect::<Result<Vec<_>>>()?;
     fs::write(&native, serde_json::to_vec(&answers)?)?;
+    let simulation = root().join("target/ethm-wasm-simulation.json");
+    fs::write(&simulation, wasm_simulation::case()?.to_string())?;
 
     let ran = Command::new("node")
         .args(["--test", "--test-reporter=spec"])
         .arg(tests.join("identical.test.mjs"))
+        .arg(root().join("xtask/tests/simulation.test.mjs"))
         .env("ETHM_WASM", &package)
         .env("ETHM_NATIVE", &native)
+        .env("ETHM_SIMULATION", &simulation)
         .current_dir(root())
         .status()
         .map_err(|error| format!("node: {error}"))?;

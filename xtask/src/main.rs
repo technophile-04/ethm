@@ -12,6 +12,7 @@ mod rebuild;
 mod record;
 mod record_rpc;
 mod wasm;
+mod wasm_simulation;
 
 use std::{
     path::{Path, PathBuf},
@@ -34,7 +35,8 @@ enum Task {
     /// Build ethm-wasm, report its size raw and gzipped, and hold it to its limit.
     WasmSize(wasm::SizeArgs),
     /// Run the browser module in Node on recorded blocks and hold every byte of
-    /// its answers against those of the native build.
+    /// its answers against those of the native build. The same for a simulation
+    /// that ran here.
     WasmTest,
     /// Record one live block as a fixture, after checking it against its header.
     Record(record::Args),

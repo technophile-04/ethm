@@ -34,8 +34,10 @@ use crate::{Result, root};
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// The recordings to make: every one but `local-calls` by default, which
-    /// needs an Anvil that was just started.
+    /// The recordings to make: by default every one that needs no Anvil of our
+    /// own. `local-calls` is of one that was just started. `local-deployed` and
+    /// `local-upgraded` are of one on which the two scripts of
+    /// `fixtures/artifacts/upgrade` ran, as its `foundry.toml` says.
     recordings: Vec<String>,
     /// Ask and compare, and write nothing.
     #[arg(long)]
@@ -54,7 +56,7 @@ pub(crate) struct Args {
 type Questions = fn(&Asked) -> Result;
 
 /// Each recording: its name, its chain and its questions.
-const RECORDINGS: [(&str, &str, Questions); 19] = [
+const RECORDINGS: [(&str, &str, Questions); 21] = [
     ("mainnet-calls", "mainnet", calls),
     ("mainnet-state", "mainnet", state),
     ("mainnet-names", "mainnet", names),
@@ -90,6 +92,13 @@ const RECORDINGS: [(&str, &str, Questions); 19] = [
     // them: --rpc https://rpc.mevblocker.io
     ("mainnet-topic", "mainnet", |it| {
         happened(it, &commands::logs_of_anybody())
+    }),
+    ("local-deployed", "local", |it| {
+        of_a_project(it, &commands::ADDED)
+    }),
+    ("local-upgraded", "local", |it| {
+        let sims = [commands::ADDED, commands::ADDED_SINCE].concat();
+        of_a_project(it, &sims)
     }),
 ];
 
@@ -598,6 +607,31 @@ fn proven(asked: &Asked) -> Result {
         }
     }
     Ok(())
+}
+
+/// What somebody asks of a proxy of their own project.
+fn of_a_project(asked: &Asked, sims: &[(&str, &str)]) -> Result {
+    let chain_id = asked.rpc.chain_id()?;
+    asked.recorder.forget();
+    let project = root().join(commands::UPGRADE);
+    let mut failed = None;
+    commands::of_a_proxy(sims, &mut |what, ask| {
+        let rpc = Rpc::new(asked.recorder.clone(), None);
+        let web = asked.recorder.clone();
+        let engine = commands::engine_in(Some(&project), rpc, web, chain_id);
+        let answer = asked.timed(what, || ask(&engine));
+        // Nobody can ask for the step before there is one.
+        let is_known = |error: &QueryError| matches!(error, QueryError::Usage(_));
+        if let Err(error) = answer
+            && !is_known(&error)
+        {
+            failed = Some(format!("{what}: {error}"));
+        }
+    });
+    match failed {
+        Some(failed) => Err(failed.into()),
+        None => Ok(()),
+    }
 }
 
 /// Anvil has no `Multicall3` unless it forks a chain that has it.

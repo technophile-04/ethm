@@ -1,0 +1,9 @@
+$ ethm source USDC --abi
+mainnet USDC 0xa0b8…eb48 @c7 at block 26,750,029 · rpc · partial abi
+code     zeppelinos proxy → 0x4350…02dd @c8 · 0xcdfb…e3ea · 22.9 KB
+source   FiatTokenV2_2 · partial match · solc 0.6.12 · 23 files
+read    24  CANCEL_AUTHORIZATION_TYPEHASH()(bytes32) · DOMAIN_SEPARATOR()(bytes32) · PERMIT_TYPEHASH()(bytes32) · RECEIVE_WITH_AUTHORIZATION_TYPEHASH()(bytes32) · … 20 more
+write   31  approve(address,uint256) · blacklist(address) · burn(uint256) · cancelAuthorization(address,bytes32,uint8,bytes32,bytes32) · cancelAuthorization(address,bytes32,bytes) · … 26 more
+events  17  Approval(address,address,uint256) · AuthorizationCanceled(address,bytes32) · AuthorizationUsed(address,bytes32) · Blacklisted(address) · BlacklisterChanged(address) · … 12 more
+errors   0
+next     ethm source @c7 --fn approve

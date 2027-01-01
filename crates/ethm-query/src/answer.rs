@@ -11,6 +11,7 @@ use crate::{
     badge::Trust,
     replay::ReplayCard,
     sim::SimulationCard,
+    source::SourceFound,
     why::WhyCard,
 };
 
@@ -75,6 +76,8 @@ pub enum Data {
     Why(Box<WhyCard>),
     /// Why a transaction reverted.
     Path(Box<TransactionCard>),
+    /// The source of what a contract runs.
+    Source(Box<SourceFound>),
 }
 
 /// A name, and where it came from.

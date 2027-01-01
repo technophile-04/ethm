@@ -24,6 +24,7 @@ use crate::{
     failure::Failure,
     line::{self, Line},
     scope::Strict,
+    source::Form,
     text::{plural, scaled},
     why,
     words::{self, Room, WHOLE_BYTES, grouped, label, quoted},
@@ -115,6 +116,8 @@ pub(crate) struct Extra<'a> {
     /// Whether it was asked what is behind a simulation: the class and the
     /// place of each write, and where all of it is from.
     pub(crate) is_inspect: bool,
+    /// How the part of a source is given.
+    pub(crate) form: Form<'a>,
 }
 
 /// What contracts wrote in some blocks, by the Change Lists of those.

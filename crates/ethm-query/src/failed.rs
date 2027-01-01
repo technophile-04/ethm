@@ -27,6 +27,8 @@ pub enum FailedKind {
     Unreached,
     /// A name stands for nothing.
     NoName,
+    /// Nobody has the source, or that part of it.
+    NoSource,
     /// The handle was unused for so long that its place was given away.
     RefExpired,
     /// A reorg dropped what the handle names.
@@ -42,7 +44,12 @@ impl FailedKind {
     pub fn is_missing(self) -> bool {
         matches!(
             self,
-            Self::Missing | Self::TooOld | Self::Busy | Self::Unreached | Self::NoName
+            Self::Missing
+                | Self::TooOld
+                | Self::Busy
+                | Self::Unreached
+                | Self::NoName
+                | Self::NoSource
         )
     }
 }
@@ -164,6 +171,7 @@ impl From<QueryError> for Failed {
             QueryError::Usage(_) | QueryError::Handle(HandleError::Wrong(_)) => FailedKind::Usage,
             QueryError::Handle(HandleError::Gone(_)) => FailedKind::RefExpired,
             QueryError::NoAddress(_) => FailedKind::NoName,
+            QueryError::NoSource(_) => FailedKind::NoSource,
             QueryError::Provider(_) => FailedKind::Unreached,
             QueryError::Run(_) => FailedKind::Internal,
         };

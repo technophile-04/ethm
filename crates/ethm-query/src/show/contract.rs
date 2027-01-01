@@ -21,7 +21,7 @@ use crate::{
     decode,
     engine::{Command, QueryError},
     events::Ledger,
-    known::Questions,
+    known::{Contract, Questions},
     logs::{Heard, MOST_EVENTS},
     spans::Needed,
 };
@@ -158,16 +158,7 @@ impl Command<'_> {
             // A chain without `Multicall3`.
             None => self.balance(address)?,
         };
-        let running = contract.running.as_ref();
-        // A proxy stays one when its beacon names no code.
-        let of_beacon = contract.beacon.map(|_| ProxyPattern::Beacon);
-        let pattern = running.map(|it| it.pattern).or(of_beacon);
-        let proxy = pattern.map(|pattern| ProxyCard {
-            pattern,
-            beacon: contract.beacon.map(|it| self.party(it)),
-            implementation: running.map(|it| self.party(it.address)),
-            code: running.and_then(|it| it.code.clone()),
-        });
+        let proxy = self.proxy_card(&contract);
         Ok(Some(ContractCard {
             account: self.party(address),
             ens_name: match resolved.by {
@@ -182,6 +173,20 @@ impl Command<'_> {
             readable: readable.len(),
             recent: None,
         }))
+    }
+
+    /// Whose code a contract runs in place of its own. None when it runs that.
+    pub(crate) fn proxy_card(&self, contract: &Contract) -> Option<ProxyCard> {
+        let running = contract.running.as_ref();
+        // A proxy stays one when its beacon names no code.
+        let of_beacon = contract.beacon.map(|_| ProxyPattern::Beacon);
+        let pattern = running.map(|it| it.pattern).or(of_beacon)?;
+        Some(ProxyCard {
+            pattern,
+            beacon: contract.beacon.map(|it| self.party(it)),
+            implementation: running.map(|it| self.party(it.address)),
+            code: running.and_then(|it| it.code.clone()),
+        })
     }
 
     /// Asks for what a contract emitted lately, beside whatever is asked next.

@@ -414,6 +414,8 @@ impl AbiProvider for Sources {
             abi: alloy_json_abi::JsonAbi::parse(functions.split(';').map(str::trim)).unwrap(),
             compiler: String::new(),
             files: BTreeMap::new(),
+            changed: Vec::new(),
+            storage_layout: None,
             implementations: Vec::new(),
         }))
     }

@@ -196,6 +196,8 @@ impl AbiProvider for Sourcify {
                 .trim()
                 .into(),
             files: sources.map(|(path, file)| (path, file.content)).collect(),
+            changed: Vec::new(),
+            storage_layout: None,
             implementations: proxied
                 .flat_map(|it| it.implementations)
                 .map(|it| it.address)

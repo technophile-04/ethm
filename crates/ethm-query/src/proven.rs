@@ -28,7 +28,7 @@ use ethm_core::{
 };
 use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId};
 use ethm_providers::{BlockRef, Labels, NameProvider, Resolution, in_parallel};
-use ethm_registry::{Described, Given, Layouts, Pinned, from_source};
+use ethm_registry::{Described, Given, Layouts, Pinned};
 use ethm_state::{
     Block, BlockId, CodeIdentity, HeadView, Listed, ProofBudget, Source, State, StatePoint,
 };
@@ -37,12 +37,15 @@ use serde_json::json;
 pub use answer::{
     Answer, Asked, Baseline, BlockLine, Card, Changes, Cursor, GivenLayout, Inspected, LayoutLine,
     LiveValue, LogCheck, Moved, Names, Question, RangeDiff, Reorg, Seen, Sent, Shown, Since,
-    SlotCheck, SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, TAIL, Tail,
-    TailBlock, Target, Thing, Token, Upgrade, ValuePlace, Verb, Version, Viewed, Why, Written,
+    SlotCheck, SlotVerdict, SourceAnswer, SourceLine, Standing, TAIL, Tail, TailBlock, Target,
+    Thing, Token, Upgrade, ValuePlace, Verb, Version, Viewed, Why, Written,
 };
 pub use memory::{Mark, Memory, Note, Watched};
 
-use crate::{BlockAt, Failed, FailedKind, NamedView, Proofs, no_label};
+use crate::{
+    BlockAt, Failed, FailedKind, NamedView, Proofs, SourcePart, SourceWant, engine::QueryError,
+    no_label, source::Sourced,
+};
 
 /// The blocks a card counts writes and looks for upgrades in.
 const RECENT: u64 = 4;
@@ -1358,9 +1361,9 @@ impl<'a> Proving<'a> {
             )));
         };
         let source = self.state.source(running, code_hash)?.ok_or_else(|| {
-            Failed::missing(format!(
+            Failed::from(QueryError::NoSource(format!(
                 "no verified source for {running}, whose code hash is {code_hash}"
-            ))
+            )))
         })?;
         let of = format!("source {} {account:#x} {want:?}", self.question.chain);
         let (mut unchanged_since, mut since) = (None, None);
@@ -1595,47 +1598,13 @@ fn slot_verdict(
 }
 
 fn source_part(source: &Source, want: &SourceWant) -> Result<SourcePart> {
-    Ok(match want {
-        SourceWant::Files => SourcePart::Files(
-            source
-                .files
-                .iter()
-                .map(|(path, text)| (path.clone(), text.len()))
-                .collect(),
-        ),
-        SourceWant::Abi => SourcePart::Abi(source.abi.clone()),
-        SourceWant::Layout => {
-            let converted =
-                from_source(source).map_err(|error| Failed::missing(error.to_string()))?;
-            SourcePart::Layout(serde_json::from_slice(&converted.file).unwrap_or_default())
-        }
-        SourceWant::File(wanted) => {
-            // The end of a path is enough when only one file has it.
-            let ends = |path: &str| {
-                path == wanted
-                    || path
-                        .strip_suffix(wanted.as_str())
-                        .is_some_and(|before| before.ends_with('/'))
-            };
-            let exact = source.files.get_key_value(wanted);
-            let mut matching = source.files.iter().filter(|(path, _)| ends(path));
-            let (path, text) = match (exact, matching.next(), matching.next()) {
-                (Some(exact), _, _) | (None, Some(exact), None) => exact,
-                (None, None, _) => {
-                    return Err(Failed::missing(format!("the source has no file {wanted}")));
-                }
-                (None, Some((one, _)), Some((other, _))) => {
-                    return Err(Failed::usage(format!(
-                        "{wanted} can be {one} or {other}, give more of the path"
-                    )));
-                }
-            };
-            SourcePart::File {
-                path: path.clone(),
-                text: text.clone(),
-            }
-        }
-    })
+    let sourced = Sourced {
+        name: &source.name,
+        files: &source.files,
+        abi: &|| source.abi.clone(),
+        layout: &|| Some(source.clone()),
+    };
+    Ok(SourcePart::of(&sourced, want)?)
 }
 
 #[cfg(test)]

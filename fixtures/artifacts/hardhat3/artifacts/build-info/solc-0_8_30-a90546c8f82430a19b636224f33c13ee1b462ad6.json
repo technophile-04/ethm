@@ -1,0 +1,50 @@
+{
+  "_format": "hh3-sol-build-info-1",
+  "id": "solc-0_8_30-a90546c8f82430a19b636224f33c13ee1b462ad6",
+  "solcVersion": "0.8.30",
+  "solcLongVersion": "0.8.30+commit.73712a01",
+  "compilerType": "solc",
+  "userSourceNameMap": {
+    "contracts/Counter.sol": "project/contracts/Counter.sol",
+    "contracts/CounterProxy.sol": "project/contracts/CounterProxy.sol",
+    "contracts/CounterV2.sol": "project/contracts/CounterV2.sol"
+  },
+  "input": {
+    "language": "Solidity",
+    "settings": {
+      "evmVersion": "prague",
+      "outputSelection": {
+        "*": {
+          "": [
+            "ast"
+          ],
+          "*": [
+            "abi",
+            "evm.bytecode.linkReferences",
+            "evm.bytecode.object",
+            "evm.bytecode.opcodes",
+            "evm.bytecode.sourceMap",
+            "evm.deployedBytecode.immutableReferences",
+            "evm.deployedBytecode.linkReferences",
+            "evm.deployedBytecode.object",
+            "evm.deployedBytecode.opcodes",
+            "evm.deployedBytecode.sourceMap",
+            "evm.methodIdentifiers"
+          ]
+        }
+      },
+      "remappings": []
+    },
+    "sources": {
+      "project/contracts/Counter.sol": {
+        "content": "// SPDX-License-Identifier: MIT\npragma solidity 0.8.30;\n\ncontract Counter {\n    address public owner;\n    uint256 public count;\n\n    error NotOwner(address caller);\n    event Added(address indexed by, uint256 amount);\n\n    modifier onlyOwner() {\n        if (msg.sender != owner) revert NotOwner(msg.sender);\n        _;\n    }\n\n    /// Once, by whoever deploys the proxy.\n    function initialize(address owner_) external {\n        require(owner == address(0), \"initialized\");\n        owner = owner_;\n    }\n\n    /// Adds an amount to the count.\n    function add(uint256 amount) external virtual onlyOwner {\n        count += amount;\n        emit Added(msg.sender, amount);\n    }\n}\n"
+      },
+      "project/contracts/CounterProxy.sol": {
+        "content": "// SPDX-License-Identifier: MIT\npragma solidity 0.8.30;\n\n/// Runs the code whose address is in the slot of ERC-1967.\ncontract CounterProxy {\n    bytes32 private constant IMPLEMENTATION = bytes32(uint256(keccak256(\"eip1967.proxy.implementation\")) - 1);\n    bytes32 private constant ADMIN = bytes32(uint256(keccak256(\"eip1967.proxy.admin\")) - 1);\n\n    event Upgraded(address indexed implementation);\n\n    constructor(address implementation, bytes memory data) {\n        _store(ADMIN, msg.sender);\n        _upgrade(implementation);\n        (bool done,) = implementation.delegatecall(data);\n        require(done, \"not initialized\");\n    }\n\n    function upgradeTo(address implementation) external {\n        require(msg.sender == _load(ADMIN), \"not the admin\");\n        _upgrade(implementation);\n    }\n\n    fallback() external payable {\n        address implementation = _load(IMPLEMENTATION);\n        assembly {\n            calldatacopy(0, 0, calldatasize())\n            let done := delegatecall(gas(), implementation, 0, calldatasize(), 0, 0)\n            returndatacopy(0, 0, returndatasize())\n            switch done\n            case 0 { revert(0, returndatasize()) }\n            default { return(0, returndatasize()) }\n        }\n    }\n\n    function _upgrade(address implementation) private {\n        _store(IMPLEMENTATION, implementation);\n        emit Upgraded(implementation);\n    }\n\n    function _load(bytes32 slot) private view returns (address value) {\n        assembly {\n            value := sload(slot)\n        }\n    }\n\n    function _store(bytes32 slot, address value) private {\n        assembly {\n            sstore(slot, value)\n        }\n    }\n}\n"
+      },
+      "project/contracts/CounterV2.sol": {
+        "content": "// SPDX-License-Identifier: MIT\npragma solidity 0.8.30;\n\nimport {Counter} from \"./Counter.sol\";\n\ncontract CounterV2 is Counter {\n    uint256 public step;\n\n    event Stepped(uint256 step);\n\n    /// Adds an amount and one step more.\n    function add(uint256 amount) external override onlyOwner {\n        count += amount + step;\n        emit Added(msg.sender, amount + step);\n    }\n\n    /// Adds an amount so many times.\n    function add(uint256 amount, uint256 times) external onlyOwner {\n        count += amount * times;\n        emit Added(msg.sender, amount * times);\n    }\n\n    function setStep(uint256 step_) external onlyOwner {\n        step = step_;\n        emit Stepped(step_);\n    }\n}\n"
+      }
+    }
+  }
+}

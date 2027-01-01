@@ -283,22 +283,31 @@ pub(crate) enum Reading {
         #[command(flatten)]
         given: Given,
     },
-    /// The verified source of the code a contract runs.
+    /// What code is that? The source of what a contract runs, verified or
+    /// built on this machine: its files, what its ABI has, one function, or all
+    /// of it on disk.
     Source {
         /// The contract.
         contract: String,
         /// One file: its path, or the end of it.
         #[arg(long, value_name = "PATH", group = "part")]
         file: Option<String>,
-        /// The ABI.
+        /// What it can be asked and told: the functions that read, those that
+        /// write, its events and its errors. The ABI itself with `--json`.
         #[arg(long, group = "part")]
         abi: bool,
+        /// Every function with this name, with its file and its lines.
+        #[arg(long = "fn", value_name = "NAME", group = "part")]
+        function: Option<String>,
         /// The storage layout, as an EIP-8317 file with `--json`.
         #[arg(long, group = "part")]
         layout: bool,
         /// Only these lines of the file.
         #[arg(long, value_name = "FROM-TO", requires = "file", value_parser = lines)]
         lines: Option<(usize, usize)>,
+        /// Write every file below this directory. Nothing there is changed.
+        #[arg(long, value_name = "DIRECTORY", group = "part")]
+        to: Option<PathBuf>,
     },
 }
 

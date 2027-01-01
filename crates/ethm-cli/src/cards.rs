@@ -5,9 +5,10 @@ use alloy_primitives::{B256, U256, hex};
 use ethm_core::{Coverage, Fact, FactKind, KeyOrigin, json};
 use ethm_daemon::Status;
 use ethm_eip8317::{Contradiction, HashOrder, KeyEnc, SlotPath, Step, ValueKind};
+use ethm_query::SourcePart;
 use ethm_query::proven::{
     BlockLine, Card, Inspected, LayoutLine, LiveValue, SlotCheck, SlotVerdict, SourceAnswer,
-    SourceLine, SourcePart, Standing, Thing, Token,
+    SourceLine, Standing, Thing, Token,
 };
 use ethm_registry::LayoutGrade;
 use ethm_state::{Chain, CodeIdentity, Delegate, HeadTrust, ProxyPattern, SourceMatch};
@@ -16,6 +17,7 @@ use serde_json::Value;
 use crate::{
     line::{Line, Page, Style},
     scope::Span,
+    source::{self, Form, Rows},
     text::{self, ether, plural, short, standing},
     words::{
         Room, address, escaped, grades, grouped, label, label_of_name, path, quoted, raw, typed,
@@ -354,7 +356,7 @@ fn said(text: &str) -> String {
 }
 
 /// A hash or a slot of a file, whole when it is one.
-fn word_of(text: &str) -> String {
+pub(crate) fn word_of(text: &str) -> String {
     let word = text.parse::<B256>();
     word.map_or_else(|_| label_of_name(text), |it| it.to_string())
 }
@@ -726,80 +728,12 @@ fn write(fact: &Fact) -> Vec<Part> {
     parts
 }
 
-/// The signature of one ABI item.
-fn signature(item: &Value) -> Option<String> {
-    let kind = item["type"].as_str()?;
-    if !["function", "event", "error"].contains(&kind) {
-        return None;
-    }
-    let types = |list: &Value| -> String {
-        let types: Vec<String> = list
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|input| {
-                let ty = input["type"].as_str().unwrap_or("?");
-                let plain = ty
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"[]".contains(&byte));
-                if plain && ty.len() <= 40 {
-                    ty.into()
-                } else {
-                    quoted(ty)
-                }
-            })
-            .collect();
-        types.join(",")
-    };
-    let name = label(item["name"].as_str()?);
-    let returns = types(&item["outputs"]);
-    let returns = if returns.is_empty() {
-        String::new()
-    } else {
-        format!(" → {returns}")
-    };
-    let mutability = match item["stateMutability"].as_str() {
-        Some("view" | "pure") => " view",
-        Some("payable") => " payable",
-        _ => "",
-    };
-    Some(format!(
-        "  {kind} {name}({}){returns}{mutability}",
-        types(&item["inputs"])
-    ))
-}
-
-/// Text of a file, one line at a time. A tab stays readable, and everything
-/// else that is not printable ASCII is escaped.
-fn file_lines(text: &str) -> Vec<String> {
-    text.lines()
-        .map(|line| {
-            let mut out = String::new();
-            for character in line.chars() {
-                match character {
-                    '\t' => out += "    ",
-                    ' '..='~' => out.push(character),
-                    other => out += &format!("\\u{{{:x}}}", other as u32),
-                }
-            }
-            out
-        })
-        .collect()
-}
-
-/// The first and the last line to give of a file with `all` lines.
-pub(crate) fn part_of(lines: Option<(usize, usize)>, all: usize) -> (usize, usize) {
-    let (from, to) = lines.unwrap_or((1, all));
-    (from.max(1), to.min(all))
-}
-
-/// Renders the daemon's answer to `source`. `lines` are the first and the
-/// last line of a file to print.
+/// Renders the daemon's answer to `source`.
 pub(crate) fn source(
     chain: Chain,
     answer: &SourceAnswer,
     cap: Option<usize>,
-    lines: Option<(usize, usize)>,
+    form: Form<'_>,
 ) -> Vec<Line> {
     let (address, code_hash) = answer
         .identity
@@ -830,87 +764,35 @@ pub(crate) fn source(
 
     let mut page = Page::new(cap);
     page.push(header);
-    let (all, more, first): (Vec<String>, &str, usize) = match &answer.part {
-        SourcePart::Files(files) => {
-            page.push(format!(
-                "{} · compiled with {}",
-                plural(files.len() as u64, "file"),
-                label_of_name(&answer.source.compiler)
-            ));
-            let lines = files
-                .iter()
-                .map(|(path, size)| format!("  {}  {size} bytes", file_path(path)));
-            (lines.collect(), "file", 1)
-        }
-        SourcePart::File { path, text } => {
-            let all = file_lines(text);
-            let (from, to) = part_of(lines, all.len());
-            page.push(format!(
-                "{} · lines {from}-{to} of {}",
-                file_path(path),
-                all.len()
-            ));
-            // The author can write a line that looks like one of ours, and
-            // none of ours starts like this.
-            let shown = all.get(from - 1..to).unwrap_or_default();
-            let shown = shown.iter().map(|line| format!("| {line}")).collect();
-            (shown, "line", from)
-        }
-        SourcePart::Abi(abi) => {
-            let items = abi.as_array().into_iter().flatten();
-            (items.filter_map(signature).collect(), "item", 1)
-        }
-        SourcePart::Layout(layout) => {
-            let entries = layout["storage"].as_array().into_iter().flatten();
-            let line = |entry: &Value| {
-                let slot = entry["slot"].as_str().map(word_of);
-                format!(
-                    "  slot {} +{}  {}  {}",
-                    slot.unwrap_or_else(|| "derived".into()),
-                    entry["offset"].as_u64().unwrap_or(0),
-                    label(entry["label"].as_str().unwrap_or("")),
-                    file_path(entry["type"].as_str().unwrap_or("")),
-                )
-            };
-            page.push("slot, byte offset, name, type · --json gives the EIP-8317 file");
-            (entries.map(line).collect(), "entry", 1)
-        }
-    };
+    if let SourcePart::Files(files) = &answer.part {
+        page.push(format!(
+            "{} · compiled with {}",
+            plural(files.len() as u64, "file"),
+            label_of_name(&answer.source.compiler)
+        ));
+    }
+    let part = Rows::of(&answer.part, form, cap);
+    for title in source::lines(part.titles) {
+        page.push(title);
+    }
     page.room = page.room.map(|room| room.saturating_sub(90));
+    let all = part.rows.len();
     let mut shown = 0;
-    for line in &all {
-        if !page.offer(vec![Line::from(line.as_str())]) {
+    for line in source::lines(part.rows) {
+        if !page.offer(vec![line]) {
             break;
         }
         shown += 1;
     }
-    if shown < all.len() {
-        let left = all.len() - shown;
-        let hint = if more == "line" {
-            let next = first + shown;
-            format!("--lines {next}-{} for the next, or --all", next + 40)
-        } else {
-            text::RERUN.into()
+    if shown < all {
+        let hint = match part.first {
+            Some(first) => source::rest_of_file(first, shown),
+            None => text::RERUN.into(),
         };
-        let what = if more == "entry" && left != 1 {
-            format!("{left} entries")
-        } else {
-            plural(left as u64, more)
-        };
+        let what = plural((all - shown) as u64, part.what);
         page.push(Line::new().styled(Style::Faint, format!("… not shown: {what} · {hint}")));
     }
     page.lines
-}
-
-/// A path or a type name: printed bare when it is made of what those are
-/// made of.
-fn file_path(path: &str) -> String {
-    let plain = !path.is_empty()
-        && path.len() <= 100
-        && path
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-@+$()[], ".contains(&byte));
-    if plain { path.into() } else { quoted(path) }
 }
 
 fn duration(seconds: u64) -> String {

@@ -21,8 +21,8 @@ use alloy_primitives::{Address, B256, address};
 use ethm_daemon::{Build, Client, ConnectError, Home, Read, Reply, Request, serve};
 use ethm_providers::BlockRef;
 use ethm_query::{
-    BlockAt,
-    proven::{Answer, Baseline, Question, SourceWant, Target, Thing, Verb, Why},
+    BlockAt, SourceWant,
+    proven::{Answer, Baseline, Question, Target, Thing, Verb, Why},
 };
 use ethm_state::{Chain, Endpoints, FixtureBackend};
 use serde_json::json;

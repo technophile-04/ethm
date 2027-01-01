@@ -29,6 +29,7 @@ use crate::{
     known::{Contract, Memory, Names, Questions, Running},
     logs::{self, LogsAsked},
     sim::{SimAsked, SimSpec},
+    source::SourceWant,
     spans::{Moment, Needed, Said, Spans},
     tail::TailAsked,
     target::{BlockAt, Target},
@@ -197,6 +198,9 @@ pub enum QueryError {
     /// A name stands for no address.
     #[error("{0}")]
     NoAddress(String),
+    /// Nobody has the source, or that part of it.
+    #[error("{0}")]
+    NoSource(String),
     /// The node did not answer.
     #[error(transparent)]
     Node(#[from] RpcFailure),
@@ -414,6 +418,16 @@ impl Engine {
         self.command(asked)?.tail(tail)
     }
 
+    /// What is the source of the code that this contract runs?
+    pub fn source(
+        &self,
+        target: &str,
+        want: &SourceWant,
+        asked: &Asked<'_>,
+    ) -> Result<Answer, QueryError> {
+        self.command(asked)?.source(target, want)
+    }
+
     /// What changed of a contract between two blocks?
     pub fn diff(&self, diff: &DiffAsked, asked: &Asked<'_>) -> Result<Answer, QueryError> {
         self.command(asked)?.diff(diff)
@@ -467,6 +481,7 @@ impl Engine {
             newest: None,
             is_without_state: false,
             spans: Spans::default(),
+            sources: None,
         };
         command.at = command.find(asked.at)?;
         Ok(command)
@@ -573,6 +588,9 @@ pub(crate) struct Command<'a> {
     is_without_state: bool,
     /// In which blocks there are amounts, and what tokens said there.
     pub(crate) spans: Spans,
+    /// What was said of code while its names were looked up, for a question
+    /// that is about its source. It can be a megabyte, so no other keeps it.
+    pub(crate) sources: Option<BTreeMap<Address, ethm_providers::Described>>,
 }
 
 /// Runs calls here on proven state.
@@ -1045,8 +1063,15 @@ impl Command<'_> {
             });
         }
         let names = self.names(wanted);
-        for (it, names) in found.into_iter().zip(names) {
+        for (it, mut names) in found.into_iter().zip(names) {
             let address = it.address;
+            if let Some(names) = &mut names
+                && it.runs.is_some()
+                && names.origin == NameOrigin::LocalAbi
+                && let Some(own) = self.engine.abis.built_here(address, &it.code)
+            {
+                names.beside(own.abi);
+            }
             let contract = Arc::new(Contract {
                 code: CodeCard::of(&it.code),
                 slots: it.slots,
@@ -1119,6 +1144,8 @@ impl Command<'_> {
     /// The names for code, from whoever answers in time.
     fn names(&mut self, wanted: Vec<Option<(Address, Code, Wanted)>>) -> Vec<Option<Names>> {
         let mut names: Vec<Option<Names>> = vec![None; wanted.len()];
+        let holder = |it: &Option<(Address, _, _)>| it.as_ref().map_or(Address::ZERO, |it| it.0);
+        let holders: Vec<Address> = wanted.iter().map(holder).collect();
         let work: Vec<_> = wanted.into_iter().enumerate().collect();
         let work: Vec<_> = work
             .into_iter()
@@ -1151,7 +1178,11 @@ impl Command<'_> {
                 break;
             };
             waiting -= 1;
-            names[at] = self.heard(looked).map(Names::from);
+            let described = self.heard(looked);
+            if let (Some(sources), Some(it)) = (&mut self.sources, &described) {
+                sources.insert(holders[at], it.clone());
+            }
+            names[at] = described.map(Names::from);
         }
         names
     }
@@ -1161,6 +1192,26 @@ impl Command<'_> {
             self.note(&format!("some names may be missing: {silent}"));
         }
         looked.found
+    }
+
+    /// Who the code at an address is from, with its source. The names of a
+    /// contract are kept without that, so it is looked up for who asks.
+    pub(crate) fn described(
+        &mut self,
+        holder: Address,
+    ) -> Result<Option<ethm_providers::Described>, QueryError> {
+        let said = self.sources.as_mut().and_then(|it| it.remove(&holder));
+        if let Some(said) = said.filter(|it| !it.files.is_empty()) {
+            return Ok(Some(said));
+        }
+        let Some(code) = self.codes(&[holder])?.remove(&holder) else {
+            return Ok(None);
+        };
+        let looked = self
+            .engine
+            .abis
+            .source(self.engine.chain.chain_id, holder, &code);
+        Ok(self.heard(looked))
     }
 
     /// The signatures that a database has for selectors.

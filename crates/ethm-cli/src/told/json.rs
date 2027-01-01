@@ -13,14 +13,15 @@ use ethm_query::{
     ActivityLine, Allowed, Amount, Answer, Approval, At, BlockCard, Blocks, CallCard, Called,
     CodeCard, Compared, ContractCard, Data, DecodedError, DecodedEvent, DiffCard, Difference,
     Ended, Ending, EnsCard, Flow, Found, FrameCard, Group, GroupKey, Kind, LogsCard, Money, Moved,
-    Named, NamedView, NetLine, Older, Party, Primary, Reading, Returned, Shown, SimulationCard,
-    Stopped, Subject, TailBlock, TailCard, Tailed, Token, TransactionCard, WalletCard, WhyCard,
+    Named, NamedView, NetLine, Older, Party, Primary, ProxyCard, Reading, Returned, Shown,
+    SimulationCard, SourceCard, SourceFound, Stopped, Subject, TailBlock, TailCard, Tailed, Token,
+    TransactionCard, WalletCard, WhyCard,
 };
 use ethm_views::Value as Said;
 use serde_json::{Value, json};
 
 use super::{Extra, Written};
-use crate::{failure::Failure, json as object, line};
+use crate::{failure::Failure, json as object, line, source as of_source};
 
 /// The longest message of this program's own that is given.
 const MESSAGE: usize = 400;
@@ -61,6 +62,7 @@ pub(crate) fn answer(
         Data::Simulation(it) => ("sim", simulation(chain, it)),
         Data::Why(it) => ("why", why(it)),
         Data::Path(it) => ("why", transaction(chain, it)),
+        Data::Source(it) => ("source", source(it, extra)),
     };
     let mut whole = json!({
         "ok": refusal.is_none(),
@@ -221,24 +223,44 @@ fn code(it: &CodeCard) -> Value {
     json!({ "hash": it.hash, "size": it.size })
 }
 
+fn proxy(it: &ProxyCard) -> Value {
+    json!({
+        "pattern": it.pattern,
+        "beacon": it.beacon.as_ref().map(party),
+        "implementation": it.implementation.as_ref().map(party),
+        "code": it.code.as_ref().map(code),
+    })
+}
+
+fn source_card(it: &SourceCard) -> Value {
+    json!({
+        "name": untrusted(&it.name),
+        "origin": origin(it.origin),
+        "compiler": untrusted(&it.compiler),
+        "files": it.files,
+    })
+}
+
+fn source(it: &SourceFound, extra: Extra<'_>) -> Value {
+    json!({
+        "kind": "source",
+        "account": party(&it.account),
+        "code": code(&it.code),
+        "proxy": it.proxy.as_ref().map(proxy),
+        "source": source_card(&it.source),
+        "untrusted": of_source::object(&it.part, extra.form),
+        "written_to": extra.form.saved,
+    })
+}
+
 fn contract(chain: ChainId, it: &ContractCard) -> Value {
     json!({
         "kind": "contract",
         "account": party(&it.account),
         "ens_name": it.ens_name.as_deref().map(untrusted),
         "code": code(&it.code),
-        "proxy": it.proxy.as_ref().map(|proxy| json!({
-            "pattern": proxy.pattern,
-            "beacon": proxy.beacon.as_ref().map(party),
-            "implementation": proxy.implementation.as_ref().map(party),
-            "code": proxy.code.as_ref().map(code),
-        })),
-        "source": it.source.as_ref().map(|source| json!({
-            "name": untrusted(&source.name),
-            "origin": origin(source.origin),
-            "compiler": untrusted(&source.compiler),
-            "files": source.files,
-        })),
+        "proxy": it.proxy.as_ref().map(proxy),
+        "source": it.source.as_ref().map(source_card),
         "balance": coin(chain, it.balance),
         "reads": it.reads.iter().map(|read| json!({
             "function": untrusted(&read.function),

@@ -157,6 +157,7 @@ impl Told {
                 engine.tail(tail, &asked)
             }
             Question::Diff(diff) => engine.diff(diff, &asked),
+            Question::Source { contract, want } => engine.source(contract, want, &asked),
         }?;
         if let Data::Tail(card) = &answer.data {
             let accounts = card.targets.iter().map(|it| it.account.address);

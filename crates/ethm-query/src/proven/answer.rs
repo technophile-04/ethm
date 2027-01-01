@@ -14,7 +14,7 @@ use ethm_state::{Chain, CodeIdentity, HeadView, SourceMatch};
 use ethm_views::{Outcome, Output, ReadSet, ViewCall, ViewDelta};
 use serde::{Deserialize, Serialize};
 
-use crate::{BlockAt, NamedView, ResolvedName, SimSpec};
+use crate::{BlockAt, NamedView, ResolvedName, SimSpec, SourcePart, SourceWant};
 
 /// A question for the proven path.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,20 +141,6 @@ pub enum Why {
     },
     /// A View of this session, such as `@v1`, or a write, such as `@w1`.
     Handle(String),
-}
-
-/// A part of a verified source.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceWant {
-    /// The paths of the files and their sizes.
-    Files,
-    /// One file, by its path or the end of it.
-    File(String),
-    /// The ABI.
-    Abi,
-    /// The storage layout as an EIP-8317 file.
-    Layout,
 }
 
 /// A block a reader has seen up to.
@@ -629,25 +615,6 @@ pub struct SourceAnswer {
     pub unchanged_since: Option<u64>,
     /// What it was compared with, for `--delta`.
     pub since: Option<Since>,
-}
-
-/// A part of a verified source, as its author wrote it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SourcePart {
-    /// Paths and sizes in bytes.
-    Files(Vec<(String, usize)>),
-    /// One file.
-    File {
-        /// Its path.
-        path: String,
-        /// Its text.
-        text: String,
-    },
-    /// The ABI, as JSON.
-    Abi(serde_json::Value),
-    /// The storage layout, as an EIP-8317 file.
-    Layout(serde_json::Value),
 }
 
 /// The answer to `why` for a View.

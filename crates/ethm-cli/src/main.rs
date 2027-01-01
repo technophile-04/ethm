@@ -18,6 +18,7 @@ mod line;
 mod mcp;
 mod scope;
 mod skills;
+mod source;
 mod text;
 mod told;
 mod why;

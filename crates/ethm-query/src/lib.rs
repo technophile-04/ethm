@@ -48,6 +48,7 @@ pub mod proven;
 mod replay;
 mod show;
 mod sim;
+mod source;
 mod spans;
 mod tail;
 mod target;
@@ -79,6 +80,7 @@ pub use sim::{
     Allowed, Approval, Compared, Difference, Differs, Does, Ended, FrameCard, MOST_TRIED, SimAsked,
     SimSpec, SimulationCard, Stopped, TriedCard, TxText, Way, hex,
 };
+pub use source::{SourceFound, SourceLines, SourcePart, SourceWant};
 pub use tail::{MOST_TAIL, MOST_TAIL_WHOLE, TailAsked, USUAL_TAIL};
 pub use target::{BlockAt, Target};
 pub use units::{UnitRules, UnitRulesError};

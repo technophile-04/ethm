@@ -8,8 +8,8 @@ use std::{fs, path::Path, sync::Arc};
 use alloy_primitives::{Address, Bytes, address, hex};
 use common::{Scratch, fixtures, replay};
 use ethm_providers::{
-    AbiLookup, AbiProvider, Code, FunctionName, GivenAbi, LocalArtifacts, NameOrigin, ReplayRpc,
-    Rpc, Selector, Sourcify, UNIVERSAL_RESOLVER, Wanted,
+    AbiLookup, AbiProvider, Code, Described, FunctionName, GivenAbi, LocalArtifacts, NameOrigin,
+    ReplayRpc, Rpc, Selector, Sourcify, UNIVERSAL_RESOLVER, Wanted,
 };
 
 fn running(file: &str) -> Code {
@@ -138,6 +138,108 @@ fn a_word_of_zero_is_not_taken_for_an_immutable_value() {
     let built = hex::decode(built["deployedBytecode"].as_str().unwrap()).unwrap();
     assert!(find(&Code::new(built.into())).is_some());
     assert_eq!(find(&running("transparent-proxy.hex")), None);
+}
+
+/// The code that an artifact of the project deploys, which has no immutable
+/// values.
+fn built(project: &Path, artifact: &str) -> Code {
+    let file = fs::read(project.join(artifact)).unwrap();
+    let file: serde_json::Value = serde_json::from_slice(&file).unwrap();
+    let code = &file["deployedBytecode"];
+    let code = code["object"].as_str().or_else(|| code.as_str()).unwrap();
+    Code::new(hex::decode(code).unwrap().into())
+}
+
+/// Foundry and both versions of Hardhat say in three ways what a contract was
+/// made of.
+#[test]
+fn the_source_of_a_build_is_what_the_compiler_was_given() {
+    let sizes = |found: &Described| -> Vec<(String, usize)> {
+        let files = found.files.iter();
+        files
+            .map(|(path, text)| (path.clone(), text.len()))
+            .collect()
+    };
+    let of = |project: &str, code: &Code| {
+        let found = local(project).source(31337, Address::ZERO, code);
+        found.unwrap().unwrap()
+    };
+    let upgrade = fixtures().join("artifacts/upgrade");
+    let found = of(
+        "upgrade",
+        &built(&upgrade, "out/CounterV2.sol/CounterV2.json"),
+    );
+    assert_eq!(
+        sizes(&found),
+        [
+            ("src/Counter.sol".into(), 677),
+            ("src/CounterV2.sol".into(), 691)
+        ]
+    );
+    assert_eq!(found.compiler, "Solidity 0.8.30+commit.73712a01");
+    let layout = found.storage_layout.unwrap();
+    assert_eq!(layout["storage"][2]["label"], "step");
+
+    let found = of("hardhat", &running("hardhat-vault.hex"));
+    assert_eq!(sizes(&found), [("contracts/Vault.sol".into(), 683)]);
+    assert!(found.compiler.starts_with("Solidity 0.8."), "{found:?}");
+
+    // It says nothing of what the compiler wrote of the source, and the file of
+    // the build has the proxy too, which this contract does not import.
+    let hardhat3 = fixtures().join("artifacts/hardhat3");
+    let found = of(
+        "hardhat3",
+        &built(
+            &hardhat3,
+            "artifacts/contracts/CounterV2.sol/CounterV2.json",
+        ),
+    );
+    assert_eq!(
+        sizes(&found),
+        [
+            ("project/contracts/Counter.sol".into(), 677),
+            ("project/contracts/CounterV2.sol".into(), 691)
+        ]
+    );
+    assert_eq!(found.compiler, "Solidity 0.8.30+commit.73712a01");
+}
+
+/// A file that was edited is not what runs, and a link can lead to any file of
+/// the machine.
+#[test]
+fn a_source_file_is_given_only_as_it_was_compiled() {
+    let project = Scratch::new("edited");
+    for path in [
+        "out/CounterV2.sol/CounterV2.json",
+        "src/Counter.sol",
+        "src/CounterV2.sol",
+    ] {
+        let to = project.0.join(path);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(fixtures().join("artifacts/upgrade").join(path), to).unwrap();
+    }
+    let code = built(&project.0, "out/CounterV2.sol/CounterV2.json");
+    let look = || {
+        let found = LocalArtifacts::new(&project.0).source(31337, Address::ZERO, &code);
+        let found = found.unwrap().unwrap();
+        (found.files.into_keys().collect::<Vec<_>>(), found.changed)
+    };
+    let (base, next) = ("src/Counter.sol".to_owned(), "src/CounterV2.sol".to_owned());
+    assert_eq!(look(), (vec![base.clone(), next.clone()], vec![]));
+
+    let file = project.0.join(&next);
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{text}\n")).unwrap();
+    assert_eq!(look(), (vec![base.clone()], vec![next.clone()]));
+
+    #[cfg(unix)]
+    {
+        let elsewhere = project.0.join("elsewhere.sol");
+        fs::write(&elsewhere, text).unwrap();
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        assert_eq!(look(), (vec![base], vec![next]));
+    }
 }
 
 /// The daemon goes on while somebody builds.

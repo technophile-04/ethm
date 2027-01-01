@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use alloy_primitives::{B256, Bytes};
 use ethm_providers::{ChainId, NodeChoice};
 use ethm_query::{
-    BlockAt, Calls, DiffAsked, Failed, LogsAsked, SimAsked, TailAsked, WhyAsked,
+    BlockAt, Calls, DiffAsked, Failed, LogsAsked, SimAsked, SourceWant, TailAsked, WhyAsked,
     proven::{self, BlockLine, Thing},
 };
 use ethm_registry::SnapshotId;
@@ -142,6 +142,13 @@ pub enum Question {
     },
     /// What changed of a contract between two blocks?
     Diff(DiffAsked),
+    /// What is the source of the code that a contract runs?
+    Source {
+        /// The contract, as the user wrote it.
+        contract: String,
+        /// Which part of it.
+        want: SourceWant,
+    },
 }
 
 /// A question for the proven path, and where its proofs come from.

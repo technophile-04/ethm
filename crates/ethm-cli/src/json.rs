@@ -17,13 +17,17 @@ use ethm_eip8317::{Contradiction, SlotPath, ValueKind};
 use ethm_providers::ChainId;
 use ethm_query::proven::{
     BlockLine, Card, Changes, Inspected, Names, RangeDiff, SlotVerdict, SourceAnswer, SourceLine,
-    SourcePart, Standing, Tail, TailBlock, Thing, Upgrade, Viewed, Written,
+    Standing, Tail, TailBlock, Thing, Upgrade, Viewed, Written,
 };
 use ethm_state::{Chain, CodeIdentity, Delegate};
 use ethm_views::{Cause, EnvReads, Outcome, Output, ViewCall};
 use serde_json::{Value, json};
 
-use crate::{Failure, cards, scope::Scope};
+use crate::{
+    Failure,
+    scope::Scope,
+    source::{self, Form},
+};
 
 /// The most writes of one block that get a handle. A whole block has
 /// thousands, and they would push the ones a reader uses out of the session.
@@ -724,32 +728,15 @@ fn steps(path: &SlotPath) -> Vec<Value> {
 pub(crate) fn source(
     chain: Chain,
     found: &SourceAnswer,
-    lines: Option<(usize, usize)>,
+    form: Form<'_>,
     refusal: Option<&Failure>,
 ) -> Value {
-    let part = match &found.part {
-        SourcePart::Files(files) => json!({ "files": files
-            .iter()
-            .map(|(path, size)| json!({ "path": path, "bytes": size }))
-            .collect::<Vec<_>>() }),
-        SourcePart::File { path, text } => {
-            let all = text.lines().count();
-            let (from, to) = cards::part_of(lines, all);
-            let part: String = text
-                .split_inclusive('\n')
-                .skip(from - 1)
-                .take((to + 1).saturating_sub(from))
-                .collect();
-            json!({ "path": path, "text": part, "lines": [from, to], "of": all })
-        }
-        SourcePart::Abi(abi) => json!({ "abi": abi }),
-        SourcePart::Layout(layout) => json!({ "layout": layout }),
-    };
     let data = json!({
         "block": block(found.block),
         "code": identity(&found.identity),
         "source": source_line(&found.source),
-        "untrusted": part,
+        "untrusted": source::object(&found.part, form),
+        "written_to": form.saved,
         "unchanged_since": found.unchanged_since,
         "since": found.since,
     });

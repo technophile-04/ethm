@@ -169,6 +169,13 @@ impl ChainId {
     pub fn profile(self) -> ChainProfile {
         ChainProfile::of(self.0)
     }
+
+    /// Whether it is the chain of Anvil and Hardhat. Each of those is another
+    /// chain, so nobody elsewhere can know a contract on it, and nobody is
+    /// asked.
+    pub fn is_of_a_developer(self) -> bool {
+        self.0 == LOCAL.chain_id
+    }
 }
 
 impl fmt::Display for ChainId {

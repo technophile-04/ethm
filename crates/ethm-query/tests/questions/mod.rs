@@ -4,17 +4,18 @@
 
 #![allow(dead_code, reason = "each user of this file needs a part of it")]
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use alloy_primitives::B256;
 use ethm_providers::{
-    AbiLookup, BlockRef, ChainId, ChainRpc, EnsUniversal, Labels, NameProvider, Rpc, Sourcify, Web,
+    AbiLookup, BlockRef, ChainId, ChainRpc, EnsUniversal, Labels, LocalArtifacts, NameProvider,
+    Rpc, Sourcify, Web,
 };
 pub(crate) use ethm_query::WhyAsked;
 use ethm_query::{
     Answer, Asked, BlockAt, BlocksAsked, CallText, Calls, DiffAsked, Engine, Function, Handles,
-    Last, LogsAsked, LogsForm, NoHandles, OutputSelector, Proofs, QueryError, SimAsked, Sources,
-    TailAsked, Target, TxText,
+    Last, LogsAsked, LogsForm, NoHandles, OutputSelector, Proofs, QueryError, SimAsked, SourceWant,
+    Sources, TailAsked, Target, TxText,
 };
 use ethm_state::{
     Chain, ChosenBlock, RpcUntrusted, SourcifyOver, State, Store, TrustedHead, VerifiedRpc,
@@ -39,6 +40,16 @@ pub(crate) const ENDINGS: &str = include_str!("../../../../fixtures/calls/ending
 
 /// An engine over one node, with everything else asked over `web`.
 pub(crate) fn engine(rpc: Rpc, web: Arc<dyn Web>, chain_id: u64) -> Engine {
+    engine_in(None, rpc, web, chain_id)
+}
+
+/// The same for somebody who is in the directory of a project.
+pub(crate) fn engine_in(
+    project: Option<&Path>,
+    rpc: Rpc,
+    web: Arc<dyn Web>,
+    chain_id: u64,
+) -> Engine {
     let rpc = Arc::new(rpc);
     let ens: Option<Arc<dyn NameProvider>> = match chain_id {
         1 => Some(Arc::new(EnsUniversal::over(rpc.clone(), web.clone()))),
@@ -49,11 +60,11 @@ pub(crate) fn engine(rpc: Rpc, web: Arc<dyn Web>, chain_id: u64) -> Engine {
         rpc,
         abis: Arc::new(AbiLookup::new(
             Vec::new(),
-            None,
+            project.map(LocalArtifacts::new),
             vec![Box::new(Sourcify::over(web.clone()))],
             None,
         )),
-        labels: Labels::open(chain_id, None, None).expect("a test reads the built-in labels"),
+        labels: Labels::open(chain_id, None, project).expect("a test reads the built-in labels"),
         ens,
         web: Some(web),
     })
@@ -324,6 +335,84 @@ pub(crate) fn with_a_balance() -> SimAsked {
 /// What is tried on Base, whose rules only its node has.
 pub(crate) fn simulations_on_base() -> Vec<SimAsked> {
     vec![sim("USDC approve Permit2 100e6", VITALIK, &[])]
+}
+
+// --- While somebody builds ---
+
+/// The project that `cargo xtask record-rpc` deploys on Anvil, and who does.
+pub(crate) const UPGRADE: &str = "fixtures/artifacts/upgrade";
+pub(crate) const DEPLOYER: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+
+/// What is tried on a proxy before it is used: by its owner and by nobody.
+pub(crate) const ADDED: [(&str, &str); 2] = [
+    ("CounterProxy add(uint256) 1", DEPLOYER),
+    ("CounterProxy add(uint256) 1", NOBODY),
+];
+/// What only the code after the upgrade has, and the way back.
+pub(crate) const ADDED_SINCE: [(&str, &str); 2] = [
+    ("CounterProxy add(uint256,uint256) 2 3", DEPLOYER),
+    ("CounterProxy upgradeTo Counter", DEPLOYER),
+];
+
+/// One question to an engine.
+pub(crate) type Question<'a> = &'a dyn Fn(&Engine) -> Result<Answer, QueryError>;
+
+/// Every question about the proxy of the project. Each one is asked by an
+/// engine of its own, as nothing of a node on this machine is kept.
+pub(crate) fn of_a_proxy(sims: &[(&str, &str)], ask: &mut dyn FnMut(&str, Question<'_>)) {
+    const PROXY: &str = "CounterProxy";
+    ask("show", &|engine| show(engine, PROXY));
+    ask("source", &|engine| {
+        engine.source(PROXY, &SourceWant::Files, &newest(&NoHandles))
+    });
+    for read in ["count", "step"] {
+        ask(read, &|engine| ask_of(engine, PROXY, read));
+    }
+    // The blocks that there are, and those since the last one before an upgrade.
+    for last in [None, Some(Last::Blocks(2))] {
+        ask("diff", &|engine| {
+            let asked = DiffAsked {
+                target: PROXY.into(),
+                last,
+                ..DiffAsked::default()
+            };
+            happened(engine, &About::Diff(asked))
+        });
+    }
+    ask("logs", &|engine| {
+        let asked = LogsAsked {
+            what: vec![PROXY.into()],
+            ..LogsAsked::default()
+        };
+        happened(engine, &About::Logs(asked))
+    });
+    ask("tail", &|engine| {
+        let asked = TailAsked {
+            targets: vec![PROXY.into()],
+            ..TailAsked::default()
+        };
+        happened(engine, &About::Tail(asked))
+    });
+    ask("why", &|engine| {
+        let call = CallText {
+            target: PROXY.into(),
+            function: Some(Function {
+                signature: "count".into(),
+                args: Vec::new(),
+            }),
+        };
+        let blocks = BlocksAsked::default();
+        why(engine, &WhyAsked::View { call, blocks })
+    });
+    for (line, from) in sims {
+        ask(line, &|engine| {
+            simulate(engine, &sim(line, from, &[]), None)
+        });
+    }
+}
+
+fn ask_of(engine: &Engine, target: &str, function: &str) -> Result<Answer, QueryError> {
+    ask(engine, &call(target, function, &[]))
 }
 
 /// Which blocks moved the price of a pool.

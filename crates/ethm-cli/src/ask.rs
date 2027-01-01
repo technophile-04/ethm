@@ -18,12 +18,12 @@ use ethm_daemon::{
 };
 use ethm_providers::{BlockRef, ChainId, GivenAbi, MAINNET, NodeChoice, Pinned};
 use ethm_query::proven::{
-    self, Answer, Baseline, Cursor, GivenLayout, Shown, SlotVerdict, SourceWant, TAIL, Tail,
-    Target, Thing, Verb, Why,
+    self, Answer, Baseline, Cursor, GivenLayout, Shown, SlotVerdict, TAIL, Tail, Target, Thing,
+    Verb, Why,
 };
 use ethm_query::{
     BlockAt, BlocksAsked, CallText, Calls, Data, DiffAsked, Does, Function, Last, LogsAsked,
-    LogsForm, SimAsked, TailAsked, TxText, WhyAsked,
+    LogsForm, SimAsked, SourceWant, TailAsked, TxText, WhyAsked,
 };
 use ethm_query::{Failed, FailedKind};
 use ethm_registry::Registry;
@@ -37,6 +37,7 @@ use crate::{
     json,
     line::{self, Line},
     scope::{self, Scope},
+    source::{self, Form},
     text::{self, Limits},
     told::{self, Writes},
     why,
@@ -501,16 +502,20 @@ impl<'a> Ask<'a> {
                 contract,
                 file,
                 abi,
+                function,
                 layout,
                 lines,
+                to,
             } => {
-                let want = match (file, abi, layout) {
-                    (Some(file), ..) => SourceWant::File(file),
-                    (None, true, _) => SourceWant::Abi,
-                    (None, false, true) => SourceWant::Layout,
-                    (None, false, false) => SourceWant::Files,
+                let want = match (file, function) {
+                    (Some(file), _) => SourceWant::File(file),
+                    (_, Some(name)) => SourceWant::Function(name),
+                    _ if abi => SourceWant::Abi,
+                    _ if layout => SourceWant::Layout,
+                    _ if to.is_some() => SourceWant::Whole,
+                    _ => SourceWant::Files,
                 };
-                self.source(&contract, want, lines)
+                self.source(&contract, &want, lines, to.as_deref())
             }
         }
     }
@@ -620,6 +625,8 @@ impl<'a> Ask<'a> {
             writes: None,
             lists_writes: false,
             is_inspect,
+            lines: None,
+            saved: None,
         })
     }
 
@@ -639,6 +646,10 @@ impl<'a> Ask<'a> {
             writes: told.writes.as_ref(),
             lists_writes: told.lists_writes,
             is_inspect: told.is_inspect,
+            form: Form {
+                lines: told.lines,
+                saved: told.saved.as_deref(),
+            },
         };
         let lines = told::card(answer, extra, cap);
         let is_json = self.globals.json && self.kept.is_none();
@@ -1296,29 +1307,71 @@ impl<'a> Ask<'a> {
         self.tell_within(&told, cap)
     }
 
+    /// The source of the code that a contract runs. Which code that is can be
+    /// proven, and the source of it is somebody's claim either way.
     fn source(
         &mut self,
         contract: &str,
-        want: SourceWant,
+        want: &SourceWant,
         lines: Option<(usize, usize)>,
+        to: Option<&Path>,
     ) -> Result<(), Reported> {
-        let (contract, block) = args::target(contract)?;
+        let (target, block) = args::target(contract)?;
         if block.is_some() {
             return Err(
                 Failure::usage("`source` takes a contract, and --block a block".into()).into(),
             );
         }
-        let verb = Verb::Source { contract, want };
-        let Answer::Source(found) = self.prove(verb, None, &[])? else {
-            return Err(unexpected().into());
+        if self.globals.delta && to.is_some() {
+            return Err(Failure::usage(
+                "--to writes all of a source, and --delta leaves out what you have".into(),
+            )
+            .into());
+        }
+        let proof = match self.has_only_writes()? {
+            true => Proof::Only,
+            false => self.if_asked(),
         };
-        let (chain, cap) = (self.chain, self.limits().cap);
-        self.finish(
-            || cards::source(chain, &found, cap, lines),
-            |refusal| json::source(chain, &found, lines, refusal),
-            Vec::new,
-            scope::source_refusal(found.block, self.globals.strict),
-        )
+        let directory = to.map(|it| it.display().to_string());
+        let form = Form {
+            lines,
+            saved: directory.as_deref(),
+        };
+        let proven = self.proven_first(proof, &[], |it| {
+            let verb = Verb::Source {
+                contract: target,
+                want: want.clone(),
+            };
+            let Answer::Source(mut found) = it.prove(verb, None, &[])? else {
+                return Err(unexpected().into());
+            };
+            if let Some(directory) = to {
+                source::save(&mut found.part, directory)?;
+            }
+            let (chain, cap) = (it.chain, it.limits().cap);
+            it.finish(
+                || cards::source(chain, &found, cap, form),
+                |refusal| json::source(chain, &found, form, refusal),
+                Vec::new,
+                scope::source_refusal(found.block, it.globals.strict),
+            )
+        })?;
+        let Some(note) = proven.note() else {
+            return Ok(());
+        };
+        let question = Question::Source {
+            contract: contract.into(),
+            want: want.clone(),
+        };
+        let at = self.globals.block.unwrap_or_default();
+        let mut told = self.query(question, at, &[])?;
+        told.answer.trust.notes.extend(note);
+        if let (Data::Source(found), Some(directory)) = (&mut told.answer.data, to) {
+            source::save(&mut found.part, directory)?;
+        }
+        told.lines = lines;
+        told.saved = directory;
+        self.tell(&told)
     }
 
     /// Which of the two paths says why. Only Change Lists have the writes that
@@ -1767,6 +1820,10 @@ struct Told {
     lists_writes: bool,
     /// Whether it is what `inspect` was asked for.
     is_inspect: bool,
+    /// The lines of a file that were asked for.
+    lines: Option<(usize, usize)>,
+    /// The directory that a source was written to.
+    saved: Option<String>,
 }
 
 impl Told {

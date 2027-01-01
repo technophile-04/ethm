@@ -22,7 +22,7 @@ slot, byte offset, name, type · --json gives the EIP-8317 file
   slot 101 +0  _pendingOwner  t_address
   slot 102 +0  __gap$102  t_array(t_uint256)49_storage
   slot 151 +0  __gapFromOldAddressResolver  t_array(t_uint256)50_storage
-… not shown: 7 entries · add --all to list them
+… not shown: 7 variables · add --all to list them
 ```
 
 Getters name a mapping, a number or an address that a function returns as it is stored. What a function computes, such as `balanceOf` of stETH, is never a name of a slot: ask `why` for it. A proxy that keeps its implementation in a place of its own, as Aragon's do, is described by its own functions alone.

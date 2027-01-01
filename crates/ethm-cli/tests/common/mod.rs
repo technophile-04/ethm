@@ -25,6 +25,9 @@ pub(crate) const VIEWS: (&str, &str) = ("hoodi", "fixtures/chains/hoodi-views");
 pub(crate) const LEGACY: (&str, &str) = ("mainnet", "fixtures/chains/mainnet-legacy");
 /// `ens.eth`, at block 26,745,351. The header has no commitment yet.
 pub(crate) const MAINNET: (&str, &str) = ("mainnet", "fixtures/chains/mainnet-ens");
+/// `resolver.eth`, over blocks 12,456,322 to 12,456,324. The headers commit to
+/// their Change Lists, and nothing in them wrote to the contract it stands for.
+pub(crate) const SEPOLIA_ENS: (&str, &str) = ("sepolia", "fixtures/chains/sepolia-ens");
 /// USDT, WETH and stETH with their sources, which give no layout, and an
 /// Optimism proxy, at block 26,748,013.
 pub(crate) const GETTERS: (&str, &str) = ("mainnet", "fixtures/chains/mainnet-getters");

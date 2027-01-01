@@ -207,7 +207,9 @@ impl Client {
         things: Vec<Thing>,
         resolved: Vec<ResolvedName>,
     ) -> Result<Vec<String>, ConnectError> {
-        if things.is_empty() {
+        // A name is kept also when the answer prints no handle: its account can
+        // have one from before.
+        if things.is_empty() && resolved.is_empty() {
             return Ok(Vec::new());
         }
         let count = things.len();

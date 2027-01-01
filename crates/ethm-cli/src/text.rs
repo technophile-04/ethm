@@ -943,6 +943,39 @@ pub(crate) fn short(hash: B256) -> String {
 mod tests {
     use super::*;
 
+    /// Writes that were undone are no reason to leave the name out.
+    #[test]
+    fn a_diff_with_writes_says_the_name_that_a_node_resolved() {
+        let at = |number| BlockLine {
+            number,
+            hash: B256::ZERO,
+            finalized: true,
+            standing: Standing::Checked,
+        };
+        let found = RangeDiff {
+            account: Address::ZERO,
+            name: Some("alice.eth".into()),
+            after: at(1),
+            to: at(2),
+            names: Default::default(),
+            facts: Vec::new(),
+            by: Vec::new(),
+            writes: 2,
+            restored: 1,
+            upgrades: Vec::new(),
+            contradictions: Vec::new(),
+            source_problem: None,
+            since: None,
+        };
+        let limits = Limits {
+            cap: None,
+            only: None,
+        };
+        let lines = range(Chain::Hoodi, &found, limits);
+        assert!(lines[0].plain().contains("2 writes"), "{lines:?}");
+        assert_eq!(lines[1].plain(), resolved("alice.eth"));
+    }
+
     #[test]
     fn a_scaled_amount_keeps_every_digit() {
         let of = |amount: u128, decimals| scaled(U256::from(amount), decimals);

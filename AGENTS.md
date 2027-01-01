@@ -45,16 +45,12 @@ cargo xtask record-chain hoodi-upgrade
 cargo xtask record-rpc [--check] [<name>]
 ```
 
-Measure the key search on blocks elsewhere. The `stream hashes` line must stay the same:
+Measure the key search, a warm daemon, and each command on public nodes (3 minutes). Every hash must stay the same:
 
 ```sh
 cargo xtask bench --blocks <dir> [--codes <file>]
-```
-
-Time a warm daemon. Each hash must stay the same:
-
-```sh
 cargo xtask bench-state
+cargo xtask bench-live
 ```
 
 ## Layers
@@ -62,7 +58,7 @@ cargo xtask bench-state
 ```text
 ethm-cli        the `ethm` binary: arguments, text, JSON, skills, MCP
 ethm-daemon     sessions, handles, baselines, head and reorg feed
-ethm-query      what a question is answered, as a node tells it
+ethm-query      what a question is answered, told or proven
 ethm-registry   layouts, evidence, recipes, hints, archive, gate; `ethm-registry` binary
 ethm-views      local revm, Read Sets, why, sim, the getter probe
 ethm-state      backends, trusted headers, slot journal, code identity

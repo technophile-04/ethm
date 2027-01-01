@@ -10,6 +10,8 @@ A name needs a layout: a file that says which slot holds which variable. `ethm` 
 
 ## Read the deployed layout
 
+`source --layout` has it for the code that a node says runs. `--verify` checks that code against the header first, and so does a recording that holds nothing but proofs, as this one.
+
 ```console
 $ ethm source 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --layout --max-chars 700
 hoodi 0xd5cb…fe1d @c1 runs 0x33be…ac66 @c2 at block 4,317,230 · code 0x4931…15bb · EtnaSignalService · exact match · checked · not final

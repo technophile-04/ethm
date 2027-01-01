@@ -2,6 +2,8 @@
 
 #![allow(dead_code, reason = "each test file uses a part of this")]
 
+pub(crate) mod project;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},

@@ -1,10 +1,6 @@
-# ethm: read live Ethereum state
+# ethm: read live Ethereum
 
-`ethm` answers in two ways. `show`, `call`, `sim`, `logs`, `tail`, `diff` and `why` say what a node says, on any chain. `inspect`, `--verify`, and `tail` or `diff` with `--writes`, prove it against a signed header, on mainnet, Sepolia and Hoodi. No key is needed.
-
-Pick a chain with `--chain base` or `ETHM_CHAIN=base`. The default is mainnet. Give each agent its own `ETHM_SESSION=<name>`: handles, `--delta` and the place of `tail` belong to a session.
-
-## Ask first
+Nine commands on mainnet, Base, Arbitrum, Optimism, a local Anvil or Hardhat node, or any chain with `--rpc`. No key is needed. Pick a chain with `--chain base` or `ETHM_CHAIN=base`. The default is mainnet. Give each agent its own `ETHM_SESSION=<name>`: handles and the place of `tail` belong to a session.
 
 On recorded answers: `ETHM_RPC_MAINNET=fixture:fixtures/rpc/mainnet-commands.json.gz`.
 
@@ -22,7 +18,7 @@ reads    owner() 0x1a9c…35bc @c2
 next     ethm logs @c1 Swap --last 50 --group id --top 5 · ethm source @c1 --abi
 ```
 
-**What does it return?** `call` takes a function by its name when there is an ABI, or as `name(types)(returns)`. Arguments can be `10ether`, `1e18`, `(a,b)`, `[a,b]`, a name or a label. `--batch <file>` has one call per line.
+**What does it return?** `call` takes a function by its name when there is an ABI, or as `name(types)(returns)`. Arguments can be `10ether`, `1e18`, `(a,b)`, `[a,b]`, a name or a label. Several at one block: `--calls '<contract> <function> <args>'` for each, or `--batch <file>`.
 
 ```console
 $ ethm call USDC 'balanceOf(address)(uint256)' PoolManager
@@ -50,37 +46,37 @@ checked  the node's run and the run here agree
 next     ethm inspect @s1 · ethm show @c1
 ```
 
-**Why did it revert?** `show <tx>` has the error, `why <tx>` the calls down to it.
+**Why did it revert?** `show <tx>` has the error, `why <tx>` the calls down to it. **Why did it move?** `why <contract> <function> [args...]` has the blocks that moved the answer.
 
 **What is new since my last look?** `tail [contract...]`, by block. `--follow` keeps on. **What changed?** `diff <contract> --last 10`, or `-20..latest`: code, what its functions return, events.
 
+**What code is that?** `source <contract>` follows a proxy. `--abi` has the functions, `--fn <name>` the text of one, `--file <path> --lines 10-40` a part of a file, and `--to <directory>` writes all files.
+
 A block is a number, or how far back: `--block -10`, `--from -50`, `latest-10`.
 
-The first line ends with where it came from: `rpc` is a node's word that nobody checked, `proven` has a trusted header behind it. A second word is for names weaker than exact source: `partial abi`, `given abi`, `4byte`, `no abi`. A number is scaled only when a rule or `--unit <output>=<token>` says of which token it is. `simulated` ran and was never sent. `--verify` proves a `call`, the state of a `sim`, or that no log is missing. `--strict` exits 3 on `rpc`.
+## In a project
 
-## Then prove
+Inside a Foundry or a Hardhat project, `export ETH_RPC_URL=http://127.0.0.1:8545` is enough. Names come from `out/` or `artifacts/`, and contracts in `broadcast/` are labels. Build and deploy, then ask again: nothing of a local chain is kept.
 
-**What does it hold?** `inspect <contract>` has the code, the named storage and the last writes, each with its grade. `show <block|tx> --writes` has what one wrote. `inspect @w1` has the proof of one line, and `inspect @e1` that of an event.
+```console
+$ ethm call CounterProxy step
+local CounterProxy 0xe7f1…0512 @c1 at block 4 · rpc · local abi
+step() @v1
+  2
+next     ethm call @v1
+```
 
-**Which writes?** `tail --writes` and `diff --writes` name each. Never miss a `!!` line: in a `sim`, two runs of it disagree.
+## The first line
 
-**Why did it move?** `why <contract> <function> [args...]` has the blocks that moved the answer, and here, or with `--verify`, the writes that did. `why @w1` says who made a write.
+It ends with where the answer came from. `rpc`: a node's word that nobody checked. `proven`: a trusted header is behind it. `simulated`: it ran and was never sent. A second word is for names weaker than exact source: `local abi`, `partial abi`, `given abi`, `4byte`, `no abi`. A number is scaled only when a rule or `--unit <output>=<token>` says of which token it is.
 
-**What code is that?** `source <contract>` lists the verified files. Then `--file <path>`, `--abi` or `--layout`.
+## Prove it
 
-## Checking a storage slot against live code
+On mainnet, Sepolia and Hoodi. `--verify` proves a `call`, the state of a `sim`, or that no log is missing. `inspect <contract>` has the code, the named storage and the last writes, each with its grade, and `inspect @w1` the proof of one line. `--writes` on `show`, `tail` and `diff` names each storage write, and `why @w1` says who made one. `--strict` exits 3 on what is not proven. Never miss a `!!` line.
 
 **Check the deployed layout before you trust a slot constant in a script, a test or a state override:** `ethm show <contract> --check-slot 51=_owner`. Exit 4 means it holds something else.
 
-## The last words of a proven line
-
-- `chain`: the block header, or its state root, commits to the value.
-- `hash`: the slot is the hash of a key the block shows.
-- `build`: the name comes from source that compiles to this code.
-- `dark`: nothing explains the write. It is always counted.
-- `name?`: nothing proves the name. `view`: a function that ran here gave the value.
-
-`UNVERIFIED`: nobody vouches for it. More: `ethm skills get grades`.
+Words on a proven line: `chain` the header commits to the value, `hash` the slot is the hash of a key, `build` the name is from source that compiles to this code, `dark` nothing explains the write. More: `ethm skills get grades`.
 
 ## Handles
 

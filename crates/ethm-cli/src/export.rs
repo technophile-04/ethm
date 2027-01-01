@@ -16,7 +16,7 @@ use std::{
 
 use ethm_query::SourcePart;
 use rustix::{
-    fs::{AtFlags, FileType, Mode, OFlags, mkdirat, open, openat, statat, unlinkat},
+    fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, mkdirat, open, openat, statat, unlinkat},
     io::Errno,
 };
 
@@ -71,7 +71,7 @@ pub(crate) fn save(part: &mut SourcePart, directory: &Path) -> Result<(), Failur
         let left = match written.undo() {
             0 => String::new(),
             left => format!(
-                ". {} that had been written could not be taken away again",
+                ". {} that it made before that stayed, as somebody changed what is there or it could not be taken away",
                 plural(left as u64, "place")
             ),
         };
@@ -133,8 +133,34 @@ struct Written<'a> {
     root: OwnedFd,
     /// The directories that were made on the way to the root, the last first.
     above: Vec<PathBuf>,
-    /// What was made below it, with whether it is a directory.
-    made: Vec<(Vec<&'a str>, bool)>,
+    /// What was made below it, the last one last.
+    made: Vec<(Vec<&'a str>, Made)>,
+}
+
+/// What was made at a place.
+enum Made {
+    Directory,
+    /// A file, and what the disk said of it once it was written. Without that
+    /// nobody can tell it from another one.
+    File(Option<Stat>),
+}
+
+impl Made {
+    /// Whether what is there now is what was made. A file that somebody put in
+    /// its place or wrote to is theirs. The number of a file can be given to
+    /// the next one when it is gone, so that alone does not tell them apart.
+    fn is_still(&self, parent: &OwnedFd, name: &str) -> bool {
+        let Self::File(made) = self else {
+            // Only an empty one can be taken away.
+            return true;
+        };
+        let of = |it: &Stat| {
+            let written = (it.st_size, it.st_mtime, it.st_mtime_nsec);
+            (it.st_dev, it.st_ino, written)
+        };
+        let there = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok();
+        made.is_some() && made.as_ref().map(of) == there.as_ref().map(of)
+    }
 }
 
 impl<'a> Written<'a> {
@@ -173,7 +199,7 @@ impl<'a> Written<'a> {
         name: &str,
     ) -> Result<OwnedFd, Problem> {
         match mkdirat(parent, name, Mode::from_raw_mode(0o777)) {
-            Ok(()) => self.made.push((names.to_vec(), true)),
+            Ok(()) => self.made.push((names.to_vec(), Made::Directory)),
             Err(Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
         }
@@ -190,8 +216,10 @@ impl<'a> Written<'a> {
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
         match openat(parent, name, flags, Mode::from_raw_mode(0o666)) {
             Ok(file) => {
-                self.made.push((names.to_vec(), false));
-                let written = fs::File::from(file).write_all(text.as_bytes());
+                let mut file = fs::File::from(file);
+                let written = file.write_all(text.as_bytes());
+                let made = Made::File(fstat(&file).ok());
+                self.made.push((names.to_vec(), made));
                 written.map_err(Problem::Disk)
             }
             Err(Errno::EXIST) => match kind(parent, name) {
@@ -203,21 +231,25 @@ impl<'a> Written<'a> {
         }
     }
 
-    /// Takes away what was made, the last first. A directory in which somebody
-    /// put something in the meantime stays. Says how much is left.
+    /// Takes away what was made, the last first. A file that somebody replaced
+    /// or changed in the meantime stays, and so does a directory in which there
+    /// is something. Says how much is left.
     fn undo(self) -> usize {
         let mut left = 0;
-        for (names, is_directory) in self.made.iter().rev() {
+        for (names, made) in self.made.iter().rev() {
             let (name, way) = names.split_last().expect("a place has a name");
-            let flags = match is_directory {
-                true => AtFlags::REMOVEDIR,
-                false => AtFlags::empty(),
+            let flags = match made {
+                Made::Directory => AtFlags::REMOVEDIR,
+                Made::File(_) => AtFlags::empty(),
             };
             let parent = self.root.try_clone().map_err(|_| Errno::IO);
             let parent = way.iter().fold(parent, |parent, name| {
                 openat(parent?, *name, DIRECTORY, Mode::empty())
             });
-            let gone = parent.and_then(|parent| unlinkat(parent, *name, flags));
+            let gone = parent.and_then(|parent| match made.is_still(&parent, name) {
+                true => unlinkat(&parent, *name, flags),
+                false => Err(Errno::EXIST),
+            });
             left += usize::from(gone.is_err());
         }
         let above = self.above.iter().map(fs::remove_dir);
@@ -497,6 +529,36 @@ mod tests {
         assert!(new.join("z/Last.sol").is_file());
         assert_eq!(written.undo(), 0);
         assert!(!scratch.0.join("x").exists());
+    }
+
+    /// An editor saves over a file by another one with its name, or writes to it
+    /// where it is. Both are somebody's work by then.
+    #[test]
+    fn a_file_that_somebody_replaced_is_not_taken_away() {
+        let scratch = Scratch::new("replaced");
+        let root = scratch.0.join("in");
+        let mut written = Written::below(&root).unwrap();
+        for name in ["Ours.sol", "Edited.sol", "Replaced.sol", "Linked.sol"] {
+            assert!(written.put(&["src", name], "text").is_ok());
+        }
+        let at = |name: &str| root.join("src").join(name);
+        fs::write(at("Edited.sol"), "mine, and longer").unwrap();
+        fs::write(at("new"), "mine").unwrap();
+        fs::rename(at("new"), at("Replaced.sol")).unwrap();
+        fs::remove_file(at("Linked.sol")).unwrap();
+        std::os::unix::fs::symlink(at("Edited.sol"), at("Linked.sol")).unwrap();
+        // The next file cannot be written.
+        fs::write(root.join("lib"), "mine").unwrap();
+        let problem = written.put(&["lib", "Last.sol"], "text");
+        assert!(matches!(problem, Err((0, Problem::File))));
+
+        // The three, and the two directories that they are in.
+        assert_eq!(written.undo(), 5);
+        assert!(!at("Ours.sol").exists());
+        let text = |name| fs::read_to_string(at(name)).unwrap();
+        assert_eq!(text("Edited.sol"), "mine, and longer");
+        assert_eq!(text("Replaced.sol"), "mine");
+        assert!(at("Linked.sol").is_symlink());
     }
 
     /// Somebody puts a link in the way after the directory was made, and the

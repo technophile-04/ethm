@@ -330,7 +330,14 @@ impl Command<'_> {
             let named = names();
             (succeeded.join(), named)
         });
-        let succeeded = succeeded.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        let (succeeded, unsaid) =
+            succeeded.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        if let Some(failure) = unsaid.first() {
+            self.note(&format!(
+                "whether a call succeeded is not known for {} of them, and ETH that they sent is not counted: {failure}",
+                unsaid.len()
+            ));
+        }
         let (questions, signatures) = named?;
 
         let watched = self.watched(targets, &ends, &about)?;
@@ -584,13 +591,14 @@ impl Command<'_> {
 }
 
 /// Whether the transactions to and from the accounts succeeded, the newest
-/// ones. One that emitted something did, and is not asked.
+/// ones. One that emitted something did, and is not asked. Beside it is what
+/// the node said of those that it did not answer for.
 fn succeeded(
     rpc: &Rpc,
     targets: &[Address],
     about: &[(&Block, Vec<&Transaction>)],
     heard: &BTreeMap<u64, Vec<Heard>>,
-) -> Result<BTreeMap<B256, Option<bool>>, QueryError> {
+) -> (BTreeMap<B256, Option<bool>>, Vec<RpcFailure>) {
     let logs = heard.values().flatten();
     let loud: BTreeSet<B256> = logs.map(|it| it.log.transaction_hash).collect();
     let is_direct = |it: &&&Transaction| {
@@ -604,11 +612,15 @@ fn succeeded(
         .take(MOST_ASKED)
         .collect();
     let mut came: BTreeMap<B256, Option<bool>> = BTreeMap::new();
+    let mut unsaid = Vec::new();
     for (hash, receipt) in hashes.iter().zip(rpc.receipts(&hashes)) {
-        came.insert(*hash, receipt?.succeeded());
+        match receipt {
+            Ok(receipt) => _ = came.insert(*hash, receipt.succeeded()),
+            Err(failure) => unsaid.push(failure),
+        }
     }
     came.extend(loud.into_iter().map(|it| (it, Some(true))));
-    Ok(came)
+    (came, unsaid)
 }
 
 /// What a ledger has of some accounts.

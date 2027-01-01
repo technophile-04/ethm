@@ -492,13 +492,23 @@ impl Rpc {
     /// Sends calls in one round trip, and again for as long as whoever answers
     /// does not have the newest block yet and there is time.
     fn send(&self, calls: Vec<RpcCall>) -> Vec<Said> {
+        let head = *held(&self.head);
+        self.send_while(calls, |call, said| {
+            head.is_some_and(|head| is_behind(call, said, head))
+        })
+    }
+
+    /// Sends calls in one round trip, and again a moment later while one of
+    /// the answers is of a node that is `behind`.
+    fn send_while(
+        &self,
+        calls: Vec<RpcCall>,
+        behind: impl Fn(&RpcCall, &Said) -> bool,
+    ) -> Vec<Said> {
         let mut said = self.send_once(&calls);
-        let Some(head) = *held(&self.head) else {
-            return said;
-        };
         for _ in 0..BEHIND {
             let mut answers = calls.iter().zip(&said);
-            if !answers.any(|(call, said)| is_behind(call, said, head))
+            if !answers.any(|(call, said)| behind(call, said))
                 || is_over_in(A_MOMENT, self.last_start)
             {
                 break;

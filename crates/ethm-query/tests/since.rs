@@ -110,6 +110,35 @@ fn net(all: &[Moved]) -> Vec<(Address, String)> {
 
 // --- tail ---
 
+/// Whether a call succeeded is one thing beside many. A node that does not say
+/// takes nothing else away.
+#[test]
+fn a_receipt_that_is_missing_takes_nothing_else_away() {
+    let chain = Chain::new([(TOKEN, token(1))]);
+    chain.next([]);
+    let called = chain.emit(1, ALICE, TOKEN, &[]);
+    chain.change(called, |sent, _| sent["value"] = json!("0x5"));
+    chain.emit(1, BOB, TOKEN, &[transfer(TOKEN, ALICE, BOB, 5_000_000)]);
+    *chain.silent.lock().unwrap() = Some(|call| call.method == "eth_getTransactionReceipt");
+    let asked = TailAsked {
+        targets: vec![TOKEN.to_string()],
+        blocks: last(1),
+        since: None,
+    };
+    let answer = engine_of(&chain).tail(&asked, &newest(&NoHandles)).unwrap();
+    let notes = answer.trust.notes.join("\n");
+    assert!(notes.contains("succeeded is not known for 1 of"), "{notes}");
+    let card = tail_of(answer);
+    let [block] = blocks(&card) else {
+        panic!("{card:?}");
+    };
+    let came = |from: Address| {
+        let mut all = block.transactions.iter();
+        all.find(|it| it.from.address == from).unwrap().succeeded
+    };
+    assert_eq!((came(ALICE), came(BOB)), (None, Some(true)));
+}
+
 #[test]
 fn a_block_says_what_was_emitted_called_and_moved() {
     let chain = Chain::new([(TOKEN, token(1))]);

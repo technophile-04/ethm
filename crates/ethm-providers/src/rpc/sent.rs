@@ -4,8 +4,11 @@ use alloy_primitives::{Address, B256, U64};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Answer, Head, Rpc, RpcCall};
-use crate::answers::{Block, BlockRange, Mined, Receipt, Transaction};
+use super::{Answer, Head, Rpc, RpcCall, Said};
+use crate::{
+    answers::{Block, BlockRange, Mined, Receipt, Transaction},
+    failure::Failure,
+};
 
 /// How many blocks to look at in one round trip of a search.
 const STEPS: u64 = 20;
@@ -96,7 +99,9 @@ impl Rpc {
             .collect()
     }
 
-    /// What came of transactions that are in a block, in one round trip.
+    /// What came of transactions that are in one of the last blocks, in one
+    /// round trip. Who answers may not have that block yet. Some say then that
+    /// it is too old, for they know of no newer one.
     pub fn receipts(&self, hashes: &[B256]) -> Vec<Answer<Receipt>> {
         const METHOD: &str = "eth_getTransactionReceipt";
         if hashes.is_empty() {
@@ -106,7 +111,11 @@ impl Rpc {
             method: METHOD,
             params: json!([hash]),
         });
-        let said = self.send(calls.collect()).into_iter();
+        let behind = |_: &RpcCall, said: &Said| match said {
+            Ok(said) => said.get() == "null",
+            Err(error) => Failure::of(METHOD, error) == Failure::TooOld,
+        };
+        let said = self.send_while(calls.collect(), behind).into_iter();
         let one = |(hash, said): (&B256, _)| {
             let receipt: Receipt = self.heard(METHOD, said)?;
             match receipt.transaction_hash == *hash && receipt.has_its_own_logs() {

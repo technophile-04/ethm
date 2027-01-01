@@ -400,6 +400,37 @@ fn asked_so_often(
     (served.bodies().len() - before, why.to_string())
 }
 
+/// Many nodes answer to one name. One that does not have the newest block yet
+/// calls a transaction in it too old, for it knows of no newer one.
+#[test]
+fn a_receipt_that_a_node_does_not_have_yet_is_asked_for_again() {
+    let chain = Chain::of(&[HEAD]);
+    let hash = Chain::sent(HEAD, ACCOUNT, 0);
+    let refused = "Archive requests require a personal token.";
+    for too_old in [true, false] {
+        let chain = chain.clone();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let served = Served::by({
+            let asked = asked.clone();
+            move |_, body| {
+                let call: Value = serde_json::from_slice(body).unwrap();
+                let said = match asked.fetch_add(1, Ordering::Relaxed) {
+                    0 if too_old => json!({ "error": { "code": -32602, "message": refused } }),
+                    0 => json!({ "result": null }),
+                    _ => json!({ "result": chain.answer(&call).unwrap() }),
+                };
+                let mut said = said;
+                said["id"] = call["id"].clone();
+                (200, said.to_string())
+            }
+        });
+        let rpc = Rpc::new(Arc::new(LiveRpc::new(&served.url)), None);
+        let receipts = rpc.receipts(&[hash]);
+        assert_eq!(receipts[0].as_ref().unwrap().transaction_hash, hash);
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+    }
+}
+
 /// To ask again is to ask. What a node said first is the answer when there is
 /// no time to ask it once more, or to ask it in another way.
 #[test]

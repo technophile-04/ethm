@@ -7,7 +7,7 @@ mod wallet;
 
 use crate::{
     answer::{Answer, Data},
-    engine::{Command, Meant, QueryError},
+    engine::{Command, HandleError, Meant, QueryError},
     target::Target,
 };
 
@@ -19,6 +19,7 @@ impl Command<'_> {
             Target::Handle(handle) => match self.handles.resolve(handle)? {
                 Meant::Transaction(hash) => self.transaction(hash),
                 Meant::Account(_) => self.shown_account(target),
+                Meant::Write(_) => Err(HandleError::is_a_write(handle).into()),
                 Meant::Event { .. } => self.event_of(handle, None),
                 Meant::Simulation(_) => self.sim_of(handle, None),
                 Meant::View(_) => Err(QueryError::Usage(format!(

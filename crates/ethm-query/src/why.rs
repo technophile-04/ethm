@@ -176,7 +176,11 @@ impl Command<'_> {
             names,
         };
         let head = self.pin()?;
-        let range = self.range(blocks, USUAL_WHY, head)?;
+        let mut range = self.range(blocks, USUAL_WHY, head)?;
+        // A chain of one's own can be shorter than what is looked at.
+        if blocks.from.is_none() && range.to > 0 {
+            range.from = range.from.max(1);
+        }
         if range.from == 0 {
             return Err(QueryError::Usage("nothing was before block 0".into()));
         }

@@ -107,6 +107,16 @@ pub struct Block {
 }
 
 impl Block {
+    /// Whether a receipt is of the transaction at its place in this block. One
+    /// of another block says what came of it there.
+    pub fn has(&self, receipt: &Receipt) -> bool {
+        let place = usize::try_from(receipt.transaction_index).ok();
+        let there = place.and_then(|it| self.transactions.get(it));
+        receipt.block_hash == self.hash
+            && receipt.block_number == self.number
+            && there.is_some_and(|it| it.hash == receipt.transaction_hash)
+    }
+
     /// Its head.
     pub fn head(&self) -> Head {
         Head {

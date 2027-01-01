@@ -13,22 +13,22 @@ use std::{
 
 use alloy_primitives::Address;
 use ethm_providers::{
-    AbiLookup, BlockRef, ChainError, ChainId, EnsUniversal, Failure, GivenAbi, Labels, LiveWeb,
-    LocalArtifacts, MAINNET, NameProvider, NodeChoice, Pinned, Rpc, RpcFailure, Sourcify,
-    ToldCache, Web,
+    AbiLookup, BlockRef, ChainId, EnsUniversal, GivenAbi, Labels, LiveWeb, LocalArtifacts, MAINNET,
+    NameProvider, NodeChoice, Pinned, Rpc, Sourcify, ToldCache, Web,
 };
 use ethm_query::{
-    Answer, Asked, Data, Engine, HandleError, Handles, Meant, NamedView, QueryError, Sources,
-    Target,
+    Answer, Asked, Data, Engine, Failed, FailedKind, HandleError, Handles, Meant, NamedView,
+    Sources, Target,
+    proven::{Cursor, Note, Thing},
 };
 use ethm_state::{Chain, Endpoints};
 
 use crate::{
-    answer::OpenChain,
+    chain::OpenChain,
     home::Home,
-    protocol::{Cursor, Failed, FailedKind, GivenFile, NodeLine, Query, Question, Thing},
+    protocol::{GivenFile, NodeLine, Query, Question},
     server::{MAX_STATES, held},
-    session::{Note, Session, usage},
+    session::Session,
 };
 
 /// How long to wait before a node is asked for its newest block again.
@@ -96,7 +96,7 @@ impl Told {
         let node = self.node(&query.node)?;
         let own = self.home.labels(node.chain);
         let labels = Labels::open(node.chain.0, Some(&own), query.project.as_deref())
-            .map_err(|error| usage(error.to_string()))?;
+            .map_err(|error| Failed::usage(error.to_string()))?;
         let engine = self.engine(query, &node)?.with_labels(labels);
         let asked = Asked {
             at: query.at,
@@ -109,11 +109,14 @@ impl Told {
         let open_for = |proofs: Option<&Endpoints>| match (proofs, Chain::of(node.chain)) {
             (None, _) => Ok(None),
             (Some(it), Some(chain)) => open(chain, it).map(Some),
-            (Some(_), None) => Err(usage(format!("nothing can be proven on {}", node.chain))),
+            (Some(_), None) => Err(Failed::usage(format!(
+                "nothing can be proven on {}",
+                node.chain
+            ))),
         };
         let answer = match &query.question {
             Question::Show(target) => {
-                let target = Target::read(target).map_err(usage)?;
+                let target = Target::read(target).map_err(Failed::usage)?;
                 engine.show(&target, &asked)
             }
             Question::Block => engine.show(&Target::Block(query.at), &asked),
@@ -154,6 +157,7 @@ impl Told {
                 engine.tail(tail, &asked)
             }
             Question::Diff(diff) => engine.diff(diff, &asked),
+            Question::Source { contract, want } => engine.source(contract, want, &asked),
         }?;
         if let Data::Tail(card) = &answer.data {
             let accounts = card.targets.iter().map(|it| it.account.address);
@@ -299,13 +303,14 @@ fn make_room<K: Ord, V>(held: &mut BTreeMap<K, Arc<V>>) {
 
 fn given_abi(file: &GivenFile) -> Result<GivenAbi, Failed> {
     let name = Path::new(&file.name).file_name().unwrap_or_default();
-    GivenAbi::read(&name.to_string_lossy(), &file.bytes).map_err(|error| usage(error.to_string()))
+    GivenAbi::read(&name.to_string_lossy(), &file.bytes)
+        .map_err(|error| Failed::usage(error.to_string()))
 }
 
 /// The handles of a session on one chain.
-struct OfSession<'a> {
-    session: &'a Mutex<Session>,
-    chain: ChainId,
+pub(crate) struct OfSession<'a> {
+    pub(crate) session: &'a Mutex<Session>,
+    pub(crate) chain: ChainId,
 }
 
 impl Handles for OfSession<'_> {
@@ -325,9 +330,7 @@ impl Handles for OfSession<'_> {
                 transaction,
                 index,
             }),
-            Ok(Thing::Write(_)) => Err(HandleError::Wrong(format!(
-                "{handle} is a write, and `ethm inspect {handle}` has what is behind it"
-            ))),
+            Ok(Thing::Write(fact)) => Ok(Meant::Write(fact)),
             Err(failed) if failed.kind == FailedKind::RefExpired => {
                 Err(HandleError::Gone(failed.message))
             }
@@ -344,59 +347,12 @@ impl Handles for OfSession<'_> {
     }
 
     fn place(&self, accounts: &[Address]) -> Option<Pinned> {
-        let cursor = held(self.session).cursor(&place(self.chain, accounts.iter().copied()))?;
+        let place = place(self.chain, accounts.iter().copied());
+        let cursor = held(self.session).memory().cursor(&place)?;
         Some(Pinned {
             number: cursor.number,
             hash: cursor.hash,
         })
-    }
-}
-
-impl From<RpcFailure> for Failed {
-    fn from(failure: RpcFailure) -> Self {
-        let kind = match failure.failure {
-            Failure::TooOld => FailedKind::TooOld,
-            Failure::RateLimited => FailedKind::Busy,
-            Failure::Unreachable(_) => FailedKind::Unreached,
-            Failure::Unsupported | Failure::RangeTooWide | Failure::Refused(_) => {
-                FailedKind::Missing
-            }
-        };
-        Self {
-            kind,
-            message: failure.to_string(),
-        }
-    }
-}
-
-impl From<ChainError> for Failed {
-    fn from(error: ChainError) -> Self {
-        let kind = match error {
-            ChainError::Node(failure) => return failure.into(),
-            _ => FailedKind::Usage,
-        };
-        Self {
-            kind,
-            message: error.to_string(),
-        }
-    }
-}
-
-impl From<QueryError> for Failed {
-    fn from(error: QueryError) -> Self {
-        let kind = match error {
-            QueryError::Node(failure) => return failure.into(),
-            QueryError::Proof(error) => return (&*error).into(),
-            QueryError::Usage(_) | QueryError::Handle(HandleError::Wrong(_)) => FailedKind::Usage,
-            QueryError::Handle(HandleError::Gone(_)) => FailedKind::RefExpired,
-            QueryError::NoAddress(_) => FailedKind::NoName,
-            QueryError::Provider(_) => FailedKind::Unreached,
-            QueryError::Run(_) => FailedKind::Internal,
-        };
-        Self {
-            kind,
-            message: error.to_string(),
-        }
     }
 }
 

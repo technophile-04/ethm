@@ -1,0 +1,9 @@
+{
+  "about": "A call over MCP takes back the cap that the server was started with.",
+  "file": "crates/ethm-cli/src/args.rs",
+  "find": "(call.all && self.max_chars.is_none())",
+  "replace": "call.all",
+  "package": "ethm-cli",
+  "test": "mcp",
+  "caught_by": "a_call_does_not_lift_the_cap_of_the_server"
+}

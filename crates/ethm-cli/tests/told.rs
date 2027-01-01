@@ -68,6 +68,25 @@ const SNAPSHOTS: &[Asked] = &[
         &["show", "0x1acce0fAAAa064bCe5E460B7d4E844FdF9f5417f"],
         0,
     ),
+    ("source", MAINNET, &["source", "USDC"], 0),
+    ("source-abi", MAINNET, &["source", "USDC", "--abi"], 0),
+    (
+        "source-fn",
+        MAINNET,
+        &["source", "USDC", "--fn", "transfer"],
+        0,
+    ),
+    (
+        "source-of-a-beacon",
+        MAINNET,
+        &[
+            "source",
+            "0x1acce0fAAAa064bCe5E460B7d4E844FdF9f5417f",
+            "--abi",
+        ],
+        0,
+    ),
+    ("source-of-a-wallet", MAINNET, &["source", DELEGATED], 5),
     ("transaction", MAINNET, &["show", SWAP], 0),
     ("price-v3", MAINNET, &["call", V3_POOL, "slot0"], 0),
     ("again", MAINNET, &["call", "@v1"], 0),
@@ -466,7 +485,7 @@ fn every_answer_has_one_envelope() {
         // A question that is wrong has no answer, and a batch that is wrong
         // in one line has the others.
         if answer.get("data").is_none() {
-            assert_eq!(*code, 2, "{name}");
+            assert!([2, 5].contains(code), "{name}");
             continue;
         }
         assert_eq!(answer["chain"]["name"], recording.0, "{name}");

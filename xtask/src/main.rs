@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod bench_live;
 mod bench_state;
 mod chain;
 mod guardrails;
@@ -12,6 +13,7 @@ mod rebuild;
 mod record;
 mod record_rpc;
 mod wasm;
+mod wasm_simulation;
 
 use std::{
     path::{Path, PathBuf},
@@ -34,7 +36,8 @@ enum Task {
     /// Build ethm-wasm, report its size raw and gzipped, and hold it to its limit.
     WasmSize(wasm::SizeArgs),
     /// Run the browser module in Node on recorded blocks and hold every byte of
-    /// its answers against those of the native build.
+    /// its answers against those of the native build. The same for a simulation
+    /// that ran here.
     WasmTest,
     /// Record one live block as a fixture, after checking it against its header.
     Record(record::Args),
@@ -46,6 +49,9 @@ enum Task {
     Probe(probe::Args),
     /// Measure the key search on recorded blocks kept outside the repo.
     Bench(bench::Args),
+    /// Measure each verb on the public nodes of mainnet and three other chains.
+    /// It needs a network, so no test runs it.
+    BenchLive(bench_live::Args),
     /// Measure the work of a warm daemon on the recorded chains.
     BenchState,
 }
@@ -62,6 +68,7 @@ fn main() -> ExitCode {
         Task::RecordRpc(args) => record_rpc::run(&args),
         Task::Probe(args) => probe::run(&args),
         Task::Bench(args) => bench::run(&args),
+        Task::BenchLive(args) => bench_live::run(&args),
         Task::BenchState => bench_state::run(),
     };
     match result {

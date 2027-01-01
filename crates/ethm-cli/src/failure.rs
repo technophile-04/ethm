@@ -2,14 +2,15 @@
 
 use std::fmt::Display;
 
-use ethm_daemon::{ConnectError, Failed, FailedKind};
+use ethm_daemon::ConnectError;
+use ethm_query::{Failed, FailedKind};
 use ethm_registry::RegistryError;
 use ethm_state::Chain;
 
 use crate::words;
 
 /// A failure, with the exit code that says which kind.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Failure {
     pub(crate) exit: u8,
     pub(crate) code: &'static str,
@@ -186,6 +187,11 @@ impl From<Failed> for Failure {
                 5,
                 "no_address",
                 "check how the name is written, or give the address",
+            ),
+            FailedKind::NoSource => (
+                5,
+                "not_available",
+                "`ethm source <contract>` lists the files there are; what you built yourself is found in the directory of its project",
             ),
             FailedKind::RefExpired => (
                 6,

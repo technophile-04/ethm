@@ -11,10 +11,10 @@ use std::{
 
 use alloy_primitives::{Address, B256, U256};
 use ethm_core::{Class, Coverage, CrossCheck, Fact, FactKind, StorageFact, Verdict};
-use ethm_daemon::{
+use ethm_eip8317::Contradiction;
+use ethm_query::proven::{
     BlockLine, Changes, RangeDiff, Since, Standing, TAIL, Tail, TailBlock, Thing, Upgrade,
 };
-use ethm_eip8317::Contradiction;
 use ethm_state::{Chain, CodeIdentity, Delegate};
 
 use crate::{

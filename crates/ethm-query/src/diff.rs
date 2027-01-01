@@ -77,6 +77,7 @@ impl Command<'_> {
         let enough = Enough {
             logs: Some(MOST_EVENTS),
             until: self.until,
+            ..Enough::default()
         };
         // Neither end says anything about what to ask at the other.
         let rpc = self.rpc.clone();

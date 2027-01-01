@@ -1,0 +1,15 @@
+# The project behind `local-deployed` and `local-upgraded` in `fixtures/rpc`.
+#
+#   anvil --timestamp 1798700000
+#   forge script script/Deploy.s.sol --broadcast --rpc-url http://127.0.0.1:8545 --unlocked --sender <the first account>
+#   cargo xtask record-rpc local-deployed
+#   forge script script/Upgrade.s.sol --sig 'run(address)' <proxy> --broadcast --rpc-url http://127.0.0.1:8545 --unlocked --sender <the first account>
+#   cargo xtask record-rpc local-upgraded
+#
+# Kept of it: `out` without the scripts and `build-info`, and `run-latest.json`.
+[profile.default]
+src = "src"
+out = "out"
+solc = "0.8.30"
+ast = false
+extra_output = ["storageLayout"]

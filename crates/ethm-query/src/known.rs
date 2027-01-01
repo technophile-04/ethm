@@ -10,6 +10,7 @@ use alloy_primitives::{Address, B256, Bytes, bytes};
 use alloy_sol_types::SolValue;
 use ethm_providers::{Called, Code, ContractCall, Described, NameOrigin, RpcFailure};
 use ethm_state::ProxyPattern;
+use serde_json::Value;
 
 use crate::{
     amount::Token,
@@ -41,20 +42,18 @@ pub(crate) struct Names {
     pub(crate) origin: NameOrigin,
     pub(crate) abi: JsonAbi,
     pub(crate) card: SourceCard,
+    /// The compiler's storage layout, when it came with the names.
+    pub(crate) layout: Option<Value>,
 }
 
 impl From<Described> for Names {
     fn from(it: Described) -> Self {
         Self {
-            card: SourceCard {
-                name: it.name.clone(),
-                origin: it.origin,
-                compiler: it.compiler,
-                files: it.files.len(),
-            },
+            card: SourceCard::from(&it),
             name: it.name,
             origin: it.origin,
             abi: it.abi,
+            layout: it.storage_layout,
         }
     }
 }
@@ -72,6 +71,38 @@ pub(crate) struct Contract {
     pub(crate) beacon: Option<Address>,
     pub(crate) running: Option<Running>,
     pub(crate) names: Option<Names>,
+}
+
+impl From<&Described> for SourceCard {
+    fn from(it: &Described) -> Self {
+        Self {
+            name: it.name.clone(),
+            origin: it.origin,
+            compiler: it.compiler.clone(),
+            files: it.files.len(),
+        }
+    }
+}
+
+impl Names {
+    /// Adds what a proxy can be asked and told itself. What it runs goes
+    /// first.
+    pub(crate) fn beside(&mut self, proxy: JsonAbi) {
+        for (name, all) in proxy.functions {
+            let known = self.abi.functions.entry(name).or_default();
+            for it in all {
+                if !known.iter().any(|one| one.selector() == it.selector()) {
+                    known.push(it);
+                }
+            }
+        }
+        for (name, all) in proxy.events {
+            self.abi.events.entry(name).or_insert(all);
+        }
+        for (name, all) in proxy.errors {
+            self.abi.errors.entry(name).or_insert(all);
+        }
+    }
 }
 
 impl Contract {

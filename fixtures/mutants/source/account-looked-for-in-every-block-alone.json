@@ -1,0 +1,9 @@
+{
+  "about": "An account is looked for in all blocks of a range where the node counts each of them, and then it takes no more questions.",
+  "file": "crates/ethm-providers/src/history.rs",
+  "find": "            parts: Some(PARTS),\n",
+  "replace": "            parts: None,\n",
+  "package": "ethm-providers",
+  "test": "history",
+  "caught_by": "an_account_is_looked_for_in_few_blocks_where_each_is_asked_alone"
+}

@@ -128,6 +128,8 @@ impl GivenAbi {
                 abi: artifact.abi,
                 compiler: String::new(),
                 files: Default::default(),
+                changed: Vec::new(),
+                storage_layout: None,
                 implementations: Vec::new(),
             },
         })

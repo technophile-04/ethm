@@ -9,6 +9,7 @@ hoodi 0xd5cb…fe1d @c1 runs 0x33be…ac66 @c2 at block 4,317,230 · code 0x4931
   contracts/shared/signal/ISignalService.sol  4565 bytes
   contracts/shared/signal/SignalService.sol  12380 bytes
   contracts/shared/signal/SignalService_Layout.sol  2301 bytes
-  node_modules/@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol  2537 bytes
-  node_modules/@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol  3168 bytes
-… not shown: 16 files · add --all to list them
+  …/@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol  2537 bytes
+  …/@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol  3168 bytes
+  …/@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol  6641 bytes
+… not shown: 15 files · add --all to list them

@@ -141,7 +141,7 @@ The one or two words at the top of an answer that say where its values and its n
 _Avoid_: Score, status
 
 **Name Origin**:
-Where a name came from: exact source, partial source, a local build artifact, a file the user gives, a signature database or a **Label**. It is no **Trust Grade** and earns none.
+Where a name came from: exact source, partial source, a build on this machine, a file the user gives, a signature database or a **Label**. It is no **Trust Grade** and earns none.
 _Avoid_: Confidence
 
 **Located Write**:

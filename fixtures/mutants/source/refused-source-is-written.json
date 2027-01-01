@@ -1,0 +1,9 @@
+{
+  "about": "A source that --strict turns down is written to the disk all the same.",
+  "file": "crates/ethm-cli/src/ask.rs",
+  "find": "Some(directory) if refusal.is_none() =>",
+  "replace": "Some(directory) if refusal.is_none() || true =>",
+  "package": "ethm-cli",
+  "test": "dev_loop",
+  "caught_by": "a_source_that_a_policy_turns_down_is_written_nowhere"
+}

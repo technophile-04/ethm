@@ -88,6 +88,11 @@ impl BlockEnv {
         let forks = forks(chain_id);
         let blobs = blobs(forks, fields.timestamp);
         let mut evm = EvmEnv::for_eth_block(fields, forks, chain_id, Some(blobs));
+        // By mainnet's table a block with a low number is from before the
+        // merge. One of a developer's own chain is not.
+        if evm.cfg_env.spec >= SpecId::MERGE {
+            evm.block_env.prevrandao = Some(fields.mix_hash);
+        }
         // The cap is for transactions. A run here has its own.
         evm.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
         Self {

@@ -15,14 +15,18 @@ use alloy_json_abi::{Function, JsonAbi};
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256};
 use ethm_core::{Class, Fact, LayoutSet, prepare};
 use ethm_eip8317::{Layout, LayoutEnvelope, LayoutPart, PartRole, Step};
-use ethm_providers::{Fetch, FetchFrom, StateOverrides, Unsent, Web, in_parallel};
+use ethm_providers::{ChainId, Fetch, FetchFrom, StateOverrides, Unsent, Web, in_parallel};
 use ethm_registry::{Getters, Layouts, from_source};
-use ethm_state::{CodeIdentity, Delegate, Header, Source, Sourcify, State, StatePoint, Target};
+use ethm_state::{
+    CodeIdentity, Delegate, Header, Source, SourceMatch, Sourcify, State, StatePoint, Target,
+};
 use ethm_views::{BlockEnv, Simulation, ToldState, ViewCall, ViewSpec, probe_layout_told};
+use serde_json::Value;
 
 use crate::{
+    answer::SourceCard,
     engine::{Command, QueryError},
-    known::Contract,
+    known::{Contract, Names},
 };
 
 /// The most contracts whose writes get names. Each can take a question to the
@@ -183,12 +187,12 @@ impl Command<'_> {
     /// The compiler's layout of the code that a contract runs, with that of the
     /// proxy in front of it when there is one.
     pub(crate) fn of_source(&self, account: Address, contract: &Contract) -> Option<Described> {
-        let own = || self.layout_of(account, contract.code.hash);
+        let names = contract.names.as_ref();
         let Some(running) = &contract.running else {
-            return own();
+            return self.layout_of(account, contract.code.hash, names);
         };
-        let behind = self.layout_of(running.address, running.code.as_ref()?.hash)?;
-        let Some(proxy) = own() else {
+        let behind = self.layout_of(running.address, running.code.as_ref()?.hash, names)?;
+        let Some(proxy) = self.layout_of(account, contract.code.hash, None) else {
             return Some(behind);
         };
         let part = |it: &Described, role| (it.layout.clone(), role);
@@ -211,11 +215,21 @@ impl Command<'_> {
         Some(Described { layout, envelopes })
     }
 
-    /// The compiler's layout for the code with this hash. What nobody has is
-    /// kept too, and what nobody answered is not.
-    fn layout_of(&self, holder: Address, code_hash: B256) -> Option<Described> {
+    /// The compiler's layout for the code with this hash, which can have come
+    /// with its names. What nobody has is kept too, and what nobody answered is
+    /// not.
+    fn layout_of(
+        &self,
+        holder: Address,
+        code_hash: B256,
+        names: Option<&Names>,
+    ) -> Option<Described> {
         if let Some(known) = self.engine.layouts.get(&code_hash) {
             return known;
+        }
+        let given = names.and_then(|it| compiled(&it.card, it.layout.as_ref()?, code_hash));
+        if let Some(given) = given.and_then(|it| layout(&it)) {
+            return Some(given);
         }
         let web = self.engine.web.as_deref()?;
         let described = fetched(web, self.engine.chain.chain_id, holder, code_hash).ok()?;
@@ -224,14 +238,52 @@ impl Command<'_> {
     }
 }
 
-/// Asks the repository for source, and makes a layout of it when it is that of
-/// this code.
+/// The layout of the verified source of this code.
 fn fetched(
     web: &dyn Web,
     chain_id: u64,
     holder: Address,
     code_hash: B256,
 ) -> Result<Option<Described>, ()> {
+    let source = verified(web, chain_id, holder, code_hash)?;
+    Ok(source.and_then(|it| layout(&it)))
+}
+
+fn layout(source: &Source) -> Option<Described> {
+    let made = from_source(source).ok()?;
+    Some(Described {
+        layout: made.layout,
+        envelopes: vec![made.envelope],
+    })
+}
+
+/// A build on this machine as a source with the compiler's storage layout. Its
+/// deployed bytecode is that of the code.
+pub(crate) fn compiled(card: &SourceCard, layout: &Value, code_hash: B256) -> Option<Source> {
+    let (language, compiler) = card.compiler.split_once(' ')?;
+    Some(Source {
+        code_hash,
+        matched: SourceMatch::Exact,
+        name: card.name.clone(),
+        language: language.into(),
+        compiler: compiler.into(),
+        abi: Value::Null,
+        storage_layout: Some(layout.clone()),
+        files: BTreeMap::new(),
+    })
+}
+
+/// Asks the repository for source with its storage layout, and gives it when it
+/// is that of this code.
+pub(crate) fn verified(
+    web: &dyn Web,
+    chain_id: u64,
+    holder: Address,
+    code_hash: B256,
+) -> Result<Option<Source>, ()> {
+    if ChainId(chain_id).is_of_a_developer() {
+        return Ok(None);
+    }
     let fetch = Fetch {
         url: Sourcify::url(chain_id, holder),
         body: None,
@@ -243,12 +295,7 @@ fn fetched(
         404 => return Ok(None),
         _ => return Err(()),
     }
-    let source = Source::read(&body, code_hash);
-    let made = source.and_then(|it| from_source(&it).ok());
-    Ok(made.map(|it| Described {
-        layout: it.layout,
-        envelopes: vec![it.envelope],
-    }))
+    Ok(Source::read(&body, code_hash))
 }
 
 fn assigned(layouts: LayoutSet, account: Address, described: Described) -> LayoutSet {

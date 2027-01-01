@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 
 use alloy_primitives::{Address, B256};
 use ethm_core::{Class, Coverage, CrossCheck, Fact, FactStream, LayoutSet, ValueGrade};
-use ethm_daemon::{
-    BlockLine, Card, Changes, Inspected, Names, RangeDiff, Standing, Tail, TailBlock, Viewed,
-    Written,
-};
 use ethm_eip8317::{Contradiction, Layout, LayoutId};
+use ethm_query::proven::{
+    BlockLine, Card, Changes, Inspected, Names, RangeDiff, SourceAnswer, Standing, Tail, TailBlock,
+    Viewed, Written,
+};
 use ethm_state::Chain;
 
 use crate::{Failure, block, text, words};
@@ -411,9 +411,12 @@ pub(crate) fn written_refusal(written: &Written, policy: Option<Strict>) -> Opti
 }
 
 /// The same for source, whose code is proven from the header.
-pub(crate) fn source_refusal(block: BlockLine, policy: Option<Strict>) -> Option<Failure> {
-    let mut tally = Tally::default();
-    tally.state(block, 0);
+pub(crate) fn source_refusal(found: &SourceAnswer, policy: Option<Strict>) -> Option<Failure> {
+    let mut tally = Tally {
+        resolved: found.name.as_deref().map(words::label_of_name),
+        ..Tally::default()
+    };
+    tally.state(found.block, 0);
     tally.refusal(policy)
 }
 

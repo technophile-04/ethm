@@ -15,7 +15,7 @@ pub use given::{GivenAbi, GivenAbiError};
 pub use local::LocalArtifacts;
 pub use sourcify::Sourcify;
 
-use crate::{ProviderError, cache::ToldCache};
+use crate::{ChainId, ProviderError, cache::ToldCache};
 
 /// Where a name came from. It is a claim about names alone and earns no
 /// grade, see ADR 0015.
@@ -75,9 +75,18 @@ pub struct Described {
     /// The language and the version of the compiler.
     #[serde(default)]
     pub compiler: String,
-    /// The source by path.
+    /// The source by path. It is empty where nobody asked for it and it takes
+    /// more to find than the rest: see [`AbiProvider::source`].
     #[serde(default)]
     pub files: BTreeMap<String, String>,
+    /// The files of the source that are not on this machine as they were
+    /// compiled, so that what they say is not what runs.
+    #[serde(skip)]
+    pub changed: Vec<String>,
+    /// The compiler's own storage layout, when the one who was asked has it
+    /// beside the rest.
+    #[serde(skip)]
+    pub storage_layout: Option<serde_json::Value>,
     /// What the repository says the contract at this address forwards to.
     /// Which code a proxy runs at a block is for the chain to say, and this
     /// can be out of date. The rest is about the code, and this is about one
@@ -153,6 +162,17 @@ pub trait AbiProvider: Send + Sync {
         code: &Code,
     ) -> Result<Option<Described>, ProviderError>;
 
+    /// The same with its source. It is for a provider that has to look further
+    /// for that than for the names.
+    fn source(
+        &self,
+        chain_id: u64,
+        address: Address,
+        code: &Code,
+    ) -> Result<Option<Described>, ProviderError> {
+        self.contract(chain_id, address, code)
+    }
+
     /// The signatures that each selector may be of, the likeliest first. Each
     /// one hashes to its selector, and several can.
     fn signatures(
@@ -227,7 +247,9 @@ impl AbiLookup {
                 silent: Vec::new(),
             };
         }
-        let mut looked = self.found(chain_id, address, code);
+        let local = self.local.as_ref();
+        let local = local.map(|it| it.contract(chain_id, address, code));
+        let mut looked = self.local_first(local, chain_id, address, code);
         let has_it = |it: &Described| wanted.functions.is_empty() || wanted.is_in(&it.abi);
         if !looked.found.as_ref().is_some_and(has_it)
             && let Some(given) = with_function()
@@ -237,51 +259,111 @@ impl AbiLookup {
         looked
     }
 
-    /// The same by everybody but the files that were given.
-    fn found(&self, chain_id: u64, address: Address, code: &Code) -> Looked<Option<Described>> {
-        let mut silent = Vec::new();
-        let mut ask = |provider: &dyn AbiProvider| {
-            let said = provider.contract(chain_id, address, code);
-            said.unwrap_or_else(|error| {
-                silent.push(error);
-                None
-            })
-        };
-        let mut found = self.local.as_ref().and_then(|local| ask(local));
-        if found.is_none() {
-            let kept = self.cache.as_ref().and_then(|it| it.of_code(code.hash()));
-            if kept
-                .as_ref()
-                .is_some_and(|it| it.origin == NameOrigin::Exact)
-            {
+    /// The source of the code at an address, with its names. A file that was
+    /// given is an ABI alone, so none is used.
+    ///
+    /// An artifact whose source is there no more still has the names, for when
+    /// no repository has the source either.
+    pub fn source(
+        &self,
+        chain_id: u64,
+        address: Address,
+        code: &Code,
+    ) -> Looked<Option<Described>> {
+        let local = self.local.as_ref();
+        let local = local.map(|it| it.source(chain_id, address, code));
+        let mut looked = self.local_first(local, chain_id, address, code);
+        let is_bare = |it: &Described| it.origin == NameOrigin::LocalAbi && it.files.is_empty();
+        if looked.found.as_ref().is_some_and(is_bare) {
+            let elsewhere = self.in_repositories(chain_id, address, code);
+            looked.silent.extend(elsewhere.silent);
+            looked.found = elsewhere.found.or(looked.found);
+        }
+        looked
+    }
+
+    /// The build on this machine that this code is from. The functions of a
+    /// proxy are its own, whatever it runs, and for who works on it they are
+    /// worth a name too.
+    pub fn built_here(&self, address: Address, code: &Code) -> Option<Described> {
+        let (abi, _) = self.local.as_ref()?.built(address, code)?;
+        Some(abi)
+    }
+
+    /// What the artifacts on this machine said, or else the repositories.
+    fn local_first(
+        &self,
+        local: Option<Result<Option<Described>, ProviderError>>,
+        chain_id: u64,
+        address: Address,
+        code: &Code,
+    ) -> Looked<Option<Described>> {
+        let silent = match local {
+            Some(Ok(Some(found))) => {
                 return Looked {
-                    found: kept,
-                    silent,
+                    found: Some(found),
+                    silent: Vec::new(),
                 };
             }
-            for repository in &self.repositories {
-                let said = ask(&**repository);
-                let is_exact = said
-                    .as_ref()
-                    .is_some_and(|it| it.origin == NameOrigin::Exact);
-                if is_exact || found.is_none() {
-                    found = said.or(found);
-                }
-                if is_exact {
-                    break;
-                }
+            None | Some(Ok(None)) => None,
+            Some(Err(error)) => Some(error),
+        };
+        let mut looked = self.in_repositories(chain_id, address, code);
+        looked.silent.splice(0..0, silent);
+        looked
+    }
+
+    /// What the repositories say, or what was kept of them. The source is kept
+    /// with the names, so it is asked for with them.
+    fn in_repositories(
+        &self,
+        chain_id: u64,
+        address: Address,
+        code: &Code,
+    ) -> Looked<Option<Described>> {
+        if ChainId(chain_id).is_of_a_developer() {
+            return Looked {
+                found: None,
+                silent: Vec::new(),
+            };
+        }
+        let kept = self.cache.as_ref().and_then(|it| it.of_code(code.hash()));
+        let is_exact =
+            |it: &Option<Described>| it.as_ref().is_some_and(|it| it.origin == NameOrigin::Exact);
+        let mut silent = Vec::new();
+        if is_exact(&kept) {
+            return Looked {
+                found: kept,
+                silent,
+            };
+        }
+        let mut found = None;
+        for repository in &self.repositories {
+            let said = repository.source(chain_id, address, code);
+            let said = said.unwrap_or_else(|error| {
+                silent.push(error);
+                None
+            });
+            let ends_it = is_exact(&said);
+            if ends_it || found.is_none() {
+                found = said.or(found);
             }
-            // One that did not answer may have it better.
-            if silent.is_empty()
-                && let (Some(cache), Some(found)) = (&self.cache, &found)
-            {
-                cache.keep_of_code(code.hash(), found);
+            if ends_it {
+                break;
             }
+        }
+        // One that did not answer may have it better.
+        if silent.is_empty()
+            && let (Some(cache), Some(found)) = (&self.cache, &found)
+        {
+            cache.keep_of_code(code.hash(), found);
+        }
+        Looked {
             // Somebody can have given the exact source since, so a partial
             // match that was kept is only for when nobody says more.
-            found = found.or(kept);
+            found: found.or(kept),
+            silent,
         }
-        Looked { found, silent }
     }
 
     /// The signatures that selectors may be of.

@@ -7,10 +7,10 @@
 - Text that came from the chain has `"untrusted": true` beside it, and is cut at 64 characters. Where it was cut, `bytes` has all of a string.
 - `refs` holds the handles. In a block with more than 200 writes only the first 200 get one.
 
-## What a node says: `show`, `call`, `sim`, `logs`, `tail`, `diff` and `why`
+## What a node says: every command but `inspect`
 
 - `chain` (an `id` over 2^53 - 1 is a string), `at` (block, hash, time, whether it is final) and `verb` say what was asked, and `trust` what stands behind it: `values` is `rpc`, `proven` or `simulated`, `basis` is the word for the state that a simulation ran on, `names` is the weakest source of a name or null, and `notes` say what the answer goes without.
-- `data.kind` is `contract`, `wallet`, `block`, `transaction`, `event`, `calls`, `logs`, `tail`, `diff`, `simulation` or `why`.
+- `data.kind` is `contract`, `wallet`, `block`, `transaction`, `event`, `calls`, `logs`, `tail`, `diff`, `simulation`, `why` or `source`.
 - `count` in `logs` is of all that were found, whatever `--top` shows. They are in `events`, in `groups`, or in `net`, by token with `gained` and `lost`. `blocks` has the ones that were read, and `asked_from` where you wanted to start when that was too much.
 - `blocks` in `tail` leaves out those in which nothing happened, and `range` has all that were read. `is_reorg` says that blocks you saw were undone.
 - `changed` in `diff` has each function that returns something else, and `is_compared` is false when the node no longer has the old state. `writes` in both is what the Change Lists say, or null when nobody served them: `blocks` with the count of each in `tail`, and `writes`, `places` and the `named` ones in `diff`. `is_proven` says whether a trusted head commits to them.
@@ -22,7 +22,7 @@
 
 ## What is proven
 
-`inspect` and `source` print this form, and so do `show`, `tail` and `diff` with `--writes`, and `why` of a write or on a chain with Change Lists. `call`, `sim` and `logs` keep the first one when they are proven, and so does `inspect` of an event. A later version prints all of it in the first form.
+`inspect` prints this form, and so do `show`, `tail` and `diff` with `--writes`, `source` with `--verify`, and `why` of a write or on a chain with Change Lists. `call`, `sim` and `logs` keep the first one when they are proven, and so does `inspect` of an event. A later version prints all of it in the first form.
 
 - `grades` lists what is proven about a write or a value: `value` is `chain` or `unverified`, and `name` holds any of `build`, `getter` and `tested`.
 - `checks` holds each standard event against its writes, and `check_counts` has how many ended which way.
@@ -53,7 +53,7 @@ $ ethm inspect @w900 --json
 
 ## Following the chain
 
-`ethm tail --follow --json` prints one object per line and flushes after each. It ends without an error when the reader closes the pipe. Each object is an answer as above, about the blocks that came since the one before. With `--writes` each has a `type` instead:
+`ethm tail --follow --json` prints one object per line and flushes after each. It ends without an error when the pipe is closed. Each object is an answer as above, about the blocks that came since the one before. With `--writes` each has a `type` instead:
 
 | `type` | When |
 | --- | --- |

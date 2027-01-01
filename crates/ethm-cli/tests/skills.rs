@@ -1,16 +1,19 @@
-//! Every example an agent or a reader is shown, run again.
+//! Every example an agent or a person is shown, run again.
 //!
 //! A `console` block holds commands after `$ ` and what they printed. The
 //! blocks of one document run in order in one session, on the recording that
-//! the document says to use. Where it names another one, a new session starts. An `mcp` block holds calls after `> `,
-//! a tool and its arguments, and the text it gave. Set `ETHM_UPDATE_EXAMPLES=1`
-//! to write the output again after a change to the text, then read the diff.
+//! the document says to use. Where it names another one, a new session starts,
+//! and where it says `ETH_RPC_URL=http://127.0.0.1:8545` they run in a Foundry
+//! project, by the node it was deployed to. An `mcp` block holds calls after
+//! `> `, a tool and its arguments, and the text it gave. Set
+//! `ETHM_UPDATE_EXAMPLES=1` to write the output again after a change to the
+//! text, then read the diff.
 
 mod common;
 
 use std::{fs, path::PathBuf};
 
-use common::{HOODI, User, root, said};
+use common::{HOODI, User, project::Developer, root, said};
 
 /// The documents with examples, from the workspace root.
 fn documents() -> Vec<PathBuf> {
@@ -33,6 +36,9 @@ fn recording(line: &str) -> Option<(&str, &str)> {
     Some((name.split('-').next().unwrap(), path))
 }
 
+/// Where a line says to use the node of a project.
+const PROJECT: &str = "ETH_RPC_URL=http://127.0.0.1:8545";
+
 /// The document with what its commands print now, and how many it runs.
 /// Commands of other programs keep their block as it is.
 fn run_again(text: &str) -> (String, usize) {
@@ -42,6 +48,7 @@ fn run_again(text: &str) -> (String, usize) {
         (user, client)
     };
     let (mut user, mut client) = on(HOODI);
+    let mut project = None;
     let mut out = String::new();
     let mut commands = 0;
     let mut lines = text.lines().peekable();
@@ -50,6 +57,12 @@ fn run_again(text: &str) -> (String, usize) {
         out.push('\n');
         if let Some(recording) = recording(line) {
             (user, client) = on(recording);
+            project = None;
+        }
+        if line.contains(PROJECT) {
+            let developer = Developer::start();
+            developer.upgrade();
+            project = Some(developer);
         }
         if line == "```mcp" {
             for line in lines.by_ref().take_while(|line| *line != "```") {
@@ -69,7 +82,11 @@ fn run_again(text: &str) -> (String, usize) {
         }
         for line in lines.by_ref().take_while(|line| *line != "```") {
             if let Some(command) = line.strip_prefix("$ ") {
-                out += &format!("{line}\n{}", user.line(command).shown());
+                let ran = match &project {
+                    Some(project) => project.run(command.trim_start_matches("ethm ")),
+                    None => user.line(command),
+                };
+                out += &format!("{line}\n{}", ran.shown());
                 commands += 1;
             }
         }

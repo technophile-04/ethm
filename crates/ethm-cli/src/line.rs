@@ -8,8 +8,8 @@ use std::{env, io::IsTerminal};
 
 use alloy_primitives::{Address, B256};
 use clap::ValueEnum;
-use ethm_daemon::Thing;
 use ethm_providers::ChainId;
+use ethm_query::proven::Thing;
 
 use crate::{text, words};
 

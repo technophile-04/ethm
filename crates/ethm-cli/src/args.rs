@@ -5,8 +5,8 @@ use std::{path::PathBuf, time::Duration};
 use alloy_primitives::{B256, U256};
 use clap::{Parser, Subcommand, ValueEnum};
 use ethm_core::Class;
-use ethm_daemon::Target;
 use ethm_providers::ChainId;
+use ethm_query::proven::Target;
 use ethm_query::{BlockAt, Last, OutputSelector};
 
 use crate::{Failure, line::Color, scope::Strict, text, words};
@@ -82,7 +82,7 @@ pub(crate) enum Reading {
     /// What does this function return? One call, or many at one block.
     Call {
         /// The contract, or a View such as @v1 to run it again.
-        #[arg(required_unless_present = "batch", conflicts_with = "batch")]
+        #[arg(required_unless_present_any = ["batch", "calls"], conflicts_with_all = ["batch", "calls"])]
         target: Option<String>,
         /// The function: its name when the contract has an ABI, or
         /// `name(types)(returns)`.
@@ -103,6 +103,10 @@ pub(crate) enum Reading {
         /// function and its arguments. All go out together.
         #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "-")]
         batch: Option<PathBuf>,
+        /// The same with no file: one call in the words of such a line.
+        /// Repeatable, and all go out together.
+        #[arg(long, value_name = "CALL", conflicts_with = "batch")]
+        calls: Vec<String>,
         #[command(flatten)]
         named: Named,
     },
@@ -283,22 +287,31 @@ pub(crate) enum Reading {
         #[command(flatten)]
         given: Given,
     },
-    /// The verified source of the code a contract runs.
+    /// What code is that? The source of what a contract runs, verified or
+    /// built on this machine: its files, what its ABI has, one function, or all
+    /// of it on disk.
     Source {
         /// The contract.
         contract: String,
         /// One file: its path, or the end of it.
         #[arg(long, value_name = "PATH", group = "part")]
         file: Option<String>,
-        /// The ABI.
+        /// What it can be asked and told: the functions that read, those that
+        /// write, its events and its errors. The ABI itself with `--json`.
         #[arg(long, group = "part")]
         abi: bool,
+        /// Every function with this name, with its file and its lines.
+        #[arg(long = "fn", value_name = "NAME", group = "part")]
+        function: Option<String>,
         /// The storage layout, as an EIP-8317 file with `--json`.
         #[arg(long, group = "part")]
         layout: bool,
         /// Only these lines of the file.
         #[arg(long, value_name = "FROM-TO", requires = "file", value_parser = lines)]
         lines: Option<(usize, usize)>,
+        /// Write every file below this directory. Nothing there is changed.
+        #[arg(long, value_name = "DIRECTORY", group = "part")]
+        to: Option<PathBuf>,
     },
 }
 
@@ -475,8 +488,9 @@ impl Globals {
     }
 
     /// The options of one MCP call, on a server started with these. The one
-    /// who started it chose what to trust, so a call can neither name another
-    /// node nor change a policy.
+    /// who started it chose what to trust and how much an answer may take, so a
+    /// call can neither name another node, nor change a policy, nor lift a cap
+    /// that they set.
     pub(crate) fn for_call(&self, call: Self) -> Result<Self, Failure> {
         if let (Some(ours), Some(asked)) = (self.strict, call.strict)
             && ours != asked
@@ -493,7 +507,7 @@ impl Globals {
             strict: self.strict.or(call.strict),
             verify: self.verify || call.verify,
             delta: call.delta || self.delta,
-            all: call.all || self.all,
+            all: self.all || (call.all && self.max_chars.is_none()),
             ..self.clone()
         })
     }

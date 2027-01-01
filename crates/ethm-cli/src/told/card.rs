@@ -5,12 +5,13 @@ mod tried;
 
 use std::collections::BTreeMap;
 
-use ethm_daemon::Thing;
 use ethm_providers::{ChainId, NameOrigin};
+use ethm_query::proven::Thing;
 use ethm_query::{
     ActivityCard, Answer, At, BlockCard, Called, CodeCard, ContractCard, Data, DecodedError,
-    DecodedEvent, EnsCard, Followed, Found, Further, GroupKey, NamedView, Older, Primary, Recent,
-    Returned, Shown, Tailed, TransactionCard, USUAL_BLOCKS, WalletCard, panic_words,
+    DecodedEvent, EnsCard, Followed, Found, Further, GroupKey, NamedView, Older, Primary,
+    ProxyCard, Recent, Returned, Shown, SourceCard, SourceFound, SourcePart, Tailed,
+    TransactionCard, USUAL_BLOCKS, WalletCard, panic_words,
 };
 use ethm_state::Chain;
 use ethm_views::{Output, Value, ViewCall};
@@ -18,6 +19,7 @@ use ethm_views::{Output, Value, ViewCall};
 use super::{Extra, amount, joined, money, named, native, output, party, value, values};
 use crate::{
     line::{self, Line, Page, Style},
+    source::{self as of_source, Form, Rows},
     text::{RERUN, plural},
     words::{Room, escaped, grouped, label, label_of_name, quoted, raw},
 };
@@ -51,6 +53,7 @@ pub(crate) fn card(answer: &Answer, extra: Extra<'_>, cap: Option<usize>) -> Vec
         not_shown: Vec::new(),
         kept: BTreeMap::new(),
         alarm: None,
+        first: None,
     };
     let writes = |has_change_lists: bool| match extra.writes {
         Some(writes) => heard::writes(writes),
@@ -76,6 +79,7 @@ pub(crate) fn card(answer: &Answer, extra: Extra<'_>, cap: Option<usize>) -> Vec
         Data::Simulation(it) => card.simulation(answer, it, extra),
         Data::Path(it) => card.reverted(answer, it),
         Data::Why(it) => card.why(answer, it),
+        Data::Source(it) => card.source(answer, it, extra.form),
     }
     let lines = card.end(answer);
     match cap {
@@ -110,7 +114,7 @@ pub(crate) fn next(answer: &Answer, things: &[Thing]) -> Vec<Line> {
             let events = it.recent.as_ref().map_or_else(all, further);
             let has_events = events.is_some();
             let events = events.map(|after| of("ethm logs ", &account, &after));
-            let source = is_provable.then(|| match has_events {
+            let source = it.source.is_some().then(|| match has_events {
                 true => of("ethm source ", &account, " --abi"),
                 false => of("ethm source ", &account, ""),
             });
@@ -118,6 +122,18 @@ pub(crate) fn next(answer: &Answer, things: &[Thing]) -> Vec<Line> {
             events.into_iter().chain(inspect).chain(source).collect()
         }
         Data::Contract(_) => Vec::new(),
+        Data::Source(it) if has(&Thing::Account(it.account.address)) => {
+            let account = Thing::Account(it.account.address);
+            let function = of_source::telling_function(&it.part);
+            vec![match (&it.part, function) {
+                (SourcePart::Abi(_), Some(name)) => {
+                    of("ethm source ", &account, &format!(" --fn {name}"))
+                }
+                (SourcePart::Abi(_), None) => of("ethm source ", &account, ""),
+                _ => of("ethm source ", &account, " --abi"),
+            }]
+        }
+        Data::Source(_) => Vec::new(),
         Data::Wallet(it) => {
             let activity = it.activity.iter().flat_map(|it| &it.transactions);
             let newest = activity.map(|it| Thing::Transaction(it.hash)).find(has);
@@ -315,6 +331,8 @@ struct Card {
     kept: BTreeMap<usize, Option<Line>>,
     /// What the first line has to say in any room.
     alarm: Option<String>,
+    /// The number of the first row, when they are lines of a file.
+    first: Option<usize>,
 }
 
 fn title(name: &str) -> Line {
@@ -520,10 +538,13 @@ impl Card {
         let more = [(9_999, self.what), (99, "line")];
         let counts = self.not_shown.iter().chain(&more);
         let counts = counts.map(|(count, what)| plural(*count as u64, what).len() + 2);
+        // That says which lines come next, by their numbers.
+        let least = LAST + self.first.map_or(0, |_| 50);
         let of_rest = match self.not_shown.is_empty() {
-            true => LAST,
-            false => LAST.max(LAST - ENDS.len() + counts.sum::<usize>()),
+            true => least,
+            false => least.max(least - ENDS.len() + counts.sum::<usize>()),
         };
+        let count_of_rows = self.rows.len();
         let mut cut = 0;
         let mut is_cut = false;
         let mut has_next = true;
@@ -589,6 +610,10 @@ impl Card {
             lines.append(&mut self.rows);
         }
         let next = next(&lines).filter(|_| has_next);
+        let rerun = match self.first {
+            Some(first) if cut > 0 => of_source::rest_of_file(first, count_of_rows - cut),
+            _ => RERUN.into(),
+        };
         let mut page = Page::new(None);
         for line in lines.into_iter().chain(notes).chain(next) {
             page.push(line);
@@ -612,7 +637,7 @@ impl Card {
         }
         let left_out = left_out.join(", ");
         if !left_out.is_empty() {
-            let rest = format!("… not shown: {left_out} · {RERUN}");
+            let rest = format!("… not shown: {left_out} · {rerun}");
             page.push(Line::new().styled(Style::Faint, rest));
         }
         for line in last {
@@ -644,35 +669,10 @@ impl Card {
                 .text("its own · ")
                 .then(code(&it.code))
                 .text(" · no proxy"),
-            Some(proxy) => {
-                let line = line.text(format!("{} proxy → ", proxy.pattern.name()));
-                match (&proxy.implementation, &proxy.beacon) {
-                    (Some(to), _) => {
-                        let line = party(chain, line, to);
-                        match &proxy.code {
-                            Some(behind) => line.text(" · ").then(code(behind)),
-                            None => line.text(" · no code there"),
-                        }
-                    }
-                    (None, Some(beacon)) => {
-                        let line = party(chain, line.text("unresolved: the beacon "), beacon);
-                        line.text(" names no code")
-                    }
-                    (None, None) => line.text("unresolved"),
-                }
-            }
+            Some(proxy) => behind(chain, line, proxy),
         });
         self.page.push(match &it.source {
-            Some(source) => {
-                let mut parts = vec![label(&source.name), source_words(source.origin).into()];
-                if !source.compiler.is_empty() {
-                    parts.push(compiler(&source.compiler));
-                }
-                if source.files > 0 {
-                    parts.push(plural(source.files as u64, "file"));
-                }
-                title("source").text(parts.join(" · "))
-            }
+            Some(it) => source(it),
             None => title("source").text("none: nobody has the source of this code"),
         });
         self.page
@@ -693,6 +693,25 @@ impl Card {
                 it.readable
             )));
         }
+    }
+
+    // --- Its source ---
+
+    fn source(&mut self, answer: &Answer, it: &SourceFound, form: Form<'_>) {
+        let chain = self.chain;
+        let header = party(chain, self.header(), &it.account);
+        self.page.push(badge(header.text(place(answer.at)), answer));
+        if let Some(proxy) = &it.proxy {
+            self.page.push(behind(chain, title("code"), proxy));
+        }
+        self.page.push(source(&it.source));
+        let part = Rows::of(&it.part, form, self.cap);
+        for title in of_source::lines(part.titles) {
+            self.page.push(title);
+        }
+        self.rows = of_source::lines(part.rows);
+        self.what = part.what;
+        self.first = part.first;
     }
 
     // --- A wallet ---
@@ -1094,6 +1113,36 @@ impl Card {
     }
 }
 
+/// Whose code a contract runs in place of its own.
+fn behind(chain: ChainId, line: Line, proxy: &ProxyCard) -> Line {
+    let line = line.text(format!("{} proxy → ", proxy.pattern.name()));
+    match (&proxy.implementation, &proxy.beacon) {
+        (Some(to), _) => {
+            let line = party(chain, line, to);
+            match &proxy.code {
+                Some(behind) => line.text(" · ").then(code(behind)),
+                None => line.text(" · no code there"),
+            }
+        }
+        (None, Some(beacon)) => {
+            let line = party(chain, line.text("unresolved: the beacon "), beacon);
+            line.text(" names no code")
+        }
+        (None, None) => line.text("unresolved"),
+    }
+}
+
+fn source(it: &SourceCard) -> Line {
+    let mut parts = vec![label(&it.name), source_words(it.origin).into()];
+    if !it.compiler.is_empty() {
+        parts.push(compiler(&it.compiler));
+    }
+    if it.files > 0 {
+        parts.push(plural(it.files as u64, "file"));
+    }
+    title("source").text(parts.join(" · "))
+}
+
 fn source_words(origin: NameOrigin) -> &'static str {
     match origin {
         NameOrigin::Exact => "exact match",
@@ -1108,7 +1157,9 @@ fn source_words(origin: NameOrigin) -> &'static str {
 /// A repository says which compiler it was, as text. Only a version is printed
 /// without quotes, and the commit after it is left out.
 fn compiler(text: &str) -> String {
-    let version = text.strip_prefix("solc ").unwrap_or(text);
+    let names = ["solc ", "Solidity "];
+    let version = names.iter().find_map(|it| text.strip_prefix(it));
+    let version = version.unwrap_or(text);
     let version = version.split('+').next().unwrap_or(version);
     let is_version = !version.is_empty()
         && version.len() <= 12

@@ -48,6 +48,7 @@ pub(super) fn told(
     let enough = Enough {
         logs: Some(MOST_EVENTS),
         until: for_names.filter(|it| *it > Instant::now()).or(until),
+        ..Enough::default()
     };
     let (answers, first) = thread::scope(|scope| {
         let first = scope.spawn(|| match range.from == last.number {

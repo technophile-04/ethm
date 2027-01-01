@@ -8,7 +8,7 @@ mod common;
 
 use std::fs;
 
-use common::{HOODI, PROXY, User, VIEWS, budget, said, tokens};
+use common::{HOODI, PROXY, User, VIEWS, budget, root, said, tokens};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "0x79a6e25e15181f8593b6f0c77e63665429d39312";
@@ -31,6 +31,7 @@ const CORE: [&str; 9] = [
 
 /// What a node said of transactions that were tried.
 const SIM: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-sim.json.gz");
+const COMMANDS: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-commands.json.gz");
 const APES: &str = "0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D";
 const CONDUIT: &str = "0x1E0049783F008A0085193E00003D00cd54003c71";
 const SIGNER: &str = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
@@ -358,7 +359,9 @@ fn the_core_tools_are_few_and_their_list_is_short() {
     println!("with all it is {} tokens", tokens(&all.to_string()));
     for tool in all["result"]["tools"].as_array().unwrap() {
         let name = &tool["name"];
-        assert!(tool["title"].is_string(), "{name}");
+        // Those that are no command say what they are for.
+        let is_command = CORE.contains(&name.as_str().unwrap());
+        assert_eq!(tool["title"].is_string(), !is_command, "{name}");
         let hints = &tool["annotations"];
         assert_eq!(hints["readOnlyHint"], true, "{name}");
         // MCP reads the hints about what a tool destroys only for one that
@@ -493,6 +496,10 @@ fn a_tool_says_what_its_command_prints() {
                         "1-12",
                     ],
                     json!({ "contract": PROXY, "file": "EtnaSignalService.sol", "lines": "1-12" }),
+                ),
+                (
+                    vec!["source", PROXY, "--fn", "owner"],
+                    json!({ "contract": PROXY, "fn": "owner" }),
                 ),
                 (
                     vec!["source", PROXY, "--strict=unverified"],
@@ -653,6 +660,39 @@ fn both_forms_of_every_answer_have_a_cap() {
     let room = said(&many).chars().count();
     assert!(room <= 4_000 + 8 * "[1/8] ethm_inspect\n".len(), "{room}");
     assert!(many["structuredContent"].to_string().len() <= 17_000);
+}
+
+/// Who starts a server with a cap says what an answer may take, and a call
+/// does not take that back. Where nobody said so, a call can ask for all.
+#[test]
+fn a_call_does_not_lift_the_cap_of_the_server() {
+    let told = User::on(("mainnet", "fixtures/rpc/mainnet-commands.json.gz"));
+    let proven = User::on(HOODI);
+    let calls = [
+        (&told, "ethm_show", json!({ "target": "USDC", "all": true })),
+        (
+            &told,
+            "ethm_source",
+            json!({ "contract": "USDC", "all": true }),
+        ),
+        (
+            &proven,
+            "ethm_inspect",
+            json!({ "target": PROXY, "all": true }),
+        ),
+    ];
+    let size = |result: &Value| {
+        let object = result["structuredContent"].to_string();
+        (said(result).chars().count(), object.len())
+    };
+    for (user, tool, arguments) in &calls {
+        let result = user.mcp(&["--max-chars=220"]).call(tool, arguments);
+        assert_eq!(result["isError"], false, "{result}");
+        let (text, object) = size(&result);
+        assert!(text <= 220 && object <= 4 * 220, "{tool}: {text} {object}");
+        let (whole, of_object) = size(&user.mcp(&[]).call(tool, arguments));
+        assert!(whole > 220 && of_object > 4 * 220, "{tool}: {whole}");
+    }
 }
 
 /// However little there is of an answer, it stays in its room, also with what
@@ -879,6 +919,45 @@ fn a_call_cannot_loosen_the_policy_of_its_server() {
     assert!(said(&refused).contains("UNVERIFIED"), "{refused}");
 }
 
+/// Calls in one list go out together and are of one block, as those of a file
+/// are. One that is wrong leaves the others their answers.
+#[test]
+fn a_list_of_calls_is_one_batch() {
+    let batch: Vec<String> = fs::read_to_string(root().join("fixtures/calls/quotes.txt"))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(String::from)
+        .collect();
+    let file = "fixtures/calls/quotes.txt";
+    let printed = User::on(COMMANDS).text(&["call", "--batch", file]);
+    let user = User::on(COMMANDS);
+    let mut client = user.mcp(&[]);
+    let result = client.call("ethm_call", &json!({ "calls": batch }));
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(said(&result), printed);
+    let answers = result["structuredContent"]["data"]["calls"].as_array();
+    assert_eq!(answers.map(Vec::len), Some(batch.len()), "{result}");
+
+    let many = vec!["USDC decimals()(uint8)"; 501];
+    for (calls, why) in [
+        (json!([]), "required"),
+        (json!("USDC decimals()(uint8)"), "a list of strings"),
+        (json!([["USDC", "decimals()(uint8)"]]), "a list of strings"),
+        (json!(many), "more than 500 calls"),
+        (json!(["x".repeat(200_000)]), "is the most"),
+        (json!(["--batch", ""]), "error: "),
+    ] {
+        let result = client.call("ethm_call", &json!({ "calls": calls }));
+        assert_eq!(result["isError"], true, "{result}");
+        let text = said(&result);
+        assert!(text.contains(why), "{why}: {text}");
+        assert!(text.contains("exit: 2 usage"), "{why}: {text}");
+    }
+    let both = json!({ "target": "USDC", "calls": ["USDC decimals()(uint8)"] });
+    assert_eq!(client.call("ethm_call", &both)["isError"], true);
+}
+
 /// No value turns into an option, a file or another node.
 #[test]
 fn an_argument_is_never_more_than_a_value() {
@@ -939,6 +1018,28 @@ fn an_argument_is_never_more_than_a_value() {
             "ethm_source",
             json!({ "contract": PROXY, "abi": true, "layout": true }),
         ),
+        // A tool writes nothing, and reads no file of the one who runs it.
+        ("ethm_source", json!({ "contract": PROXY, "to": "src" })),
+        (
+            "ethm_source",
+            json!({ "contract": PROXY, "rpc": "http://127.0.0.1:1" }),
+        ),
+        (
+            "ethm_source",
+            json!({ "contract": PROXY, "abi": "Cargo.toml" }),
+        ),
+        (
+            "ethm_source",
+            json!({ "contract": PROXY, "fn": "--to=src" }),
+        ),
+        (
+            "ethm_source",
+            json!({ "contract": PROXY, "fn": "owner", "abi": true }),
+        ),
+        ("ethm_call", json!({ "batch": recorded })),
+        ("ethm_call", json!({ "target": PROXY, "abi": recorded })),
+        ("ethm_sim", json!({ "tx": recorded })),
+        ("ethm_sim", json!({ "tx": "0x00", "from": PROXY })),
         ("ethm_status", json!({ "stop": true })),
         ("ethm_skill", json!({ "topic": "core", "file": "x" })),
         ("ethm_skill", json!({})),

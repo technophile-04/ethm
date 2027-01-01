@@ -14,26 +14,30 @@ use std::{
 use alloy_primitives::{B256, U256};
 use ethm_core::{Class, Fact};
 use ethm_daemon::{
-    Answer, Baseline, Build, Client, ConnectError, Cursor, Failed, FailedKind, GivenFile,
-    GivenLayout, Home, Query, Question, Read, RegistryAt, Reply, Request, Shown, SlotVerdict,
-    SourceWant, TAIL, Tail, Target, Thing, Verb, Why,
+    Build, Client, ConnectError, GivenFile, Home, Query, Question, Read, RegistryAt, Reply, Request,
 };
 use ethm_providers::{BlockRef, ChainId, GivenAbi, MAINNET, NodeChoice, Pinned};
+use ethm_query::proven::{
+    self, Answer, Baseline, Cursor, GivenLayout, Shown, SlotVerdict, TAIL, Tail, Target, Thing,
+    Verb, Why,
+};
 use ethm_query::{
     BlockAt, BlocksAsked, CallText, Calls, Data, DiffAsked, Does, Function, Last, LogsAsked,
-    LogsForm, SimAsked, TailAsked, TxText, WhyAsked,
+    LogsForm, SimAsked, SourcePart, SourceWant, TailAsked, TxText, WhyAsked,
 };
+use ethm_query::{Failed, FailedKind};
 use ethm_registry::Registry;
 use ethm_state::{Chain, Endpoints};
 use serde_json::{Value, json};
 
 use crate::{
     args::{self, Globals, Reading},
-    cards, emit,
+    cards, emit, export,
     failure::{Failure, Reported},
     json,
     line::{self, Line},
     scope::{self, Scope},
+    source::Form,
     text::{self, Limits},
     told::{self, Writes},
     why,
@@ -60,6 +64,26 @@ const NET: usize = 5;
 
 /// The largest batch. It has room for the most calls, each with much in it.
 const BATCH: u64 = 4 << 20;
+
+/// Writes the files of a source where they were asked for. What a policy turns
+/// down is only printed, and then it was written nowhere.
+fn saved<'a>(
+    part: &mut SourcePart,
+    form: Form<'a>,
+    to: Option<&Path>,
+    refusal: Option<&Failure>,
+) -> Result<Form<'a>, Failure> {
+    match to {
+        Some(directory) if refusal.is_none() => export::save(part, directory)?,
+        _ => {
+            return Ok(Form {
+                saved: None,
+                ..form
+            });
+        }
+    }
+    Ok(form)
+}
 
 /// One session of a daemon, for one command.
 pub(crate) struct Ask<'a> {
@@ -326,6 +350,7 @@ impl<'a> Ask<'a> {
                 from,
                 unit,
                 batch: file,
+                calls: lines,
                 named,
             } => {
                 let calls = match (target, file) {
@@ -334,7 +359,10 @@ impl<'a> Ask<'a> {
                         target,
                         function: function.map(|signature| Function { signature, args }),
                     })],
-                    (None, None) => return Err(Failure::usage("call what?".into()).into()),
+                    (None, None) if lines.is_empty() => {
+                        return Err(Failure::usage("call what?".into()).into());
+                    }
+                    (None, None) => lines.iter().map(|it| CallText::read(it)).collect(),
                 };
                 let calls = Calls {
                     calls,
@@ -498,16 +526,20 @@ impl<'a> Ask<'a> {
                 contract,
                 file,
                 abi,
+                function,
                 layout,
                 lines,
+                to,
             } => {
-                let want = match (file, abi, layout) {
-                    (Some(file), ..) => SourceWant::File(file),
-                    (None, true, _) => SourceWant::Abi,
-                    (None, false, true) => SourceWant::Layout,
-                    (None, false, false) => SourceWant::Files,
+                let want = match (file, function) {
+                    (Some(file), _) => SourceWant::File(file),
+                    (_, Some(name)) => SourceWant::Function(name),
+                    _ if abi => SourceWant::Abi,
+                    _ if layout => SourceWant::Layout,
+                    _ if to.is_some() => SourceWant::Whole,
+                    _ => SourceWant::Files,
                 };
-                self.source(&contract, want, lines)
+                self.source(&contract, &want, lines, to.as_deref())
             }
         }
     }
@@ -617,7 +649,15 @@ impl<'a> Ask<'a> {
             writes: None,
             lists_writes: false,
             is_inspect,
+            lines: None,
+            saved: None,
         })
+    }
+
+    /// What an answer that a node gave is turned down for.
+    fn refusal(&self, answer: &ethm_query::Answer) -> Option<Failure> {
+        let strict = self.globals.strict;
+        told::unanswered(answer).or_else(|| told::refusal(answer, strict?))
     }
 
     /// Prints an answer that a node gave, in the form asked for.
@@ -629,13 +669,16 @@ impl<'a> Ask<'a> {
     /// Prints an answer in at most `cap` characters, or all of it.
     fn tell_within(&mut self, told: &Told, cap: Option<usize>) -> Result<(), Reported> {
         let answer = &told.answer;
-        let strict = self.globals.strict;
-        let refusal = told::unanswered(answer).or_else(|| told::refusal(answer, strict?));
+        let refusal = self.refusal(answer);
         let extra = told::Extra {
             ago: told.ago(),
             writes: told.writes.as_ref(),
             lists_writes: told.lists_writes,
             is_inspect: told.is_inspect,
+            form: Form {
+                lines: told.lines,
+                saved: told.saved.as_deref(),
+            },
         };
         let lines = told::card(answer, extra, cap);
         let is_json = self.globals.json && self.kept.is_none();
@@ -868,7 +911,7 @@ impl<'a> Ask<'a> {
             return None;
         }
         let mut read = self.read_on(chain, verb, None, &[]).ok()?;
-        read.block = BlockRef::Hash(last).into();
+        read.question.block = BlockRef::Hash(last).into();
         read.is_beside = true;
         let within = self.left(Some(WRITES)).map(|it| it.min(WRITES));
         let until = within.map(|it| Instant::now() + it);
@@ -1000,18 +1043,20 @@ impl<'a> Ask<'a> {
         }
         Ok(Read {
             session: self.session.clone(),
-            chain,
             endpoints: self.endpoints(chain)?,
             registry: registry(globals)?,
-            layouts: given(files)?,
-            block: block.or(globals.block).unwrap_or_default(),
-            delta: match (globals.delta, globals.full) {
-                (false, _) => Baseline::Ignore,
-                (true, false) => Baseline::Since,
-                (true, true) => Baseline::Reset,
-            },
             is_beside: false,
-            verb,
+            question: proven::Question {
+                chain,
+                layouts: given(files)?,
+                block: block.or(globals.block).unwrap_or_default(),
+                delta: match (globals.delta, globals.full) {
+                    (false, _) => Baseline::Ignore,
+                    (true, false) => Baseline::Since,
+                    (true, true) => Baseline::Reset,
+                },
+                verb,
+            },
         })
     }
 
@@ -1291,29 +1336,71 @@ impl<'a> Ask<'a> {
         self.tell_within(&told, cap)
     }
 
+    /// The source of the code that a contract runs. Which code that is can be
+    /// proven, and the source of it is somebody's claim either way.
     fn source(
         &mut self,
         contract: &str,
-        want: SourceWant,
+        want: &SourceWant,
         lines: Option<(usize, usize)>,
+        to: Option<&Path>,
     ) -> Result<(), Reported> {
-        let (contract, block) = args::target(contract)?;
+        let (target, block) = args::target(contract)?;
         if block.is_some() {
             return Err(
                 Failure::usage("`source` takes a contract, and --block a block".into()).into(),
             );
         }
-        let verb = Verb::Source { contract, want };
-        let Answer::Source(found) = self.prove(verb, None, &[])? else {
-            return Err(unexpected().into());
+        if self.globals.delta && to.is_some() {
+            return Err(Failure::usage(
+                "--to writes all of a source, and --delta leaves out what you have".into(),
+            )
+            .into());
+        }
+        let proof = match self.has_only_writes()? {
+            true => Proof::Only,
+            false => self.if_asked(),
         };
-        let (chain, cap) = (self.chain, self.limits().cap);
-        self.finish(
-            || cards::source(chain, &found, cap, lines),
-            |refusal| json::source(chain, &found, lines, refusal),
-            Vec::new,
-            scope::source_refusal(found.block, self.globals.strict),
-        )
+        let directory = to.map(|it| it.display().to_string());
+        let form = Form {
+            lines,
+            saved: directory.as_deref(),
+        };
+        let proven = self.proven_first(proof, &[], |it| {
+            let verb = Verb::Source {
+                contract: target,
+                want: want.clone(),
+            };
+            let Answer::Source(mut found) = it.prove(verb, None, &[])? else {
+                return Err(unexpected().into());
+            };
+            let refusal = scope::source_refusal(&found, it.globals.strict);
+            let form = saved(&mut found.part, form, to, refusal.as_ref())?;
+            let (chain, cap) = (it.chain, it.limits().cap);
+            it.finish(
+                || cards::source(chain, &found, cap, form),
+                |refusal| json::source(chain, &found, form, refusal),
+                Vec::new,
+                refusal,
+            )
+        })?;
+        let Some(note) = proven.note() else {
+            return Ok(());
+        };
+        let question = Question::Source {
+            contract: contract.into(),
+            want: want.clone(),
+        };
+        let at = self.globals.block.unwrap_or_default();
+        let mut told = self.query(question, at, &[])?;
+        told.answer.trust.notes.extend(note);
+        let refusal = self.refusal(&told.answer);
+        if let Data::Source(found) = &mut told.answer.data {
+            let form = saved(&mut found.part, form, to, refusal.as_ref())?;
+            told.saved = form.saved.map(str::to_owned);
+        }
+        told.lines = lines;
+        self.tell(&told)
     }
 
     /// Which of the two paths says why. Only Change Lists have the writes that
@@ -1762,6 +1849,10 @@ struct Told {
     lists_writes: bool,
     /// Whether it is what `inspect` was asked for.
     is_inspect: bool,
+    /// The lines of a file that were asked for.
+    lines: Option<(usize, usize)>,
+    /// The directory that a source was written to.
+    saved: Option<String>,
 }
 
 impl Told {

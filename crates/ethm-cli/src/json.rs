@@ -12,17 +12,22 @@ use ethm_core::{
         untrusted_up_to, word,
     },
 };
-use ethm_daemon::{
-    BlockLine, Card, Changes, Inspected, Names, RangeDiff, SlotVerdict, SourceAnswer, SourceLine,
-    SourcePart, Standing, Status, Tail, TailBlock, Thing, Upgrade, Viewed, Written,
-};
+use ethm_daemon::Status;
 use ethm_eip8317::{Contradiction, SlotPath, ValueKind};
 use ethm_providers::ChainId;
+use ethm_query::proven::{
+    BlockLine, Card, Changes, Inspected, Names, RangeDiff, SlotVerdict, SourceAnswer, SourceLine,
+    Standing, Tail, TailBlock, Thing, Upgrade, Viewed, Written,
+};
 use ethm_state::{Chain, CodeIdentity, Delegate};
 use ethm_views::{Cause, EnvReads, Outcome, Output, ViewCall};
 use serde_json::{Value, json};
 
-use crate::{Failure, cards, scope::Scope};
+use crate::{
+    Failure,
+    scope::Scope,
+    source::{self, Form},
+};
 
 /// The most writes of one block that get a handle. A whole block has
 /// thousands, and they would push the ones a reader uses out of the session.
@@ -232,6 +237,11 @@ fn source_line(source: &SourceLine) -> Value {
     })
 }
 
+/// The ENS name that a node took an address from.
+fn unchecked_name(name: &str) -> Value {
+    json!({ "name": untrusted(name), "checked": false })
+}
+
 /// The answer to `show` for an account.
 pub(crate) fn card(chain: Chain, card: &Card, refusal: Option<&Failure>) -> Value {
     // Each value is proven against the state root in the header.
@@ -285,7 +295,7 @@ pub(crate) fn card(chain: Chain, card: &Card, refusal: Option<&Failure>) -> Valu
     let data = json!({
         "block": block(card.block),
         "account": card.account,
-        "ens": card.name.as_deref().map(|name| json!({ "name": untrusted(name), "checked": false })),
+        "ens": card.name.as_deref().map(unchecked_name),
         "balance": decimal(card.balance),
         "code": identity(&card.identity),
         "source": card.source.as_ref().map(source_line),
@@ -723,32 +733,16 @@ fn steps(path: &SlotPath) -> Vec<Value> {
 pub(crate) fn source(
     chain: Chain,
     found: &SourceAnswer,
-    lines: Option<(usize, usize)>,
+    form: Form<'_>,
     refusal: Option<&Failure>,
 ) -> Value {
-    let part = match &found.part {
-        SourcePart::Files(files) => json!({ "files": files
-            .iter()
-            .map(|(path, size)| json!({ "path": path, "bytes": size }))
-            .collect::<Vec<_>>() }),
-        SourcePart::File { path, text } => {
-            let all = text.lines().count();
-            let (from, to) = cards::part_of(lines, all);
-            let part: String = text
-                .split_inclusive('\n')
-                .skip(from - 1)
-                .take((to + 1).saturating_sub(from))
-                .collect();
-            json!({ "path": path, "text": part, "lines": [from, to], "of": all })
-        }
-        SourcePart::Abi(abi) => json!({ "abi": abi }),
-        SourcePart::Layout(layout) => json!({ "layout": layout }),
-    };
     let data = json!({
         "block": block(found.block),
         "code": identity(&found.identity),
+        "ens": found.name.as_deref().map(unchecked_name),
         "source": source_line(&found.source),
-        "untrusted": part,
+        "untrusted": source::object(&found.part, form),
+        "written_to": form.saved,
         "unchanged_since": found.unchanged_since,
         "since": found.since,
     });

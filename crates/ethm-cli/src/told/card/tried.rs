@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::U256;
 use ethm_core::{Class, Coverage, Fact, StorageFact};
-use ethm_daemon::Thing;
 use ethm_providers::NameOrigin;
+use ethm_query::proven::Thing;
 use ethm_query::{
     Allowed, Answer, Approval, CallCard, Compared, Ended, Ending, FrameCard, Party, ReplayCard,
     Returned, SimulationCard, Stopped, TransactionCard, TriedCard, ViewStep, WhyCard,

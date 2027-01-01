@@ -13,21 +13,17 @@ use std::{
     path::Path,
 };
 
-use alloy_primitives::{Address, B256, Bytes, U256};
-use ethm_core::ValueGrade;
+use alloy_primitives::{Address, B256};
 use ethm_providers::ChainId;
-use ethm_query::NamedView;
-use ethm_state::{StatePoint, write_private};
-use ethm_views::{Outcome, ReadSet, ViewEval};
+use ethm_query::{
+    Failed, FailedKind, NamedView,
+    proven::{Memory, Note, Thing},
+};
+use ethm_state::write_private;
 use serde::{Deserialize, Serialize};
-
-use crate::protocol::{Cursor, Failed, FailedKind, Thing};
 
 /// The most handles of one kind. The one that was unused longest goes first.
 const MAX_HANDLES: usize = 10_000;
-/// The most things of one kind a session remembers to have looked at. The
-/// one whose block is oldest goes first, and then counts as never seen.
-const MAX_PLACES: usize = 1_000;
 /// The most simulations. One has all that its transactions are called with, and
 /// a session is written whole each time.
 const MAX_SIMULATIONS: usize = 100;
@@ -53,46 +49,6 @@ struct Table {
     numbers: HashMap<(ChainId, B256), u32>,
 }
 
-/// What a thing is, whatever is known about it. A write keeps its handle and
-/// its baseline when a layout gives it a name, and a View when the types it
-/// returns become known.
-pub(crate) fn key(chain: ChainId, thing: &Thing) -> B256 {
-    match thing {
-        Thing::Account(account) => account.into_word(),
-        Thing::Transaction(hash) => *hash,
-        Thing::Event {
-            block,
-            transaction,
-            index,
-        } => alloy_primitives::keccak256(
-            [
-                block.as_slice(),
-                transaction.as_slice(),
-                &index.to_be_bytes(),
-            ]
-            .concat(),
-        ),
-        Thing::View(view) => view.call.spec.id(chain.0),
-        Thing::Simulation(spec) => {
-            let whole = serde_json::to_vec(spec).expect("it has no map with other keys than text");
-            alloy_primitives::keccak256(whole)
-        }
-        Thing::Write(fact) => alloy_primitives::keccak256(
-            [
-                fact.at.block_hash.as_slice(),
-                &fact.at.idx.to_be_bytes(),
-                fact.account.as_slice(),
-                &[fact.kind.tag()],
-                &fact
-                    .storage()
-                    .map_or(U256::ZERO, |storage| storage.slot)
-                    .to_be_bytes::<32>(),
-            ]
-            .concat(),
-        ),
-    }
-}
-
 /// How many handles of its kind there are at most.
 fn most(thing: &Thing) -> usize {
     match thing {
@@ -106,13 +62,13 @@ impl Table {
         self.numbers = self
             .held
             .iter()
-            .map(|(number, held)| ((held.chain, key(held.chain, &held.thing)), *number))
+            .map(|(number, held)| ((held.chain, held.thing.key(held.chain)), *number))
             .collect();
     }
 
     fn give(&mut self, chain: ChainId, thing: Thing, now: u64) -> u32 {
         let most = most(&thing);
-        let key = (chain, key(chain, &thing));
+        let key = (chain, thing.key(chain));
         let mut held = Held {
             chain,
             thing,
@@ -154,84 +110,11 @@ impl Table {
                 .map(|(number, _)| *number)
             && let Some(gone) = self.held.remove(&oldest)
         {
-            let key = self::key(gone.chain, &gone.thing);
+            let key = gone.thing.key(gone.chain);
             self.numbers.remove(&(gone.chain, key));
         }
         self.last
     }
-}
-
-/// Where a session last looked at something with `--delta`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Mark {
-    pub(crate) at: Cursor,
-    /// The values seen there, by a name of the verb's own.
-    pub(crate) values: BTreeMap<String, Bytes>,
-}
-
-/// A View as a session last saw it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Watched {
-    pub(crate) at: Cursor,
-    outcome: Outcome,
-    reads: ReadSet,
-    checked: bool,
-}
-
-impl Watched {
-    /// `eval` is the View at the end of the block `at`.
-    pub(crate) fn new(at: Cursor, eval: &ViewEval) -> Self {
-        Self {
-            at,
-            outcome: eval.outcome.clone(),
-            reads: eval.reads.clone(),
-            checked: eval.inputs == ValueGrade::Chain,
-        }
-    }
-
-    /// The run it was seen in, without what that hashed.
-    pub(crate) fn eval(&self) -> ViewEval {
-        ViewEval {
-            at: StatePoint::end(self.at.hash),
-            outcome: self.outcome.clone(),
-            reads: self.reads.clone(),
-            inputs: if self.checked {
-                ValueGrade::Chain
-            } else {
-                ValueGrade::Unverified
-            },
-            preimages: BTreeMap::new(),
-        }
-    }
-}
-
-/// Where a session has been.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Places {
-    /// How far each `tail` has read.
-    cursors: BTreeMap<String, Cursor>,
-    /// By verb and target.
-    marks: BTreeMap<String, Mark>,
-    /// The code each account ran when it was last shown, with the block.
-    ran: BTreeMap<String, (u64, B256)>,
-    /// Each View by chain and id. A file from before there were Views has
-    /// none.
-    #[serde(default)]
-    views: BTreeMap<String, Watched>,
-}
-
-/// Something an answer shows, for the session to remember once the reader
-/// has that answer. Until then a second try must find everything as it was.
-#[derive(Clone, Debug)]
-pub(crate) enum Note {
-    /// A `tail` read up to here.
-    Cursor(String, Cursor),
-    /// A verb with `--delta` looked at a target here.
-    Mark(String, Mark),
-    /// An account ran this code at the end of a block.
-    Ran(String, u64, B256),
-    /// A View was shown at the end of a block.
-    Watched(String, Box<Watched>),
 }
 
 /// One session.
@@ -252,21 +135,9 @@ pub(crate) struct Session {
     #[serde(default, rename = "simulation_handles")]
     simulations: Option<Table>,
     #[serde(flatten)]
-    places: Places,
+    memory: Memory,
     #[serde(skip)]
     changed: bool,
-}
-
-/// Keeps a kind of place under its limit.
-fn trim<T>(places: &mut BTreeMap<String, T>, block: impl Fn(&T) -> u64) {
-    while places.len() > MAX_PLACES
-        && let Some(oldest) = places
-            .iter()
-            .min_by_key(|(_, place)| block(place))
-            .map(|(of, _)| of.clone())
-    {
-        places.remove(&oldest);
-    }
 }
 
 /// Whether a name can be a session's. It becomes a file name.
@@ -275,16 +146,9 @@ pub(crate) fn check_name(name: &str) -> Result<(), Failed> {
     if (1..=64).contains(&name.len()) && name.bytes().all(plain) && !name.starts_with('.') {
         return Ok(());
     }
-    Err(usage(
+    Err(Failed::usage(
         "a session name is 1 to 64 letters, digits, dots, dashes and underscores, and does not start with a dot",
     ))
-}
-
-pub(crate) fn usage(message: impl Into<String>) -> Failed {
-    Failed {
-        kind: FailedKind::Usage,
-        message: message.into(),
-    }
 }
 
 impl Session {
@@ -355,33 +219,15 @@ impl Session {
     /// Remembers what an answer showed, in memory and in the file or in
     /// neither.
     pub(crate) fn keep(&mut self, notes: Vec<Note>, file: &Path) -> Result<(), Failed> {
-        let before = self.places.clone();
-        for note in notes {
-            match note {
-                Note::Cursor(tail, cursor) => {
-                    self.places.cursors.insert(tail, cursor);
-                }
-                Note::Mark(of, mark) => {
-                    self.places.marks.insert(of, mark);
-                }
-                // A look at an older block says nothing new.
-                Note::Ran(account, block, code_hash) => {
-                    let seen = self.places.ran.get(&account);
-                    if seen.is_none_or(|(seen, _)| *seen <= block) {
-                        self.places.ran.insert(account, (block, code_hash));
-                    }
-                }
-                Note::Watched(view, seen) => {
-                    self.places.views.insert(view, *seen);
-                }
-            }
-        }
-        trim(&mut self.places.cursors, |cursor| cursor.number);
-        trim(&mut self.places.marks, |mark| mark.at.number);
-        trim(&mut self.places.ran, |(block, _)| *block);
-        trim(&mut self.places.views, |seen| seen.at.number);
-        self.changed |= self.places != before;
-        self.save(file).inspect_err(|_| self.places = before)
+        let before = self.memory.clone();
+        self.memory.keep(notes);
+        self.changed |= self.memory != before;
+        self.save(file).inspect_err(|_| self.memory = before)
+    }
+
+    /// Where the session has been.
+    pub(crate) fn memory(&self) -> &Memory {
+        &self.memory
     }
 
     pub(crate) fn handles(&self) -> usize {
@@ -427,7 +273,7 @@ impl Session {
     /// question.
     pub(crate) fn resolve(&mut self, handle: &str, chain: ChainId) -> Result<Thing, Failed> {
         let unknown = || {
-            usage(format!(
+            Failed::usage(format!(
                 "no handle {handle} in this session: show, call, sim, logs, tail, diff and why print the ones there are"
             ))
         };
@@ -461,7 +307,7 @@ impl Session {
             });
         };
         if held.chain != chain {
-            return Err(usage(format!(
+            return Err(Failed::usage(format!(
                 "{handle} is on {}, and this command reads {chain}",
                 held.chain
             )));
@@ -498,30 +344,13 @@ impl Session {
             })
             .collect()
     }
-
-    pub(crate) fn cursor(&self, tail: &str) -> Option<Cursor> {
-        self.places.cursors.get(tail).copied()
-    }
-
-    pub(crate) fn mark(&self, of: &str) -> Option<&Mark> {
-        self.places.marks.get(of)
-    }
-
-    pub(crate) fn watched(&self, view: &str) -> Option<&Watched> {
-        self.places.views.get(view)
-    }
-
-    /// What the last look at an account saw it run, when that was other code
-    /// and no later block.
-    pub(crate) fn ran(&self, account: &str, block: u64, code_hash: B256) -> Option<(u64, B256)> {
-        let before = self.places.ran.get(account).copied();
-        before.filter(|(seen, ran)| *seen <= block && *ran != code_hash)
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::U256;
     use ethm_providers::NameOrigin;
+    use ethm_query::proven::Cursor;
 
     use super::*;
 
@@ -765,27 +594,12 @@ mod tests {
         fs::remove_file(&file).unwrap();
         fs::create_dir_all(file.join("in the way")).unwrap();
         session.keep(note(2), &file).unwrap_err();
-        assert_eq!(session.cursor("hoodi"), Some(cursor(1)));
+        assert_eq!(session.memory().cursor("hoodi"), Some(cursor(1)));
         fs::remove_dir_all(&file).unwrap();
         session.keep(note(3), &file).unwrap();
         let kept = Session::open(&file).unwrap();
-        assert_eq!(kept.cursor("hoodi"), Some(cursor(3)));
+        assert_eq!(kept.memory().cursor("hoodi"), Some(cursor(3)));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing is left");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_session_forgets_the_oldest_places_first() {
-        let dir = scratch("places");
-        let mut session = Session::default();
-        let all = MAX_PLACES as u64 + 5;
-        let notes = (0..all).map(|of| Note::Cursor(format!("tail {of}"), cursor(of)));
-        session
-            .keep(notes.collect(), &dir.join("default.json"))
-            .unwrap();
-        assert_eq!(session.places.cursors.len(), MAX_PLACES);
-        assert_eq!(session.cursor("tail 4"), None);
-        assert_eq!(session.cursor("tail 5"), Some(cursor(5)));
         fs::remove_dir_all(dir).unwrap();
     }
 }

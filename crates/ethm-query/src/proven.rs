@@ -1,11 +1,22 @@
-//! What each verb reads.
+//! What each verb answers on the proven path (ADR 0014).
+//!
+//! [`answer`] takes one [`Question`] and the checked state of its chain. It
+//! gives typed data back, with nothing in it that `ethm_core::verify` did not
+//! pass, but what an [`Answer`] says is told. A session is read through its
+//! [`Handles`] and its [`Memory`]. What it is to remember comes back as
+//! [`Note`]s, so that a question that fails moves no baseline.
+//!
+//! The names here are those of this path. `ethm_query::Answer` is the one of the
+//! told path, and the two are never put together.
 
+mod answer;
+mod memory;
 mod why;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     iter,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::Duration,
 };
@@ -17,22 +28,25 @@ use ethm_core::{
 };
 use ethm_eip8317::{Contradiction, EntryPath, Layout, LayoutEnvelope, LayoutId};
 use ethm_providers::{BlockRef, Labels, NameProvider, Resolution, in_parallel};
-use ethm_query::{BlockAt, NamedView, Proofs, no_label};
-use ethm_registry::{ChooseError, Described, Getters, Given, Layouts, Pinned, from_source};
+use ethm_registry::{Described, Given, Layouts, Pinned};
 use ethm_state::{
-    Block, BlockId, CodeIdentity, HeadView, Listed, ProofBudget, Source, State, StateError,
-    StatePoint,
+    Block, BlockId, CodeIdentity, HeadView, Listed, ProofBudget, Source, State, StatePoint,
 };
 use serde_json::json;
 
+pub use answer::{
+    Answer, Asked, Baseline, BlockLine, Card, Changes, Cursor, GivenLayout, Inspected, LayoutLine,
+    LiveValue, LogCheck, Moved, Names, Question, RangeDiff, Reorg, Seen, Sent, Shown, Since,
+    SlotCheck, SlotVerdict, SourceAnswer, SourceLine, Standing, TAIL, Tail, TailBlock, Target,
+    Thing, Token, Upgrade, ValuePlace, Verb, Version, Viewed, Why, Written,
+};
+pub use memory::{Mark, Memory, Note, Watched};
+
 use crate::{
-    protocol::{
-        Answer, Baseline, BlockLine, Card, Changes, Cursor, Failed, FailedKind, Inspected,
-        LayoutLine, LiveValue, Names, RangeDiff, Read, Reorg, Seen, Shown, Since, SlotCheck,
-        SlotVerdict, SourceAnswer, SourceLine, SourcePart, SourceWant, Standing, TAIL, Tail,
-        TailBlock, Target, Thing, Upgrade, Verb, Version,
-    },
-    session::{Mark, Note, Session, key, usage},
+    BlockAt, Failed, FailedKind, NamedView, Proofs, SourcePart, SourceWant,
+    engine::{Handles, Meant, QueryError},
+    no_label,
+    source::Sourced,
 };
 
 /// The blocks a card counts writes and looks for upgrades in.
@@ -53,94 +67,45 @@ const CARD_SLOTS: usize = 256;
 
 type Result<T, E = Failed> = std::result::Result<T, E>;
 
-impl From<StateError> for Failed {
-    fn from(error: StateError) -> Self {
-        (&error).into()
-    }
-}
-
-impl From<&StateError> for Failed {
-    fn from(error: &StateError) -> Self {
-        Self {
-            kind: if error.is_too_old() {
-                FailedKind::TooOld
-            } else if error.is_missing() {
-                FailedKind::Missing
-            } else {
-                FailedKind::Check
-            },
-            message: error.to_string(),
-        }
-    }
-}
-
-impl From<ChooseError> for Failed {
-    fn from(error: ChooseError) -> Self {
-        match error {
-            ChooseError::State(error) => error.into(),
-            ChooseError::Registry(_) => Self {
-                kind: FailedKind::Check,
-                message: error.to_string(),
-            },
-            ChooseError::Given(_) => usage(error.to_string()),
-        }
-    }
-}
-
-fn missing(message: String) -> Failed {
-    Failed {
-        kind: FailedKind::Missing,
-        message,
-    }
-}
-
 /// An answer that is ready.
-pub(crate) struct Answered {
-    pub(crate) answer: Answer,
+#[derive(Clone, Debug)]
+pub struct Answered {
+    /// The answer.
+    pub answer: Answer,
     /// What was wrong with the head it was held against.
-    pub(crate) problem: Option<String>,
+    pub problem: Option<String>,
     /// What the session is to remember once the answer is on its way.
-    pub(crate) notes: Vec<Note>,
+    pub notes: Vec<Note>,
 }
 
-/// One chain as the daemon reads it, and what its contracts said of
-/// themselves.
-pub(crate) struct OpenChain {
-    pub(crate) state: State,
-    pub(crate) getters: Getters,
-    at_hand: OnceLock<Arc<OpenChain>>,
+/// Answers one question. `registry` is where layouts are looked up, and
+/// `no_registry` says why there is none when the user named one.
+pub fn answer(
+    proofs: Proofs<'_>,
+    handles: &dyn Handles,
+    memory: &Memory,
+    question: &Question,
+    labels: &Labels,
+    registry: Option<Arc<Pinned>>,
+    no_registry: Option<String>,
+) -> Result<Answered> {
+    Proving::new(
+        proofs,
+        (handles, memory),
+        question,
+        labels,
+        registry,
+        no_registry,
+    )?
+    .answer()
 }
 
-impl OpenChain {
-    /// What an answer of the other path can be proven with.
-    pub(crate) fn proofs(&self) -> Proofs<'_> {
-        Proofs {
-            state: &self.state,
-            getters: &self.getters,
-        }
-    }
-
-    pub(crate) fn new(state: State) -> Self {
-        Self {
-            state,
-            getters: Getters::default(),
-            at_hand: OnceLock::new(),
-        }
-    }
-
-    /// The same chain for a question that does not wait for a trusted head.
-    pub(crate) fn at_hand(&self) -> Arc<Self> {
-        let open = || Arc::new(Self::new(self.state.at_hand()));
-        self.at_hand.get_or_init(open).clone()
-    }
-}
-
-/// One request being answered.
-pub(crate) struct Reader<'a> {
+/// One question being answered.
+struct Proving<'a> {
     state: &'a State,
-    /// Locked for a moment at a time, and never while something is fetched.
-    session: &'a Mutex<Session>,
-    read: &'a Read,
+    handles: &'a dyn Handles,
+    memory: &'a Memory,
+    question: &'a Question,
     /// What the user and this build call addresses. A Label says which one is
     /// meant and proves nothing about it.
     labels: &'a Labels,
@@ -162,39 +127,40 @@ enum Subject {
     Block,
 }
 
-impl<'a> Reader<'a> {
-    pub(crate) fn new(
-        OpenChain { state, getters, .. }: &'a OpenChain,
-        session: &'a Mutex<Session>,
-        read: &'a Read,
+impl<'a> Proving<'a> {
+    fn new(
+        Proofs { state, getters }: Proofs<'a>,
+        (handles, memory): (&'a dyn Handles, &'a Memory),
+        question: &'a Question,
         labels: &'a Labels,
         registry: Option<Arc<Pinned>>,
         no_registry: Option<String>,
     ) -> Result<Self> {
-        let given = read
+        let given = question
             .layouts
             .iter()
             .map(|given| {
                 let layout = Layout::parse(&given.file)
-                    .map_err(|error| usage(format!("a given layout: {error}")))?;
+                    .map_err(|error| Failed::usage(format!("a given layout: {error}")))?;
                 let envelope = given
                     .envelope
                     .as_ref()
                     .map(|envelope| LayoutEnvelope::parse(envelope))
                     .transpose()
-                    .map_err(|error| usage(format!("a given envelope: {error}")))?;
+                    .map_err(|error| Failed::usage(format!("a given envelope: {error}")))?;
                 if let Some(envelope) = &envelope {
                     envelope
                         .check(&layout)
-                        .map_err(|error| usage(format!("a given envelope: {error}")))?;
+                        .map_err(|error| Failed::usage(format!("a given envelope: {error}")))?;
                 }
                 Ok(Given { layout, envelope })
             })
             .collect::<Result<_>>()?;
         Ok(Self {
             state,
-            session,
-            read,
+            handles,
+            memory,
+            question,
             labels,
             layouts: Layouts::new(state, given, registry).asking(getters),
             no_registry,
@@ -204,8 +170,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The answer, and what the session is to remember with it.
-    pub(crate) fn answer(self) -> Result<Answered> {
-        let answer = match &self.read.verb {
+    fn answer(self) -> Result<Answered> {
+        let answer = match &self.question.verb {
             Verb::Show {
                 target,
                 check_slots,
@@ -214,7 +180,7 @@ impl<'a> Reader<'a> {
                     Shown::Contract(Box::new(self.card(account, name, check_slots)?))
                 }
                 _ if !check_slots.is_empty() => {
-                    return Err(usage("a slot can only be checked on a contract"));
+                    return Err(Failed::usage("a slot can only be checked on a contract"));
                 }
                 Subject::Transaction(hash) => {
                     let (block, index) = self.transaction(hash)?;
@@ -225,13 +191,13 @@ impl<'a> Reader<'a> {
                     let block = self.state.block(fact.at.block_hash)?;
                     let of = format!(
                         "write {}",
-                        key(self.read.chain.into(), &Thing::Write(fact.clone()))
+                        Thing::Write(fact.clone()).key(self.question.chain.into())
                     );
                     let shown = self.changes(&block, None, Some(*fact))?;
                     Shown::Changes(Box::new(self.compared(shown, &of)?))
                 }
                 Subject::View(_) => {
-                    return Err(usage(
+                    return Err(Failed::usage(
                         "a View is run again by `ethm call` and explained by `ethm why`, with its handle",
                     ));
                 }
@@ -239,7 +205,7 @@ impl<'a> Reader<'a> {
                     let header = self.asked()?;
                     let block = self.state.block(header.hash())?;
                     let shown = self.changes(&block, None, None)?;
-                    let of = format!("block {:?}", self.read.block);
+                    let of = format!("block {:?}", self.question.block);
                     Shown::Changes(Box::new(self.compared(shown, &of)?))
                 }
             }),
@@ -285,7 +251,7 @@ impl<'a> Reader<'a> {
 
     /// The block that the question is about.
     fn asked(&self) -> Result<Header> {
-        self.find(self.read.block)
+        self.find(self.question.block)
     }
 
     fn find(&self, at: BlockAt) -> Result<Header> {
@@ -299,7 +265,7 @@ impl<'a> Reader<'a> {
             BlockAt::Back(back) => {
                 let head = self.state.head()?.latest.number();
                 let number = head.checked_sub(back).ok_or_else(|| {
-                    usage(format!(
+                    Failed::usage(format!(
                         "there is no block {back} before the newest one, which is {head}"
                     ))
                 })?;
@@ -320,17 +286,13 @@ impl<'a> Reader<'a> {
         notes.push(note);
     }
 
-    fn session(&self) -> MutexGuard<'_, Session> {
-        self.session.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     // --- What was named ---
 
     fn labelled(&self, name: &str) -> Result<Address> {
         // Labels are files on this machine, so the block is no matter.
         match self.labels.resolve(name, BlockRef::Latest) {
             Ok(Resolution::Found(found)) => Ok(found.address),
-            _ => Err(usage(no_label(name, self.read.chain.name()))),
+            _ => Err(Failed::usage(no_label(name, self.question.chain.name()))),
         }
     }
 
@@ -340,9 +302,9 @@ impl<'a> Reader<'a> {
             Target::Name(name) => {
                 let at = self.asked()?.hash();
                 let found = self.state.resolve_name(name, at)?.ok_or_else(|| {
-                    missing(format!(
+                    Failed::missing(format!(
                         "{name} points to no address on {}",
-                        self.read.chain
+                        self.question.chain
                     ))
                 })?;
                 Subject::Account(found, Some(name.clone()))
@@ -351,10 +313,10 @@ impl<'a> Reader<'a> {
             Target::Transaction(hash) => Subject::Transaction(*hash),
             Target::Block => Subject::Block,
             Target::Handle(handle) => {
-                let thing = self.session().resolve(handle, self.read.chain.into())?;
-                match thing {
-                    Thing::Account(account) => Subject::Account(account, None),
-                    Thing::Transaction(hash) => {
+                let meant = self.handles.resolve(handle).map_err(QueryError::from)?;
+                match meant {
+                    Meant::Account(account) => Subject::Account(account, None),
+                    Meant::Transaction(hash) => {
                         // It may be in another block since, or in none. A
                         // node that does not know it at all says neither.
                         match self.state.transaction(hash)? {
@@ -364,7 +326,7 @@ impl<'a> Reader<'a> {
                         }
                         Subject::Transaction(hash)
                     }
-                    Thing::Write(fact) => {
+                    Meant::Write(fact) => {
                         let at = fact.at;
                         if !self.state.is_canonical(at.block_number, at.block_hash)? {
                             let block = format!("block {} {}", at.block_number, at.block_hash);
@@ -372,14 +334,14 @@ impl<'a> Reader<'a> {
                         }
                         Subject::Write(fact)
                     }
-                    Thing::View(view) => Subject::View(view),
-                    Thing::Simulation(_) => {
-                        return Err(usage(format!(
+                    Meant::View(view) => Subject::View(view),
+                    Meant::Simulation(_) => {
+                        return Err(Failed::usage(format!(
                             "{handle} is a simulation: `ethm inspect {handle}` has all of it"
                         )));
                     }
-                    Thing::Event { .. } => {
-                        return Err(usage(format!(
+                    Meant::Event { .. } => {
+                        return Err(Failed::usage(format!(
                             "{handle} is an event: `ethm inspect {handle}` has all of it"
                         )));
                     }
@@ -391,13 +353,13 @@ impl<'a> Reader<'a> {
     fn account(&self, target: &Target) -> Result<(Address, Option<String>)> {
         match self.subject(target)? {
             Subject::Account(account, name) => Ok((account, name)),
-            _ => Err(usage("this command takes a contract")),
+            _ => Err(Failed::usage("this command takes a contract")),
         }
     }
 
     fn transaction(&self, hash: B256) -> Result<(Arc<Block>, u32)> {
         let found = self.state.transaction(hash)?;
-        found.ok_or_else(|| missing(format!("transaction {hash} is in no block yet")))
+        found.ok_or_else(|| Failed::missing(format!("transaction {hash} is in no block yet")))
     }
 
     fn stands(&self, header: &Header) -> Result<bool> {
@@ -406,7 +368,7 @@ impl<'a> Reader<'a> {
 
     fn line(&self, header: &Header) -> Result<BlockLine> {
         let head = self.head()?;
-        Ok(line(&head, header, self.state.is_trusted(header)?))
+        Ok(BlockLine::of(&head, header, self.state.is_trusted(header)?))
     }
 
     // --- Decoding ---
@@ -495,7 +457,7 @@ impl<'a> Reader<'a> {
         if self.layouts.given().is_empty() || used {
             return Ok(());
         }
-        Err(usage(
+        Err(Failed::usage(
             "the given layout names neither this contract nor the code it runs in its context",
         ))
     }
@@ -604,7 +566,7 @@ impl<'a> Reader<'a> {
     /// but what is known about its names can, a reorg can put a transaction
     /// into another block, and `latest` is soon another block.
     fn compared(&self, mut changes: Changes, of: &str) -> Result<Changes> {
-        if self.read.delta == Baseline::Ignore {
+        if self.question.delta == Baseline::Ignore {
             return Ok(changes);
         }
         let digest = keccak256(
@@ -623,7 +585,7 @@ impl<'a> Reader<'a> {
             .unwrap_or_default(),
         );
         let digest = Bytes::from(digest);
-        let of = format!("show {} {of}", self.read.chain);
+        let of = format!("show {} {of}", self.question.chain);
         let (before, reorged) = self.baseline(&of)?;
         changes.since = Some(Since {
             block: before.as_ref().map(|mark| mark.at.number),
@@ -705,8 +667,8 @@ impl<'a> Reader<'a> {
             .collect();
 
         let running = identity.running().map_or(B256::ZERO, |(_, code)| code);
-        let of = format!("{} {account:#x}", self.read.chain);
-        let looked = self.session().ran(&of, header.number(), running);
+        let of = format!("{} {account:#x}", self.question.chain);
+        let looked = self.memory.ran(&of, header.number(), running);
         self.note(Note::Ran(of.clone(), header.number(), running));
         let compared = self.since(&format!("show {of}"), &header, running, &mut values)?;
         // With a baseline, the last look is the baseline and not a look
@@ -857,7 +819,7 @@ impl<'a> Reader<'a> {
         running: B256,
         values: &mut Vec<LiveValue>,
     ) -> Result<Compared> {
-        if self.read.delta == Baseline::Ignore {
+        if self.question.delta == Baseline::Ignore {
             return Ok(Compared::default());
         }
         let key = |value: &LiveValue| format!("{:#x}:{}", value.slot, value.lo);
@@ -904,15 +866,14 @@ impl<'a> Reader<'a> {
     /// The session's baseline for something, when it asked for one and its
     /// block still stands, and whether a reorg took it.
     fn baseline(&self, of: &str) -> Result<(Option<Mark>, bool)> {
-        if self.read.delta != Baseline::Since {
+        if self.question.delta != Baseline::Since {
             return Ok((None, false));
         }
-        let mark = self.session().mark(of).cloned();
-        let Some(mark) = mark else {
+        let Some(mark) = self.memory.mark(of) else {
             return Ok((None, false));
         };
         if self.state.is_canonical(mark.at.number, mark.at.hash)? {
-            Ok((Some(mark), false))
+            Ok((Some(mark.clone()), false))
         } else {
             Ok((None, true))
         }
@@ -1007,14 +968,14 @@ impl<'a> Reader<'a> {
         asked.sort_unstable();
         asked.dedup();
         // A reader who looks at one contract has not looked at another.
-        let of = std::iter::once(self.read.chain.to_string())
+        let of = std::iter::once(self.question.chain.to_string())
             .chain(asked.iter().map(|account| format!("{account:#x}")))
             .collect::<Vec<_>>()
             .join(" ");
         let cursor = after.or_else(|| {
             // A reset looks at the newest block, as the first look does.
-            let resumes = self.read.delta != Baseline::Reset;
-            resumes.then(|| self.session().cursor(&of)).flatten()
+            let resumes = self.question.delta != Baseline::Reset;
+            resumes.then(|| self.memory.cursor(&of)).flatten()
         });
 
         let mut head = self.head()?;
@@ -1025,13 +986,13 @@ impl<'a> Reader<'a> {
         {
             head = self.used(self.state.wait_head(cursor.number, cursor.hash, wait)?);
         }
-        let last = match self.read.block {
+        let last = match self.question.block {
             BlockAt::Is(BlockRef::Latest) => head.latest.clone(),
             other => self.find(other)?,
         };
         let from = match (from, count) {
             (Some(from), _) => Some(self.find(from)?.number()),
-            (None, Some(0)) => return Err(usage("0 blocks are none to read")),
+            (None, Some(0)) => return Err(Failed::usage("0 blocks are none to read")),
             (None, Some(count)) => Some((last.number() + 1).saturating_sub(count)),
             (None, None) => None,
         };
@@ -1120,7 +1081,7 @@ impl<'a> Reader<'a> {
             upgrades.extend(self.steps(*account, listed)?);
         }
         let mut found = TailBlock {
-            block: line(head, &listed.header, listed.trusted),
+            block: BlockLine::of(head, &listed.header, listed.trusted),
             transactions: whole.map(|block| block.transactions.clone()),
             coverage: Coverage::default(),
             facts: Vec::new(),
@@ -1171,9 +1132,9 @@ impl<'a> Reader<'a> {
     ) -> Result<RangeDiff> {
         let (account, _) = self.account(contract)?;
         let to = self.asked()?;
-        let of = format!("diff {} {account:#x}", self.read.chain);
+        let of = format!("diff {} {account:#x}", self.question.chain);
         let (mark, reorged) = self.baseline(&of)?;
-        let before_all = || usage("there is no block before the first one");
+        let before_all = || Failed::usage("there is no block before the first one");
         let start = match (after, last_blocks, &mark) {
             (Some(after), _, _) => self.find(after)?.number(),
             (None, Some(last), _) => to.number().checked_sub(last).ok_or_else(before_all)?,
@@ -1181,18 +1142,18 @@ impl<'a> Reader<'a> {
             (None, None, None) => to.number().checked_sub(1).ok_or_else(before_all)?,
         };
         if start > to.number() {
-            return Err(usage(format!(
+            return Err(Failed::usage(format!(
                 "the range starts at block {start}, after its end at block {}",
                 to.number()
             )));
         }
         if to.number() - start > RANGE {
-            return Err(usage(format!(
+            return Err(Failed::usage(format!(
                 "the range is {} blocks, and at most {RANGE} are read at once",
                 to.number() - start
             )));
         }
-        let since = (self.read.delta != Baseline::Ignore).then_some(Since {
+        let since = (self.question.delta != Baseline::Ignore).then_some(Since {
             block: mark.as_ref().map(|mark| mark.at.number),
             reorged,
         });
@@ -1201,7 +1162,7 @@ impl<'a> Reader<'a> {
         let from = chain[0].clone();
         let blocks = self.state.lists(&chain[1..])?;
         let net = self.net(account, &from, &blocks)?;
-        if self.read.delta != Baseline::Ignore {
+        if self.question.delta != Baseline::Ignore {
             let at = Cursor {
                 number: to.number(),
                 hash: to.hash(),
@@ -1316,7 +1277,7 @@ impl<'a> Reader<'a> {
 
     fn inspect(&self, target: &Target) -> Result<Inspected> {
         match self.subject(target)? {
-            Subject::Account(..) => Err(usage(
+            Subject::Account(..) => Err(Failed::usage(
                 "a contract is inspected by its card, and not by one line of evidence",
             )),
             Subject::Transaction(hash) => {
@@ -1385,38 +1346,40 @@ impl<'a> Reader<'a> {
                     contradictions: shown.contradictions,
                 })
             }
-            Subject::View(_) => Err(usage("`ethm why` with --all lists everything a View reads")),
-            Subject::Block => Err(usage("no handle names a block")),
+            Subject::View(_) => Err(Failed::usage(
+                "`ethm why` with --all lists everything a View reads",
+            )),
+            Subject::Block => Err(Failed::usage("no handle names a block")),
         }
     }
 
     // --- source ---
 
     fn source(&self, contract: &Target, want: &SourceWant) -> Result<SourceAnswer> {
-        let (account, _) = self.account(contract)?;
+        let (account, name) = self.account(contract)?;
         let header = self.asked()?;
         let identity = self
             .layouts
             .identity(account, StatePoint::end(header.hash()))?;
         if !identity.has_code() {
-            return Err(missing(format!(
+            return Err(Failed::missing(format!(
                 "{account} has no code at block {}",
                 header.number()
             )));
         }
         let Some((running, code_hash)) = identity.running() else {
-            return Err(missing(format!(
+            return Err(Failed::missing(format!(
                 "{account} is a beacon proxy, and nothing proven says which address its beacon returns, so what it runs is not known"
             )));
         };
         let source = self.state.source(running, code_hash)?.ok_or_else(|| {
-            missing(format!(
+            Failed::from(QueryError::NoSource(format!(
                 "no verified source for {running}, whose code hash is {code_hash}"
-            ))
+            )))
         })?;
-        let of = format!("source {} {account:#x} {want:?}", self.read.chain);
+        let of = format!("source {} {account:#x} {want:?}", self.question.chain);
         let (mut unchanged_since, mut since) = (None, None);
-        if self.read.delta != Baseline::Ignore {
+        if self.question.delta != Baseline::Ignore {
             let ran = Bytes::copy_from_slice(code_hash.as_slice());
             let (before, reorged) = self.baseline(&of)?;
             since = Some(Since {
@@ -1442,6 +1405,7 @@ impl<'a> Reader<'a> {
         };
         Ok(SourceAnswer {
             block: self.line(&header)?,
+            name,
             identity,
             source: source_line(&source),
             part,
@@ -1504,19 +1468,6 @@ fn reorged(handle: &str, what: &str) -> Failed {
     Failed {
         kind: FailedKind::RefReorged,
         message: format!("{handle}: a reorg dropped {what}"),
-    }
-}
-
-pub(crate) fn line(head: &HeadView, header: &Header, trusted: bool) -> BlockLine {
-    BlockLine {
-        number: header.number(),
-        hash: header.hash(),
-        finalized: header.number() <= head.finalized.number(),
-        standing: match (trusted, header.change_list_hash()) {
-            (false, _) => Standing::UntrustedHeader,
-            (true, None) => Standing::NoCommitment,
-            (true, Some(_)) => Standing::Checked,
-        },
     }
 }
 
@@ -1660,46 +1611,13 @@ fn slot_verdict(
 }
 
 fn source_part(source: &Source, want: &SourceWant) -> Result<SourcePart> {
-    Ok(match want {
-        SourceWant::Files => SourcePart::Files(
-            source
-                .files
-                .iter()
-                .map(|(path, text)| (path.clone(), text.len()))
-                .collect(),
-        ),
-        SourceWant::Abi => SourcePart::Abi(source.abi.clone()),
-        SourceWant::Layout => {
-            let converted = from_source(source).map_err(|error| missing(error.to_string()))?;
-            SourcePart::Layout(serde_json::from_slice(&converted.file).unwrap_or_default())
-        }
-        SourceWant::File(wanted) => {
-            // The end of a path is enough when only one file has it.
-            let ends = |path: &str| {
-                path == wanted
-                    || path
-                        .strip_suffix(wanted.as_str())
-                        .is_some_and(|before| before.ends_with('/'))
-            };
-            let exact = source.files.get_key_value(wanted);
-            let mut matching = source.files.iter().filter(|(path, _)| ends(path));
-            let (path, text) = match (exact, matching.next(), matching.next()) {
-                (Some(exact), _, _) | (None, Some(exact), None) => exact,
-                (None, None, _) => {
-                    return Err(missing(format!("the source has no file {wanted}")));
-                }
-                (None, Some((one, _)), Some((other, _))) => {
-                    return Err(usage(format!(
-                        "{wanted} can be {one} or {other}, give more of the path"
-                    )));
-                }
-            };
-            SourcePart::File {
-                path: path.clone(),
-                text: text.clone(),
-            }
-        }
-    })
+    let sourced = Sourced {
+        name: &source.name,
+        files: &source.files,
+        abi: &|| source.abi.clone(),
+        layout: &|| Some(source.clone()),
+    };
+    Ok(SourcePart::of(&sourced, want)?)
 }
 
 #[cfg(test)]

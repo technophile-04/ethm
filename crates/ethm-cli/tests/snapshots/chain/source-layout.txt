@@ -14,4 +14,4 @@ slot, byte offset, name, type · --json gives the EIP-8317 file
   slot 202 +0  __gap$202  t_array(t_uint256)49_storage
   slot 251 +0  _slotsUsedByPacaya  t_array(t_uint256)2_storage
   slot 253 +0  _receivedSignals  t_mapping(t_uint256,t_mapping(t_bytes32,t_bool))
-… not shown: 2 entries · add --all to list them
+… not shown: 2 variables · add --all to list them

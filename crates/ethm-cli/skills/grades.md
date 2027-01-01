@@ -1,8 +1,8 @@
 # Grades: what each word proves
 
-What is proven has grades: `inspect`, `why`, and `show`, `tail` and `diff` with `--writes`. Without it these print what a node said, as `call` and `logs` do, and their first line says `rpc`.
+Most answers are a node's word, and their first line says `rpc`. What is proven has grades: `inspect`, `show`, `tail` and `diff` with `--writes`, and `why` of a write or on a chain with Change Lists.
 
-A grade is one claim about one line. Claims are listed side by side and never added up to a score, for a reader may need one and not another.
+A grade is one claim about one line. Claims are listed side by side and never added up to a score, for you may need one and not another.
 
 | Word | The claim | What it does not say |
 | --- | --- | --- |

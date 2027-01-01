@@ -89,6 +89,22 @@ fn tail(engine: &Engine, targets: &[Address], blocks: BlocksAsked) -> TailCard {
     tail_of(engine.tail(&asked, &newest(&NoHandles)).unwrap())
 }
 
+/// The same with what it goes without.
+fn tail_and_notes(
+    chain: &Arc<Chain>,
+    targets: &[Address],
+    blocks: BlocksAsked,
+) -> (TailCard, String) {
+    let asked = TailAsked {
+        targets: targets.iter().map(Address::to_string).collect(),
+        blocks,
+        since: None,
+    };
+    let answer = engine_of(chain).tail(&asked, &newest(&NoHandles)).unwrap();
+    let notes = answer.trust.notes.join("\n");
+    (tail_of(answer), notes)
+}
+
 fn blocks(card: &TailCard) -> &[TailBlock] {
     match &card.found {
         Tailed::Targets(blocks) => blocks,
@@ -109,6 +125,81 @@ fn net(all: &[Moved]) -> Vec<(Address, String)> {
 }
 
 // --- tail ---
+
+/// Whether a call succeeded is one thing beside many. A node that does not say
+/// takes nothing else away.
+#[test]
+fn a_receipt_that_is_missing_takes_nothing_else_away() {
+    let chain = Chain::new([(TOKEN, token(1))]);
+    chain.next([]);
+    let called = chain.emit(1, ALICE, TOKEN, &[]);
+    chain.change(called, |sent, _| sent["value"] = json!("0x5"));
+    chain.emit(1, BOB, TOKEN, &[transfer(TOKEN, ALICE, BOB, 5_000_000)]);
+    *chain.silent.lock().unwrap() = Some(|call| call.method == "eth_getTransactionReceipt");
+    let (card, notes) = tail_and_notes(&chain, &[TOKEN], last(1));
+    assert!(notes.contains("succeeded is not known for 1 of"), "{notes}");
+    let [block] = blocks(&card) else {
+        panic!("{card:?}");
+    };
+    let came = |from: Address| {
+        let mut all = block.transactions.iter();
+        all.find(|it| it.from.address == from).unwrap().succeeded
+    };
+    assert_eq!((came(ALICE), came(BOB)), (None, Some(true)));
+}
+
+/// A receipt says what came of a transaction in the block that it names. One
+/// of another block, or of another place in it, counts no ETH.
+#[test]
+fn a_receipt_of_another_block_counts_no_eth() {
+    let receipts: [fn(&mut serde_json::Value); 4] = [
+        |_| (),
+        |it| it["blockHash"] = json!(hash_of(2)),
+        |it| it["blockNumber"] = json!("0x2"),
+        |it| it["transactionIndex"] = json!("0x1"),
+    ];
+    for (at, change) in receipts.into_iter().enumerate() {
+        let chain = Chain::new([(TOKEN, token(1))]);
+        (0..2).for_each(|_| chain.next([]));
+        let called = chain.emit(1, ALICE, TOKEN, &[]);
+        chain.emit(1, BOB, CAROL, &[]);
+        chain.change(called, |sent, receipt| {
+            sent["value"] = json!("0x5");
+            change(receipt);
+        });
+        let (card, notes) = tail_and_notes(&chain, &[TOKEN, ALICE], last(2));
+        let [block] = blocks(&card) else {
+            panic!("{card:?}");
+        };
+        let is_its = at == 0;
+        assert_eq!(block.transactions[0].succeeded, is_its.then_some(true));
+        assert_eq!(block.net.is_empty(), !is_its, "{at}: {:?}", block.net);
+        let said = "not known for 1 of them, and ETH that they sent is not counted: 1 with a receipt of another block";
+        assert_eq!(notes.contains(said), !is_its, "{at}: {notes}");
+    }
+}
+
+/// What is left out is counted, for whatever reason that is.
+#[test]
+fn calls_that_nobody_was_asked_about_are_counted() {
+    let chain = Chain::new([(TOKEN, token(1))]);
+    (0..2).for_each(|_| chain.next([]));
+    for _ in 0..43 {
+        chain.emit(1, ALICE, TOKEN, &[]);
+    }
+    let silent = chain.emit(2, ALICE, TOKEN, &[]);
+    chain.change(silent, |_, receipt| {
+        receipt.as_object_mut().unwrap().remove("status");
+    });
+    let (card, notes) = tail_and_notes(&chain, &[TOKEN], last(2));
+    let all = blocks(&card).iter().flat_map(|it| &it.transactions);
+    let unknown = all.filter(|it| it.succeeded.is_none()).count();
+    assert_eq!(unknown, 5);
+    assert!(
+        notes.contains("not known for 5 of them, and ETH that they sent is not counted: 1 with a receipt that does not say it, 4 older than the newest 40"),
+        "{notes}"
+    );
+}
 
 #[test]
 fn a_block_says_what_was_emitted_called_and_moved() {

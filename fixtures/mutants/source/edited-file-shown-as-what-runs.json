@@ -1,0 +1,9 @@
+{
+  "about": "A file of the project that was edited since the build is shown as the source of what runs.",
+  "file": "crates/ethm-providers/src/abi/local/source.rs",
+  "find": "in_project(project, &path).filter(is_it)",
+  "replace": "in_project(project, &path)",
+  "package": "ethm-cli",
+  "test": "dev_loop",
+  "caught_by": "a_file_that_was_edited_since_the_build_is_not_shown_as_what_runs"
+}

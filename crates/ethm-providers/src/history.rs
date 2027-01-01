@@ -173,6 +173,10 @@ pub struct RecentLogs {
     until: Option<Instant>,
 }
 
+/// The most parts to ask for the tokens that went to the account, and as many
+/// for those that came from it. Public nodes that take one block at a time
+/// stall for seconds when they are asked for 50 blocks twice in a row.
+const PARTS: usize = 12;
 /// The most round trips that look for when the nonce went up.
 const TRIPS: usize = 6;
 /// The most blocks to ask the nonce at in one of them. The last five
@@ -216,6 +220,7 @@ impl RecentLogs {
         let enough = Enough {
             logs: None,
             until: self.until,
+            parts: Some(PARTS),
         };
         let ask = |filter: &LogFilter| self.rpc.newest_logs(filter, range, enough);
         let newest: Result<Vec<_>, _> = crate::in_parallel(&filters, ask).into_iter().collect();

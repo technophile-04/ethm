@@ -9,44 +9,23 @@ use alloy_primitives::{Address, B256};
 use ethm_core::{Fact, Header, ValueGrade, Verdict};
 use ethm_eip8317::Contradiction;
 use ethm_providers::in_parallel;
-use ethm_query::ResolvedName;
 use ethm_state::{BlockId, CodeIdentity, StatePoint};
 use ethm_views::{
-    BlockEnv, CallError, Cause, JsonAbi, ReadSet, StateMutability, Value, ViewCall, ViewDelta,
-    ViewError, ViewEval, called, eval, eval_at, follow, function, probe_getter,
+    BlockEnv, Cause, JsonAbi, ReadSet, StateMutability, Value, ViewCall, ViewDelta, ViewEval,
+    called, eval, eval_at, follow, function, probe_getter,
 };
 
-use super::{RANGE, Reader, Result, Subject, line, missing, transaction_at, used_and_wrong};
-use crate::{
-    protocol::{
-        Answer, Asked, Baseline, Cursor, Failed, FailedKind, LogCheck, Moved, Sent, Target, Thing,
-        Token, ValuePlace, Version, Viewed, Why, Written,
-    },
-    session::{Note, Watched, key, usage},
+use super::{
+    Answer, Asked, Baseline, BlockLine, Cursor, LogCheck, Moved, Note, Proving, RANGE, Result,
+    Sent, Subject, Target, Thing, Token, ValuePlace, Version, Viewed, Watched, Why, Written,
+    transaction_at, used_and_wrong,
 };
+use crate::{Failed, ResolvedName};
 
 /// Functions a card asks a token.
 const DECIMALS: &str = "decimals()(uint8)";
 const SYMBOL: &str = "symbol()(string)";
 const SUPPLY: &str = "totalSupply()(uint256)";
-
-impl From<ViewError> for Failed {
-    fn from(error: ViewError) -> Self {
-        match error {
-            ViewError::State(error) => error.into(),
-            ViewError::Evm(_) | ViewError::Code { .. } => Self {
-                kind: FailedKind::Internal,
-                message: error.to_string(),
-            },
-        }
-    }
-}
-
-impl From<CallError> for Failed {
-    fn from(error: CallError) -> Self {
-        usage(error.to_string())
-    }
-}
 
 /// A View taken from one block to a later one.
 struct Path {
@@ -74,11 +53,11 @@ fn cursor(header: &Header) -> Cursor {
 
 /// What a word in the place of an address names.
 fn named(word: &str) -> std::result::Result<Target, String> {
-    Ok(match ethm_query::Target::read(word)? {
-        ethm_query::Target::Account(account) => Target::Account(account),
-        ethm_query::Target::Handle(handle) => Target::Handle(handle),
-        ethm_query::Target::Label(name) => Target::Label(name),
-        ethm_query::Target::Ens(name) => Target::Name(name),
+    Ok(match crate::Target::read(word)? {
+        crate::Target::Account(account) => Target::Account(account),
+        crate::Target::Handle(handle) => Target::Handle(handle),
+        crate::Target::Label(name) => Target::Label(name),
+        crate::Target::Ens(name) => Target::Name(name),
         _ => return Err(format!("{word} is no account")),
     })
 }
@@ -92,7 +71,7 @@ fn served<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
-impl Reader<'_> {
+impl Proving<'_> {
     pub(super) fn why(&self, why: &Why) -> Result<Answer> {
         match why {
             Why::Call {
@@ -107,7 +86,7 @@ impl Reader<'_> {
                 });
                 let mut resolved: Vec<ResolvedName> = of_target.into_iter().collect();
                 let call = self.call(target, signature, args, &mut resolved)?;
-                let resumes = self.read.delta == Baseline::Since;
+                let resumes = self.question.delta == Baseline::Since;
                 let viewed = Viewed {
                     resolved,
                     ..self.viewed(call, resumes)?
@@ -118,7 +97,7 @@ impl Reader<'_> {
                 // A handle is of a View that was seen, so what happened since
                 // is what there is to say.
                 Subject::View(view) => {
-                    let resumes = self.read.delta != Baseline::Reset;
+                    let resumes = self.question.delta != Baseline::Reset;
                     let viewed = Viewed {
                         resolved: view.resolved,
                         ..self.viewed(view.call, resumes)?
@@ -126,10 +105,10 @@ impl Reader<'_> {
                     Ok(Answer::Viewed(Box::new(viewed)))
                 }
                 Subject::Write(fact) => Ok(Answer::Written(Box::new(self.written(*fact)?))),
-                Subject::Account(..) => Err(usage(format!(
+                Subject::Account(..) => Err(Failed::usage(format!(
                     "{handle} is a contract, and `why` also takes one of its functions, such as `ethm why {handle} 'totalSupply()(uint256)'`"
                 ))),
-                _ => Err(usage(format!(
+                _ => Err(Failed::usage(format!(
                     "{handle} is a transaction: `why` takes one of its writes, and `ethm show {handle} --writes` lists them"
                 ))),
             },
@@ -156,7 +135,7 @@ impl Reader<'_> {
         let at = StatePoint::end(header.hash());
         let identity = self.layouts.identity(target, at)?;
         if !identity.has_code() {
-            return Err(missing(format!(
+            return Err(Failed::missing(format!(
                 "{target} has no code at block {}",
                 header.number()
             )));
@@ -191,8 +170,12 @@ impl Reader<'_> {
     fn viewed(&self, call: ViewCall, resumes: bool) -> Result<Viewed> {
         let to = self.asked()?;
         let view = Thing::View(Box::new(call.clone().into()));
-        let of = format!("{} {}", self.read.chain, key(self.read.chain.into(), &view));
-        let seen = self.session().watched(&of).cloned();
+        let of = format!(
+            "{} {}",
+            self.question.chain,
+            view.key(self.question.chain.into())
+        );
+        let seen = self.memory.watched(&of);
         let mut reorg = None;
         let mut start: Option<(Header, Option<ViewEval>)> = None;
         // The watch goes forward only, unless a reorg took its block.
@@ -344,7 +327,7 @@ impl Reader<'_> {
         // `to` can be named by its hash, or a reorg can come in between. The
         // blocks before it then do not start where the old value holds.
         if chain[0].hash() != from.hash() {
-            return Err(missing(format!(
+            return Err(Failed::missing(format!(
                 "the block it is compared with, {}, is on another branch",
                 from.number()
             )));
@@ -441,7 +424,7 @@ impl Reader<'_> {
                 && slot.is_some_and(|slot| check.slots.contains(&slot))
         });
         Ok(Written {
-            block: line(&self.head()?, &block.header, block.trusted),
+            block: BlockLine::of(&self.head()?, &block.header, block.trusted),
             logs: checks
                 .map(|check| LogCheck {
                     event: check.event.name().into(),

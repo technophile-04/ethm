@@ -1,28 +1,6 @@
 $ ethm source 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --abi
 hoodi 0xd5cb…fe1d @c1 runs 0x33be…ac66 @c2 at block 4,317,230 · code 0x4931…15bb · EtnaSignalService · exact match · checked · not final
-  error ACCESS_DENIED()
-  error ContentLengthMismatch()
-  error EmptyItem()
-  error FUNC_NOT_IMPLEMENTED()
-  error INVALID_PAUSE_STATUS()
-  error InvalidDataRemainder()
-  error InvalidHeader()
-  error LTP_INVALID_ACCOUNT_PROOF()
-  error LTP_INVALID_INCLUSION_PROOF()
-  error REENTRANT_CALL()
-  error SS_CHECKPOINTS_CLOSED()
-  error SS_CHECKPOINT_NOT_FOUND()
-  error SS_EMPTY_PROOF()
-  error SS_INVALID_BLOCK_ID()
-  error SS_INVALID_CHECKPOINT()
-  error SS_INVALID_PROOF_LENGTH()
-  error SS_SIGNAL_NOT_RECEIVED()
-  error SS_UNAUTHORIZED()
-  error UnexpectedList()
-  error UnexpectedString()
-  error ZERO_ADDRESS()
-  error ZERO_VALUE()
-  event AdminChanged(address,address)
-  event BeaconUpgraded(address)
-  event CheckpointSaved(uint48,bytes32,bytes32)
-… not shown: 34 items · add --all to list them
+read    16  VERSION()(uint256) · getCheckpoint(uint48)(Checkpoint) · getSignalSlot(uint64,address,bytes32)(bytes32) · … 13 more
+write   11  acceptOwnership() · init(address) · pause() · proveSignalReceived(uint64,address,bytes32,bytes) · renounceOwnership() · … 6 more
+events  10  AdminChanged(address,address) · BeaconUpgraded(address) · CheckpointSaved(uint48,bytes32,bytes32) · Initialized(uint8) · … 6 more
+errors  22  ACCESS_DENIED() · ContentLengthMismatch() · EmptyItem() · FUNC_NOT_IMPLEMENTED() · INVALID_PAUSE_STATUS() · … 17 more

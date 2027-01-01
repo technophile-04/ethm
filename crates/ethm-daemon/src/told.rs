@@ -315,9 +315,12 @@ pub(crate) struct OfSession<'a> {
 
 impl Handles for OfSession<'_> {
     fn resolve(&self, handle: &str) -> Result<Meant, HandleError> {
-        let thing = held(self.session).resolve(handle, self.chain);
-        match thing {
-            Ok(Thing::Account(account)) => Ok(Meant::Account(account)),
+        let mut session = held(self.session);
+        match session.resolve(handle, self.chain) {
+            Ok(Thing::Account(account)) => {
+                let name = session.name_of(self.chain, account);
+                Ok(Meant::Account(account, name))
+            }
             Ok(Thing::Transaction(hash)) => Ok(Meant::Transaction(hash)),
             Ok(Thing::View(view)) => Ok(Meant::View(view)),
             Ok(Thing::Simulation(spec)) => Ok(Meant::Simulation(spec)),

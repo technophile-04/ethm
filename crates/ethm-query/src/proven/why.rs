@@ -79,12 +79,8 @@ impl Proving<'_> {
                 signature,
                 args,
             } => {
-                let (target, name) = self.account(contract)?;
-                let of_target = name.map(|name| ResolvedName {
-                    name,
-                    address: target,
-                });
-                let mut resolved: Vec<ResolvedName> = of_target.into_iter().collect();
+                let mut resolved = Vec::new();
+                let target = self.one_account(contract, &mut resolved)?;
                 let call = self.call(target, signature, args, &mut resolved)?;
                 let resumes = self.question.delta == Baseline::Since;
                 let viewed = Viewed {
@@ -146,15 +142,12 @@ impl Proving<'_> {
         // argument, and is said as what it is.
         let mut stopped = None;
         let mut names = |name: &str| {
-            let (address, name) = self.account(&named(name)?).map_err(|failed| {
+            let found = self.one_account(&named(name)?, resolved);
+            found.map_err(|failed| {
                 let words = failed.message.clone();
                 stopped = Some(failed);
                 words
-            })?;
-            let found = name.map(|name| ResolvedName { name, address });
-            let is_new = |it: &ResolvedName| !resolved.contains(it);
-            resolved.extend(found.filter(is_new));
-            Ok(address)
+            })
         };
         let view = ViewCall::with_names(target, function, args, &mut names);
         match stopped {

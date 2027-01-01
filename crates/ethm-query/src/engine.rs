@@ -105,8 +105,9 @@ pub struct Engine {
 /// What a handle names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Meant {
-    /// An account.
-    Account(Address),
+    /// An account, with the ENS name that a node said has this address, when
+    /// the handle came from one.
+    Account(Address, Option<String>),
     /// A transaction.
     Transaction(B256),
     /// A write, which only a proven answer has.
@@ -734,7 +735,11 @@ impl Command<'_> {
         match target {
             Target::Account(address) => Ok(plain(*address)),
             Target::Handle(handle) => match self.handles.resolve(handle)? {
-                Meant::Account(address) => Ok(plain(address)),
+                Meant::Account(address, name) => {
+                    let name = name.map(|name| ResolvedName { name, address });
+                    self.came_from(&name);
+                    Ok(plain(address))
+                }
                 Meant::View(view) => {
                     let target = view.call.spec.target;
                     let of_target = |it: &&ResolvedName| it.address == target;
@@ -1500,6 +1505,7 @@ impl Command<'_> {
             chain: ChainId(self.engine.chain.chain_id),
             at,
             trust,
+            resolved: self.resolved,
             data,
         }
     }

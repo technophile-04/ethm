@@ -751,9 +751,15 @@ fn tail_block(
 pub(crate) fn tail(chain: Chain, tail: &Tail, limits: Limits) -> Vec<Line> {
     let mut page = Page::new(limits.cap);
     let header = tail_header(chain, tail);
+    let names = |page: &mut Page| {
+        for it in &tail.resolved {
+            page.push(resolved(&it.name));
+        }
+    };
     let Some(newest) = tail.blocks.last() else {
         let head = grouped(&tail.head.number.to_string());
         page.push(header.text(format!(" · no new block since {head}")));
+        names(&mut page);
         tail_breaks(tail)
             .into_iter()
             .for_each(|line| page.push(line));
@@ -780,6 +786,7 @@ pub(crate) fn tail(chain: Chain, tail: &Tail, limits: Limits) -> Vec<Line> {
                 ..weakest
             })),
     );
+    names(&mut page);
     tail_breaks(tail)
         .into_iter()
         .for_each(|line| page.push(line));
@@ -852,13 +859,13 @@ pub(crate) fn range(chain: Chain, range: &RangeDiff, limits: Limits) -> Vec<Line
         grouped(&to.to_string())
     ));
     let same = range.facts.is_empty() && range.upgrades.is_empty() && range.writes == 0;
+    let by = range.name.as_deref().map(|it| Line::from(resolved(it)));
     if same {
-        return vec![
-            header
-                .text("nothing changed · ")
-                .then(standing(range.to))
-                .then(since(range.since)),
-        ];
+        let same = header
+            .text("nothing changed · ")
+            .then(standing(range.to))
+            .then(since(range.since));
+        return std::iter::once(same).chain(by).collect();
     }
     let places = scope.coverage();
     header = header
@@ -882,6 +889,7 @@ pub(crate) fn range(chain: Chain, range: &RangeDiff, limits: Limits) -> Vec<Line
     let last = notes(0, range.source_problem.as_deref());
     let mut page = Page::new(limits.cap);
     page.push(header);
+    by.into_iter().for_each(|line| page.push(line));
     page.room = page
         .room
         .map(|left| left.saturating_sub(120 + RERUN.len() + room(&last)));

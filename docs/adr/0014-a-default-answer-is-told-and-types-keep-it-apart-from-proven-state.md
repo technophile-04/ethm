@@ -16,6 +16,8 @@ A default `tail` or `diff` can have the count of the storage writes beside what 
 
 **A missing proof and a failed one are two answers.** When there is nothing to check, because the node cannot give the proof or the chain has no trusted head, the answer stays told and one line says why. With `--strict` that is exit 3, and the answer is still printed. When a proof is there and does not hold, that is exit 4 and nothing is printed. A failed proof never falls back to the node's word: a node that serves a wrong proof is the case the check is for.
 
+**An ENS name in the question is told on both paths.** No proof covers whose address a name is: a node ran the resolver. So each proven answer to a question with a name carries the name, prints that a node resolved it, and is turned down by `--strict` with exit 3. That also holds when nothing was written or nothing changed. The values keep their grades, since they are proven of the address that is printed. The handle of an account or a View keeps the name, and a question by the handle is held to the same rule. The address itself is not. A write, a transaction or an event found on the way is named by its own hash and place, so its handle keeps no name.
+
 **No node gets an exception.** The default path takes the word of every node and labels it, so a development node on this machine needs no rule of its own. The proven path believes none, and no table of client names decides who is trusted. `State::admit` has no special case.
 
 ## Considered Options

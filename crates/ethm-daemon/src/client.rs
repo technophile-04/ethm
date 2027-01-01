@@ -11,7 +11,10 @@ use std::{
 };
 
 use ethm_providers::ChainId;
-use ethm_query::proven::{Thing, Verb};
+use ethm_query::{
+    ResolvedName,
+    proven::{Thing, Verb},
+};
 
 use crate::{
     home::Home,
@@ -195,12 +198,14 @@ impl Client {
         exchange(&mut self.line, request, within)?.ok_or(ConnectError::Ended)
     }
 
-    /// Asks for the handles of things that were printed.
+    /// Asks for the handles of things that were printed. An account whose
+    /// address a node gave for one of the names in `resolved` keeps that name.
     pub fn mint(
         &mut self,
         session: &str,
         chain: ChainId,
         things: Vec<Thing>,
+        resolved: Vec<ResolvedName>,
     ) -> Result<Vec<String>, ConnectError> {
         if things.is_empty() {
             return Ok(Vec::new());
@@ -210,6 +215,7 @@ impl Client {
             session: session.into(),
             chain,
             things,
+            resolved,
         };
         match self.ask_within(&request, Some(AT_ONCE))? {
             Reply::Minted(handles) if handles.len() == count => Ok(handles),

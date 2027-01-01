@@ -473,7 +473,7 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | `--idle-timeout`, `ETHM_IDLE_TIMEOUT_MS` | How long the background process stays with nothing to do. 0 is for ever |
 | `ETHM_HOME` | One directory for the socket, the cache and the sessions, in place of the XDG ones |
 
-ENS names are resolved by the node, and the answer says so: that is the one thing here nobody checks.
+ENS names are resolved by the node, and the answer says so: that is the one thing here nobody checks. So `--strict` exits 3 for a name, in every command, and for the handle that came from one. Give the address to have an answer with nothing unchecked in it.
 
 ## Use it from an agent
 

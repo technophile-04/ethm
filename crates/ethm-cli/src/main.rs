@@ -92,7 +92,7 @@ fn recorded(
     let stream = prepared.decode(&Prestate::empty());
     let scope = Scope::recorded(&block, &layouts, &stream, tx);
 
-    let refusal = scope::refusal([&scope], globals.strict);
+    let refusal = scope::refusal([&scope], None, globals.strict);
     if globals.json {
         // One object, whatever happened. A policy turns down an answer that
         // is whole, so its error sits beside the data. A contradicted layout

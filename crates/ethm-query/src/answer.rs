@@ -25,6 +25,8 @@ pub struct Answer {
     pub at: Option<At>,
     /// Where it came from.
     pub trust: Trust,
+    /// The ENS names that addresses in the question were given by.
+    pub resolved: Vec<ResolvedName>,
     /// What was asked for.
     pub data: Data,
 }

@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use alloy_primitives::{B256, Bytes};
 use ethm_providers::{ChainId, NodeChoice};
 use ethm_query::{
-    BlockAt, Calls, DiffAsked, Failed, LogsAsked, SimAsked, SourceWant, TailAsked, WhyAsked,
+    BlockAt, Calls, DiffAsked, Failed, LogsAsked, ResolvedName, SimAsked, SourceWant, TailAsked,
+    WhyAsked,
     proven::{self, BlockLine, Thing},
 };
 use ethm_registry::SnapshotId;
@@ -17,7 +18,7 @@ use ethm_state::{Chain, Endpoints, HeadTrust};
 use serde::{Deserialize, Serialize};
 
 /// The version of the shapes below.
-pub const PROTOCOL: u32 = 11;
+pub const PROTOCOL: u32 = 12;
 
 /// One request of the CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,6 +48,8 @@ pub enum Request {
         chain: ChainId,
         /// The things, in the order they were printed.
         things: Vec<Thing>,
+        /// The ENS names that accounts in the question were given by.
+        resolved: Vec<ResolvedName>,
     },
     /// Asks about the daemon.
     Status,
@@ -295,8 +298,10 @@ mod tests {
             session: "default".into(),
             chain: Chain::Hoodi.into(),
             things: Vec::new(),
+            resolved: Vec::new(),
         };
-        let sent = json!({ "session": "default", "network": "hoodi", "things": [] });
+        let sent =
+            json!({ "session": "default", "network": "hoodi", "things": [], "resolved": [] });
         assert_eq!(
             serde_json::to_value(&mint).unwrap(),
             json!({ "mint": sent })

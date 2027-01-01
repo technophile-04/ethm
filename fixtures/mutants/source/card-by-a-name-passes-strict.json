@@ -1,0 +1,9 @@
+{
+  "about": "A card of `show` or `inspect` that was asked for by an ENS name passes --strict, though a node alone said whose address that is.",
+  "file": "crates/ethm-cli/src/scope.rs",
+  "find": "Tally::by_name(card.name.as_deref())",
+  "replace": "Tally::by_name(None)",
+  "package": "ethm-cli",
+  "test": "chain",
+  "caught_by": "a_card_that_was_found_by_a_name_is_strict_about_it"
+}

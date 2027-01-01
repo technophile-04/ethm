@@ -1,0 +1,9 @@
+{
+  "about": "A proven `diff` by an ENS name does not say that a node alone resolved it, and passes --strict.",
+  "file": "crates/ethm-query/src/proven.rs",
+  "find": "        Ok(RangeDiff {\n            account,\n            name,\n",
+  "replace": "        Ok(RangeDiff {\n            account,\n            name: None,\n",
+  "package": "ethm-cli",
+  "test": "chain",
+  "caught_by": "a_diff_by_a_name_is_strict_about_it"
+}

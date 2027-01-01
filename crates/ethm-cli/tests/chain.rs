@@ -11,15 +11,15 @@ use std::{
     collections::BTreeSet,
     fs,
     io::{BufRead, BufReader, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::mpsc::RecvTimeoutError,
     thread,
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{Address, B256, U256, keccak256};
-use common::{GETTERS, HOODI, LEGACY, MAINNET, PROXY, SEPOLIA, User, VIEWS, budget, root};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use common::{GETTERS, HOODI, LEGACY, MAINNET, PROXY, Ran, SEPOLIA, User, VIEWS, budget, root};
 use ethm_eip8317::Layout;
 use ethm_state::{Chain, FixtureBackend};
 use serde_json::{Value, json};
@@ -1526,7 +1526,7 @@ fn stopping_and_asking_for_status_start_nothing() {
     user.text(&["inspect", PROXY]);
     let status = user.text(&["daemon", "status"]);
     for part in [
-        "protocol 11",
+        "protocol 12",
         "default",
         "hoodi",
         "recording hoodi-upgrade",
@@ -1618,4 +1618,165 @@ fn a_view_that_was_found_by_a_name_is_strict_by_its_handle_too() {
     assert_eq!(refused(&["why", "@v1"]), said);
     let object = user.run(&["why", "@v1", "--json"]).json();
     assert!(object.to_string().contains("ens.eth"), "{object}");
+}
+
+const SAID_OF_NAME: &str = "the address of ens.eth is what a node said";
+const SHOWN_OF_NAME: &str = "name    ens.eth · resolved by the node, not checked";
+
+/// Runs a command with `--strict`. It has to print its answer and turn it down
+/// for the ENS name alone.
+fn turned_down_for_its_name(user: &User, line: &[&str]) -> Ran {
+    let ran = user.run(&[line, &["--strict"]].concat());
+    assert_eq!(ran.code, 3, "{line:?}: {}", ran.shown());
+    let (answer, error) = match line.contains(&"--json") {
+        true => ("\"text\":\"ens.eth\"", &ran.stdout),
+        false => (SHOWN_OF_NAME, &ran.stderr),
+    };
+    assert!(ran.stdout.contains(answer), "{line:?}: {}", ran.shown());
+    assert!(error.contains(SAID_OF_NAME), "{line:?}: {}", ran.shown());
+    ran
+}
+
+/// A Hoodi whose node says that `ens.eth` is the proxy, in the two calls that
+/// a mainnet node answered for it. Its headers commit to Change Lists, so the
+/// name is the only thing that nobody checked.
+fn named_on_hoodi() -> User {
+    let (user, chain) = User::on_copy(HOODI);
+    let read = |file: &Path| -> Value { serde_json::from_slice(&fs::read(file).unwrap()).unwrap() };
+    let at = read(&chain.join("HEAD"))["latest"].clone();
+    fs::create_dir_all(chain.join("calls")).unwrap();
+    for entry in fs::read_dir(root().join(MAINNET.1).join("calls")).unwrap() {
+        let mut call = read(&entry.unwrap().path());
+        call["block"] = at.clone();
+        // `addr(bytes32)`, which is asked of the resolver.
+        if call["data"].as_str().unwrap().starts_with("0x3b3b57de") {
+            call["result"] = format!("0x{:0>64}", &PROXY[2..]).into();
+        }
+        let bytes = ["to", "block", "data"]
+            .map(|part| call[part].as_str().unwrap().parse::<Bytes>().unwrap())
+            .concat();
+        let file = chain.join(format!("calls/{}.json", keccak256(bytes)));
+        fs::write(file, call.to_string()).unwrap();
+    }
+    user
+}
+
+#[test]
+fn a_card_that_was_found_by_a_name_is_strict_about_it() {
+    let user = User::on(MAINNET);
+    for verb in ["show", "inspect"] {
+        turned_down_for_its_name(&user, &[verb, "ens.eth"]);
+        let object = turned_down_for_its_name(&user, &[verb, "ens.eth", "--json"]).json();
+        assert_eq!(object["ok"], false);
+        assert_eq!(object["data"]["ens"]["checked"], false);
+    }
+    // What did not change is still of the same name.
+    user.text(&["inspect", "ens.eth", "--delta"]);
+    let again = turned_down_for_its_name(&user, &["inspect", "ens.eth", "--delta"]);
+    assert!(
+        again.stdout.contains("nothing changed"),
+        "{}",
+        again.shown()
+    );
+
+    // Without the policy it is the same answer, and it says so too.
+    assert!(user.text(&["inspect", "ens.eth"]).contains(SHOWN_OF_NAME));
+    let object = user.run(&["inspect", "ens.eth", "--json"]).json();
+    let account = object["data"]["account"].as_str().unwrap();
+    for verb in ["show", "inspect"] {
+        let ran = user.run(&[verb, account, "--strict"]);
+        assert_eq!(ran.code, 0, "{}", ran.shown());
+        assert!(!ran.stdout.contains("ens.eth"), "{}", ran.shown());
+    }
+}
+
+#[test]
+fn a_tail_by_a_name_is_strict_about_it() {
+    let user = named_on_hoodi();
+    let tail = ["tail", "ens.eth", "--writes"];
+    let range = [&tail[..], &["--last", "2"]].concat();
+    turned_down_for_its_name(&user, &range);
+    let object = turned_down_for_its_name(&user, &[&range[..], &["--json"]].concat()).json();
+    let ens = &object["data"]["ens"][0];
+    assert_eq!(ens["address"].as_str().unwrap(), PROXY);
+    assert_eq!(ens["checked"], false);
+
+    // That nothing came since the last look is said of the same account.
+    for more in [&[][..], &["--delta"]] {
+        let none = turned_down_for_its_name(&user, &[&tail[..], more].concat());
+        assert!(none.stdout.contains("no new block"), "{}", none.shown());
+    }
+    // A follower that is strict stops after the first look.
+    let line = [&range[..], &["--follow", "--json", "--strict"]].concat();
+    let ran = user.run(&line);
+    assert_eq!(ran.code, 3, "{}", ran.shown());
+    let lines: Vec<Value> = ran
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let block = lines.iter().find(|line| line["type"] == "block").unwrap();
+    assert_eq!(block["ens"][0]["name"]["text"], "ens.eth");
+    assert_eq!(lines.last().unwrap()["type"], "error");
+
+    let ran = user.run(&["tail", PROXY, "--writes", "--last", "2", "--strict"]);
+    assert_eq!(ran.code, 0, "{}", ran.shown());
+}
+
+#[test]
+fn a_diff_by_a_name_is_strict_about_it() {
+    let user = named_on_hoodi();
+    let diff = ["diff", "ens.eth", "--writes", "--last", "2"];
+    turned_down_for_its_name(&user, &diff);
+    let object = turned_down_for_its_name(&user, &[&diff[..], &["--json"]].concat()).json();
+    assert_eq!(object["data"]["ens"]["name"]["text"], "ens.eth");
+    assert_eq!(object["data"]["ens"]["checked"], false);
+
+    user.text(&["diff", "ens.eth", "--delta"]);
+    let same = turned_down_for_its_name(&user, &["diff", "ens.eth", "--delta"]);
+    assert!(same.stdout.contains("nothing changed"), "{}", same.shown());
+
+    let ran = user.run(&["diff", PROXY, "--writes", "--last", "2", "--strict"]);
+    assert_eq!(ran.code, 0, "{}", ran.shown());
+}
+
+/// The handle stands for the account that a node gave for the name, so what it
+/// is asked about later is no better than the first answer.
+#[test]
+fn an_account_that_was_found_by_a_name_is_strict_by_its_handle_too() {
+    let by_handle = |user: &User| {
+        turned_down_for_its_name(user, &["show", "@c1"]);
+        turned_down_for_its_name(user, &["inspect", "@c1"]);
+        turned_down_for_its_name(user, &["source", "@c1"]);
+        turned_down_for_its_name(user, &["tail", "@c1", "--writes", "--last", "2"]);
+        turned_down_for_its_name(user, &["diff", "@c1", "--writes", "--last", "2"]);
+        turned_down_for_its_name(user, &["why", "@c1", "owner"]);
+    };
+    for first in [
+        &["inspect", "ens.eth"][..],
+        &["tail", "ens.eth", "--writes", "--last", "1"],
+        &["diff", "ens.eth", "--writes", "--last", "1"],
+        &["source", "ens.eth"],
+    ] {
+        let user = named_on_hoodi();
+        let said = user.text(first);
+        assert!(said.contains("0xd5cb…fe1d @c1"), "{said}");
+        turned_down_for_its_name(&user, &["inspect", "@c1"]);
+    }
+    let user = named_on_hoodi();
+    user.text(&["inspect", "ens.eth"]);
+    by_handle(&user);
+    // By its address nothing is left to a node, and the handle that both have
+    // is still the one that came from the name.
+    let ran = user.run(&["inspect", PROXY, "--strict"]);
+    assert_eq!(ran.code, 0, "{}", ran.shown());
+    assert!(ran.stdout.contains("@c1"), "{}", ran.shown());
+    user.text(&["daemon", "stop"]);
+    by_handle(&user);
+
+    // One that never was a name's is not turned down.
+    let user = named_on_hoodi();
+    user.text(&["inspect", PROXY]);
+    let ran = user.run(&["inspect", "@c1", "--strict"]);
+    assert_eq!(ran.code, 0, "{}", ran.shown());
 }

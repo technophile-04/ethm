@@ -346,9 +346,15 @@ impl Server {
                 session: name,
                 chain,
                 things,
+                resolved,
             } => {
                 let session = self.session(&name)?;
-                let handles = held(&session).mint(chain, things);
+                let handles = {
+                    let mut session = held(&session);
+                    let handles = session.mint(chain, things);
+                    session.came_from(chain, resolved);
+                    handles
+                };
                 held(&session).save(&self.home.session(&name))?;
                 encode(&Reply::Minted(handles))
             }

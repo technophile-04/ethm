@@ -23,7 +23,7 @@ use ethm_query::proven::{
 };
 use ethm_query::{
     BlockAt, BlocksAsked, CallText, Calls, Data, DiffAsked, Does, Function, Last, LogsAsked,
-    LogsForm, SimAsked, SourcePart, SourceWant, TailAsked, TxText, WhyAsked,
+    LogsForm, ResolvedName, SimAsked, SourcePart, SourceWant, TailAsked, TxText, WhyAsked,
 };
 use ethm_query::{Failed, FailedKind};
 use ethm_registry::Registry;
@@ -97,6 +97,9 @@ pub(crate) struct Ask<'a> {
     client: Client,
     /// Why the head of the last answer is not the newest trusted one.
     problem: Option<String>,
+    /// The ENS names that the last answer has addresses from. The handles of
+    /// those accounts keep them.
+    resolved: Vec<ResolvedName>,
     /// The answer in both its forms, when it is kept and not printed.
     kept: Option<Kept>,
 }
@@ -308,6 +311,7 @@ impl<'a> Ask<'a> {
                 .unwrap_or_else(|| "default".into()),
             client: client.map_err(|error| failed(error, globals.timeout))?,
             problem: None,
+            resolved: Vec::new(),
             kept: None,
         })
     }
@@ -593,7 +597,8 @@ impl<'a> Ask<'a> {
 
     /// The handles of things that are printed.
     fn mint(&mut self, chain: ChainId, things: Vec<Thing>) -> Result<Vec<String>, Failure> {
-        let minted = self.client.mint(&self.session, chain, things);
+        let resolved = self.resolved.clone();
+        let minted = self.client.mint(&self.session, chain, things, resolved);
         minted.map_err(|error| failed(error, self.globals.timeout))
     }
 
@@ -639,12 +644,12 @@ impl<'a> Ask<'a> {
             within_ms: self.left(Some(usual)).map(|it| it.as_millis() as u64),
             question,
         };
-        match self.send(&Request::Ask(Box::new(query)), Some(usual))? {
-            Reply::Told(answer) => Ok(*answer),
-            _ => Err(unexpected()),
-        }
-        .map(|answer| Told {
-            answer,
+        let Reply::Told(answer) = self.send(&Request::Ask(Box::new(query)), Some(usual))? else {
+            return Err(unexpected());
+        };
+        self.resolved.clone_from(&answer.resolved);
+        Ok(Told {
+            answer: *answer,
             is_recorded,
             writes: None,
             lists_writes: false,
@@ -1009,6 +1014,7 @@ impl<'a> Ask<'a> {
         match self.send(&Request::Read(Box::new(read)), None)? {
             Reply::Answer { answer, problem } => {
                 self.problem = problem;
+                self.resolved = answer.resolved();
                 Ok(answer)
             }
             _ => Err(unexpected()),
@@ -1205,7 +1211,7 @@ impl<'a> Ask<'a> {
                     || text::changes(&scope, &changes, limits),
                     |refusal| json::changes(&scope, &changes, refusal),
                     || handled(&scope.facts, transaction_of(&scope)),
-                    scope::refusal([&scope], strict),
+                    scope::refusal([&scope], None, strict),
                 )
             }
         }
@@ -1254,7 +1260,8 @@ impl<'a> Ask<'a> {
             return Err(unexpected().into());
         };
         let (chain, limits) = (self.chain, self.limits());
-        let refusal = scope::refusal([&Scope::range(chain, &range)], self.globals.strict);
+        let scope = Scope::range(chain, &range);
+        let refusal = scope::refusal([&scope], range.name.as_deref(), self.globals.strict);
         let facts: Vec<&Fact> = range.facts.iter().collect();
         self.finish(
             || text::range(chain, &range, limits),
@@ -1651,7 +1658,7 @@ impl<'a> Ask<'a> {
             for one in block_by_block(&tail) {
                 // Checked first: a program gets no line of a block whose
                 // layout is shown wrong.
-                let refusal = scope::refusal(&self.scopes(&one), self.globals.strict);
+                let refusal = self.refusal_of_tail(&one);
                 let withheld = refusal.as_ref().is_some_and(Failure::withholds);
                 if !(withheld && self.globals.json) {
                     self.tail_events(one, only)?;
@@ -1701,16 +1708,18 @@ impl<'a> Ask<'a> {
         }
     }
 
-    fn scopes<'t>(&self, tail: &'t Tail) -> Vec<Scope<'t>> {
-        tail.blocks
-            .iter()
+    fn refusal_of_tail(&self, tail: &Tail) -> Option<Failure> {
+        let blocks = tail.blocks.iter();
+        let scopes: Vec<Scope> = blocks
             .map(|block| Scope::tail(self.chain, block, tail))
-            .collect()
+            .collect();
+        let name = tail.resolved.first().map(|it| it.name.as_str());
+        scope::refusal(&scopes, name, self.globals.strict)
     }
 
     fn tail_once(&mut self, tail: Tail, only: Option<Class>) -> Result<(), Reported> {
         let chain = self.chain;
-        let refusal = scope::refusal(&self.scopes(&tail), self.globals.strict);
+        let refusal = self.refusal_of_tail(&tail);
         let limits = Limits {
             only,
             ..self.limits()

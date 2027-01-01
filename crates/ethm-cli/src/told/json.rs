@@ -864,6 +864,7 @@ mod tests {
                 is_final: None,
             }),
             trust: Trust::of("http://127.0.0.1".into(), [ValueWord::Rpc], []),
+            resolved: Vec::new(),
             data: Data::Wallet(Box::new(WalletCard {
                 account,
                 ens_name: None,

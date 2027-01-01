@@ -15,6 +15,7 @@ use ethm_core::{
 use ethm_daemon::Status;
 use ethm_eip8317::{Contradiction, SlotPath, ValueKind};
 use ethm_providers::ChainId;
+use ethm_query::ResolvedName;
 use ethm_query::proven::{
     BlockLine, Card, Changes, Inspected, Names, RangeDiff, SlotVerdict, SourceAnswer, SourceLine,
     Standing, Tail, TailBlock, Thing, Upgrade, Viewed, Written,
@@ -242,6 +243,16 @@ fn unchecked_name(name: &str) -> Value {
     json!({ "name": untrusted(name), "checked": false })
 }
 
+/// The same of a question that can have several, each with its address.
+fn unchecked_names(all: &[ResolvedName]) -> Vec<Value> {
+    let one = |it: &ResolvedName| {
+        let mut value = unchecked_name(&it.name);
+        value["address"] = json!(it.address);
+        value
+    };
+    all.iter().map(one).collect()
+}
+
 /// The answer to `show` for an account.
 pub(crate) fn card(chain: Chain, card: &Card, refusal: Option<&Failure>) -> Value {
     // Each value is proven against the state root in the header.
@@ -361,6 +372,7 @@ pub(crate) fn tail(chain: Chain, tail: &Tail, refusal: Option<&Failure>) -> Valu
     let data = json!({
         "head": tail.head,
         "contracts": tail.contracts,
+        "ens": unchecked_names(&tail.resolved),
         "names": names(&tail.names),
         "blocks": tail.blocks.iter().map(tail_block).collect::<Vec<_>>(),
         "skipped": tail.skipped,
@@ -457,6 +469,7 @@ pub(crate) fn events(tail: &Tail, handles: Vec<String>) -> Vec<Value> {
         for list in ["facts", "upgrades", "contradictions"] {
             line[list] = Value::Null;
         }
+        line["ens"] = unchecked_names(&tail.resolved).into();
         events.push(event("block", line));
         for upgrade in upgrades(&found.upgrades) {
             events.push(event("upgrade", upgrade));
@@ -487,6 +500,7 @@ pub(crate) fn range(chain: Chain, range: &RangeDiff, refusal: Option<&Failure>) 
         .collect();
     let data = json!({
         "account": range.account,
+        "ens": range.name.as_deref().map(unchecked_name),
         "after": block(range.after),
         "to": block(range.to),
         "names": names(&range.names),
@@ -659,11 +673,7 @@ pub(crate) fn viewed(chain: Chain, found: &Viewed, refusal: Option<&Failure>) ->
             "function": untrusted_up_to(200, &call.function.signature()),
             "args": call.args().as_deref().map(outputs),
             "calldata": call.spec.call,
-            "ens": found.resolved.iter().map(|it| json!({
-                "name": untrusted(&it.name),
-                "address": it.address,
-                "checked": false,
-            })).collect::<Vec<_>>(),
+            "ens": unchecked_names(&found.resolved),
         },
         "answer": outcome(call, &found.outcome),
         "tokens": view_tokens(found.checked),

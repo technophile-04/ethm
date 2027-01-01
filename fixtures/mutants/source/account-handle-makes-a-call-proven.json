@@ -1,0 +1,9 @@
+{
+  "about": "A call about an account that was found by an ENS name is called proven when it is asked by the handle.",
+  "file": "crates/ethm-query/src/engine.rs",
+  "find": "self.came_from(&name);",
+  "replace": "let _ = &name;",
+  "package": "ethm-query",
+  "test": "sim",
+  "caught_by": "a_handle_of_an_account_keeps_the_name_it_came_from"
+}

@@ -28,6 +28,7 @@
 - `checks` holds each standard event against its writes, and `check_counts` has how many ended which way.
 - `trust.problem` is there when no newer head could be trusted, and says why.
 - With `--delta`, `since` is where your last look was: `block` is null on the first one, and `reorged` says that its block was undone.
+- `ens` has the ENS name that you asked by, with `"checked": false`: a node alone said whose address it is. It is an object for one contract, a list with each `address` in `tail` and in the `view` of `why`, and null or empty without a name. `--strict` exits 3 for it.
 - `transactions` of a block in `tail --writes` is null when the block did nothing to the contracts you named.
 
 ```console
@@ -37,7 +38,7 @@ $ ethm inspect @w900 --json
 
 ## Views
 
-`why` for a View has its value in `answer`, all it read in `reads`, and in `moves` each block that moved it. `ens` has the names whose address only a node gave. A step of a move has a `cause`: `writes`, with the `idx`, the `transaction` and the `fact_ids` of its `facts`; `clock`; or `fork`, when the rules of the EVM changed. `idx` is the block access index: 0 is before the first transaction, and transaction `n` is `n + 1`. A move whose `steps` is null did happen, and nothing says why.
+`why` for a View has its value in `answer`, all it read in `reads`, and in `moves` each block that moved it. A step of a move has a `cause`: `writes`, with the `idx`, the `transaction` and the `fact_ids` of its `facts`; `clock`; or `fork`, when the rules of the EVM changed. `idx` is the block access index: 0 is before the first transaction, and transaction `n` is `n + 1`. A move whose `steps` is null did happen, and nothing says why.
 
 ## Exit codes
 
@@ -57,7 +58,7 @@ $ ethm inspect @w900 --json
 
 | `type` | When |
 | --- | --- |
-| `block` | A new block, with its counts by class |
+| `block` | A new block, with its counts by class, and in `ens` the names you asked by |
 | `upgrade` | A contract you follow runs other code from here on |
 | `write` | A write, with its handle in `ref` |
 | `reorg` | Blocks after `ancestor` were undone. Drop what you took from them. |

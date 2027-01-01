@@ -1,0 +1,9 @@
+{
+  "about": "The handle of an account that was found by an ENS name passes --strict once the account was seen by its address.",
+  "file": "crates/ethm-daemon/src/session.rs",
+  "find": "held.name = self.held.get(number).and_then(|held| held.name.clone());",
+  "replace": "held.name = None;",
+  "package": "ethm-cli",
+  "test": "chain",
+  "caught_by": "an_account_that_was_found_by_a_name_is_strict_by_its_handle_too"
+}

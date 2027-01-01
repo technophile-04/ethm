@@ -203,21 +203,20 @@ pub(crate) fn card(chain: Chain, card: &Card, cap: Option<usize>) -> Vec<Line> {
         .then(standing(card.block))
         .then(text::since(card.since));
     let news = !card.values.is_empty() || !card.upgrades.is_empty() || card.ran_before.is_some();
+    let by = card.name.as_deref().map(|it| text::resolved(it).into());
     let compared = card.since.is_some_and(|since| since.block.is_some());
     if compared && !news && card.slot_checks.is_empty() && card.contradictions.is_empty() {
         let same = format!(
             " · nothing changed in {}",
             plural(card.unchanged as u64, "value")
         );
-        return vec![header.text(same)];
+        return std::iter::once(header.text(same)).chain(by).collect();
     }
 
     let mut page = Page::new(cap);
     page.push(header);
     // What the command was asked for, and what is wrong, are always printed.
-    if let Some(name) = &card.name {
-        page.push(text::resolved(name));
-    }
+    by.into_iter().for_each(|line| page.push(line));
     for check in &card.slot_checks {
         let text = slot_check(check);
         page.push(match check.verdict {

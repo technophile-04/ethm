@@ -172,6 +172,25 @@ pub enum Answer {
     Written(Box<Written>),
 }
 
+impl Answer {
+    /// The ENS names that addresses in the question were given by. What a node
+    /// said of them is not proven, and a handle of such an account keeps that.
+    pub fn resolved(&self) -> Vec<ResolvedName> {
+        let (address, name) = match self {
+            Self::Shown(Shown::Contract(card)) => (card.account, &card.name),
+            Self::Diff(range) => (range.account, &range.name),
+            Self::Source(found) => (found.identity.account, &found.name),
+            Self::Tail(tail) => return tail.resolved.clone(),
+            Self::Viewed(viewed) => return viewed.resolved.clone(),
+            Self::Shown(Shown::Changes(_)) | Self::Inspected(_) | Self::Written(_) => {
+                return Vec::new();
+            }
+        };
+        let found = name.clone().map(|name| ResolvedName { name, address });
+        found.into_iter().collect()
+    }
+}
+
 /// What stands behind the values of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -393,8 +412,8 @@ pub struct Card {
     pub block: BlockLine,
     /// The account.
     pub account: Address,
-    /// The ENS name it was asked by. A node resolved it and nothing checked
-    /// that.
+    /// The ENS name it was asked by, or that its handle came from. A node
+    /// resolved it and nothing checked that.
     pub name: Option<String>,
     /// The balance in wei.
     pub balance: U256,
@@ -508,6 +527,9 @@ pub struct Tail {
     pub head: Cursor,
     /// The contracts asked about.
     pub contracts: Vec<Address>,
+    /// The ENS names that some of them were asked by. That these are their
+    /// addresses is not proven.
+    pub resolved: Vec<ResolvedName>,
     /// What contracts are called.
     pub names: Names,
     /// The blocks, oldest first.
@@ -525,6 +547,9 @@ pub struct Tail {
 pub struct RangeDiff {
     /// The contract.
     pub account: Address,
+    /// The ENS name it was asked by, or that its handle came from. A node
+    /// resolved it and nothing checked that.
+    pub name: Option<String>,
     /// The state that is compared with: the end of this block.
     pub after: BlockLine,
     /// The last block of the range.
@@ -604,8 +629,8 @@ pub enum Inspected {
 pub struct SourceAnswer {
     /// The block.
     pub block: BlockLine,
-    /// The ENS name it was asked by. A node resolved it and nothing checked
-    /// that.
+    /// The ENS name it was asked by, or that its handle came from. A node
+    /// resolved it and nothing checked that.
     pub name: Option<String>,
     /// What the contract runs there.
     pub identity: CodeIdentity,

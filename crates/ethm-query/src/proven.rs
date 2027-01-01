@@ -43,7 +43,7 @@ pub use answer::{
 pub use memory::{Mark, Memory, Note, Watched};
 
 use crate::{
-    BlockAt, Failed, FailedKind, NamedView, Proofs, SourcePart, SourceWant,
+    BlockAt, Failed, FailedKind, NamedView, Proofs, ResolvedName, SourcePart, SourceWant,
     engine::{Handles, Meant, QueryError},
     no_label,
     source::Sourced,
@@ -120,6 +120,7 @@ struct Proving<'a> {
 
 /// What a handle, an address or a name was resolved to.
 enum Subject {
+    /// An account, with the ENS name that only a node said is its name.
     Account(Address, Option<String>),
     Transaction(B256),
     Write(Box<Fact>),
@@ -315,7 +316,7 @@ impl<'a> Proving<'a> {
             Target::Handle(handle) => {
                 let meant = self.handles.resolve(handle).map_err(QueryError::from)?;
                 match meant {
-                    Meant::Account(account) => Subject::Account(account, None),
+                    Meant::Account(account, name) => Subject::Account(account, name),
                     Meant::Transaction(hash) => {
                         // It may be in another block since, or in none. A
                         // node that does not know it at all says neither.
@@ -355,6 +356,17 @@ impl<'a> Proving<'a> {
             Subject::Account(account, name) => Ok((account, name)),
             _ => Err(Failed::usage("this command takes a contract")),
         }
+    }
+
+    /// The same where a question has several. The ENS name that the address is
+    /// from goes into `resolved`.
+    fn one_account(&self, target: &Target, resolved: &mut Vec<ResolvedName>) -> Result<Address> {
+        let (address, name) = self.account(target)?;
+        let found = name.map(|name| ResolvedName { name, address });
+        let is_new = |it: &ResolvedName| !resolved.contains(it);
+        let found = found.filter(is_new);
+        resolved.extend(found);
+        Ok(address)
     }
 
     fn transaction(&self, hash: B256) -> Result<(Arc<Block>, u32)> {
@@ -961,9 +973,10 @@ impl<'a> Proving<'a> {
         after: Option<Cursor>,
         wait: Duration,
     ) -> Result<Tail> {
+        let mut resolved = Vec::new();
         let mut asked: Vec<Address> = contracts
             .iter()
-            .map(|contract| Ok(self.account(contract)?.0))
+            .map(|contract| self.one_account(contract, &mut resolved))
             .collect::<Result<_>>()?;
         asked.sort_unstable();
         asked.dedup();
@@ -1043,6 +1056,7 @@ impl<'a> Proving<'a> {
             head: reached,
             names: self.names(&asked, StatePoint::end(last.hash()))?,
             contracts: asked,
+            resolved,
             blocks,
             skipped,
             reorg,
@@ -1130,7 +1144,7 @@ impl<'a> Proving<'a> {
         after: Option<BlockAt>,
         last_blocks: Option<u64>,
     ) -> Result<RangeDiff> {
-        let (account, _) = self.account(contract)?;
+        let (account, name) = self.account(contract)?;
         let to = self.asked()?;
         let of = format!("diff {} {account:#x}", self.question.chain);
         let (mark, reorged) = self.baseline(&of)?;
@@ -1172,6 +1186,7 @@ impl<'a> Proving<'a> {
         }
         Ok(RangeDiff {
             account,
+            name,
             after: self.line(&from)?,
             to: self.line(&to)?,
             names: self.names(&[account], StatePoint::end(to.hash()))?,

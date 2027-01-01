@@ -1,0 +1,9 @@
+{
+  "about": "A proven `tail` by an ENS name does not say that a node alone resolved it, and passes --strict.",
+  "file": "crates/ethm-query/src/proven.rs",
+  "find": "            contracts: asked,\n            resolved,\n",
+  "replace": "            contracts: asked,\n            resolved: Vec::new(),\n",
+  "package": "ethm-cli",
+  "test": "chain",
+  "caught_by": "a_tail_by_a_name_is_strict_about_it"
+}

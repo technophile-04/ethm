@@ -187,7 +187,7 @@ struct Session(NamedView);
 impl Handles for Session {
     fn resolve(&self, handle: &str) -> Result<Meant, HandleError> {
         match handle {
-            "@c1" => Ok(Meant::Account(self.0.call.spec.target)),
+            "@c1" => Ok(Meant::Account(self.0.call.spec.target, None)),
             "@v1" => Ok(Meant::View(Box::new(self.0.clone()))),
             _ => Err(HandleError::Gone(format!("{handle} is gone"))),
         }

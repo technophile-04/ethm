@@ -1,0 +1,9 @@
+{
+  "about": "An answer that prints no handle does not say which ENS name its account came from, so a handle from before passes --strict.",
+  "file": "crates/ethm-daemon/src/client.rs",
+  "find": "if things.is_empty() && resolved.is_empty() {",
+  "replace": "if things.is_empty() {",
+  "package": "ethm-cli",
+  "test": "chain",
+  "caught_by": "a_handle_from_before_takes_the_name_of_an_answer_without_handles"
+}

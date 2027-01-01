@@ -122,7 +122,14 @@ fn a_wallet_is_found_by_its_name() {
     // and how what it did is called.
     assert_eq!(trips, 15);
     assert_eq!(answer.trust.values, ValueWord::Rpc);
+    // Its handle keeps this.
+    let [resolved] = &answer.resolved[..] else {
+        panic!("one name was asked for: {:?}", answer.resolved);
+    };
+    assert_eq!(resolved.name, "vitalik.eth");
+    let asked_for = resolved.address;
     let card = wallet(answer);
+    assert_eq!(card.account.address, asked_for);
     assert_eq!(card.ens_name.as_deref(), Some("vitalik.eth"));
     let ens = card.ens.unwrap();
     assert!(ens.resolver.is_some());

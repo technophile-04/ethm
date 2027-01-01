@@ -1,0 +1,17 @@
+{
+  "network": "sepolia",
+  "rpc": "https://ethereum-sepolia-rpc.publicnode.com",
+  "about": "an ENS name on a chain whose headers commit to their change lists, and the contract it stands for",
+  "latest": 12456324,
+  "finalized": 12456324,
+  "blocks": [
+    12456323,
+    12456324
+  ],
+  "commands": [
+    "inspect resolver.eth --block 12456324",
+    "tail resolver.eth --writes --from 12456323 --block 12456324",
+    "diff resolver.eth --writes 12456322..12456324",
+    "tail --writes --from 12456323 --block 12456324"
+  ]
+}

@@ -769,6 +769,26 @@ fn a_handle_of_a_call_keeps_the_names_it_was_asked_with() {
     assert_eq!(is_told(again.unwrap()), first);
 }
 
+/// An account that was found by a name is asked about by its handle, and the
+/// call is no more proven than it was by the name.
+#[test]
+fn a_handle_of_an_account_keeps_the_name_it_came_from() {
+    let proven = where_every_name_is(SENDER);
+    let by_handle = questions::call("USDC", "balanceOf", &["@c1"]);
+    for (name, word) in [
+        (Some("alice.eth"), ValueWord::Rpc),
+        (None, ValueWord::Proven),
+    ] {
+        let session = One(Meant::Account(SENDER, name.map(str::to_owned)));
+        let asked = questions::newest(&session);
+        let answer = proven.engine.call(&by_handle, Some(&proven.state), &asked);
+        let answer = answer.unwrap();
+        assert_eq!(answer.trust.values, word);
+        let names: Vec<&str> = answer.resolved.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(names, Vec::from_iter(name));
+    }
+}
+
 /// A node that answers what a recording has, and beside it what a small chain
 /// says of its contracts.
 struct Beside {

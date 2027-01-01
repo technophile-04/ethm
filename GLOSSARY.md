@@ -95,7 +95,7 @@ The memory of one agent or person: its **Handles**, its baselines for `--delta` 
 _Avoid_: User, connection, profile
 
 **Handle**:
-A short name that a **Session** gives to something it printed: `@c1` for an account, with code or without, `@tx1` for a transaction, `@v1` for a **View**, `@e1` for a **Decoded Event**, `@s1` for a **Simulation** and `@w1` for a storage write. It never comes to name something else.
+A short name that a **Session** gives to something it printed: `@c1` for an account, with code or without, `@tx1` for a transaction, `@v1` for a **View**, `@e1` for a **Decoded Event**, `@s1` for a **Simulation** and `@w1` for a storage write. It never comes to name something else, and it keeps the ENS name that its address came from.
 _Avoid_: Alias, index, id
 
 **Decoded Event**:

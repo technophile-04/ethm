@@ -36,6 +36,8 @@ logs  1 Upgraded matched their writes
 
 `--strict` exits 3 when a value is not proven: it has no `chain`, or a node alone said it. `--strict=dark` does so when the scope has a dark write, and `--strict=unnamed` when any write has no proven name. The answer is printed all the same.
 
+An ENS name in the question fails `--strict` too: a node alone said whose address that is, and the answer says so. So does the handle that came from it, such as `@c1`. The address itself passes.
+
 ```console
 $ ethm tail 0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d --writes --from 4317229 --strict=unnamed
 hoodi blocks 4,317,229..4,317,230 · 0xd5cb…fe1d @c1 EtnaSignalService · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%) · checked · not final

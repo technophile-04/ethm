@@ -18,7 +18,7 @@ impl Command<'_> {
             Target::Transaction(hash) => self.transaction(*hash),
             Target::Handle(handle) => match self.handles.resolve(handle)? {
                 Meant::Transaction(hash) => self.transaction(hash),
-                Meant::Account(_) => self.shown_account(target),
+                Meant::Account(..) => self.shown_account(target),
                 Meant::Write(_) => Err(HandleError::is_a_write(handle).into()),
                 Meant::Event { .. } => self.event_of(handle, None),
                 Meant::Simulation(_) => self.sim_of(handle, None),

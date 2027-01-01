@@ -270,7 +270,7 @@ impl Reader {
         };
         let handles = self
             .client
-            .mint(&self.session, Chain::Hoodi.into(), printed)
+            .mint(&self.session, Chain::Hoodi.into(), printed, Vec::new())
             .unwrap();
         self.told.push(format!(
             "{asked}\n{}\n{handles:?}",

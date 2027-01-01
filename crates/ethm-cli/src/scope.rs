@@ -21,6 +21,8 @@ use crate::{Failure, block, text, words};
 /// commit to. `unverified` says nothing about names, so a checked block
 /// passes it with any number of dark writes, and a block nothing vouches for
 /// fails it with no write at all: that there is none is not proven either.
+/// An ENS name in the question fails it too, since a node alone said whose
+/// address that is.
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Strict {
     Dark,
@@ -228,6 +230,14 @@ struct Tally {
 }
 
 impl Tally {
+    /// Of an answer whose question had this ENS name, if it had one.
+    fn by_name(name: Option<&str>) -> Self {
+        Self {
+            resolved: name.map(words::label_of_name),
+            ..Self::default()
+        }
+    }
+
     fn block(&mut self, block: BlockLine) {
         if block.standing != Standing::Checked && self.unchecked.is_none() {
             self.unchecked = Some((block.number, block.standing));
@@ -306,12 +316,14 @@ fn dark_writes(count: u64) -> String {
     format!("{count} dark write{}", if count == 1 { "" } else { "s" })
 }
 
-/// What an answer about writes itself gives to fail on, if anything.
+/// What an answer about writes itself gives to fail on, if anything. `name` is
+/// the ENS name that it was asked by. It counts where there is no write too.
 pub(crate) fn refusal<'a>(
     scopes: impl IntoIterator<Item = &'a Scope<'a>>,
+    name: Option<&str>,
     policy: Option<Strict>,
 ) -> Option<Failure> {
-    let mut tally = Tally::default();
+    let mut tally = Tally::by_name(name);
     for scope in scopes {
         tally.block(scope.block);
         tally.facts(scope.facts.iter().copied());
@@ -323,7 +335,7 @@ pub(crate) fn refusal<'a>(
 
 /// The same for an account's card: its values, and its recent writes.
 pub(crate) fn card_refusal(card: &Card, policy: Option<Strict>) -> Option<Failure> {
-    let mut tally = Tally::default();
+    let mut tally = Tally::by_name(card.name.as_deref());
     tally.state(card.block, card.values.len());
     if let Some(recent) = card.recent {
         tally.dark = recent.dark;
@@ -370,10 +382,7 @@ pub(crate) fn inspect_refusal(found: &Inspected, policy: Option<Strict>) -> Opti
 /// The same for a View: its value, and the writes that moved it.
 pub(crate) fn viewed_refusal(viewed: &Viewed, policy: Option<Strict>) -> Option<Failure> {
     let name = viewed.resolved.first();
-    let mut tally = Tally {
-        resolved: name.map(|it| words::label_of_name(&it.name)),
-        ..Tally::default()
-    };
+    let mut tally = Tally::by_name(name.map(|it| it.name.as_str()));
     if viewed.checked {
         tally.state(viewed.block, 1);
     } else {
@@ -412,10 +421,7 @@ pub(crate) fn written_refusal(written: &Written, policy: Option<Strict>) -> Opti
 
 /// The same for source, whose code is proven from the header.
 pub(crate) fn source_refusal(found: &SourceAnswer, policy: Option<Strict>) -> Option<Failure> {
-    let mut tally = Tally {
-        resolved: found.name.as_deref().map(words::label_of_name),
-        ..Tally::default()
-    };
+    let mut tally = Tally::by_name(found.name.as_deref());
     tally.state(found.block, 0);
     tally.refusal(policy)
 }

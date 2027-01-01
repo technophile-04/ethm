@@ -16,7 +16,7 @@ use std::{
 use alloy_primitives::{Address, B256};
 use ethm_providers::ChainId;
 use ethm_query::{
-    Failed, FailedKind, NamedView,
+    Failed, FailedKind, NamedView, ResolvedName,
     proven::{Memory, Note, Thing},
 };
 use ethm_state::write_private;
@@ -34,6 +34,10 @@ struct Held {
     #[serde(rename = "network")]
     chain: ChainId,
     thing: Thing,
+    /// The ENS name that a node said an account has. The handle keeps it, so
+    /// that what only a node said is not taken for proven later on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     /// The session's clock when it was last printed or used.
     used: u64,
 }
@@ -66,15 +70,24 @@ impl Table {
             .collect();
     }
 
+    fn of_account(&mut self, chain: ChainId, account: Address) -> Option<&mut Held> {
+        let key = (chain, Thing::Account(account).key(chain));
+        self.held.get_mut(self.numbers.get(&key)?)
+    }
+
     fn give(&mut self, chain: ChainId, thing: Thing, now: u64) -> u32 {
         let most = most(&thing);
         let key = (chain, thing.key(chain));
         let mut held = Held {
             chain,
             thing,
+            name: None,
             used: now,
         };
         if let Some(number) = self.numbers.get(&key) {
+            // An answer that shows the account again does not say that the
+            // handle never had it from a name.
+            held.name = self.held.get(number).and_then(|held| held.name.clone());
             // A call written without its return types is the same View, and
             // says nothing against those that are known. The word for who named
             // them stays with them.
@@ -269,6 +282,22 @@ impl Session {
             .collect()
     }
 
+    /// Keeps with the handles of accounts the ENS names that a question had
+    /// them from. An account that has no handle needs none.
+    pub(crate) fn came_from(&mut self, chain: ChainId, resolved: Vec<ResolvedName>) {
+        for it in resolved {
+            if let Some(held) = self.accounts.of_account(chain, it.address) {
+                held.name = Some(it.name);
+                self.changed = true;
+            }
+        }
+    }
+
+    /// The ENS name that the handle of an account came from.
+    pub(crate) fn name_of(&mut self, chain: ChainId, account: Address) -> Option<String> {
+        self.accounts.of_account(chain, account)?.name.clone()
+    }
+
     /// What a handle names. Whether its block still stands is the caller's
     /// question.
     pub(crate) fn resolve(&mut self, handle: &str, chain: ChainId) -> Result<Thing, Failed> {
@@ -457,6 +486,37 @@ mod tests {
         let old = serde_json::to_string(&plain).unwrap();
         assert!(!old.contains("resolved"), "{old}");
         assert_eq!(serde_json::from_str::<Thing>(&old).unwrap(), plain);
+    }
+
+    #[test]
+    fn an_account_keeps_the_name_that_it_came_from() {
+        let dir = scratch("named");
+        let file = dir.join("default.json");
+        let mut session = Session::open(&file).unwrap();
+        let address = Address::from_word(U256::from(1).into());
+        let name = |name: &str| {
+            vec![ResolvedName {
+                name: name.into(),
+                address,
+            }]
+        };
+        // One that was not printed has no handle to keep it with.
+        session.came_from(HOODI, name("early.eth"));
+        session.mint(HOODI, vec![account(1), account(2)]);
+        assert_eq!(session.name_of(HOODI, address), None);
+        session.came_from(HOODI, name("alice.eth"));
+        // Seen again by its address, by a daemon that was started again.
+        session.mint(HOODI, vec![account(1)]);
+        session.save(&file).unwrap();
+        let mut session = Session::open(&file).unwrap();
+        let alice = Some("alice.eth".to_owned());
+        assert_eq!(session.name_of(HOODI, address), alice);
+        session.mint(SEPOLIA, vec![account(1)]);
+        assert_eq!(session.name_of(SEPOLIA, address), None);
+        // A file from before that has no name in it, and opens.
+        let whole = serde_json::to_value(&session).unwrap();
+        assert!(whole["accounts"]["held"]["2"].get("name").is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

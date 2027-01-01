@@ -19,7 +19,9 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, U256, keccak256};
-use common::{GETTERS, HOODI, LEGACY, MAINNET, PROXY, SEPOLIA, User, VIEWS, budget, root};
+use common::{
+    GETTERS, HOODI, LEGACY, MAINNET, PROXY, Ran, SEPOLIA, SEPOLIA_ENS, User, VIEWS, budget, root,
+};
 use ethm_eip8317::Layout;
 use ethm_state::{Chain, FixtureBackend};
 use serde_json::{Value, json};
@@ -1526,7 +1528,7 @@ fn stopping_and_asking_for_status_start_nothing() {
     user.text(&["inspect", PROXY]);
     let status = user.text(&["daemon", "status"]);
     for part in [
-        "protocol 11",
+        "protocol 12",
         "default",
         "hoodi",
         "recording hoodi-upgrade",
@@ -1618,4 +1620,192 @@ fn a_view_that_was_found_by_a_name_is_strict_by_its_handle_too() {
     assert_eq!(refused(&["why", "@v1"]), said);
     let object = user.run(&["why", "@v1", "--json"]).json();
     assert!(object.to_string().contains("ens.eth"), "{object}");
+}
+
+fn shown_of(name: &str) -> String {
+    format!("name    {name} · resolved by the node, not checked")
+}
+
+/// Runs a command with `--strict`. It has to print its answer and turn it down
+/// for this ENS name alone.
+fn turned_down_for(user: &User, name: &str, line: &[&str]) -> Ran {
+    let ran = user.run(&[line, &["--strict"]].concat());
+    assert_eq!(ran.code, 3, "{line:?}: {}", ran.shown());
+    let (answer, error) = match line.contains(&"--json") {
+        true => (format!("\"text\":\"{name}\""), &ran.stdout),
+        false => (shown_of(name), &ran.stderr),
+    };
+    assert!(ran.stdout.contains(&answer), "{line:?}: {}", ran.shown());
+    let said = format!("the address of {name} is what a node said");
+    assert!(error.contains(&said), "{line:?}: {}", ran.shown());
+    ran
+}
+
+/// The contract that a Sepolia node gave for `resolver.eth`.
+const RESOLVER: &str = "0x8948458626811dd0c23eb25cc74291247077cc51";
+
+#[test]
+fn a_card_that_was_found_by_a_name_is_strict_about_it() {
+    let user = User::on(MAINNET);
+    for verb in ["show", "inspect"] {
+        turned_down_for(&user, "ens.eth", &[verb, "ens.eth"]);
+        let object = turned_down_for(&user, "ens.eth", &[verb, "ens.eth", "--json"]).json();
+        assert_eq!(object["ok"], false);
+        assert_eq!(object["data"]["ens"]["checked"], false);
+    }
+    // What did not change is still of the same name.
+    user.text(&["inspect", "ens.eth", "--delta"]);
+    let again = turned_down_for(&user, "ens.eth", &["inspect", "ens.eth", "--delta"]);
+    assert!(
+        again.stdout.contains("nothing changed"),
+        "{}",
+        again.shown()
+    );
+
+    // Without the policy it is the same answer, and it says so too.
+    assert!(
+        user.text(&["inspect", "ens.eth"])
+            .contains(&shown_of("ens.eth"))
+    );
+    let object = user.run(&["inspect", "ens.eth", "--json"]).json();
+    let account = object["data"]["account"].as_str().unwrap();
+    for verb in ["show", "inspect"] {
+        let ran = user.run(&[verb, account, "--strict"]);
+        assert_eq!(ran.code, 0, "{}", ran.shown());
+        assert!(!ran.stdout.contains("ens.eth"), "{}", ran.shown());
+    }
+}
+
+#[test]
+fn a_tail_by_a_name_is_strict_about_it() {
+    let user = User::on(SEPOLIA_ENS);
+    let refused = |line: &[&str]| turned_down_for(&user, "resolver.eth", line);
+    let tail = ["tail", "resolver.eth", "--writes"];
+    let range = [&tail[..], &["--last", "2"]].concat();
+    refused(&range);
+    let object = refused(&[&range[..], &["--json"]].concat()).json();
+    let ens = &object["data"]["ens"][0];
+    assert_eq!(ens["address"].as_str().unwrap(), RESOLVER);
+    assert_eq!(ens["checked"], false);
+
+    // That nothing came since the last look is said of the same account.
+    for more in [&[][..], &["--delta"]] {
+        let none = refused(&[&tail[..], more].concat());
+        assert!(none.stdout.contains("no new block"), "{}", none.shown());
+    }
+    // A follower that is strict stops after the first look.
+    let line = [&range[..], &["--follow", "--json", "--strict"]].concat();
+    let ran = user.run(&line);
+    assert_eq!(ran.code, 3, "{}", ran.shown());
+    let lines: Vec<Value> = ran
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let block = lines.iter().find(|line| line["type"] == "block").unwrap();
+    assert_eq!(block["ens"][0]["name"]["text"], "resolver.eth");
+    assert_eq!(lines.last().unwrap()["type"], "error");
+
+    let ran = user.run(&["tail", RESOLVER, "--writes", "--last", "2", "--strict"]);
+    assert_eq!(ran.code, 0, "{}", ran.shown());
+}
+
+#[test]
+fn a_diff_by_a_name_is_strict_about_it() {
+    let user = User::on(SEPOLIA_ENS);
+    let refused = |line: &[&str]| turned_down_for(&user, "resolver.eth", line);
+    let diff = ["diff", "resolver.eth", "--writes", "--last", "2"];
+    refused(&diff);
+    let object = refused(&[&diff[..], &["--json"]].concat()).json();
+    assert_eq!(object["data"]["ens"]["name"]["text"], "resolver.eth");
+    assert_eq!(object["data"]["ens"]["checked"], false);
+
+    user.text(&["diff", "resolver.eth", "--delta"]);
+    let same = refused(&["diff", "resolver.eth", "--delta"]);
+    assert!(same.stdout.contains("nothing changed"), "{}", same.shown());
+
+    let ran = user.run(&["diff", RESOLVER, "--writes", "--last", "2", "--strict"]);
+    assert_eq!(ran.code, 0, "{}", ran.shown());
+}
+
+/// The handle stands for the account that a node gave for the name, so what it
+/// is asked about later is no better than the first answer.
+#[test]
+fn an_account_that_was_found_by_a_name_is_strict_by_its_handle_too() {
+    let cards: &[&[&str]] = &[
+        &["show", "@c1"],
+        &["inspect", "@c1"],
+        &["source", "@c1"],
+        &["why", "@c1", "owner()(address)"],
+    ];
+    let writes: &[&[&str]] = &[
+        &["inspect", "@c1"],
+        &["tail", "@c1", "--writes", "--last", "2"],
+        &["diff", "@c1", "--writes", "--last", "2"],
+    ];
+    for (chain, name, first, by_handle) in [
+        (MAINNET, "ens.eth", &["inspect", "ens.eth"][..], cards),
+        (MAINNET, "ens.eth", &["source", "ens.eth"], cards),
+        (
+            SEPOLIA_ENS,
+            "resolver.eth",
+            &["tail", "resolver.eth", "--writes", "--last", "2"],
+            writes,
+        ),
+        (
+            SEPOLIA_ENS,
+            "resolver.eth",
+            &["diff", "resolver.eth", "--writes", "--last", "2"],
+            writes,
+        ),
+    ] {
+        let user = User::on(chain);
+        user.text(first);
+        for line in by_handle {
+            turned_down_for(&user, name, line);
+        }
+        // By its address nothing is left to a node, and the handle that both
+        // have is still the one that came from the name.
+        let object = user.run(&["inspect", "@c1", "--json"]).json();
+        let account = object["data"]["account"].as_str().unwrap();
+        let ran = user.run(&["inspect", account, "--strict"]);
+        assert_eq!(ran.code, 0, "{}", ran.shown());
+        assert!(ran.stdout.contains("@c1"), "{}", ran.shown());
+        user.text(&["daemon", "stop"]);
+        for line in by_handle {
+            turned_down_for(&user, name, line);
+        }
+    }
+}
+
+/// An account that was seen by its address first has one handle, also when the
+/// answer that gives it a name prints none.
+#[test]
+fn a_handle_from_before_takes_the_name_of_an_answer_without_handles() {
+    for (chain, name, line) in [
+        (MAINNET, "ens.eth", &["source", "ens.eth", "--json"][..]),
+        (
+            SEPOLIA_ENS,
+            "resolver.eth",
+            &["tail", "resolver.eth", "--writes", "--last", "2", "--json"],
+        ),
+        (
+            SEPOLIA_ENS,
+            "resolver.eth",
+            &["diff", "resolver.eth", "--writes", "--last", "2", "--json"],
+        ),
+    ] {
+        let user = User::on(chain);
+        let account = match chain == MAINNET {
+            true => "0xfe89cc7abb2c4183683ab71653c4cdc9b02d44b7",
+            false => RESOLVER,
+        };
+        user.text(&["inspect", account]);
+        let ran = user.run(&["inspect", "@c1", "--strict"]);
+        assert_eq!(ran.code, 0, "{}", ran.shown());
+        let object = turned_down_for(&user, name, line).json();
+        assert_eq!(object["refs"], json!({}), "{object}");
+        user.text(&["daemon", "stop"]);
+        turned_down_for(&user, name, &["inspect", "@c1"]);
+    }
 }

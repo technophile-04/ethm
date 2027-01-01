@@ -7,8 +7,8 @@
 use alloy_primitives::{U256, U512, hex};
 use ethm_core::Class;
 use ethm_core::json::{decimal, untrusted, untrusted_up_to};
-use ethm_daemon::Thing;
 use ethm_providers::{ChainId, NameOrigin};
+use ethm_query::proven::Thing;
 use ethm_query::{
     ActivityLine, Allowed, Amount, Answer, Approval, At, BlockCard, Blocks, CallCard, Called,
     CodeCard, Compared, ContractCard, Data, DecodedError, DecodedEvent, DiffCard, Difference,

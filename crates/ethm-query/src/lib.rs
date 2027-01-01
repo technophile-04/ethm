@@ -41,8 +41,10 @@ mod decode;
 mod diff;
 mod engine;
 mod events;
+mod failed;
 mod known;
 mod logs;
+pub mod proven;
 mod replay;
 mod show;
 mod sim;
@@ -70,6 +72,7 @@ pub use diff::{DiffAsked, USUAL_DIFF};
 pub use engine::{
     Asked, Engine, HandleError, Handles, Meant, NoHandles, QueryError, Sources, no_label,
 };
+pub use failed::{Failed, FailedKind};
 pub use logs::{BlocksAsked, Last, LogsAsked, LogsForm, MOST_EVENTS, MOST_WHOLE, USUAL_BLOCKS};
 pub use replay::ReplayCard;
 pub use sim::{

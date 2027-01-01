@@ -2,8 +2,8 @@
 //! the transaction behind it.
 
 use ethm_core::{Fact, FactKind};
-use ethm_daemon::{Moved, Thing, Viewed, Written};
 use ethm_eip8317::ValueKind;
+use ethm_query::proven::{Moved, Thing, Viewed, Written};
 use ethm_state::Chain;
 use ethm_views::{Cause, CauseStep, Outcome, Output, Value, ViewCall};
 
@@ -556,8 +556,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use alloy_primitives::{Address, B256, U256};
-    use ethm_daemon::{BlockLine, Cursor, Names};
     use ethm_query::ResolvedName;
+    use ethm_query::proven::{BlockLine, Cursor, Names};
     use ethm_state::StatePoint;
     use ethm_views::{EnvReads, ReadSet, ViewDelta, function};
 
@@ -615,7 +615,7 @@ mod tests {
                 number: last.block.number,
                 hash: last.block.hash,
                 finalized: true,
-                standing: ethm_daemon::Standing::Checked,
+                standing: ethm_query::proven::Standing::Checked,
             },
             call: ViewCall::new(Address::ZERO, function, &[]).unwrap(),
             outcome: last.delta.new.clone(),

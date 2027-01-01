@@ -5,8 +5,8 @@ mod tried;
 
 use std::collections::BTreeMap;
 
-use ethm_daemon::Thing;
 use ethm_providers::{ChainId, NameOrigin};
+use ethm_query::proven::Thing;
 use ethm_query::{
     ActivityCard, Answer, At, BlockCard, Called, CodeCard, ContractCard, Data, DecodedError,
     DecodedEvent, EnsCard, Followed, Found, Further, GroupKey, NamedView, Older, Primary, Recent,

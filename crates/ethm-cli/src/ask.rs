@@ -14,15 +14,18 @@ use std::{
 use alloy_primitives::{B256, U256};
 use ethm_core::{Class, Fact};
 use ethm_daemon::{
-    Answer, Baseline, Build, Client, ConnectError, Cursor, Failed, FailedKind, GivenFile,
-    GivenLayout, Home, Query, Question, Read, RegistryAt, Reply, Request, Shown, SlotVerdict,
-    SourceWant, TAIL, Tail, Target, Thing, Verb, Why,
+    Build, Client, ConnectError, GivenFile, Home, Query, Question, Read, RegistryAt, Reply, Request,
 };
 use ethm_providers::{BlockRef, ChainId, GivenAbi, MAINNET, NodeChoice, Pinned};
+use ethm_query::proven::{
+    self, Answer, Baseline, Cursor, GivenLayout, Shown, SlotVerdict, SourceWant, TAIL, Tail,
+    Target, Thing, Verb, Why,
+};
 use ethm_query::{
     BlockAt, BlocksAsked, CallText, Calls, Data, DiffAsked, Does, Function, Last, LogsAsked,
     LogsForm, SimAsked, TailAsked, TxText, WhyAsked,
 };
+use ethm_query::{Failed, FailedKind};
 use ethm_registry::Registry;
 use ethm_state::{Chain, Endpoints};
 use serde_json::{Value, json};
@@ -868,7 +871,7 @@ impl<'a> Ask<'a> {
             return None;
         }
         let mut read = self.read_on(chain, verb, None, &[]).ok()?;
-        read.block = BlockRef::Hash(last).into();
+        read.question.block = BlockRef::Hash(last).into();
         read.is_beside = true;
         let within = self.left(Some(WRITES)).map(|it| it.min(WRITES));
         let until = within.map(|it| Instant::now() + it);
@@ -1000,18 +1003,20 @@ impl<'a> Ask<'a> {
         }
         Ok(Read {
             session: self.session.clone(),
-            chain,
             endpoints: self.endpoints(chain)?,
             registry: registry(globals)?,
-            layouts: given(files)?,
-            block: block.or(globals.block).unwrap_or_default(),
-            delta: match (globals.delta, globals.full) {
-                (false, _) => Baseline::Ignore,
-                (true, false) => Baseline::Since,
-                (true, true) => Baseline::Reset,
-            },
             is_beside: false,
-            verb,
+            question: proven::Question {
+                chain,
+                layouts: given(files)?,
+                block: block.or(globals.block).unwrap_or_default(),
+                delta: match (globals.delta, globals.full) {
+                    (false, _) => Baseline::Ignore,
+                    (true, false) => Baseline::Since,
+                    (true, true) => Baseline::Reset,
+                },
+                verb,
+            },
         })
     }
 

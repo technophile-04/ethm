@@ -18,12 +18,12 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, address};
-use ethm_daemon::{
-    Answer, Baseline, Build, Client, ConnectError, Home, Read, Reply, Request, SourceWant, Target,
-    Thing, Verb, Why, serve,
-};
+use ethm_daemon::{Build, Client, ConnectError, Home, Read, Reply, Request, serve};
 use ethm_providers::BlockRef;
-use ethm_query::BlockAt;
+use ethm_query::{
+    BlockAt,
+    proven::{Answer, Baseline, Question, SourceWant, Target, Thing, Verb, Why},
+};
 use ethm_state::{Chain, Endpoints, FixtureBackend};
 use serde_json::json;
 
@@ -229,19 +229,21 @@ impl Reader {
         ];
         let read = Read {
             session: self.session.clone(),
-            chain: Chain::Hoodi,
             endpoints: Endpoints {
                 rpc: Some(self.rpc.clone()),
                 ..Endpoints::default()
             },
             registry: None,
-            layouts: Vec::new(),
-            block: BlockAt::default(),
-            delta: delta[self.numbers.next(4)],
             is_beside: false,
-            verb,
+            question: Question {
+                chain: Chain::Hoodi,
+                layouts: Vec::new(),
+                block: BlockAt::default(),
+                delta: delta[self.numbers.next(4)],
+                verb,
+            },
         };
-        let asked = format!("{:?} {:?}", read.delta, read.verb);
+        let asked = format!("{:?} {:?}", read.question.delta, read.question.verb);
         let reply = self.client.ask(&Request::Read(Box::new(read))).unwrap();
         // What a reader prints gets a handle.
         let printed: Vec<Thing> = match &reply {

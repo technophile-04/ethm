@@ -5,8 +5,8 @@ use std::{path::PathBuf, time::Duration};
 use alloy_primitives::{B256, U256};
 use clap::{Parser, Subcommand, ValueEnum};
 use ethm_core::Class;
-use ethm_daemon::Target;
 use ethm_providers::ChainId;
+use ethm_query::proven::Target;
 use ethm_query::{BlockAt, Last, OutputSelector};
 
 use crate::{Failure, line::Color, scope::Strict, text, words};

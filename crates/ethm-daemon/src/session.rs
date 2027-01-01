@@ -11,17 +11,19 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
     path::Path,
+    sync::Mutex,
 };
 
-use alloy_primitives::{Address, B256, Bytes, U256};
-use ethm_core::ValueGrade;
+use alloy_primitives::{Address, B256};
 use ethm_providers::ChainId;
-use ethm_query::NamedView;
-use ethm_state::{StatePoint, write_private};
-use ethm_views::{Outcome, ReadSet, ViewEval};
+use ethm_query::{
+    Failed, FailedKind, NamedView,
+    proven::{Cursor, Mark, Memory, Note, Thing, Watched},
+};
+use ethm_state::write_private;
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{Cursor, Failed, FailedKind, Thing};
+use crate::server::held;
 
 /// The most handles of one kind. The one that was unused longest goes first.
 const MAX_HANDLES: usize = 10_000;
@@ -53,46 +55,6 @@ struct Table {
     numbers: HashMap<(ChainId, B256), u32>,
 }
 
-/// What a thing is, whatever is known about it. A write keeps its handle and
-/// its baseline when a layout gives it a name, and a View when the types it
-/// returns become known.
-pub(crate) fn key(chain: ChainId, thing: &Thing) -> B256 {
-    match thing {
-        Thing::Account(account) => account.into_word(),
-        Thing::Transaction(hash) => *hash,
-        Thing::Event {
-            block,
-            transaction,
-            index,
-        } => alloy_primitives::keccak256(
-            [
-                block.as_slice(),
-                transaction.as_slice(),
-                &index.to_be_bytes(),
-            ]
-            .concat(),
-        ),
-        Thing::View(view) => view.call.spec.id(chain.0),
-        Thing::Simulation(spec) => {
-            let whole = serde_json::to_vec(spec).expect("it has no map with other keys than text");
-            alloy_primitives::keccak256(whole)
-        }
-        Thing::Write(fact) => alloy_primitives::keccak256(
-            [
-                fact.at.block_hash.as_slice(),
-                &fact.at.idx.to_be_bytes(),
-                fact.account.as_slice(),
-                &[fact.kind.tag()],
-                &fact
-                    .storage()
-                    .map_or(U256::ZERO, |storage| storage.slot)
-                    .to_be_bytes::<32>(),
-            ]
-            .concat(),
-        ),
-    }
-}
-
 /// How many handles of its kind there are at most.
 fn most(thing: &Thing) -> usize {
     match thing {
@@ -106,13 +68,13 @@ impl Table {
         self.numbers = self
             .held
             .iter()
-            .map(|(number, held)| ((held.chain, key(held.chain, &held.thing)), *number))
+            .map(|(number, held)| ((held.chain, held.thing.key(held.chain)), *number))
             .collect();
     }
 
     fn give(&mut self, chain: ChainId, thing: Thing, now: u64) -> u32 {
         let most = most(&thing);
-        let key = (chain, key(chain, &thing));
+        let key = (chain, thing.key(chain));
         let mut held = Held {
             chain,
             thing,
@@ -154,54 +116,10 @@ impl Table {
                 .map(|(number, _)| *number)
             && let Some(gone) = self.held.remove(&oldest)
         {
-            let key = self::key(gone.chain, &gone.thing);
+            let key = gone.thing.key(gone.chain);
             self.numbers.remove(&(gone.chain, key));
         }
         self.last
-    }
-}
-
-/// Where a session last looked at something with `--delta`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Mark {
-    pub(crate) at: Cursor,
-    /// The values seen there, by a name of the verb's own.
-    pub(crate) values: BTreeMap<String, Bytes>,
-}
-
-/// A View as a session last saw it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Watched {
-    pub(crate) at: Cursor,
-    outcome: Outcome,
-    reads: ReadSet,
-    checked: bool,
-}
-
-impl Watched {
-    /// `eval` is the View at the end of the block `at`.
-    pub(crate) fn new(at: Cursor, eval: &ViewEval) -> Self {
-        Self {
-            at,
-            outcome: eval.outcome.clone(),
-            reads: eval.reads.clone(),
-            checked: eval.inputs == ValueGrade::Chain,
-        }
-    }
-
-    /// The run it was seen in, without what that hashed.
-    pub(crate) fn eval(&self) -> ViewEval {
-        ViewEval {
-            at: StatePoint::end(self.at.hash),
-            outcome: self.outcome.clone(),
-            reads: self.reads.clone(),
-            inputs: if self.checked {
-                ValueGrade::Chain
-            } else {
-                ValueGrade::Unverified
-            },
-            preimages: BTreeMap::new(),
-        }
     }
 }
 
@@ -218,20 +136,6 @@ struct Places {
     /// none.
     #[serde(default)]
     views: BTreeMap<String, Watched>,
-}
-
-/// Something an answer shows, for the session to remember once the reader
-/// has that answer. Until then a second try must find everything as it was.
-#[derive(Clone, Debug)]
-pub(crate) enum Note {
-    /// A `tail` read up to here.
-    Cursor(String, Cursor),
-    /// A verb with `--delta` looked at a target here.
-    Mark(String, Mark),
-    /// An account ran this code at the end of a block.
-    Ran(String, u64, B256),
-    /// A View was shown at the end of a block.
-    Watched(String, Box<Watched>),
 }
 
 /// One session.
@@ -275,16 +179,9 @@ pub(crate) fn check_name(name: &str) -> Result<(), Failed> {
     if (1..=64).contains(&name.len()) && name.bytes().all(plain) && !name.starts_with('.') {
         return Ok(());
     }
-    Err(usage(
+    Err(Failed::usage(
         "a session name is 1 to 64 letters, digits, dots, dashes and underscores, and does not start with a dot",
     ))
-}
-
-pub(crate) fn usage(message: impl Into<String>) -> Failed {
-    Failed {
-        kind: FailedKind::Usage,
-        message: message.into(),
-    }
 }
 
 impl Session {
@@ -427,7 +324,7 @@ impl Session {
     /// question.
     pub(crate) fn resolve(&mut self, handle: &str, chain: ChainId) -> Result<Thing, Failed> {
         let unknown = || {
-            usage(format!(
+            Failed::usage(format!(
                 "no handle {handle} in this session: show, call, sim, logs, tail, diff and why print the ones there are"
             ))
         };
@@ -461,7 +358,7 @@ impl Session {
             });
         };
         if held.chain != chain {
-            return Err(usage(format!(
+            return Err(Failed::usage(format!(
                 "{handle} is on {}, and this command reads {chain}",
                 held.chain
             )));
@@ -502,25 +399,38 @@ impl Session {
     pub(crate) fn cursor(&self, tail: &str) -> Option<Cursor> {
         self.places.cursors.get(tail).copied()
     }
+}
 
-    pub(crate) fn mark(&self, of: &str) -> Option<&Mark> {
-        self.places.marks.get(of)
+/// A session as an answer reads it. It is locked for a moment at a time, and
+/// never while something is fetched.
+pub(crate) struct Remembered<'a>(pub(crate) &'a Mutex<Session>);
+
+impl Memory for Remembered<'_> {
+    fn resolve(&self, handle: &str, chain: ChainId) -> Result<Thing, Failed> {
+        held(self.0).resolve(handle, chain)
     }
 
-    pub(crate) fn watched(&self, view: &str) -> Option<&Watched> {
-        self.places.views.get(view)
+    fn cursor(&self, tail: &str) -> Option<Cursor> {
+        held(self.0).cursor(tail)
     }
 
-    /// What the last look at an account saw it run, when that was other code
-    /// and no later block.
-    pub(crate) fn ran(&self, account: &str, block: u64, code_hash: B256) -> Option<(u64, B256)> {
-        let before = self.places.ran.get(account).copied();
+    fn mark(&self, of: &str) -> Option<Mark> {
+        held(self.0).places.marks.get(of).cloned()
+    }
+
+    fn watched(&self, view: &str) -> Option<Watched> {
+        held(self.0).places.views.get(view).cloned()
+    }
+
+    fn ran(&self, account: &str, block: u64, code_hash: B256) -> Option<(u64, B256)> {
+        let before = held(self.0).places.ran.get(account).copied();
         before.filter(|(seen, ran)| *seen <= block && *ran != code_hash)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::U256;
     use ethm_providers::NameOrigin;
 
     use super::*;

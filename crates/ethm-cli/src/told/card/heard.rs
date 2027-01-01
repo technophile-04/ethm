@@ -17,7 +17,7 @@ use crate::{
     },
     words::{Room, grouped, label, label_of_name},
 };
-use ethm_daemon::Thing;
+use ethm_query::proven::Thing;
 
 /// The room that the lines after the rows take: what to do next, and what was
 /// left out.

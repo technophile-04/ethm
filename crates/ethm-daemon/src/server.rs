@@ -15,17 +15,20 @@ use std::{
 };
 
 use ethm_providers::{Labels, in_parallel};
+use ethm_query::{
+    Failed, FailedKind,
+    proven::{self, Answered, BlockLine, Note},
+};
 use ethm_registry::{Pinned, Registry};
 use ethm_state::{Chain, Endpoints, OpenError};
 
 use crate::{
-    answer::{Answered, OpenChain, Reader, line},
+    chain::OpenChain,
     home::Home,
     protocol::{
-        ChainLine, Failed, FailedKind, PROTOCOL, Read, RegistryAt, RegistryLine, Reply, Request,
-        SessionLine, Status,
+        ChainLine, PROTOCOL, Read, RegistryAt, RegistryLine, Reply, Request, SessionLine, Status,
     },
-    session::{Note, Session, check_name, usage},
+    session::{Remembered, Session, check_name},
     told::Told,
     wire::{MAX_REPLY, MAX_REQUEST, Wire},
 };
@@ -314,16 +317,17 @@ impl Server {
         match request {
             Request::Read(read) => {
                 let session = self.session(&read.session)?;
-                let mut chain = self.chain(read.chain, &read.endpoints)?;
+                let mut chain = self.chain(read.question.chain, &read.endpoints)?;
                 if read.is_beside {
                     chain = chain.at_hand();
                 }
                 let registry = self.registry(&read)?;
                 let registry = pinned(registry.as_deref())?;
-                let own = self.home.labels(read.chain.into());
-                let labels = Labels::open(read.chain.chain_id(), Some(&own), None)
-                    .map_err(|error| usage(error.to_string()))?;
-                let (reply, notes) = answered(&chain, &session, &read, &labels, registry)?;
+                let asked = &read.question;
+                let own = self.home.labels(asked.chain.into());
+                let labels = Labels::open(asked.chain.chain_id(), Some(&own), None)
+                    .map_err(|error| Failed::usage(error.to_string()))?;
+                let (reply, notes) = answered(&chain, &session, asked, &labels, registry)?;
                 let reply = encode(&reply)?;
                 held(&session).keep(notes, &self.home.session(&read.session))?;
                 Ok(reply)
@@ -378,7 +382,7 @@ impl Server {
         // Opening sends nothing, so two clients at once cost nothing.
         let cache = self.home.chain(chain);
         let state = from.open(chain, &cache).map_err(|error| match error {
-            OpenError::Url => usage(error.to_string()),
+            OpenError::Url => Failed::usage(error.to_string()),
             OpenError::Recording(_) => Failed {
                 kind: FailedKind::Missing,
                 message: error.to_string(),
@@ -402,7 +406,7 @@ impl Server {
         }
         // This reads nothing yet, and what can be wrong is the address.
         let registry = Registry::open(&key.at, key.root, &self.home.registry())
-            .map_err(|error| usage(error.to_string()))?;
+            .map_err(|error| Failed::usage(error.to_string()))?;
         if registries.len() >= MAX_STATES {
             registries.retain(|_, one| Arc::strong_count(one) > 1);
         }
@@ -432,7 +436,7 @@ impl Server {
                 backend: state.capabilities().name,
                 problem: head.as_ref().ok().and_then(|head| head.problem.clone()),
                 head: head
-                    .map(|head| line(&head, &head.latest, head.trusted))
+                    .map(|head| BlockLine::of(&head, &head.latest, head.trusted))
                     .map_err(|error| error.to_string()),
                 trust: state.trust(),
                 store: state.store_size(),
@@ -472,7 +476,7 @@ fn internal(message: &str) -> Failed {
 fn encode(reply: &Reply) -> Result<Vec<u8>, Failed> {
     let mut bytes = serde_json::to_vec(reply).map_err(|error| internal(&error.to_string()))?;
     if bytes.len() > MAX_REPLY {
-        return Err(usage(format!(
+        return Err(Failed::usage(format!(
             "the answer is {} MiB, and at most {} fit: ask for fewer blocks, or for one contract",
             bytes.len() >> 20,
             MAX_REPLY >> 20
@@ -490,16 +494,22 @@ fn encode(reply: &Reply) -> Result<Vec<u8>, Failed> {
 fn answered(
     chain: &OpenChain,
     session: &Mutex<Session>,
-    read: &Read,
+    question: &proven::Question,
     labels: &Labels,
     (registry, no_registry): (Option<Arc<Pinned>>, Option<String>),
 ) -> Result<(Reply, Vec<Note>), Failed> {
-    let reader = Reader::new(chain, session, read, labels, registry, no_registry)?;
     let Answered {
         answer,
         problem,
         notes,
-    } = reader.answer()?;
+    } = proven::answer(
+        chain.proofs(),
+        &Remembered(session),
+        question,
+        labels,
+        registry,
+        no_registry,
+    )?;
     Ok((Reply::Answer { answer, problem }, notes))
 }
 
@@ -512,14 +522,16 @@ mod tests {
     };
 
     use alloy_primitives::{Address, address};
-    use ethm_query::BlockAt;
+    use ethm_query::{
+        BlockAt,
+        proven::{Baseline, Question, Target, Verb},
+    };
     use ethm_state::{
         Anchor, BackendError, FixtureBackend, HeadTrust, RecordedHead, State, Store, TrustError,
         TrustedHead,
     };
 
     use super::*;
-    use crate::protocol::{Baseline, Target, Verb};
 
     /// The proxy that the recording is about.
     const PROXY: Address = address!("d5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d");
@@ -597,16 +609,12 @@ mod tests {
     }
 
     /// Asks what the proxy did in the newest block.
-    fn tail() -> Read {
-        Read {
-            session: "test".into(),
+    fn tail() -> Question {
+        Question {
             chain: Chain::Hoodi,
-            endpoints: Endpoints::default(),
-            registry: None,
             layouts: Vec::new(),
             block: BlockAt::default(),
             delta: Baseline::Ignore,
-            is_beside: false,
             verb: Verb::Tail {
                 contracts: vec![Target::Account(PROXY)],
                 from: None,
@@ -665,7 +673,7 @@ mod tests {
         // for the head as often.
         let asks = || {
             let before = trust.asked.load(Ordering::Relaxed);
-            Reader::new(&state, &session, &read, &labels, None, None)?.answer()?;
+            answered(&state, &session, &read, &labels, (None, None))?;
             Ok::<_, Failed>(trust.asked.load(Ordering::Relaxed) - before)
         };
         asks().unwrap();

@@ -1,6 +1,6 @@
 {
   "about": "A View that was found by an ENS name passes `--strict` once it is asked about by its handle.",
-  "file": "crates/ethm-daemon/src/answer/why.rs",
+  "file": "crates/ethm-query/src/proven/why.rs",
   "find": "resolved: view.resolved,",
   "replace": "resolved: Vec::new(),",
   "package": "ethm-cli",

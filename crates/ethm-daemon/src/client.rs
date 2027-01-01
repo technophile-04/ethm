@@ -11,10 +11,11 @@ use std::{
 };
 
 use ethm_providers::ChainId;
+use ethm_query::proven::{Thing, Verb};
 
 use crate::{
     home::Home,
-    protocol::{PROTOCOL, Reply, Request, Thing, Verb},
+    protocol::{PROTOCOL, Reply, Request},
     wire::{MAX_REPLY, MAX_REQUEST, Wire},
 };
 
@@ -179,7 +180,7 @@ impl Client {
         within: Option<Duration>,
     ) -> Result<Reply, ConnectError> {
         let waits = match request {
-            Request::Read(read) => match read.verb {
+            Request::Read(read) => match read.question.verb {
                 Verb::Tail { wait_ms, .. } => Duration::from_millis(wait_ms),
                 _ => Duration::ZERO,
             },

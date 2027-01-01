@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 
 use alloy_primitives::{Address, B256};
 use ethm_core::{Class, Coverage, CrossCheck, Fact, FactStream, LayoutSet, ValueGrade};
-use ethm_daemon::{
+use ethm_eip8317::{Contradiction, Layout, LayoutId};
+use ethm_query::proven::{
     BlockLine, Card, Changes, Inspected, Names, RangeDiff, Standing, Tail, TailBlock, Viewed,
     Written,
 };
-use ethm_eip8317::{Contradiction, Layout, LayoutId};
 use ethm_state::Chain;
 
 use crate::{Failure, block, text, words};

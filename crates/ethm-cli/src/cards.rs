@@ -3,11 +3,12 @@
 
 use alloy_primitives::{B256, U256, hex};
 use ethm_core::{Coverage, Fact, FactKind, KeyOrigin, json};
-use ethm_daemon::{
-    BlockLine, Card, Inspected, LayoutLine, LiveValue, SlotCheck, SlotVerdict, SourceAnswer,
-    SourceLine, SourcePart, Standing, Status, Thing, Token,
-};
+use ethm_daemon::Status;
 use ethm_eip8317::{Contradiction, HashOrder, KeyEnc, SlotPath, Step, ValueKind};
+use ethm_query::proven::{
+    BlockLine, Card, Inspected, LayoutLine, LiveValue, SlotCheck, SlotVerdict, SourceAnswer,
+    SourceLine, SourcePart, Standing, Thing, Token,
+};
 use ethm_registry::LayoutGrade;
 use ethm_state::{Chain, CodeIdentity, Delegate, HeadTrust, ProxyPattern, SourceMatch};
 use serde_json::Value;
@@ -1016,8 +1017,8 @@ pub(crate) fn named(card: &Card) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ethm_daemon::ValuePlace;
     use ethm_eip8317::NameGrades;
+    use ethm_query::proven::ValuePlace;
 
     use super::*;
 

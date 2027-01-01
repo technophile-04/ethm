@@ -12,12 +12,13 @@ use ethm_core::{
         untrusted_up_to, word,
     },
 };
-use ethm_daemon::{
-    BlockLine, Card, Changes, Inspected, Names, RangeDiff, SlotVerdict, SourceAnswer, SourceLine,
-    SourcePart, Standing, Status, Tail, TailBlock, Thing, Upgrade, Viewed, Written,
-};
+use ethm_daemon::Status;
 use ethm_eip8317::{Contradiction, SlotPath, ValueKind};
 use ethm_providers::ChainId;
+use ethm_query::proven::{
+    BlockLine, Card, Changes, Inspected, Names, RangeDiff, SlotVerdict, SourceAnswer, SourceLine,
+    SourcePart, Standing, Tail, TailBlock, Thing, Upgrade, Viewed, Written,
+};
 use ethm_state::{Chain, CodeIdentity, Delegate};
 use ethm_views::{Cause, EnvReads, Outcome, Output, ViewCall};
 use serde_json::{Value, json};

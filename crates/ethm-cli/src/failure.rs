@@ -2,7 +2,8 @@
 
 use std::fmt::Display;
 
-use ethm_daemon::{ConnectError, Failed, FailedKind};
+use ethm_daemon::ConnectError;
+use ethm_query::{Failed, FailedKind};
 use ethm_registry::RegistryError;
 use ethm_state::Chain;
 

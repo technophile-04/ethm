@@ -11,9 +11,9 @@ mod json;
 
 use alloy_primitives::{Address, U256, U512};
 use ethm_core::{Class, Fact};
-use ethm_daemon::{BlockLine, Standing, Thing};
 use ethm_eip8317::Root;
 use ethm_providers::{ChainId, NameOrigin};
+use ethm_query::proven::{BlockLine, Standing, Thing};
 use ethm_query::{
     Amount, Answer, Compared, Data, Money, Party, Price, Reading, Returned, Shown, SimulationCard,
     Token,
@@ -151,10 +151,10 @@ fn has_name(fact: &Fact) -> bool {
 impl Writes {
     /// None when not every block was read, or something in them is wrong. The
     /// command for writes alone says what.
-    pub(crate) fn of(answer: ethm_daemon::Answer) -> Option<Self> {
+    pub(crate) fn of(answer: ethm_query::proven::Answer) -> Option<Self> {
         let is_checked = |it: &BlockLine| it.standing == Standing::Checked;
         match answer {
-            ethm_daemon::Answer::Tail(tail) if tail.skipped.is_none() => {
+            ethm_query::proven::Answer::Tail(tail) if tail.skipped.is_none() => {
                 let blocks = tail.blocks.iter();
                 let counts = blocks.map(|it| (it.block.number, it.coverage.writes));
                 Some(Self {
@@ -162,7 +162,7 @@ impl Writes {
                     found: Written::Counts(counts.filter(|it| it.1 > 0).collect()),
                 })
             }
-            ethm_daemon::Answer::Diff(range) if range.contradictions.is_empty() => {
+            ethm_query::proven::Answer::Diff(range) if range.contradictions.is_empty() => {
                 let mut places = range.facts;
                 places.retain(|it| it.storage().is_some());
                 let count = places.len();

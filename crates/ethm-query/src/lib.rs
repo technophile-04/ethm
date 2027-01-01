@@ -28,8 +28,10 @@
 //!   none of them: `why.rs`.
 //! - which names the storage writes of a simulation get: `writes.rs`. The
 //!   kernel gives them, and this crate says what it is given.
-//! - which part of a file is a function, and which function runs when more than
-//!   one has its name: `source/functions.rs`.
+//! - which part of a file is a function, and in what order those with one name
+//!   are shown: `source/functions.rs`.
+//! - what a session remembers of its looks on the proven path, and when it
+//!   forgets that: `proven/memory.rs`. The daemon keeps it on disk.
 //! - the Trust Badge (ADR 0015).
 //!
 //! What is asked of a node, and in how many round trips, is a rule of

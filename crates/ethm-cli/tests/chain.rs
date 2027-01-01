@@ -1559,6 +1559,36 @@ fn a_warm_show_takes_less_than_300_ms() {
     assert!(p50 < Duration::from_millis(300), "p50 is {p50:?}");
 }
 
+/// The code is proven, and that it is the code of the one who was named is not.
+#[test]
+fn a_source_that_was_found_by_a_name_is_strict_about_it() {
+    let user = User::on(MAINNET);
+    let refused = |line: &[&str]| {
+        let ran = user.run(&[&["source", "ens.eth", "--strict"], line].concat());
+        assert_eq!(ran.code, 3, "{}", ran.shown());
+        let said = "the address of ens.eth is what a node said";
+        assert!(ran.shown().contains(said), "{}", ran.shown());
+        ran
+    };
+    let said = "ens.eth · resolved by the node, not checked";
+    assert!(refused(&[]).stdout.contains(said));
+    // The same code as in the last look is still of the same name.
+    user.text(&["source", "ens.eth", "--delta"]);
+    let again = refused(&["--delta"]);
+    assert!(again.stdout.contains("the same code"), "{}", again.shown());
+    assert!(again.stdout.contains(said), "{}", again.shown());
+    let object = refused(&["--json"]).json();
+    let name = &object["data"]["ens"];
+    assert_eq!(name["name"]["text"], "ens.eth");
+    assert_eq!(name["checked"], false);
+
+    // By its address there is nothing that only a node said.
+    let account = object["data"]["code"]["account"].as_str().unwrap();
+    let ran = user.run(&["source", account, "--strict", "--json"]);
+    assert_eq!(ran.code, 0, "{}", ran.shown());
+    assert!(ran.json()["data"]["ens"].is_null());
+}
+
 /// Which address a name has is what a node said, and the handle of the View
 /// does not make it any better.
 #[test]

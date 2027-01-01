@@ -237,6 +237,11 @@ fn source_line(source: &SourceLine) -> Value {
     })
 }
 
+/// The ENS name that a node took an address from.
+fn unchecked_name(name: &str) -> Value {
+    json!({ "name": untrusted(name), "checked": false })
+}
+
 /// The answer to `show` for an account.
 pub(crate) fn card(chain: Chain, card: &Card, refusal: Option<&Failure>) -> Value {
     // Each value is proven against the state root in the header.
@@ -290,7 +295,7 @@ pub(crate) fn card(chain: Chain, card: &Card, refusal: Option<&Failure>) -> Valu
     let data = json!({
         "block": block(card.block),
         "account": card.account,
-        "ens": card.name.as_deref().map(|name| json!({ "name": untrusted(name), "checked": false })),
+        "ens": card.name.as_deref().map(unchecked_name),
         "balance": decimal(card.balance),
         "code": identity(&card.identity),
         "source": card.source.as_ref().map(source_line),
@@ -734,6 +739,7 @@ pub(crate) fn source(
     let data = json!({
         "block": block(found.block),
         "code": identity(&found.identity),
+        "ens": found.name.as_deref().map(unchecked_name),
         "source": source_line(&found.source),
         "untrusted": source::object(&found.part, form),
         "written_to": form.saved,

@@ -42,6 +42,8 @@ hybrid-array = { version = "0.4.16", default-features = false }
 keccak = { version = "0.2.4", default-features = false, features = ["parallel"] }
 parquet = { version = "60.3.0", default-features = false, features = ["zstd"] }
 revm = { version = "43.0.3", default-features = false }
+# Files below a directory, with no link followed on the way to them.
+rustix = { version = "1.1.7", default-features = false, features = ["fs", "std"] }
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }
 thiserror = { version = "2.0.27", default-features = false }

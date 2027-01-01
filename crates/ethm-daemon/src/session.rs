@@ -11,25 +11,19 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
     path::Path,
-    sync::Mutex,
 };
 
 use alloy_primitives::{Address, B256};
 use ethm_providers::ChainId;
 use ethm_query::{
     Failed, FailedKind, NamedView,
-    proven::{Cursor, Mark, Memory, Note, Thing, Watched},
+    proven::{Memory, Note, Thing},
 };
 use ethm_state::write_private;
 use serde::{Deserialize, Serialize};
 
-use crate::server::held;
-
 /// The most handles of one kind. The one that was unused longest goes first.
 const MAX_HANDLES: usize = 10_000;
-/// The most things of one kind a session remembers to have looked at. The
-/// one whose block is oldest goes first, and then counts as never seen.
-const MAX_PLACES: usize = 1_000;
 /// The most simulations. One has all that its transactions are called with, and
 /// a session is written whole each time.
 const MAX_SIMULATIONS: usize = 100;
@@ -123,21 +117,6 @@ impl Table {
     }
 }
 
-/// Where a session has been.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Places {
-    /// How far each `tail` has read.
-    cursors: BTreeMap<String, Cursor>,
-    /// By verb and target.
-    marks: BTreeMap<String, Mark>,
-    /// The code each account ran when it was last shown, with the block.
-    ran: BTreeMap<String, (u64, B256)>,
-    /// Each View by chain and id. A file from before there were Views has
-    /// none.
-    #[serde(default)]
-    views: BTreeMap<String, Watched>,
-}
-
 /// One session.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Session {
@@ -156,21 +135,9 @@ pub(crate) struct Session {
     #[serde(default, rename = "simulation_handles")]
     simulations: Option<Table>,
     #[serde(flatten)]
-    places: Places,
+    memory: Memory,
     #[serde(skip)]
     changed: bool,
-}
-
-/// Keeps a kind of place under its limit.
-fn trim<T>(places: &mut BTreeMap<String, T>, block: impl Fn(&T) -> u64) {
-    while places.len() > MAX_PLACES
-        && let Some(oldest) = places
-            .iter()
-            .min_by_key(|(_, place)| block(place))
-            .map(|(of, _)| of.clone())
-    {
-        places.remove(&oldest);
-    }
 }
 
 /// Whether a name can be a session's. It becomes a file name.
@@ -252,33 +219,15 @@ impl Session {
     /// Remembers what an answer showed, in memory and in the file or in
     /// neither.
     pub(crate) fn keep(&mut self, notes: Vec<Note>, file: &Path) -> Result<(), Failed> {
-        let before = self.places.clone();
-        for note in notes {
-            match note {
-                Note::Cursor(tail, cursor) => {
-                    self.places.cursors.insert(tail, cursor);
-                }
-                Note::Mark(of, mark) => {
-                    self.places.marks.insert(of, mark);
-                }
-                // A look at an older block says nothing new.
-                Note::Ran(account, block, code_hash) => {
-                    let seen = self.places.ran.get(&account);
-                    if seen.is_none_or(|(seen, _)| *seen <= block) {
-                        self.places.ran.insert(account, (block, code_hash));
-                    }
-                }
-                Note::Watched(view, seen) => {
-                    self.places.views.insert(view, *seen);
-                }
-            }
-        }
-        trim(&mut self.places.cursors, |cursor| cursor.number);
-        trim(&mut self.places.marks, |mark| mark.at.number);
-        trim(&mut self.places.ran, |(block, _)| *block);
-        trim(&mut self.places.views, |seen| seen.at.number);
-        self.changed |= self.places != before;
-        self.save(file).inspect_err(|_| self.places = before)
+        let before = self.memory.clone();
+        self.memory.keep(notes);
+        self.changed |= self.memory != before;
+        self.save(file).inspect_err(|_| self.memory = before)
+    }
+
+    /// Where the session has been.
+    pub(crate) fn memory(&self) -> &Memory {
+        &self.memory
     }
 
     pub(crate) fn handles(&self) -> usize {
@@ -395,43 +344,13 @@ impl Session {
             })
             .collect()
     }
-
-    pub(crate) fn cursor(&self, tail: &str) -> Option<Cursor> {
-        self.places.cursors.get(tail).copied()
-    }
-}
-
-/// A session as an answer reads it. It is locked for a moment at a time, and
-/// never while something is fetched.
-pub(crate) struct Remembered<'a>(pub(crate) &'a Mutex<Session>);
-
-impl Memory for Remembered<'_> {
-    fn resolve(&self, handle: &str, chain: ChainId) -> Result<Thing, Failed> {
-        held(self.0).resolve(handle, chain)
-    }
-
-    fn cursor(&self, tail: &str) -> Option<Cursor> {
-        held(self.0).cursor(tail)
-    }
-
-    fn mark(&self, of: &str) -> Option<Mark> {
-        held(self.0).places.marks.get(of).cloned()
-    }
-
-    fn watched(&self, view: &str) -> Option<Watched> {
-        held(self.0).places.views.get(view).cloned()
-    }
-
-    fn ran(&self, account: &str, block: u64, code_hash: B256) -> Option<(u64, B256)> {
-        let before = held(self.0).places.ran.get(account).copied();
-        before.filter(|(seen, ran)| *seen <= block && *ran != code_hash)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use alloy_primitives::U256;
     use ethm_providers::NameOrigin;
+    use ethm_query::proven::Cursor;
 
     use super::*;
 
@@ -675,27 +594,12 @@ mod tests {
         fs::remove_file(&file).unwrap();
         fs::create_dir_all(file.join("in the way")).unwrap();
         session.keep(note(2), &file).unwrap_err();
-        assert_eq!(session.cursor("hoodi"), Some(cursor(1)));
+        assert_eq!(session.memory().cursor("hoodi"), Some(cursor(1)));
         fs::remove_dir_all(&file).unwrap();
         session.keep(note(3), &file).unwrap();
         let kept = Session::open(&file).unwrap();
-        assert_eq!(kept.cursor("hoodi"), Some(cursor(3)));
+        assert_eq!(kept.memory().cursor("hoodi"), Some(cursor(3)));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing is left");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_session_forgets_the_oldest_places_first() {
-        let dir = scratch("places");
-        let mut session = Session::default();
-        let all = MAX_PLACES as u64 + 5;
-        let notes = (0..all).map(|of| Note::Cursor(format!("tail {of}"), cursor(of)));
-        session
-            .keep(notes.collect(), &dir.join("default.json"))
-            .unwrap();
-        assert_eq!(session.places.cursors.len(), MAX_PLACES);
-        assert_eq!(session.cursor("tail 4"), None);
-        assert_eq!(session.cursor("tail 5"), Some(cursor(5)));
         fs::remove_dir_all(dir).unwrap();
     }
 }

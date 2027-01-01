@@ -332,11 +332,8 @@ impl Command<'_> {
         });
         let (succeeded, unsaid) =
             succeeded.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        if let Some(failure) = unsaid.first() {
-            self.note(&format!(
-                "whether a call succeeded is not known for {} of them, and ETH that they sent is not counted: {failure}",
-                unsaid.len()
-            ));
+        if let Some(note) = unsaid.note() {
+            self.note(&note);
         }
         let (questions, signatures) = named?;
 
@@ -353,7 +350,7 @@ impl Command<'_> {
                         .filter(|heard| heard.log.transaction_hash == it.hash)
                 };
                 let mut ledger = Ledger::default();
-                let came = succeeded.get(&it.hash).copied().flatten();
+                let came = succeeded.get(&it.hash).copied();
                 if came == Some(true)
                     && let Some(to) = it.to
                 {
@@ -590,36 +587,79 @@ impl Command<'_> {
     }
 }
 
+/// The transactions to and from the accounts of which it is not known whether
+/// they succeeded.
+#[derive(Default)]
+struct Unsaid {
+    /// What the node said instead of a receipt.
+    failures: Vec<RpcFailure>,
+    /// Those with a receipt that is not of their place in their block.
+    elsewhere: usize,
+    /// Those with a receipt that does not say it.
+    silent: usize,
+    /// Those that were not asked about.
+    beyond: usize,
+}
+
+impl Unsaid {
+    /// What the answer goes without, and why.
+    fn note(&self) -> Option<String> {
+        let count = self.failures.len() + self.elsewhere + self.silent + self.beyond;
+        let of = |count: usize, why: &str| (count > 0).then(|| format!("{count} {why}"));
+        let why = [
+            self.failures.first().map(RpcFailure::to_string),
+            of(self.elsewhere, "with a receipt of another block"),
+            of(self.silent, "with a receipt that does not say it"),
+            of(
+                self.beyond,
+                &format!("older than the newest {MOST_ASKED}, which are asked about"),
+            ),
+        ];
+        let why: Vec<String> = why.into_iter().flatten().collect();
+        (count > 0).then(|| {
+            format!(
+                "whether a call succeeded is not known for {count} of them, and ETH that they sent is not counted: {}",
+                why.join(", ")
+            )
+        })
+    }
+}
+
 /// Whether the transactions to and from the accounts succeeded, the newest
-/// ones. One that emitted something did, and is not asked. Beside it is what
-/// the node said of those that it did not answer for.
+/// ones. One that emitted something did, and is not asked.
 fn succeeded(
     rpc: &Rpc,
     targets: &[Address],
     about: &[(&Block, Vec<&Transaction>)],
     heard: &BTreeMap<u64, Vec<Heard>>,
-) -> (BTreeMap<B256, Option<bool>>, Vec<RpcFailure>) {
+) -> (BTreeMap<B256, bool>, Unsaid) {
     let logs = heard.values().flatten();
     let loud: BTreeSet<B256> = logs.map(|it| it.log.transaction_hash).collect();
     let is_direct = |it: &&&Transaction| {
         targets.contains(&it.from) || it.to.is_some_and(|to| targets.contains(&to))
     };
-    let newest = about.iter().rev().flat_map(|(_, its)| its.iter().rev());
-    let hashes: Vec<B256> = newest
-        .filter(is_direct)
-        .map(|it| it.hash)
-        .filter(|it| !loud.contains(it))
-        .take(MOST_ASKED)
-        .collect();
-    let mut came: BTreeMap<B256, Option<bool>> = BTreeMap::new();
-    let mut unsaid = Vec::new();
-    for (hash, receipt) in hashes.iter().zip(rpc.receipts(&hashes)) {
-        match receipt {
-            Ok(receipt) => _ = came.insert(*hash, receipt.succeeded()),
-            Err(failure) => unsaid.push(failure),
+    let mut quiet: Vec<(&Block, B256)> = Vec::new();
+    for (block, its) in about.iter().rev() {
+        let its = its.iter().rev().filter(is_direct).map(|it| it.hash);
+        quiet.extend(its.filter(|it| !loud.contains(it)).map(|it| (*block, it)));
+    }
+    let asked = quiet.len().min(MOST_ASKED);
+    let mut unsaid = Unsaid {
+        beyond: quiet.len() - asked,
+        ..Unsaid::default()
+    };
+    quiet.truncate(asked);
+    let hashes: Vec<B256> = quiet.iter().map(|it| it.1).collect();
+    let mut came: BTreeMap<B256, bool> = BTreeMap::new();
+    for ((block, hash), receipt) in quiet.iter().zip(rpc.receipts(&hashes)) {
+        match receipt.map(|it| (block.has(&it), it.succeeded())) {
+            Err(failure) => unsaid.failures.push(failure),
+            Ok((false, _)) => unsaid.elsewhere += 1,
+            Ok((true, None)) => unsaid.silent += 1,
+            Ok((true, Some(succeeded))) => _ = came.insert(*hash, succeeded),
         }
     }
-    came.extend(loud.into_iter().map(|it| (it, Some(true))));
+    came.extend(loud.into_iter().map(|it| (it, true)));
     (came, unsaid)
 }
 

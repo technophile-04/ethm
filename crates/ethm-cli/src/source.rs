@@ -1,21 +1,15 @@
-//! A part of a source: as rows of text, as an object, and on disk.
+//! A part of a source: as rows of text and as an object.
 //!
-//! Its author chose every path, name and line, so nothing of it is printed
-//! or written as it is before it was looked at here.
+//! Its author chose every path, name and line, so nothing of it is printed as
+//! it is before it was looked at here.
 
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{ErrorKind, Write},
-    path::{Path, PathBuf},
-};
+use std::collections::BTreeMap;
 
 use ethm_query::{SourceLines, SourcePart};
 use serde_json::{Value, json};
 
 use crate::{
     cards::word_of,
-    failure::Failure,
     line::Line,
     text::plural,
     words::{grouped, label, quoted},
@@ -27,13 +21,8 @@ const GROUPS: [&str; 4] = ["read", "write", "events", "errors"];
 const AROUND: usize = 480;
 /// The shortest list of a group.
 const SHORTEST: usize = 40;
-/// The endings of files that are written to a disk. A source that names
-/// another file wants something else with it than to be read.
-const ENDINGS: [&str; 4] = ["sol", "vy", "vyi", "yul"];
 /// The most of a path that is printed.
 const LONGEST_PATH: usize = 72;
-/// The longest name of a file or a directory.
-const LONGEST_NAME: usize = 200;
 
 /// What a command asks for beside the part itself.
 #[derive(Clone, Copy, Default)]
@@ -89,10 +78,7 @@ impl Rows {
                     rows(Vec::new(), files.iter().map(line).collect(), "file")
                 }
             },
-            SourcePart::Whole(files) => {
-                let files = files.iter().map(|(path, text)| (path.clone(), text.len()));
-                Self::of(&SourcePart::Files(files.collect()), form, cap)
-            }
+            SourcePart::Whole(files) => Self::of(&listed(files), form, cap),
             SourcePart::File { path, text } => {
                 let all = file_lines(text);
                 let (from, to) = part_of(form.lines, all.len());
@@ -135,6 +121,13 @@ impl Rows {
     }
 }
 
+/// All files of a source by their paths and sizes, which is what is said of
+/// them. Their text is only for a disk.
+pub(crate) fn listed(files: &BTreeMap<String, String>) -> SourcePart {
+    let sizes = files.iter().map(|(path, text)| (path.clone(), text.len()));
+    SourcePart::Files(sizes.collect())
+}
+
 /// The part as an object. All text in it is from outside.
 pub(crate) fn object(part: &SourcePart, form: Form<'_>) -> Value {
     match part {
@@ -142,10 +135,7 @@ pub(crate) fn object(part: &SourcePart, form: Form<'_>) -> Value {
             .iter()
             .map(|(path, size)| json!({ "path": path, "bytes": size }))
             .collect::<Vec<_>>() }),
-        SourcePart::Whole(files) => json!({ "files": files
-            .iter()
-            .map(|(path, text)| json!({ "path": path, "bytes": text.len() }))
-            .collect::<Vec<_>>() }),
+        SourcePart::Whole(files) => object(&listed(files), form),
         SourcePart::File { path, text } => {
             let all = text.lines().count();
             let (from, to) = part_of(form.lines, all);
@@ -359,7 +349,7 @@ fn file_path(path: &str) -> String {
     if plain { path.into() } else { quoted(path) }
 }
 
-fn bytes(size: usize) -> String {
+pub(crate) fn bytes(size: usize) -> String {
     #[allow(clippy::cast_precision_loss, reason = "a source is some megabytes")]
     let kilobytes = size as f64 / 1024.0;
     format!("{kilobytes:.1} KB")
@@ -387,125 +377,6 @@ fn tree(files: &[(String, usize)]) -> Vec<String> {
     by_directory.into_iter().flat_map(lines).collect()
 }
 
-/// Where each file goes in a directory, by its path in the source. Somebody
-/// who compiled by absolute paths gave those of their own machine, and what
-/// these have in common says nothing of the source.
-fn placed(files: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, Failure> {
-    let leads_out = |path: &&String| path.split('/').any(|it| it == "..");
-    if let Some(path) = files.keys().find(leads_out) {
-        return Err(no_place(path));
-    }
-    let mut shared: Option<&str> = None;
-    for path in files.keys().filter(|it| it.starts_with('/')) {
-        let directory = &path[..=path.rfind('/').unwrap_or(0)];
-        shared = Some(shared.map_or(directory, |shared| {
-            let same = |(a, b): &(u8, u8)| a == b;
-            let pairs = shared.bytes().zip(directory.bytes());
-            let length = pairs.take_while(same).count();
-            let end = shared.as_bytes()[..length]
-                .iter()
-                .rposition(|it| *it == b'/');
-            &shared[..end.map_or(0, |it| it + 1)]
-        }));
-    }
-    let mut placed = BTreeMap::new();
-    for (path, text) in files {
-        let place = shared.and_then(|it| path.strip_prefix(it)).unwrap_or(path);
-        if placed.insert(place.to_owned(), text.clone()).is_some() {
-            return Err(Failure::check(format!(
-                "the source has two files that would be {place} in a directory"
-            )));
-        }
-    }
-    Ok(placed)
-}
-
-fn no_place(path: &str) -> Failure {
-    Failure::check(format!(
-        "the source has a file called {path}, which is no place for source in a directory"
-    ))
-}
-
-/// Writes every file of a source below a directory, and leaves the paths and
-/// the sizes of them in its place. Every path is looked at before the first
-/// file is written, so it is all of them or none.
-///
-/// What is there is never written over, and no link below the directory is
-/// followed: a source says where its files go, and it is somebody else's.
-pub(crate) fn save(part: &mut SourcePart, directory: &Path) -> Result<(), Failure> {
-    let SourcePart::Whole(files) = part else {
-        return Ok(());
-    };
-    let files = placed(files)?;
-    let failed = |path: &Path, error: &std::io::Error| {
-        Failure::usage(format!("{} cannot be written: {error}", path.display()))
-    };
-    let mut targets = Vec::new();
-    for (path, text) in &files {
-        let names = names_in(path).ok_or_else(|| no_place(path))?;
-        let mut target = directory.to_path_buf();
-        for (at, name) in names.iter().enumerate() {
-            target.push(name);
-            let is_file = at + 1 == names.len();
-            let there = match fs::symlink_metadata(&target) {
-                Ok(there) => there,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(failed(&target, &error)),
-            };
-            let is_same = || fs::read(&target).is_ok_and(|it| it == text.as_bytes());
-            let problem = if there.is_symlink() {
-                "is a link, and the files of a source stay in their directory"
-            } else if !is_file && !there.is_dir() {
-                "is a file, and the source has a directory there"
-            } else if is_file && !(there.is_file() && is_same()) {
-                "is there already and is something else: name a new directory"
-            } else {
-                continue;
-            };
-            return Err(Failure::usage(format!("{} {problem}", target.display())));
-        }
-        targets.push((target, text));
-    }
-    for (target, text) in targets {
-        write(&target, text).map_err(|error| failed(&target, &error))?;
-    }
-    let sizes = files.iter().map(|(path, text)| (path.clone(), text.len()));
-    *part = SourcePart::Files(sizes.collect());
-    Ok(())
-}
-
-fn write(target: &PathBuf, text: &str) -> std::io::Result<()> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // A name that differs only in its case is one file on some disks.
-    match fs::File::create_new(target) {
-        Ok(mut file) => file.write_all(text.as_bytes()),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            match fs::read(target)? == text.as_bytes() {
-                true => Ok(()),
-                false => Err(error),
-            }
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// The names on the way to a file of a source. None for a path that leads out
-/// of its directory, to a hidden file, or to one that is no source.
-fn names_in(path: &str) -> Option<Vec<&str>> {
-    let names: Vec<&str> = path.split('/').collect();
-    let is_name = |name: &&str| {
-        let is_plain = |it: char| !it.is_control() && !r#"\:*?"<>|"#.contains(it);
-        !name.is_empty()
-            && !name.starts_with('.')
-            && name.len() <= LONGEST_NAME
-            && name.chars().all(is_plain)
-    };
-    let (_, ending) = names.last()?.rsplit_once('.')?;
-    (names.iter().all(is_name) && ENDINGS.contains(&ending)).then_some(names)
-}
-
 /// The titles and the rows as lines.
 pub(crate) fn lines(all: Vec<String>) -> Vec<Line> {
     all.into_iter().map(Line::from).collect()
@@ -514,118 +385,6 @@ pub(crate) fn lines(all: Vec<String>) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn whole(files: &[(&str, &str)]) -> SourcePart {
-        let files = files
-            .iter()
-            .map(|(path, text)| (path.to_string(), text.to_string()));
-        SourcePart::Whole(files.collect())
-    }
-
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let path =
-                std::env::temp_dir().join(format!("ethm-save-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// Every path in a source is its author's. One bad path, and none of the
-    /// files is written.
-    #[test]
-    fn no_path_leads_out_of_the_directory() {
-        let scratch = Scratch::new("paths");
-        let root = scratch.0.join("in");
-        for bad in [
-            "../evil.sol",
-            "src/../../evil.sol",
-            "/tmp/../evil.sol",
-            "src//evil.sol",
-            "./evil.sol",
-            "C:/evil.sol",
-            "src\\..\\evil.sol",
-            ".git/hooks/evil.sol",
-            "src/.evil.sol",
-            "src/evil\n.sol",
-            "AGENTS.md",
-            "package.json",
-            "evil",
-            "",
-        ] {
-            let mut part = whole(&[("a/Good.sol", "good"), (bad, "evil")]);
-            let failure = save(&mut part, &root).unwrap_err();
-            assert_eq!(failure.exit, 4, "{bad:?}");
-            assert!(!root.exists(), "{bad:?}");
-        }
-    }
-
-    /// A source can have the paths of the machine that it was compiled on.
-    #[test]
-    fn an_absolute_path_is_taken_from_what_all_of_them_share() {
-        let scratch = Scratch::new("absolute");
-        let root = scratch.0.join("in");
-        let mut part = whole(&[
-            ("/home/one/contracts/a/Token.sol", "token"),
-            ("/home/one/contracts/b/Math.sol", "math"),
-            ("@lib/Base.sol", "base"),
-        ]);
-        save(&mut part, &root).unwrap();
-        for (path, text) in [
-            ("a/Token.sol", "token"),
-            ("b/Math.sol", "math"),
-            ("@lib/Base.sol", "base"),
-        ] {
-            assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
-        }
-        let mut alone = whole(&[("/etc/evil.sol", "evil")]);
-        save(&mut alone, &root).unwrap();
-        assert!(root.join("evil.sol").is_file());
-        // Two files never become one.
-        let mut same = whole(&[
-            ("/x/a/Token.sol", "1"),
-            ("/x/b/T.sol", "2"),
-            ("b/T.sol", "3"),
-        ]);
-        assert_eq!(save(&mut same, &root).unwrap_err().exit, 4);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn no_link_is_followed_and_nothing_is_written_over() {
-        let scratch = Scratch::new("links");
-        let (root, outside) = (scratch.0.join("in"), scratch.0.join("out"));
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("src")).unwrap();
-        let mut part = whole(&[("a/Good.sol", "good"), ("src/Evil.sol", "evil")]);
-        assert_eq!(save(&mut part, &root).unwrap_err().exit, 2);
-        assert!(!root.join("a").exists());
-        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-
-        fs::remove_file(root.join("src")).unwrap();
-        save(&mut part, &root).unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join("src/Evil.sol")).unwrap(),
-            "evil"
-        );
-        assert!(matches!(&part, SourcePart::Files(files) if files.len() == 2));
-        // The same once more changes nothing, and another one is refused.
-        save(&mut whole(&[("a/Good.sol", "good")]), &root).unwrap();
-        let mut other = whole(&[("a/Good.sol", "mine"), ("b/New.sol", "new")]);
-        assert_eq!(save(&mut other, &root).unwrap_err().exit, 2);
-        assert!(!root.join("b").exists());
-        assert_eq!(fs::read_to_string(root.join("a/Good.sol")).unwrap(), "good");
-    }
 
     #[test]
     fn an_abi_is_counted_by_what_its_items_do() {

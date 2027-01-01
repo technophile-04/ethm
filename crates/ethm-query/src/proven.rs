@@ -2,9 +2,9 @@
 //!
 //! [`answer`] takes one [`Question`] and the checked state of its chain. It
 //! gives typed data back, with nothing in it that `ethm_core::verify` did not
-//! pass, but what an [`Answer`] says is told. A session is only read through
-//! [`Memory`]. What it is to remember comes back as [`Note`]s, so that a
-//! question that fails moves no baseline.
+//! pass, but what an [`Answer`] says is told. A session is read through its
+//! [`Handles`] and its [`Memory`]. What it is to remember comes back as
+//! [`Note`]s, so that a question that fails moves no baseline.
 //!
 //! The names here are those of this path. `ethm_query::Answer` is the one of the
 //! told path, and the two are never put together.
@@ -43,8 +43,10 @@ pub use answer::{
 pub use memory::{Mark, Memory, Note, Watched};
 
 use crate::{
-    BlockAt, Failed, FailedKind, NamedView, Proofs, SourcePart, SourceWant, engine::QueryError,
-    no_label, source::Sourced,
+    BlockAt, Failed, FailedKind, NamedView, Proofs, SourcePart, SourceWant,
+    engine::{Handles, Meant, QueryError},
+    no_label,
+    source::Sourced,
 };
 
 /// The blocks a card counts writes and looks for upgrades in.
@@ -80,19 +82,29 @@ pub struct Answered {
 /// `no_registry` says why there is none when the user named one.
 pub fn answer(
     proofs: Proofs<'_>,
-    memory: &dyn Memory,
+    handles: &dyn Handles,
+    memory: &Memory,
     question: &Question,
     labels: &Labels,
     registry: Option<Arc<Pinned>>,
     no_registry: Option<String>,
 ) -> Result<Answered> {
-    Proving::new(proofs, memory, question, labels, registry, no_registry)?.answer()
+    Proving::new(
+        proofs,
+        (handles, memory),
+        question,
+        labels,
+        registry,
+        no_registry,
+    )?
+    .answer()
 }
 
 /// One question being answered.
 struct Proving<'a> {
     state: &'a State,
-    memory: &'a dyn Memory,
+    handles: &'a dyn Handles,
+    memory: &'a Memory,
     question: &'a Question,
     /// What the user and this build call addresses. A Label says which one is
     /// meant and proves nothing about it.
@@ -118,7 +130,7 @@ enum Subject {
 impl<'a> Proving<'a> {
     fn new(
         Proofs { state, getters }: Proofs<'a>,
-        memory: &'a dyn Memory,
+        (handles, memory): (&'a dyn Handles, &'a Memory),
         question: &'a Question,
         labels: &'a Labels,
         registry: Option<Arc<Pinned>>,
@@ -146,6 +158,7 @@ impl<'a> Proving<'a> {
             .collect::<Result<_>>()?;
         Ok(Self {
             state,
+            handles,
             memory,
             question,
             labels,
@@ -300,10 +313,10 @@ impl<'a> Proving<'a> {
             Target::Transaction(hash) => Subject::Transaction(*hash),
             Target::Block => Subject::Block,
             Target::Handle(handle) => {
-                let thing = self.memory.resolve(handle, self.question.chain.into())?;
-                match thing {
-                    Thing::Account(account) => Subject::Account(account, None),
-                    Thing::Transaction(hash) => {
+                let meant = self.handles.resolve(handle).map_err(QueryError::from)?;
+                match meant {
+                    Meant::Account(account) => Subject::Account(account, None),
+                    Meant::Transaction(hash) => {
                         // It may be in another block since, or in none. A
                         // node that does not know it at all says neither.
                         match self.state.transaction(hash)? {
@@ -313,7 +326,7 @@ impl<'a> Proving<'a> {
                         }
                         Subject::Transaction(hash)
                     }
-                    Thing::Write(fact) => {
+                    Meant::Write(fact) => {
                         let at = fact.at;
                         if !self.state.is_canonical(at.block_number, at.block_hash)? {
                             let block = format!("block {} {}", at.block_number, at.block_hash);
@@ -321,13 +334,13 @@ impl<'a> Proving<'a> {
                         }
                         Subject::Write(fact)
                     }
-                    Thing::View(view) => Subject::View(view),
-                    Thing::Simulation(_) => {
+                    Meant::View(view) => Subject::View(view),
+                    Meant::Simulation(_) => {
                         return Err(Failed::usage(format!(
                             "{handle} is a simulation: `ethm inspect {handle}` has all of it"
                         )));
                     }
-                    Thing::Event { .. } => {
+                    Meant::Event { .. } => {
                         return Err(Failed::usage(format!(
                             "{handle} is an event: `ethm inspect {handle}` has all of it"
                         )));
@@ -856,12 +869,11 @@ impl<'a> Proving<'a> {
         if self.question.delta != Baseline::Since {
             return Ok((None, false));
         }
-        let mark = self.memory.mark(of);
-        let Some(mark) = mark else {
+        let Some(mark) = self.memory.mark(of) else {
             return Ok((None, false));
         };
         if self.state.is_canonical(mark.at.number, mark.at.hash)? {
-            Ok((Some(mark), false))
+            Ok((Some(mark.clone()), false))
         } else {
             Ok((None, true))
         }
@@ -1344,7 +1356,7 @@ impl<'a> Proving<'a> {
     // --- source ---
 
     fn source(&self, contract: &Target, want: &SourceWant) -> Result<SourceAnswer> {
-        let (account, _) = self.account(contract)?;
+        let (account, name) = self.account(contract)?;
         let header = self.asked()?;
         let identity = self
             .layouts
@@ -1393,6 +1405,7 @@ impl<'a> Proving<'a> {
         };
         Ok(SourceAnswer {
             block: self.line(&header)?,
+            name,
             identity,
             source: source_line(&source),
             part,

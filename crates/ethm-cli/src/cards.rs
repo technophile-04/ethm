@@ -751,7 +751,9 @@ pub(crate) fn source(
         .text(format!(" · code {}", short(code_hash)));
     if let Some(block) = answer.unchanged_since {
         let block = grouped(&block.to_string());
-        return vec![header.text(format!(" · the same code as at block {block}"))];
+        let same = header.text(format!(" · the same code as at block {block}"));
+        let name = answer.name.as_deref().map(|it| text::resolved(it).into());
+        return [Some(same), name].into_iter().flatten().collect();
     }
     header = header
         .text(format!(
@@ -764,6 +766,9 @@ pub(crate) fn source(
 
     let mut page = Page::new(cap);
     page.push(header);
+    if let Some(name) = &answer.name {
+        page.push(text::resolved(name));
+    }
     if let SourcePart::Files(files) = &answer.part {
         page.push(format!(
             "{} · compiled with {}",

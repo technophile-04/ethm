@@ -9,7 +9,7 @@ use std::{
 
 use alloy_json_abi::Event;
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, bytes};
-use ethm_core::ValueGrade;
+use ethm_core::{Fact, ValueGrade};
 use ethm_providers::{
     AbiLookup, BlockRef, Called, ChainId, ChainProfile, Code, ContractCall, Failure, FunctionName,
     Head, Hints, Labels, Looked, MAINNET, NameOrigin, NameProvider, Pinned, ProviderError,
@@ -109,6 +109,8 @@ pub enum Meant {
     Account(Address),
     /// A transaction.
     Transaction(B256),
+    /// A write, which only a proven answer has.
+    Write(Box<Fact>),
     /// A call with its arguments.
     View(Box<NamedView>),
     /// Transactions that were tried.
@@ -133,6 +135,15 @@ pub enum HandleError {
     /// Its place was given away.
     #[error("{0}")]
     Gone(String),
+}
+
+impl HandleError {
+    /// For a question whose answer is told.
+    pub(crate) fn is_a_write(handle: &str) -> Self {
+        Self::Wrong(format!(
+            "{handle} is a write, and `ethm inspect {handle}` has what is behind it"
+        ))
+    }
 }
 
 /// The handles of one session. A command can ask two things at once, so they
@@ -588,9 +599,10 @@ pub(crate) struct Command<'a> {
     is_without_state: bool,
     /// In which blocks there are amounts, and what tokens said there.
     pub(crate) spans: Spans,
-    /// What was said of code while its names were looked up, for a question
-    /// that is about its source. It can be a megabyte, so no other keeps it.
-    pub(crate) sources: Option<BTreeMap<Address, ethm_providers::Described>>,
+    /// What was said of code while its names were looked up, by its address and
+    /// its hash, for a question that is about its source. It can be a megabyte,
+    /// so no other keeps it.
+    pub(crate) sources: Option<BTreeMap<(Address, B256), ethm_providers::Described>>,
 }
 
 /// Runs calls here on proven state.
@@ -732,6 +744,7 @@ impl Command<'_> {
                 Meant::Transaction(_) => Err(QueryError::Usage(format!(
                     "{handle} is a transaction, and an account is needed here"
                 ))),
+                Meant::Write(_) => Err(HandleError::is_a_write(handle).into()),
                 Meant::Event { .. } => Err(QueryError::Usage(format!(
                     "{handle} is an event, and an account is needed here"
                 ))),
@@ -1144,8 +1157,9 @@ impl Command<'_> {
     /// The names for code, from whoever answers in time.
     fn names(&mut self, wanted: Vec<Option<(Address, Code, Wanted)>>) -> Vec<Option<Names>> {
         let mut names: Vec<Option<Names>> = vec![None; wanted.len()];
-        let holder = |it: &Option<(Address, _, _)>| it.as_ref().map_or(Address::ZERO, |it| it.0);
-        let holders: Vec<Address> = wanted.iter().map(holder).collect();
+        let holder =
+            |it: &Option<(Address, Code, _)>| Some((it.as_ref()?.0, it.as_ref()?.1.hash()));
+        let holders: Vec<Option<(Address, B256)>> = wanted.iter().map(holder).collect();
         let work: Vec<_> = wanted.into_iter().enumerate().collect();
         let work: Vec<_> = work
             .into_iter()
@@ -1179,8 +1193,10 @@ impl Command<'_> {
             };
             waiting -= 1;
             let described = self.heard(looked);
-            if let (Some(sources), Some(it)) = (&mut self.sources, &described) {
-                sources.insert(holders[at], it.clone());
+            if let (Some(sources), Some(it), Some(holder)) =
+                (&mut self.sources, &described, holders[at])
+            {
+                sources.insert(holder, it.clone());
             }
             names[at] = described.map(Names::from);
         }
@@ -1194,18 +1210,22 @@ impl Command<'_> {
         looked.found
     }
 
-    /// Who the code at an address is from, with its source. The names of a
-    /// contract are kept without that, so it is looked up for who asks.
+    /// Who the code with this hash is from, with its source. The names of a
+    /// contract are kept without that, so it is looked up for who asks. The
+    /// node is asked for the code again then, and must say the same.
     pub(crate) fn described(
         &mut self,
         holder: Address,
+        code_hash: B256,
     ) -> Result<Option<ethm_providers::Described>, QueryError> {
-        let said = self.sources.as_mut().and_then(|it| it.remove(&holder));
+        let sources = self.sources.as_mut();
+        let said = sources.and_then(|it| it.remove(&(holder, code_hash)));
         if let Some(said) = said.filter(|it| !it.files.is_empty()) {
             return Ok(Some(said));
         }
-        let Some(code) = self.codes(&[holder])?.remove(&holder) else {
-            return Ok(None);
+        let code = self.codes(&[holder])?.remove(&holder);
+        let Some(code) = code.filter(|it| it.hash() == code_hash) else {
+            return Err(self.unsettled());
         };
         let looked = self
             .engine
@@ -1257,10 +1277,15 @@ impl Command<'_> {
                 Err(error) => return Err(error),
             }
         }
-        Err(QueryError::Provider(ProviderError::Odd {
+        Err(self.unsettled())
+    }
+
+    /// The node contradicts itself about the block of the answer.
+    fn unsettled(&self) -> QueryError {
+        QueryError::Provider(ProviderError::Odd {
             provider: self.rpc.node(),
             problem: "it says another thing of whose code runs each time it is asked".into(),
-        }))
+        })
     }
 
     /// Names what an older block emitted by what there is now, when nobody has

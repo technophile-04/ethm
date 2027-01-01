@@ -203,6 +203,27 @@ fn the_source_is_written_where_it_was_asked_for() {
     assert_eq!(mine.unwrap(), "mine");
 }
 
+/// The text of an answer that is turned down is still there to read, and
+/// nothing of it is on the disk.
+#[test]
+fn a_source_that_a_policy_turns_down_is_written_nowhere() {
+    let it = Developer::start();
+    it.upgrade();
+    let to = it.project.join("copy");
+    for form in ["", " --json"] {
+        let line = format!("source CounterProxy --strict --to copy{form}");
+        let refused = it.run(&line);
+        assert_eq!(refused.code, 3, "{}", refused.shown());
+        says(&refused.stdout, &["src/CounterV2.sol"]);
+        assert!(!refused.stdout.contains("wrote "), "{}", refused.stdout);
+        assert!(!to.exists(), "{line}");
+    }
+    let object = it.run("source CounterProxy --strict --to copy --json");
+    assert!(object.json()["data"]["written_to"].is_null());
+    it.text("source CounterProxy --to copy");
+    assert!(to.join("src/CounterV2.sol").is_file());
+}
+
 /// The project is found from any directory in it, and from outside nothing is
 /// known of it.
 #[test]

@@ -114,6 +114,9 @@ pub(crate) struct Chain {
     pub(crate) pruned: AtomicUsize,
     /// What a node that has lost it does not answer.
     pub(crate) silent: Mutex<Option<Lost>>,
+    /// Code that it gives for an account, one after the other, before it gives
+    /// what is there.
+    pub(crate) codes: Mutex<BTreeMap<Address, Vec<Bytes>>>,
     /// The number and the hash that it gives its newest block, when that is to
     /// be a block that something else is proven of.
     pub(crate) claims: Mutex<Option<(u64, B256)>>,
@@ -248,7 +251,9 @@ impl Chain {
     fn sent_in(&self, at: usize) -> Value {
         let sent = self.sent.lock().unwrap();
         let of = |it: &&(Value, Value)| it.0["blockHash"] == json!(hash_of(at));
-        sent.values().filter(of).map(|it| it.0.clone()).collect()
+        let mut all: Vec<Value> = sent.values().filter(of).map(|it| it.0.clone()).collect();
+        all.sort_by_key(|it| number(&it["transactionIndex"]));
+        all.into()
     }
 
     fn logs(&self, filter: &serde_json::Map<String, Value>) -> Value {
@@ -273,7 +278,6 @@ impl Chain {
                 && topics.all(|(at, topic)| any(Some(topic), &log["topics"][at]))
         };
         let mut logs: Vec<Value> = logs.flatten().filter(is_asked).cloned().collect();
-        let number = |it: &Value| u64::from_str_radix(&it.as_str().unwrap()[2..], 16).unwrap();
         logs.sort_by_key(|it| (number(&it["blockNumber"]), number(&it["logIndex"])));
         logs.into()
     }
@@ -332,7 +336,13 @@ impl Chain {
                 receipts.filter(|it| it["blockHash"] == json!(at)).collect()
             }
             "eth_getLogs" => self.logs(params[0].as_object().unwrap()),
-            "eth_getCode" => json!(account(at(&params[1]), &params[0]).unwrap_or_default().code),
+            "eth_getCode" => {
+                let there = account(at(&params[1]), &params[0]).unwrap_or_default().code;
+                let of: Address = serde_json::from_value(params[0].clone()).unwrap();
+                let mut codes = self.codes.lock().unwrap();
+                let first = codes.get_mut(&of).filter(|it| !it.is_empty());
+                json!(first.map_or(there, |it| it.remove(0)))
+            }
             "eth_getBalance" | "eth_getTransactionCount" => json!("0x0"),
             "eth_getStorageAt" => {
                 let slot: B256 = serde_json::from_value(params[1].clone()).unwrap();
@@ -370,6 +380,10 @@ impl Chain {
             other => panic!("{other} is not asked here"),
         })
     }
+}
+
+fn number(hex: &Value) -> u64 {
+    u64::from_str_radix(&hex.as_str().unwrap()[2..], 16).unwrap()
 }
 
 fn parent(at: usize) -> B256 {

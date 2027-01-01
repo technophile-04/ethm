@@ -28,8 +28,8 @@ use crate::{
     protocol::{
         ChainLine, PROTOCOL, Read, RegistryAt, RegistryLine, Reply, Request, SessionLine, Status,
     },
-    session::{Remembered, Session, check_name},
-    told::Told,
+    session::{Session, check_name},
+    told::{OfSession, Told},
     wire::{MAX_REPLY, MAX_REQUEST, Wire},
 };
 
@@ -498,13 +498,21 @@ fn answered(
     labels: &Labels,
     (registry, no_registry): (Option<Arc<Pinned>>, Option<String>),
 ) -> Result<(Reply, Vec<Note>), Failed> {
+    // The session is locked for a moment at a time, and never while something
+    // is fetched.
+    let memory = held(session).memory().clone();
+    let handles = OfSession {
+        session,
+        chain: question.chain.into(),
+    };
     let Answered {
         answer,
         problem,
         notes,
     } = proven::answer(
         chain.proofs(),
-        &Remembered(session),
+        &handles,
+        &memory,
         question,
         labels,
         registry,

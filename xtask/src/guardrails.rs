@@ -101,6 +101,7 @@ pub(crate) fn run() -> Result {
         ("ethm-query", "logs"),
         ("ethm-query", "proven"),
         ("ethm-query", "since"),
+        ("ethm-query", "source"),
         ("ethm-providers", "history"),
         ("ethm-views", "follow"),
         ("ethm-views", "getters"),

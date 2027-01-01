@@ -5,9 +5,10 @@
 //! today's network and today's nodes, so no test holds them: the tests count
 //! round trips on recordings. What one round trip costs is the first row.
 //!
-//! The first time of a question is cold: its contract was never seen. After
-//! that it is asked again, each time at the block that is the newest then. One
-//! chain follows the other, so that they do not share the connection.
+//! Each question is asked once, and that time is its first. The home is one for
+//! all of them, so a contract that an earlier question named is known by then.
+//! After that it is asked again, each time at the block that is the newest
+//! then. One chain follows the other, so that they do not share the connection.
 
 use std::{
     env, fs,
@@ -43,12 +44,12 @@ struct Question {
     /// Its words.
     line: &'static str,
     warm: Option<Duration>,
-    cold: Option<Duration>,
+    first: Option<Duration>,
     /// Only mainnet has a header that somebody vouches for.
     on_mainnet: bool,
 }
 
-const fn asked(line: &'static str, warm: Option<u64>, cold: Option<u64>) -> Question {
+const fn asked(line: &'static str, warm: Option<u64>, first: Option<u64>) -> Question {
     const fn time(it: Option<u64>) -> Option<Duration> {
         match it {
             Some(it) => Some(Duration::from_millis(it)),
@@ -58,7 +59,7 @@ const fn asked(line: &'static str, warm: Option<u64>, cold: Option<u64>) -> Ques
     Question {
         line,
         warm: time(warm),
-        cold: time(cold),
+        first: time(first),
         on_mainnet: false,
     }
 }
@@ -92,7 +93,7 @@ const QUESTIONS: [Question; 9] = [
 
 /// How long one question took on one chain.
 struct Took {
-    cold: Duration,
+    first: Duration,
     warm: Duration,
 }
 
@@ -217,12 +218,12 @@ fn measure(chain: &str, runs: u64) -> Result<Measured> {
         }
         let words: Vec<&str> = question.line.split(' ').collect();
         let ask = || user.timed(&words).map(|(took, _)| took);
-        let took = ask().and_then(|cold| {
+        let took = ask().and_then(|first| {
             let warm = (0..runs)
                 .map(|_| ask())
                 .collect::<std::result::Result<_, _>>()?;
             Ok(Took {
-                cold,
+                first,
                 warm: median(warm),
             })
         });
@@ -261,7 +262,7 @@ fn median(mut times: Vec<Duration>) -> Duration {
 fn table(all: &[Measured], runs: u64) -> String {
     let row = |cells: Vec<String>| format!("| {} |\n", cells.join(" | "));
     let names = all.iter().map(|it| it.chain.clone());
-    let mut text = row(["warm (cold)".into(), "target".into()]
+    let mut text = row(["warm (first)".into(), "target".into()]
         .into_iter()
         .chain(names)
         .collect());
@@ -274,8 +275,8 @@ fn table(all: &[Measured], runs: u64) -> String {
     let mut failures = String::new();
     for (at, question) in QUESTIONS.iter().enumerate() {
         let line = question.line.replace(WALLET, "<wallet>");
-        let target = match (question.warm, question.cold) {
-            (Some(warm), Some(cold)) => format!("{} ({})", ms(warm), ms(cold)),
+        let target = match (question.warm, question.first) {
+            (Some(warm), Some(first)) => format!("{} ({})", ms(warm), ms(first)),
             (Some(warm), None) => ms(warm),
             _ => String::new(),
         };
@@ -290,11 +291,11 @@ fn table(all: &[Measured], runs: u64) -> String {
                     };
                     format!("{}{mark}", ms(time))
                 };
-                let (warm, cold) = (
+                let (warm, first) = (
                     over(took.warm, question.warm),
-                    over(took.cold, question.cold),
+                    over(took.first, question.first),
                 );
-                format!("{warm} ({cold})")
+                format!("{warm} ({first})")
             }
             Some(Err(error)) => {
                 failures += &format!("{}: `{line}`: {error}\n", one.chain);
@@ -308,7 +309,7 @@ fn table(all: &[Measured], runs: u64) -> String {
             .collect());
     }
     text += &format!(
-        "\n`*` is over its target. Warm is the median of {runs} runs, one after the other.\n"
+        "\n`*` is over its target. Warm is the median of {runs} runs, one after the other. First is the run before them, which has what the rows above left.\n"
     );
     let nodes: Vec<&str> = all.iter().map(|it| it.node.as_str()).collect();
     text += &format!("Nodes, with no key: {}\n", nodes.join(", "));
@@ -325,9 +326,9 @@ mod tests {
 
     #[test]
     fn a_time_over_its_target_is_marked_and_a_failure_is_named() {
-        let took = |warm, cold| {
+        let took = |warm, first| {
             Some(Ok(Took {
-                cold: Duration::from_millis(cold),
+                first: Duration::from_millis(first),
                 warm: Duration::from_millis(warm),
             }))
         };

@@ -488,8 +488,9 @@ impl Globals {
     }
 
     /// The options of one MCP call, on a server started with these. The one
-    /// who started it chose what to trust, so a call can neither name another
-    /// node nor change a policy.
+    /// who started it chose what to trust and how much an answer may take, so a
+    /// call can neither name another node, nor change a policy, nor lift a cap
+    /// that they set.
     pub(crate) fn for_call(&self, call: Self) -> Result<Self, Failure> {
         if let (Some(ours), Some(asked)) = (self.strict, call.strict)
             && ours != asked
@@ -506,7 +507,7 @@ impl Globals {
             strict: self.strict.or(call.strict),
             verify: self.verify || call.verify,
             delta: call.delta || self.delta,
-            all: call.all || self.all,
+            all: self.all || (call.all && self.max_chars.is_none()),
             ..self.clone()
         })
     }

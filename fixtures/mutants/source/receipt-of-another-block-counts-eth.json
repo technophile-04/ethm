@@ -1,0 +1,9 @@
+{
+  "about": "A receipt says what came of a call, whatever block it is of.",
+  "file": "crates/ethm-query/src/tail.rs",
+  "find": "(block.has(&it), it.succeeded())",
+  "replace": "(block.has(&it) || true, it.succeeded())",
+  "package": "ethm-query",
+  "test": "since",
+  "caught_by": "a_receipt_of_another_block_counts_no_eth"
+}

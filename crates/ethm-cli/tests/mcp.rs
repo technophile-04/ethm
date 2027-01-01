@@ -662,6 +662,39 @@ fn both_forms_of_every_answer_have_a_cap() {
     assert!(many["structuredContent"].to_string().len() <= 17_000);
 }
 
+/// Who starts a server with a cap says what an answer may take, and a call
+/// does not take that back. Where nobody said so, a call can ask for all.
+#[test]
+fn a_call_does_not_lift_the_cap_of_the_server() {
+    let told = User::on(("mainnet", "fixtures/rpc/mainnet-commands.json.gz"));
+    let proven = User::on(HOODI);
+    let calls = [
+        (&told, "ethm_show", json!({ "target": "USDC", "all": true })),
+        (
+            &told,
+            "ethm_source",
+            json!({ "contract": "USDC", "all": true }),
+        ),
+        (
+            &proven,
+            "ethm_inspect",
+            json!({ "target": PROXY, "all": true }),
+        ),
+    ];
+    let size = |result: &Value| {
+        let object = result["structuredContent"].to_string();
+        (said(result).chars().count(), object.len())
+    };
+    for (user, tool, arguments) in &calls {
+        let result = user.mcp(&["--max-chars=220"]).call(tool, arguments);
+        assert_eq!(result["isError"], false, "{result}");
+        let (text, object) = size(&result);
+        assert!(text <= 220 && object <= 4 * 220, "{tool}: {text} {object}");
+        let (whole, of_object) = size(&user.mcp(&[]).call(tool, arguments));
+        assert!(whole > 220 && of_object > 4 * 220, "{tool}: {whole}");
+    }
+}
+
 /// However little there is of an answer, it stays in its room, also with what
 /// is wrong with it, and each handle in its text is one that its object has.
 #[test]

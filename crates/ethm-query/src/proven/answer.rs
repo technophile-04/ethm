@@ -604,6 +604,9 @@ pub enum Inspected {
 pub struct SourceAnswer {
     /// The block.
     pub block: BlockLine,
+    /// The ENS name it was asked by. A node resolved it and nothing checked
+    /// that.
+    pub name: Option<String>,
     /// What the contract runs there.
     pub identity: CodeIdentity,
     /// Where the source comes from.

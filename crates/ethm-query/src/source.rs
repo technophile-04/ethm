@@ -247,7 +247,7 @@ impl Command<'_> {
                 "{address} is a proxy for {holder}, and there is no code"
             ))
         })?;
-        let described = self.described(holder)?.ok_or_else(|| {
+        let described = self.described(holder, code.hash)?.ok_or_else(|| {
             QueryError::NoSource(format!(
                 "nobody has the source of {holder}, whose code hash is {}",
                 code.hash

@@ -23,7 +23,7 @@ use ethm_query::proven::{
 };
 use ethm_query::{
     BlockAt, BlocksAsked, CallText, Calls, Data, DiffAsked, Does, Function, Last, LogsAsked,
-    LogsForm, SimAsked, SourceWant, TailAsked, TxText, WhyAsked,
+    LogsForm, SimAsked, SourcePart, SourceWant, TailAsked, TxText, WhyAsked,
 };
 use ethm_query::{Failed, FailedKind};
 use ethm_registry::Registry;
@@ -32,12 +32,12 @@ use serde_json::{Value, json};
 
 use crate::{
     args::{self, Globals, Reading},
-    cards, emit,
+    cards, emit, export,
     failure::{Failure, Reported},
     json,
     line::{self, Line},
     scope::{self, Scope},
-    source::{self, Form},
+    source::Form,
     text::{self, Limits},
     told::{self, Writes},
     why,
@@ -64,6 +64,26 @@ const NET: usize = 5;
 
 /// The largest batch. It has room for the most calls, each with much in it.
 const BATCH: u64 = 4 << 20;
+
+/// Writes the files of a source where they were asked for. What a policy turns
+/// down is only printed, and then it was written nowhere.
+fn saved<'a>(
+    part: &mut SourcePart,
+    form: Form<'a>,
+    to: Option<&Path>,
+    refusal: Option<&Failure>,
+) -> Result<Form<'a>, Failure> {
+    match to {
+        Some(directory) if refusal.is_none() => export::save(part, directory)?,
+        _ => {
+            return Ok(Form {
+                saved: None,
+                ..form
+            });
+        }
+    }
+    Ok(form)
+}
 
 /// One session of a daemon, for one command.
 pub(crate) struct Ask<'a> {
@@ -634,6 +654,12 @@ impl<'a> Ask<'a> {
         })
     }
 
+    /// What an answer that a node gave is turned down for.
+    fn refusal(&self, answer: &ethm_query::Answer) -> Option<Failure> {
+        let strict = self.globals.strict;
+        told::unanswered(answer).or_else(|| told::refusal(answer, strict?))
+    }
+
     /// Prints an answer that a node gave, in the form asked for.
     fn tell(&mut self, told: &Told) -> Result<(), Reported> {
         let cap = (!self.globals.all).then_some(self.globals.most_chars());
@@ -643,8 +669,7 @@ impl<'a> Ask<'a> {
     /// Prints an answer in at most `cap` characters, or all of it.
     fn tell_within(&mut self, told: &Told, cap: Option<usize>) -> Result<(), Reported> {
         let answer = &told.answer;
-        let strict = self.globals.strict;
-        let refusal = told::unanswered(answer).or_else(|| told::refusal(answer, strict?));
+        let refusal = self.refusal(answer);
         let extra = told::Extra {
             ago: told.ago(),
             writes: told.writes.as_ref(),
@@ -1349,15 +1374,14 @@ impl<'a> Ask<'a> {
             let Answer::Source(mut found) = it.prove(verb, None, &[])? else {
                 return Err(unexpected().into());
             };
-            if let Some(directory) = to {
-                source::save(&mut found.part, directory)?;
-            }
+            let refusal = scope::source_refusal(&found, it.globals.strict);
+            let form = saved(&mut found.part, form, to, refusal.as_ref())?;
             let (chain, cap) = (it.chain, it.limits().cap);
             it.finish(
                 || cards::source(chain, &found, cap, form),
                 |refusal| json::source(chain, &found, form, refusal),
                 Vec::new,
-                scope::source_refusal(found.block, it.globals.strict),
+                refusal,
             )
         })?;
         let Some(note) = proven.note() else {
@@ -1370,11 +1394,12 @@ impl<'a> Ask<'a> {
         let at = self.globals.block.unwrap_or_default();
         let mut told = self.query(question, at, &[])?;
         told.answer.trust.notes.extend(note);
-        if let (Data::Source(found), Some(directory)) = (&mut told.answer.data, to) {
-            source::save(&mut found.part, directory)?;
+        let refusal = self.refusal(&told.answer);
+        if let Data::Source(found) = &mut told.answer.data {
+            let form = saved(&mut found.part, form, to, refusal.as_ref())?;
+            told.saved = form.saved.map(str::to_owned);
         }
         told.lines = lines;
-        told.saved = directory;
         self.tell(&told)
     }
 

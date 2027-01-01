@@ -308,9 +308,9 @@ fn given_abi(file: &GivenFile) -> Result<GivenAbi, Failed> {
 }
 
 /// The handles of a session on one chain.
-struct OfSession<'a> {
-    session: &'a Mutex<Session>,
-    chain: ChainId,
+pub(crate) struct OfSession<'a> {
+    pub(crate) session: &'a Mutex<Session>,
+    pub(crate) chain: ChainId,
 }
 
 impl Handles for OfSession<'_> {
@@ -330,9 +330,7 @@ impl Handles for OfSession<'_> {
                 transaction,
                 index,
             }),
-            Ok(Thing::Write(_)) => Err(HandleError::Wrong(format!(
-                "{handle} is a write, and `ethm inspect {handle}` has what is behind it"
-            ))),
+            Ok(Thing::Write(fact)) => Ok(Meant::Write(fact)),
             Err(failed) if failed.kind == FailedKind::RefExpired => {
                 Err(HandleError::Gone(failed.message))
             }
@@ -349,7 +347,8 @@ impl Handles for OfSession<'_> {
     }
 
     fn place(&self, accounts: &[Address]) -> Option<Pinned> {
-        let cursor = held(self.session).cursor(&place(self.chain, accounts.iter().copied()))?;
+        let place = place(self.chain, accounts.iter().copied());
+        let cursor = held(self.session).memory().cursor(&place)?;
         Some(Pinned {
             number: cursor.number,
             hash: cursor.hash,

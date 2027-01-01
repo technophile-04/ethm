@@ -19,6 +19,7 @@ ethm-query.workspace = true
 ethm-registry.workspace = true
 ethm-state.workspace = true
 ethm-views.workspace = true
+rustix.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 
 [dev-dependencies]

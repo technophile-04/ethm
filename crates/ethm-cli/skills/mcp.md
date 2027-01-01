@@ -55,7 +55,7 @@ block 4,317,229 · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
 ## What comes back
 
 - `content` is the text.
-- `structuredContent` is the object of `--json`, for a program, with the handles in `refs`. It has at most four times the characters of a capped text. A longer one says so in `truncated` or `left_out`, with how many of a list are gone beside it, as in `facts_left_out`. `"all": true` gives both forms whole.
+- `structuredContent` is the object of `--json`, for a program, with the handles in `refs`. It has at most four times the characters of a capped text. A longer one says so in `truncated` or `left_out`, with how many of a list are gone beside it, as in `facts_left_out`. `"all": true` gives both forms whole, unless the server has a cap.
 - `isError` is true when there is no answer, or a bad one. There is no `structuredContent` then, and the last line has the exit code of the command: 2 the question is wrong, 3 `strict` failed, 4 a check failed, 5 not available, 6 the handle is gone.
 
 A policy that fails still shows what it is about:

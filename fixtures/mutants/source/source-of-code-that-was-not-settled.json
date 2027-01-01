@@ -1,0 +1,9 @@
+{
+  "about": "Code that is read again for its source is taken for the code that runs, whatever its hash.",
+  "file": "crates/ethm-query/src/engine.rs",
+  "find": "code.filter(|it| it.hash() == code_hash)",
+  "replace": "code.filter(|_| true)",
+  "package": "ethm-query",
+  "test": "source",
+  "caught_by": "a_source_is_of_the_code_that_was_settled"
+}

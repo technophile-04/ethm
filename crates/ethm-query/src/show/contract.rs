@@ -206,6 +206,7 @@ impl Command<'_> {
         let enough = Enough {
             logs: Some(MOST_EVENTS),
             until: Some(until),
+            ..Enough::default()
         };
         let (send, heard) = mpsc::channel();
         let rpc = self.rpc.for_command();

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod bench_live;
 mod bench_state;
 mod chain;
 mod guardrails;
@@ -48,6 +49,9 @@ enum Task {
     Probe(probe::Args),
     /// Measure the key search on recorded blocks kept outside the repo.
     Bench(bench::Args),
+    /// Measure each verb on the public nodes of mainnet and three other chains.
+    /// It needs a network, so no test runs it.
+    BenchLive(bench_live::Args),
     /// Measure the work of a warm daemon on the recorded chains.
     BenchState,
 }
@@ -64,6 +68,7 @@ fn main() -> ExitCode {
         Task::RecordRpc(args) => record_rpc::run(&args),
         Task::Probe(args) => probe::run(&args),
         Task::Bench(args) => bench::run(&args),
+        Task::BenchLive(args) => bench_live::run(&args),
         Task::BenchState => bench_state::run(),
     };
     match result {

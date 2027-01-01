@@ -449,8 +449,8 @@ fn nothing_is_asked_once_the_time_is_over() {
         let why = why.unwrap_err().to_string();
         assert!(why.contains("time for it ran out"), "{why}");
         let enough = Enough {
-            logs: None,
             until: over,
+            ..Enough::default()
         };
         let why = rpc.newest_logs(&LogFilter::default(), window(), enough);
         assert!(matches!(why.unwrap_err().failure, Failure::Unreachable(_)));
@@ -474,8 +474,8 @@ fn nothing_is_asked_once_the_time_is_over() {
     });
     let rpc = Rpc::new(Arc::new(LiveRpc::new(&served.url)), None);
     let enough = Enough {
-        logs: None,
         until: Some(Instant::now() + Duration::from_millis(500)),
+        ..Enough::default()
     };
     let one = blocks(HEAD, HEAD);
     let why = rpc.newest_logs(&LogFilter::default(), one, enough);
@@ -671,7 +671,7 @@ fn enough_logs_are_those_of_the_newest_blocks() {
     let filter = LogFilter::default();
     let most = |logs| Enough {
         logs: Some(logs),
-        until: None,
+        ..Enough::default()
     };
     for logs_of in [1, 3, 50] {
         let part = Chain {
@@ -697,8 +697,8 @@ fn enough_logs_are_those_of_the_newest_blocks() {
     rpc.logs(&LogFilter::default(), blocks(HEAD - 1, HEAD))
         .unwrap();
     let late = Enough {
-        logs: None,
         until: Some(Instant::now() + Duration::from_millis(400)),
+        ..Enough::default()
     };
     let wide = blocks(HEAD - 199, HEAD);
     let newest = rpc.newest_logs(&LogFilter::default(), wide, late).unwrap();
@@ -707,6 +707,24 @@ fn enough_logs_are_those_of_the_newest_blocks() {
         "{newest:?}"
     );
     assert_eq!(newest.logs.len(), 100);
+}
+
+/// A node that takes one block at a time counts each of them, so an account is
+/// looked for in the newest few. The next question starts with that.
+#[test]
+fn an_account_is_looked_for_in_few_blocks_where_each_is_asked_alone() {
+    let mut chain = Chain::of(&[HEAD - 30, HEAD - 2]);
+    chain.logs_of = 1;
+    let (rpc, served) = chain.serve();
+    let history = RecentLogs::over(&rpc, None);
+    let asked = || {
+        let before = methods(&served).get("eth_getLogs").copied().unwrap_or(0);
+        let activity = history.activity(1, ACCOUNT, window(), 5).unwrap();
+        assert_eq!(activity.range, blocks(HEAD - 11, HEAD));
+        methods(&served)["eth_getLogs"] - before
+    };
+    assert!(asked() > 2 * 12, "the first one sees how much it takes");
+    assert_eq!(asked(), 2 * 12);
 }
 
 /// Parts of three blocks are cut into two and one, and a node that takes two
@@ -719,7 +737,7 @@ fn enough_logs_have_no_block_missing_among_them() {
     let (rpc, _) = chain.serve();
     let enough = Enough {
         logs: Some(5),
-        until: None,
+        ..Enough::default()
     };
     let newest = rpc.newest_logs(&LogFilter::default(), blocks(100, 119), enough);
     let newest = newest.unwrap();

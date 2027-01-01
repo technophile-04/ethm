@@ -45,6 +45,9 @@ pub struct Enough {
     /// No round trip starts after this. What came by then is the answer, and
     /// when nothing did there is none.
     pub until: Option<Instant>,
+    /// The most parts to ask for. Older blocks are left out after them. A node
+    /// that takes one block at a time counts each, and soon takes no more.
+    pub parts: Option<usize>,
 }
 
 /// The logs at the end of a range.
@@ -126,8 +129,14 @@ impl Rpc {
             let after = found.range(newest_open.saturating_add(1)..);
             let has = after.clone().map(|(_, logs)| logs.len()).sum::<usize>();
             if after.clone().next().is_some()
-                && (enough.is_late() || enough.logs.is_some_and(|most| has > most))
+                && (enough.is_late()
+                    || enough.logs.is_some_and(|most| has > most)
+                    || enough.parts.is_some_and(|most| found.len() >= most))
             {
+                // That it takes more at once was not seen.
+                if width != u64::MAX {
+                    known.store(width, Ordering::Relaxed);
+                }
                 let from = newest_open + 1;
                 let logs = found.split_off(&from).into_values().flatten().collect();
                 return Ok(NewestLogs { logs, from });
@@ -139,7 +148,9 @@ impl Rpc {
                 return Err(self.too_wide());
             }
             open = open.iter().flat_map(|it| it.parts(width)).collect();
-            let asked = open.split_off(open.len().saturating_sub(TOGETHER));
+            let left = enough.parts.map(|most| most.saturating_sub(found.len()));
+            let together = left.map_or(TOGETHER, |left| left.clamp(1, TOGETHER));
+            let asked = open.split_off(open.len().saturating_sub(together));
             // The newest part goes first, and beside it the head of its last
             // block where that is the newest one: a node that does not have it
             // yet gives the logs of those before it, and says nothing.

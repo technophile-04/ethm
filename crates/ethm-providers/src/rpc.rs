@@ -611,8 +611,9 @@ impl Rpc {
             .collect();
         let again: Vec<RpcCall> = gone.iter().map(|at| calls[*at].clone()).collect();
         for (at, came) in gone.into_iter().zip(self.ask_archives(&again, |_, _| true)) {
-            if let Some(came) = came {
-                all[at] = came;
+            if let Some((said, by)) = came {
+                // An error among these is what a contract reverted with.
+                all[at] = said.map(|json| Served { json, by });
             }
         }
         all
@@ -621,16 +622,16 @@ impl Rpc {
     /// Asks the archives, one after another until each call has a result that
     /// `is_it`. There is none for what nobody has. A range of logs that is too
     /// wide for one of them, and that no other one takes, has that error: there
-    /// is something to do about it.
+    /// is something to do about it. Each comes with who said it, an error too.
     fn ask_archives(
         &self,
         calls: &[RpcCall],
         is_it: impl Fn(&RpcCall, &RawValue) -> bool,
-    ) -> Vec<Option<Result<Served, RpcError>>> {
+    ) -> Vec<Option<(Said, By)>> {
         let too_wide = |call: &RpcCall, error: &RpcError| {
             Failure::of(call.method, error) == Failure::RangeTooWide
         };
-        let mut all: Vec<Option<Result<Served, RpcError>>> = vec![None; calls.len()];
+        let mut all: Vec<Option<(Said, By)>> = vec![None; calls.len()];
         let mut open: Vec<usize> = (0..calls.len()).collect();
         for at in self.archives.order() {
             if open.is_empty() || is_over_in(Duration::ZERO, self.last_start) {
@@ -656,8 +657,7 @@ impl Rpc {
                     missing.push(place);
                 }
                 if has_it || says_why {
-                    let by = By::Archive(at);
-                    all[place] = Some(said.map(|json| Served { json, by }));
+                    all[place] = Some((said, By::Archive(at)));
                 }
             }
             open = missing;

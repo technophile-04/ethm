@@ -528,8 +528,11 @@ impl RecentLogs {
             its.is_some_and(|it| it.against(mined).is_none())
         };
         let mined = self.rpc.mined_where(&hashes, fits).into_iter().zip(located);
-        let one = |(mined, located): (Result<Mined, RpcFailure>, &Located)| {
-            let mined = mined?;
+        let one = |(mined, located): (Result<Option<Mined>, RpcFailure>, &Located)| {
+            // It was in a block, so that there is none is no better than that it
+            // is in another one.
+            let none = || NotFound::Contradicts(self.rpc.has_no_such(BY_HASH));
+            let mined = mined?.ok_or_else(none)?;
             match located.against(&mined) {
                 Some((method, why)) => Err(NotFound::Contradicts(self.rpc.odd(method, why))),
                 None => Ok(mined),

@@ -14,7 +14,7 @@ use std::{
 };
 
 use alloy_primitives::B256;
-use chain::{ACCOUNT, Chain, HEAD, OTHER, places, window};
+use chain::{ACCOUNT, Chain, HEAD, OTHER, TOKEN, places, window};
 use common::Scratch;
 use ethm_providers::{
     AskedArchive, BlockRange, BlockRef, ChainId, ChainRpc, ContractCall, Enough, EnsUniversal,
@@ -493,14 +493,15 @@ fn what_is_kept_of_a_search_is_dropped_when_it_contradicts_itself() {
 fn what_is_kept_is_dropped_when_what_is_said_now_contradicts_it() {
     let chain = Chain::of(&[5_000_000, 26_000_000]);
     let own = Node::of(OWN, chain);
-    let wrong: [fn(&mut Value); 4] = [
+    let wrong: [fn(&mut Value); 5] = [
         // A nonce that is higher than the newest one, and one that the node
         // gives for the same block.
         |it| it["nonces"]["7000000"] = json!(9),
         |it| it["nonces"][(HEAD - 64).to_string()] = json!(7),
-        // A block that the transaction is not in, and one of its own that is
-        // said to be of others.
+        // A block that the transaction is not in, a transaction that there is
+        // none of, and one of its own that is said to be of others.
         |it| it["sent"]["0"]["block_hash"] = json!(B256::ZERO),
+        |it| it["sent"]["0"]["hash"] = json!(B256::ZERO),
         |it| it["used"]["0"] = json!(5_000_000),
     ];
     for (place, wrong) in wrong.into_iter().enumerate() {
@@ -776,6 +777,32 @@ fn older_state_that_is_gone_matters_only_when_something_is_missing() {
     let (found, older) = search(own);
     assert_eq!(found, [HEAD - 5, HEAD - 110]);
     assert!(matches!(older, Some(ProviderError::Node(it)) if it.failure == Failure::TooOld));
+}
+
+/// A node with no time for a transaction does not say that there is none, so
+/// what is kept of where it is stays.
+#[test]
+fn what_is_kept_stays_when_the_node_has_no_time() {
+    let chain = Chain::of(&[5_000_000]);
+    let home = Scratch::new("no-time");
+    let kept = format!("accounts/https___own.example/1-{ACCOUNT:#x}.json");
+    let search = |own: Arc<Node>| {
+        let rpc = over(&own, &[], Some(&home));
+        let found = RecentLogs::over(&rpc, None).activity(1, ACCOUNT, window(), 1);
+        let past = std::fs::read(home.0.join(&kept)).unwrap();
+        (found.unwrap(), past, own.count("eth_getTransactionCount"))
+    };
+    let (_, before, _) = search(Node::of(OWN, chain.clone()));
+    std::fs::remove_dir_all(home.0.join("transactions")).unwrap();
+    let (found, after, asked) = search(Node::odd(OWN, chain, |call| {
+        (call.method == "eth_getTransactionByHash")
+            .then(|| busy(call))
+            .flatten()
+    }));
+    assert!(
+        matches!(found.older, Some(ProviderError::Node(it)) if it.failure == Failure::RateLimited)
+    );
+    assert_eq!((found.sent.len(), after == before, asked), (0, true, 2));
 }
 
 /// An archive is named when something in the answer is by its word. That there
@@ -1095,6 +1122,33 @@ fn a_node_that_was_asked_too_often_is_given_time() {
     }
     // The one call is how the other filter learns that it is such a node.
     assert!(*node.most_at_once.lock().unwrap() <= 24 + 1);
+}
+
+/// A block that is too old for the node can have more logs than an archive
+/// gives. Then it is the archive that refuses them, and not the node.
+#[test]
+fn an_archive_that_refuses_logs_is_the_one_that_is_named() {
+    let chain = Chain::of(&[OLD]);
+    let own = Node::odd(OWN, chain.clone(), |call| {
+        (call.method == "eth_getLogs").then(|| refused(-32000, "pruned history unavailable"))
+    });
+    let archive = Node::odd(ARCHIVE, chain, |call| {
+        (call.method == "eth_getLogs")
+            .then(|| refused(-32005, "query returned more than 10000 results"))
+    });
+    let one = BlockRange { from: OLD, to: OLD };
+    let of_token = LogFilter {
+        addresses: vec![TOKEN],
+        ..LogFilter::default()
+    };
+    for (archives, node, failure) in [
+        (&[&archive][..], ARCHIVE, Failure::RangeTooWide),
+        (&[], OWN, Failure::TooOld),
+    ] {
+        let rpc = over(&own, archives, None);
+        let failed = rpc.logs(&of_token, one).unwrap_err();
+        assert_eq!((failed.node.as_str(), failed.failure), (node, failure));
+    }
 }
 
 /// What came before a node takes no more is an answer, with the block that it

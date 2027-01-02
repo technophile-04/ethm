@@ -856,12 +856,22 @@ impl Command<'_> {
     /// The contract whose code runs when an address is called: the one there,
     /// or the one that a wallet delegates to. None when the question gives the
     /// account other code, for that runs then and not what it delegates to.
+    ///
+    /// None too when a wallet delegates to a proxy that looks up in storage whose
+    /// code to run. It looks in that of the wallet then, and what is known here
+    /// is what it finds in its own.
     pub(crate) fn runs_at(&self, address: Address) -> Option<Arc<Contract>> {
         if self.has_other_code(address) {
             return None;
         }
-        let delegate = self.wallets.get(&address).copied().flatten();
-        self.contract(delegate.unwrap_or(address))
+        let Some(delegate) = self.wallets.get(&address).copied().flatten() else {
+            return self.contract(address);
+        };
+        let holds = |it: &Arc<Contract>| {
+            let running = it.running.as_ref();
+            running.is_none_or(|it| it.pattern.is_in_code())
+        };
+        self.contract(delegate).filter(holds)
     }
 
     /// The contracts whose code these run as wallets, of those that were looked
@@ -1363,6 +1373,15 @@ impl Command<'_> {
 
     // --- Tokens ---
 
+    /// Whether what a contract said is kept for the next question. What is kept
+    /// has no place for who said it, so nothing is when an archive was of help:
+    /// the next answer would have its word and not its name (ADR 0020). Nor is
+    /// it on somebody's own machine, where a block can be changed.
+    pub(crate) fn keeps_what_was_said(&self) -> bool {
+        let archives = self.rpc.asked_archives();
+        self.rpc.is_public() && !archives.iter().any(|it| it.answered)
+    }
+
     /// What a token said of itself in this block. The outer None is for one
     /// that was not asked, and the inner one for one that has no decimals.
     fn said(&self, address: Address) -> Option<Option<Token>> {
@@ -1428,7 +1447,7 @@ impl Command<'_> {
     pub(crate) fn hear_tokens(&mut self, questions: &Questions) {
         for (address, token) in questions.tokens() {
             if let Some(hash) = self.block_hash()
-                && self.rpc.is_public()
+                && self.keeps_what_was_said()
                 && self.proven.is_none()
             {
                 self.engine.tokens.keep((hash, address), token.clone());

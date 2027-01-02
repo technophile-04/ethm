@@ -42,6 +42,12 @@ impl ProxyPattern {
             Self::Safe => "safe",
         }
     }
+
+    /// Whether the address is in the code itself. Every other one is looked up
+    /// in the storage of whoever runs the code.
+    pub fn is_in_code(self) -> bool {
+        matches!(self, Self::Minimal | Self::Delegation)
+    }
 }
 
 /// The code behind a proxy.

@@ -112,6 +112,8 @@ pub(crate) struct Chain {
     turns: AtomicUsize,
     /// The first block that the node still has the state of.
     pub(crate) pruned: AtomicUsize,
+    /// Whether it is from before EIP-1898, and takes a block by its number only.
+    pub(crate) takes_no_hash: AtomicBool,
     /// What a node that has lost it does not answer.
     pub(crate) silent: Mutex<Option<Lost>>,
     /// Code that it gives for an account, one after the other, before it gives
@@ -301,6 +303,15 @@ impl Chain {
             let at = self.block(it);
             at.is_some_and(|at| at >= self.pruned.load(Ordering::Relaxed))
         };
+        let is_by_hash = of_state.is_some_and(Value::is_object);
+        if is_by_hash && self.takes_no_hash.load(Ordering::Relaxed) {
+            return Err(RpcError::Refused {
+                code: -32602,
+                message: "invalid params: expected a block number".into(),
+                data: None,
+                status: None,
+            });
+        }
         if of_state.is_some_and(|it| !is_kept(it)) {
             return Err(RpcError::Refused {
                 code: -32000,

@@ -162,9 +162,8 @@ impl Command<'_> {
             (ask(rpc), heard.join())
         });
         let (said, failed) = heard.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        for ((moment, token), it) in &said {
-            // A block of a chain on somebody's own machine can be changed.
-            if self.rpc.is_public() {
+        if self.keeps_what_was_said() {
+            for ((moment, token), it) in &said {
                 self.engine.decimals.keep((*moment, *token), *it);
             }
         }

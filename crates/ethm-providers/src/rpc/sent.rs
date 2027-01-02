@@ -44,7 +44,11 @@ impl Rpc {
             false => self.serve(&new.iter().map(call).collect::<Vec<_>>()),
         };
         let mut all = BTreeMap::new();
-        let said = of_old.into_iter().chain(of_new.into_iter().map(Some));
+        let of_old = of_old.into_iter().map(|it| {
+            let (said, by) = it?;
+            Some(said.map(|json| Served { json, by }))
+        });
+        let said = of_old.chain(of_new.into_iter().map(Some));
         for (number, said) in old.iter().chain(&new).zip(said) {
             let by = match &said {
                 Some(Ok(served)) => served.by,
@@ -175,21 +179,28 @@ impl Rpc {
     /// Transactions that are in a block, each with what came of it, in one
     /// round trip. What is final is kept, so it is asked for once.
     pub fn mined(&self, hashes: &[B256]) -> Vec<Answer<Mined>> {
-        self.mined_where(hashes, |_| true)
+        let all = self.mined_where(hashes, |_| true).into_iter();
+        all.map(|it| it?.ok_or_else(|| self.has_no_such(BY_HASH)))
+            .collect()
+    }
+
+    /// That the node was asked for a transaction, and says that there is none.
+    pub(crate) fn has_no_such(&self, method: &'static str) -> RpcFailure {
+        self.odd(method, "it does not have that transaction")
     }
 
     /// The same for one who knows something of them already. What was kept and
     /// does not fit that is asked for again, and what is said now is kept in
-    /// its place.
+    /// its place. None is for one that the node says there is none of.
     pub(crate) fn mined_where(
         &self,
         hashes: &[B256],
         fits: impl Fn(&Mined) -> bool,
-    ) -> Vec<Answer<Mined>> {
-        let mut all: BTreeMap<B256, Answer<Mined>> = BTreeMap::new();
+    ) -> Vec<Answer<Option<Mined>>> {
+        let mut all: BTreeMap<B256, Answer<Option<Mined>>> = BTreeMap::new();
         for hash in hashes {
             if let Some(mined) = self.kept_mined(*hash, &fits) {
-                all.insert(*hash, Ok(mined));
+                all.insert(*hash, Ok(Some(mined)));
             }
         }
         let mut open = hashes.to_vec();
@@ -198,7 +209,7 @@ impl Rpc {
         hashes.iter().map(|it| all[it].clone()).collect()
     }
 
-    fn ask_mined(&self, hashes: &[B256]) -> Vec<Answer<Mined>> {
+    fn ask_mined(&self, hashes: &[B256]) -> Vec<Answer<Option<Mined>>> {
         if hashes.is_empty() {
             return Vec::new();
         }
@@ -213,6 +224,9 @@ impl Rpc {
         let mut next = || said.next().expect("each call has an answer");
         let one = |hash: &B256| {
             let (transaction, receipt) = (next(), next());
+            if matches!(&transaction, Ok(it) if it.json.get() == "null") {
+                return Ok(None);
+            }
             let sent = self.heard_sent(*hash, transaction, receipt)?;
             // Nothing can change what is final.
             let of_receipt = sent.receipt.as_ref().map(|(it, _)| it.block_number);
@@ -225,26 +239,28 @@ impl Rpc {
                     self.keep_of(*hash, "receipt", said);
                 }
             }
-            Ok(sent)
+            Ok(Some(sent))
         };
-        let sent: Vec<Answer<HeardSent>> = hashes.iter().map(one).collect();
+        let sent: Vec<Answer<Option<HeardSent>>> = hashes.iter().map(one).collect();
         let without = sent.iter().filter_map(|it| match it {
-            Ok(it) if it.receipt.is_none() => Some(&it.transaction.0),
+            Ok(Some(it)) if it.receipt.is_none() => Some(&it.transaction.0),
             _ => None,
         });
         let without: Vec<&Transaction> = without.collect();
         let mut old: BTreeMap<B256, Receipt> = BTreeMap::new();
         let found = self.old_receipts(&without).into_iter().flatten();
         old.extend(found.map(|it| (it.transaction_hash, it)));
-        let whole = |it: Answer<HeardSent>| {
-            let it = it?;
+        let whole = |it: Answer<Option<HeardSent>>| {
+            let Some(it) = it? else {
+                return Ok(None);
+            };
             let (transaction, receipt) = (it.transaction.0, it.receipt.map(|it| it.0));
             let receipt = receipt.or_else(|| old.remove(&transaction.hash));
             match receipt {
-                Some(receipt) => Ok(Mined {
+                Some(receipt) => Ok(Some(Mined {
                     transaction,
                     receipt,
-                }),
+                })),
                 // It is in an old block, and what came of it is there no more.
                 None if it.is_gone || self.is_old(&transaction) => Err(self.too_old(RECEIPT)),
                 None => Err(self.odd(RECEIPT, "it does not have it")),
@@ -324,9 +340,10 @@ impl Rpc {
             };
             let said = self.ask_archives(&calls, is_it);
             for (sent, said) in open.iter().zip(said) {
-                let Some(Ok(said)) = said else {
+                let Some((Ok(json), by)) = said else {
                     continue;
                 };
+                let said = Served { json, by };
                 let Ok(receipt) = serde_json::from_str::<Receipt>(said.json.get()) else {
                     continue;
                 };

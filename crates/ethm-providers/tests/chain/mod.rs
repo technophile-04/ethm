@@ -136,7 +136,7 @@ impl Chain {
         let by_hash = |hash: &Value| {
             let is_it =
                 |it: &&(u64, Address, u64, bool)| json!(Self::sent(it.0, it.1, it.2)) == *hash;
-            *self.transactions.iter().find(is_it).unwrap()
+            self.transactions.iter().find(is_it).copied()
         };
         Ok(match call["method"].as_str().unwrap() {
             "eth_getTransactionCount" => {
@@ -156,15 +156,18 @@ impl Chain {
             }
             "eth_getBlockByNumber" | "eth_getBlockByHash" => self.block(number(&params[0])),
             "eth_getTransactionByHash" => {
-                let mut transaction = self.transaction(&by_hash(&params[0]));
+                let Some(it) = by_hash(&params[0]) else {
+                    return Ok(Value::Null);
+                };
+                let mut transaction = self.transaction(&it);
                 for part in &self.left_out {
                     transaction[*part] = Value::Null;
                 }
                 transaction
             }
             "eth_getTransactionReceipt" => match by_hash(&params[0]) {
-                it if it.0 < self.receipts_from => Value::Null,
-                it => self.receipt(&it),
+                Some(it) if it.0 >= self.receipts_from => self.receipt(&it),
+                _ => Value::Null,
             },
             "eth_getBlockReceipts" if self.has_receipts => {
                 let at = number(&params[0]);

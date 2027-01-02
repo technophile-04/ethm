@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use alloy_primitives::{Address, B256, Bytes, U256, U512, address, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, U512, address, hex, keccak256};
 use common::{
     engine,
     node::{Chain, Contract, Sources as Names, transfer},
@@ -349,6 +349,10 @@ fn engine_over(rpc: Arc<dyn ChainRpc>) -> Engine {
 }
 
 fn engine_of(id: ChainId, rpc: Arc<dyn ChainRpc>) -> Engine {
+    engine_with(id, Rpc::new(rpc, None))
+}
+
+fn engine_with(id: ChainId, rpc: Rpc) -> Engine {
     const TOKEN: &str = "event Transfer(address indexed from, address indexed to, uint256 value)";
     const OTHER: &str = "function poke(uint256 times); \
         event Noted(uint256 indexed which, string note, address who); \
@@ -360,7 +364,7 @@ fn engine_of(id: ChainId, rpc: Arc<dyn ChainRpc>) -> Engine {
     ]);
     Engine::new(Sources {
         chain: id.profile(),
-        rpc: Arc::new(Rpc::new(rpc, None)),
+        rpc: Arc::new(rpc),
         abis: Arc::new(AbiLookup::new(
             Vec::new(),
             None,
@@ -967,6 +971,59 @@ fn a_block_that_nobody_knows_the_decimals_of_leaves_whole_numbers() {
     assert_eq!(sums(&engine, 2, 5), ([two(), two()], Vec::new()));
 }
 
+/// The same chain, kept by somebody who has all of its state.
+struct Archive(Arc<Chain>);
+
+impl ChainRpc for Archive {
+    fn name(&self) -> String {
+        "https://archive.example".into()
+    }
+
+    fn is_public(&self) -> bool {
+        true
+    }
+
+    fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
+        self.0.send(calls)
+    }
+}
+
+/// What an archive said of a token goes into the next answer only with its
+/// name. So the second time says the same as the first.
+#[test]
+fn decimals_that_an_archive_said_are_never_given_without_its_name() {
+    let (own, _) = chain(6);
+    let (whole, _) = chain(6);
+    for chain in [&own, &whole] {
+        emit(chain, 1, &[transfer(ONE, ALICE, BOB, 5_000_000)]);
+    }
+    own.pruned.store(4, Ordering::Relaxed);
+    own.takes_no_hash.store(true, Ordering::Relaxed);
+    let rpc = Rpc::new(own, None).with_archives(vec![Arc::new(Archive(whole))]);
+    let engine = engine_with(ChainId(1), rpc);
+    let at = |it: u64| Some(BlockAt::from(BlockRef::Number(it)));
+    let asked = LogsAsked {
+        blocks: BlocksAsked {
+            last: None,
+            from: at(1),
+            to: at(5),
+        },
+        ..with(&[&ONE.to_string(), "Transfer"], &[])
+    };
+    for time in ["first", "second"] {
+        let answer = engine.logs(&asked, None, &newest(&NoHandles)).unwrap();
+        let named: Vec<(String, bool)> = (answer.trust.archives.iter())
+            .map(|it| (it.node.clone(), it.answered))
+            .collect();
+        assert_eq!(
+            named,
+            [("https://archive.example".to_owned(), true)],
+            "{time}"
+        );
+        assert_eq!(value(card(answer)).as_deref(), Some("5"), "{time}");
+    }
+}
+
 /// A node whose answer about what came to an account is of another chain than
 /// the one about what it sent.
 struct OfTwoChains(Arc<Chain>);
@@ -1206,6 +1263,36 @@ fn an_event_of_a_wallet_is_read_by_the_code_it_runs() {
     // A wallet that runs nothing emits nothing.
     let refused = wrong(&engine, &with(&[&BOB.to_string(), "Noted"], &[]));
     assert!(refused.contains("there is no contract at"), "{refused}");
+}
+
+/// The code of a delegate runs in the storage of the wallet. So a proxy that
+/// looks up whose code to run finds there what the wallet has, and not what the
+/// proxy has of its own. One with the address in its code runs that anywhere.
+#[test]
+fn a_wallet_does_not_run_what_its_delegate_has_in_its_own_storage() {
+    const PROXY: Address = address!("0000000000000000000000000000000000009999");
+    let slot = U256::from_be_bytes(keccak256("eip1967.proxy.implementation").0) - U256::ONE;
+    let by_slot = Contract::new(b"proxy").slot(slot.into(), THING);
+    let minimal = [
+        &hex!("363d3d373d3d3d363d73")[..],
+        THING.as_slice(),
+        &hex!("5af43d82803e903d91602b57fd5bf3"),
+    ];
+    let in_code = Contract::new(&minimal.concat());
+    for (proxy, of_wallet) in [(by_slot, None), (in_code, Some("Noted"))] {
+        let (chain, engine) = chain(1);
+        let code = [&[0xef, 0x01, 0x00][..], PROXY.as_slice()].concat();
+        chain.next([(ALICE, Contract::new(&code)), (PROXY, proxy)]);
+        for (emitter, name) in [(ALICE, of_wallet), (PROXY, Some("Noted"))] {
+            let (_, topics, data) = noted(7, "hello", BOB);
+            let hash = chain.emit(1, BOB, emitter, &[(emitter, topics, data)]);
+            let shown = questions::show(&engine, &hash.to_string()).unwrap();
+            let Data::Transaction(card) = shown.data else {
+                panic!()
+            };
+            assert_eq!(card.events[0].name.as_deref(), name, "{emitter}");
+        }
+    }
 }
 
 /// A question can give a wallet other code than it has. Then that is what runs,

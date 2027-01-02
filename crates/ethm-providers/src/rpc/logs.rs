@@ -13,7 +13,7 @@ use std::{
 use alloy_primitives::{Address, B256, U64};
 use serde_json::{Value, json};
 
-use super::{Answer, Rpc, Said, held, state::block_head};
+use super::{Answer, By, Rpc, Said, held, state::block_head};
 use crate::{
     answers::{BlockRange, BlockRef, Log, Receipt},
     chain_rpc::{RpcCall, RpcError},
@@ -213,17 +213,20 @@ impl Rpc {
             }
             let mut refused = Vec::new();
             let mut is_too_often = false;
-            for (part, said) in asked.iter().copied().zip(self.or_old(filter, &asked, said)) {
+            let said = self.or_old(filter, &asked, said);
+            for (part, (said, by)) in asked.iter().copied().zip(said) {
+                // What is wrong with an answer is said of who gave it.
+                let who = self.who(by);
                 let error = match said {
                     Ok(said) => {
-                        let logs = self.read_as(METHOD, &said, "those logs")?;
-                        found.insert(part.from, self.logs_of_part(logs, part)?);
+                        let logs = who.read_as(METHOD, &said, "those logs")?;
+                        found.insert(part.from, who.logs_of_part(logs, part)?);
                         continue;
                     }
                     Err(error) => error,
                 };
                 refused.push(part);
-                let failed = self.failed(METHOD, &error);
+                let failed = who.failed(METHOD, &error);
                 let is_too_wide = match failed.failure {
                     Failure::RangeTooWide => part.blocks() > 1,
                     // Some say that of a range that is only too wide.
@@ -281,18 +284,19 @@ impl Rpc {
     }
 
     /// The same answers, with those of an archive for a part that is too old for
-    /// the node. One that is only too wide is for the node to answer in parts.
+    /// the node, each with who gave it. One that is only too wide is for the node
+    /// to answer in parts.
     fn or_old(
         &self,
         filter: &LogFilter,
         asked: &[BlockRange],
         said: impl Iterator<Item = Said>,
-    ) -> Vec<Said> {
-        let mut said: Vec<Said> = said.collect();
+    ) -> Vec<(Said, By)> {
+        let mut said: Vec<(Said, By)> = said.map(|it| (it, By::Node)).collect();
         if !self.has_archives() {
             return said;
         }
-        let is_gone = |(part, said): (&BlockRange, &Said)| {
+        let is_gone = |(part, (said, _)): (&BlockRange, &(Said, By))| {
             let error = said.as_ref().err();
             let failure = error.map(|it| Failure::of(METHOD, it));
             failure == Some(Failure::TooOld) && part.blocks() <= NARROW
@@ -308,7 +312,7 @@ impl Rpc {
         let calls: Vec<RpcCall> = calls.collect();
         for (at, came) in gone.into_iter().zip(self.ask_archives(&calls, |_, _| true)) {
             if let Some(came) = came {
-                said[at] = came.map(|it| it.json);
+                said[at] = came;
             }
         }
         said

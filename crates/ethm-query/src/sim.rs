@@ -867,7 +867,7 @@ impl Command<'_> {
         if data.is_empty() {
             return None;
         }
-        let known = self.contract(to);
+        let known = self.runs_at(to);
         let abi = known.as_ref().and_then(|it| it.abi());
         let selector = decode::selector(data).map(Selector::Function);
         let named = selector.and_then(|it| signatures.get(&it));

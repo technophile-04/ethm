@@ -1,0 +1,9 @@
+{
+  "about": "The bytes of a value are cut under --all too.",
+  "file": "crates/ethm-cli/src/told.rs",
+  "find": "            format!(\"{} ({} bytes)\", words::raw(bytes), bytes.len()),\n            bytes.to_string(),\n",
+  "replace": "            format!(\"{} ({} bytes)\", words::raw(bytes), bytes.len()),\n            format!(\"{} ({} bytes)\", words::raw(bytes), bytes.len()),\n",
+  "package": "ethm-cli",
+  "test": "told",
+  "caught_by": "all_of_the_bytes_are_there_when_all_is_asked_for"
+}

@@ -1,6 +1,7 @@
 //! What an account did: from recorded blocks, and from what a node alone can
 //! tell.
 
+mod chain;
 mod common;
 mod questions;
 #[path = "../src/served.rs"]
@@ -15,7 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{Address, B256, U256, address, keccak256};
+use alloy_primitives::{Address, B256, keccak256};
+use chain::{ACCOUNT, Chain, HEAD, OTHER, TOKEN, places, window};
 use common::rpc;
 use ethm_providers::{
     BlockRange, BlockRef, Enough, Failure, HistoryProvider, LiveRpc, Log, LogFilter, Mined,
@@ -85,183 +87,27 @@ fn the_newest_transactions_are_given_whatever_order_they_came_in() {
 
 // --- What a node alone can tell ---
 
-const ACCOUNT: Address = address!("00000000000000000000000000000000000acc07");
-const TOKEN: Address = address!("0000000000000000000000000000000000070ce4");
-const OTHER: Address = address!("00000000000000000000000000000000000074e4");
-const HEAD: u64 = 26_750_000;
-
-/// A chain with a few transactions in it, behind HTTP.
-#[derive(Clone)]
-struct Chain {
-    /// Block, sender, nonce, and whether it moves a token to the account.
-    transactions: Vec<(u64, Address, u64, bool)>,
-    /// The first block that the node has the state of.
-    keeps_from: u64,
-    /// The most blocks it gives logs of when no contract is named.
-    logs_of: u64,
-    has_receipts: bool,
-}
-
-impl Chain {
-    fn of(sent: &[u64]) -> Self {
-        let sent = (0..).zip(sent);
-        Self {
-            transactions: sent
-                .map(|(nonce, at)| (*at, ACCOUNT, nonce, false))
-                .collect(),
-            keeps_from: 0,
-            logs_of: 1,
-            has_receipts: true,
-        }
-    }
-
-    fn hash(number: u64) -> B256 {
-        keccak256(number.to_be_bytes())
-    }
-
-    /// Every seventh block is missed, so a time is not a number of blocks.
-    fn time(number: u64) -> u64 {
-        (number + number / 7) * 12
-    }
-
-    fn sent(block: u64, from: Address, nonce: u64) -> B256 {
-        keccak256(
-            (block, from, nonce)
-                .1
-                .into_word()
-                .0
-                .map(|it| it ^ (nonce as u8 + 1)),
-        )
-    }
-
-    fn block(&self, number: u64) -> Value {
-        let of = self.transactions.iter().filter(|it| it.0 == number);
-        let transactions = of.map(|it| self.transaction(it));
-        json!({
-            "number": format!("{number:#x}"), "hash": Self::hash(number),
-            "parentHash": Self::hash(number.wrapping_sub(1)), "timestamp": format!("{:#x}", Self::time(number)), "gasUsed": "0x0",
-            "gasLimit": "0x1", "miner": Address::ZERO, "transactions": transactions.collect::<Vec<_>>(),
-        })
-    }
-
-    fn transaction(&self, (block, from, nonce, _): &(u64, Address, u64, bool)) -> Value {
-        json!({
-            "hash": Self::sent(*block, *from, *nonce), "from": from, "to": OTHER, "value": "0x1",
-            "input": "0x", "gas": "0x5208", "nonce": format!("{nonce:#x}"),
-        })
-    }
-
-    fn logs(&self, (block, from, nonce, moves): &(u64, Address, u64, bool)) -> Vec<Value> {
-        let log = json!({
-            "address": TOKEN,
-            "topics": [
-                keccak256("Transfer(address,address,uint256)"), from.into_word(), ACCOUNT.into_word()
-            ],
-            "data": B256::from(U256::ONE), "blockNumber": format!("{block:#x}"),
-            "blockHash": Self::hash(*block), "transactionHash": Self::sent(*block, *from, *nonce),
-            "transactionIndex": "0x0", "logIndex": format!("{nonce:#x}"),
-        });
-        moves.then_some(log).into_iter().collect()
-    }
-
-    fn receipt(&self, it: &(u64, Address, u64, bool)) -> Value {
-        let (block, from, nonce, _) = it;
-        json!({
-            "transactionHash": Self::sent(*block, *from, *nonce), "transactionIndex": "0x0",
-            "blockNumber": format!("{block:#x}"), "blockHash": Self::hash(*block), "from": from,
-            "to": OTHER, "status": "0x1", "gasUsed": "0x5208", "logs": self.logs(it),
-        })
-    }
-
-    fn answer(&self, call: &Value) -> Result<Value, (i64, &'static str)> {
-        let params = &call["params"];
-        let number = |it: &Value| u64::from_str_radix(&it.as_str().unwrap()[2..], 16).unwrap();
-        let by_hash = |hash: &Value| {
-            let is_it =
-                |it: &&(u64, Address, u64, bool)| json!(Self::sent(it.0, it.1, it.2)) == *hash;
-            *self.transactions.iter().find(is_it).unwrap()
+/// The node of this chain, and what counts its round trips.
+fn serve(chain: Chain) -> (Rpc, Served) {
+    let served = Served::by(move |_, body| {
+        let asked: Value = serde_json::from_slice(body).unwrap();
+        let one = |call: &Value| {
+            let mut said = json!({ "jsonrpc": "2.0", "id": call["id"] });
+            match chain.answer(call) {
+                Ok(result) => said["result"] = result,
+                Err((code, message)) => {
+                    said["error"] = json!({ "code": code, "message": message });
+                }
+            }
+            said
         };
-        Ok(match call["method"].as_str().unwrap() {
-            "eth_getTransactionCount" => {
-                let at = number(&params[1]);
-                if at < self.keeps_from {
-                    return Err((-32000, "missing trie node"));
-                }
-                let its = self
-                    .transactions
-                    .iter()
-                    .filter(|it| it.1 == ACCOUNT && it.0 <= at);
-                json!(format!("{:#x}", its.count()))
-            }
-            "eth_getBlockByNumber" => self.block(number(&params[0])),
-            "eth_getTransactionByHash" => self.transaction(&by_hash(&params[0])),
-            "eth_getTransactionReceipt" => self.receipt(&by_hash(&params[0])),
-            "eth_getBlockReceipts" if self.has_receipts => {
-                let at = number(&params[0]);
-                let of = self.transactions.iter().filter(|it| it.0 == at);
-                json!(of.map(|it| self.receipt(it)).collect::<Vec<_>>())
-            }
-            "eth_getLogs" => {
-                let filter = &params[0];
-                let (from, to) = (number(&filter["fromBlock"]), number(&filter["toBlock"]));
-                if to - from + 1 > self.logs_of {
-                    // One that has none without a name says so, and another
-                    // has a limit. The parts are halves for the second only.
-                    return Err(match self.logs_of {
-                        0 | 1 => (-32701, "Please specify an address in your request"),
-                        _ => (-32005, "query exceeds max block range"),
-                    });
-                }
-                let topics = filter["topics"].as_array().cloned().unwrap_or_default();
-                let takes = |log: &Value| {
-                    let mut each = topics.iter().zip(log["topics"].as_array().unwrap());
-                    each.all(|(any, it)| any.is_null() || any.as_array().unwrap().contains(it))
-                };
-                let inside = self
-                    .transactions
-                    .iter()
-                    .filter(|it| (from..=to).contains(&it.0));
-                json!(
-                    inside
-                        .flat_map(|it| self.logs(it))
-                        .filter(takes)
-                        .collect::<Vec<_>>()
-                )
-            }
-            _ => return Err((-32601, "method not found")),
-        })
-    }
-
-    /// The node of this chain, and what counts its round trips.
-    fn serve(self) -> (Rpc, Served) {
-        let served = Served::by(move |_, body| {
-            let asked: Value = serde_json::from_slice(body).unwrap();
-            let one = |call: &Value| {
-                let mut said = json!({ "jsonrpc": "2.0", "id": call["id"] });
-                match self.answer(call) {
-                    Ok(result) => said["result"] = result,
-                    Err((code, message)) => {
-                        said["error"] = json!({ "code": code, "message": message });
-                    }
-                }
-                said
-            };
-            let said = match asked.as_array() {
-                Some(all) => json!(all.iter().map(one).collect::<Vec<_>>()),
-                None => one(&asked),
-            };
-            (200, said.to_string())
-        });
-        (Rpc::new(Arc::new(LiveRpc::new(&served.url)), None), served)
-    }
-}
-
-fn window() -> BlockRange {
-    blocks(HEAD - 49, HEAD)
-}
-
-fn places(all: &[Mined]) -> Vec<u64> {
-    all.iter().map(|it| it.receipt.block_number.to()).collect()
+        let said = match asked.as_array() {
+            Some(all) => json!(all.iter().map(one).collect::<Vec<_>>()),
+            None => one(&asked),
+        };
+        (200, said.to_string())
+    });
+    (Rpc::new(Arc::new(LiveRpc::new(&served.url)), None), served)
 }
 
 fn methods(served: &Served) -> BTreeMap<String, usize> {
@@ -286,7 +132,7 @@ fn recent_transactions_are_found_with_no_index() {
     chain.transactions.push((HEAD - 7, OTHER, 0, true));
     // It is too old to count.
     chain.transactions.push((HEAD - 90, OTHER, 1, true));
-    let (rpc, _) = chain.serve();
+    let (rpc, _) = serve(chain);
     let activity = RecentLogs::over(&rpc, None)
         .activity(1, ACCOUNT, window(), 5)
         .unwrap();
@@ -301,7 +147,7 @@ fn recent_transactions_are_found_with_no_index() {
 fn a_node_without_old_state_is_asked_for_it_once() {
     let mut chain = Chain::of(&[1_000, 20_000, HEAD - 10]);
     chain.keeps_from = HEAD - 127;
-    let (rpc, served) = chain.clone().serve();
+    let (rpc, served) = serve(chain.clone());
     let activity = RecentLogs::over(&rpc, None)
         .activity(1, ACCOUNT, window(), 5)
         .unwrap();
@@ -316,7 +162,7 @@ fn a_node_without_old_state_is_asked_for_it_once() {
 
     // With nothing in the window, that one look is all.
     chain.transactions.pop();
-    let (rpc, served) = chain.serve();
+    let (rpc, served) = serve(chain);
     let activity = RecentLogs::over(&rpc, None)
         .activity(1, ACCOUNT, window(), 5)
         .unwrap();
@@ -335,7 +181,7 @@ fn a_node_with_all_state_leads_to_older_transactions() {
         vec![HEAD - 49, HEAD],
         (0..40).map(|it| 8_000_000 + it * 31).collect(),
     ] {
-        let (rpc, _) = Chain::of(&sent).serve();
+        let (rpc, _) = serve(Chain::of(&sent));
         let start = rpc.round_trips();
         let activity = RecentLogs::over(&rpc, None)
             .activity(1, ACCOUNT, window(), 5)
@@ -475,7 +321,7 @@ fn nothing_is_asked_once_the_time_is_over() {
     for logs_of in [0, 50] {
         let mut chain = Chain::of(&[HEAD - 30, HEAD - 2]);
         chain.logs_of = logs_of;
-        let (rpc, served) = chain.serve();
+        let (rpc, served) = serve(chain);
         let why = RecentLogs::over(&rpc, over).activity(1, ACCOUNT, window(), 5);
         let why = why.unwrap_err().to_string();
         assert!(why.contains("time for it ran out"), "{why}");
@@ -514,11 +360,37 @@ fn nothing_is_asked_once_the_time_is_over() {
     assert_eq!(asked.load(Ordering::Relaxed), 1);
 }
 
+/// What a wallet signed for its delegate is sent by others, and its nonce goes
+/// up all the same. As many of its own transactions as were asked for are found
+/// before that, and when the search ends first it says so.
+#[test]
+fn nonces_that_others_used_up_are_looked_past() {
+    let after = |sent: &[u64], count: u64| {
+        let mut chain = Chain::of(sent);
+        chain.used = (0..count).map(|it| 20_000 + 400_000 * it).collect();
+        let (rpc, _) = serve(chain);
+        let history = RecentLogs::over(&rpc, None);
+        history.activity(1, ACCOUNT, window(), 2).unwrap()
+    };
+    for count in [1, 2, 5, 40] {
+        let found = after(&[1_000, 9_000], count);
+        assert_eq!(places(&found.sent), [9_000, 1_000], "{count}");
+        assert_eq!((found.more, found.older), (false, None), "{count}");
+    }
+    let found = after(&[1_000, 9_000], 66);
+    assert!(found.sent.is_empty());
+    let why = found.older.unwrap().to_string();
+    assert!(why.contains("66 of its last nonces were used up"), "{why}");
+    // With none before those, nothing was left out.
+    let found = after(&[], 66);
+    assert_eq!((found.sent, found.older), (Vec::new(), None));
+}
+
 #[test]
 fn an_account_that_never_sent_anything_has_no_older_transactions() {
     let mut chain = Chain::of(&[]);
     chain.keeps_from = HEAD - 127;
-    let (rpc, _) = chain.serve();
+    let (rpc, _) = serve(chain);
     let activity = RecentLogs::over(&rpc, None)
         .activity(1, ACCOUNT, window(), 5)
         .unwrap();
@@ -616,7 +488,7 @@ fn holdings_are_for_an_index_to_say() {
     let mut chain = Chain::of(&[]);
     chain.transactions = vec![(HEAD - 7, OTHER, 0, true)];
     chain.logs_of = 50;
-    let (rpc, _) = chain.serve();
+    let (rpc, _) = serve(chain);
     let recent = RecentLogs::over(&rpc, None);
     assert_eq!(recent.holdings(1, ACCOUNT).unwrap(), Vec::<Address>::new());
     let received = recent.activity(1, ACCOUNT, window(), 5).unwrap().received;
@@ -645,7 +517,7 @@ fn logs_in_parts_have_every_block_once() {
         logs_of: 1_000,
         ..chain.clone()
     };
-    let whole = whole.serve().0.logs(&filter, window()).unwrap();
+    let whole = serve(whole).0.logs(&filter, window()).unwrap();
     assert_eq!(
         numbers(whole.clone()),
         (HEAD - 49..=HEAD).collect::<Vec<_>>()
@@ -655,7 +527,7 @@ fn logs_in_parts_have_every_block_once() {
             logs_of,
             ..chain.clone()
         };
-        let (rpc, _) = part.serve();
+        let (rpc, _) = serve(part);
         // The first question learns the width, and the second starts from it.
         assert_eq!(rpc.logs(&filter, window()).unwrap(), whole, "{logs_of}");
         assert_eq!(rpc.logs(&filter, window()).unwrap(), whole, "{logs_of}");
@@ -673,10 +545,10 @@ fn logs_of_any_contract_are_in_the_receipts_too() {
         addresses: Vec::new(),
         topics: vec![Vec::new(), vec![OTHER.into_word()]],
     };
-    let expected = chain.clone().serve().0.logs(&filter, window()).unwrap();
+    let expected = serve(chain.clone()).0.logs(&filter, window()).unwrap();
     assert_eq!(expected.len(), 2);
     chain.logs_of = 0;
-    let (rpc, _) = chain.clone().serve();
+    let (rpc, _) = serve(chain.clone());
     assert_eq!(rpc.logs(&filter, window()).unwrap(), expected);
     // More blocks than that are megabytes that nobody asked for.
     let wide = rpc.logs(&filter, blocks(HEAD - 50, HEAD)).unwrap_err();
@@ -688,7 +560,7 @@ fn logs_of_any_contract_are_in_the_receipts_too() {
     };
     assert!(rpc.logs(&named, window()).is_err());
     chain.has_receipts = false;
-    assert!(chain.serve().0.logs(&filter, window()).is_err());
+    assert!(serve(chain).0.logs(&filter, window()).is_err());
 }
 
 /// Nobody reads more than so many. What is there of them is the newest
@@ -709,7 +581,7 @@ fn enough_logs_are_those_of_the_newest_blocks() {
             logs_of,
             ..chain.clone()
         };
-        let (rpc, _) = part.serve();
+        let (rpc, _) = serve(part);
         for (logs, blocks) in [(100, 50), (99, 49), (20, 10), (7, 3), (1, 1)] {
             let newest = rpc.newest_logs(&filter, window(), most(logs)).unwrap();
             assert_eq!(newest.logs.len(), 2 * blocks, "{logs} {logs_of}");
@@ -733,11 +605,9 @@ fn enough_logs_are_those_of_the_newest_blocks() {
     };
     let wide = blocks(HEAD - 199, HEAD);
     let newest = rpc.newest_logs(&LogFilter::default(), wide, late).unwrap();
-    assert!(
-        (HEAD - 199..=HEAD - 49).contains(&newest.from),
-        "{newest:?}"
-    );
-    assert_eq!(newest.logs.len(), 100);
+    // One request, and not four at once: such a node counts each block.
+    assert_eq!(newest.from, HEAD - 23);
+    assert_eq!(newest.logs.len(), 48);
 }
 
 /// A node that takes one block at a time counts each of them, so an account is
@@ -746,7 +616,7 @@ fn enough_logs_are_those_of_the_newest_blocks() {
 fn an_account_is_looked_for_in_few_blocks_where_each_is_asked_alone() {
     let mut chain = Chain::of(&[HEAD - 30, HEAD - 2]);
     chain.logs_of = 1;
-    let (rpc, served) = chain.serve();
+    let (rpc, served) = serve(chain);
     let history = RecentLogs::over(&rpc, None);
     let asked = || {
         let before = methods(&served).get("eth_getLogs").copied().unwrap_or(0);
@@ -765,7 +635,7 @@ fn enough_logs_have_no_block_missing_among_them() {
     let mut chain = Chain::of(&[]);
     chain.transactions = (100..120).map(|at| (at, OTHER, at, true)).collect();
     chain.logs_of = 2;
-    let (rpc, _) = chain.serve();
+    let (rpc, _) = serve(chain);
     let enough = Enough {
         logs: Some(5),
         ..Enough::default()
@@ -887,7 +757,7 @@ fn logs_that_contradict_each_other_are_no_answer_wherever_they_come_from() {
         topics: vec![Vec::new(), vec![from.into_word()]],
     };
     for filter in [LogFilter::default(), only(OTHER)] {
-        let (rpc, served) = chain.clone().serve();
+        let (rpc, served) = serve(chain.clone());
         let why = rpc.logs(&filter, blocks(HEAD - 1, HEAD)).unwrap_err();
         assert!(why.to_string().contains("two say another thing"), "{why}");
         assert_eq!(methods(&served)["eth_getBlockReceipts"], 2);
@@ -898,7 +768,7 @@ fn logs_that_contradict_each_other_are_no_answer_wherever_they_come_from() {
 /// looked for and not worked out.
 #[test]
 fn the_first_block_since_a_time_is_found() {
-    let (rpc, _) = Chain::of(&[]).serve();
+    let (rpc, _) = serve(Chain::of(&[]));
     let head = rpc.head(BlockRef::Number(HEAD)).unwrap();
     let is_first = |time: u64, found: u64| {
         assert!(Chain::time(found) >= time, "{time} {found}");

@@ -1,0 +1,9 @@
+{
+  "about": "A transaction whose receipt the node dropped is in no block yet.",
+  "file": "crates/ethm-query/src/show/transaction.rs",
+  "find": "        let place = sent.block();\n",
+  "replace": "        let place = sent.block().filter(|_| sent.receipt.is_some());\n",
+  "package": "ethm-query",
+  "test": "show",
+  "caught_by": "a_transaction_without_a_receipt_is_in_its_block"
+}

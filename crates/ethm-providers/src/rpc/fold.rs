@@ -110,7 +110,8 @@ impl Rpc {
 
     fn calls_at(&self, calls: &[ContractCall], number: u64, tag: &Value) -> Vec<Answer<Called>> {
         let asked = self.together(calls, Some(number));
-        let said = self.send(asked.iter().map(|call| call.at(tag)).collect());
+        let sent: Vec<RpcCall> = asked.iter().map(|call| call.at(tag)).collect();
+        let said = self.send(&sent);
         self.heard_together(calls, &asked, said, number, tag)
     }
 
@@ -196,7 +197,8 @@ impl Rpc {
 
     /// Calls contracts in one request, each by itself.
     pub(super) fn each(&self, calls: &[ContractCall], tag: &Value) -> Vec<Answer<Called>> {
-        let said = self.send(calls.iter().map(|call| call.at(tag)).collect());
+        let asked: Vec<RpcCall> = calls.iter().map(|call| call.at(tag)).collect();
+        let said = self.send(&asked);
         said.into_iter().map(|said| self.called(said)).collect()
     }
 

@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_consensus::{TxEnvelope, transaction::SignerRecoverable};
+use alloy_consensus::{TxEnvelope, constants::EMPTY_ROOT_HASH, transaction::SignerRecoverable};
 use alloy_eips::{Decodable2718, eip7928::AccountChanges};
 use alloy_primitives::{
     Address, B256, BloomInput, Bytes, KECCAK256_EMPTY, U256, address, hex, keccak256,
@@ -1433,6 +1433,17 @@ impl State {
     pub fn nonce(&self, account: Address, at: StatePoint) -> Result<u64> {
         let nonce = self.field(account, Field::Nonce, at)?;
         Ok(nonce.saturating_to())
+    }
+
+    /// Whether the account holds anything in its storage at the end of a block,
+    /// by the storage root in its proof. `None` when the node has that proof no
+    /// more.
+    pub fn has_storage(&self, account: Address, at: B256) -> Result<Option<bool>> {
+        match self.prove(account, &[], at, &mut BTreeMap::new()) {
+            Ok(state) => Ok(Some(state.storage_root() != EMPTY_ROOT_HASH)),
+            Err(error) if error.is_missing() => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// What the block itself wrote to a place, up to and with `after`.

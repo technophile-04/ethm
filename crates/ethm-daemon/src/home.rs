@@ -8,6 +8,8 @@ use std::{
 use ethm_providers::ChainId;
 use ethm_state::{Chain, private_dir};
 
+use crate::session;
+
 /// The most bytes a Unix socket path may have on every system this runs on:
 /// macOS allows 104 with the end mark.
 const MAX_SOCKET: usize = 103;
@@ -119,17 +121,10 @@ impl Home {
         self.runtime.join("daemon.log")
     }
 
-    /// The file of a session. Some file systems take `A` and `a` for one
-    /// name, so a capital is written as `^a`, which no session name has.
+    /// The file of a session.
     pub(crate) fn session(&self, name: &str) -> PathBuf {
-        let mut file = String::new();
-        for letter in name.chars() {
-            if letter.is_ascii_uppercase() {
-                file.push('^');
-            }
-            file.push(letter.to_ascii_lowercase());
-        }
-        self.state.join("sessions").join(file + ".json")
+        let file = session::file_of(name) + ".json";
+        self.state.join("sessions").join(file)
     }
 
     /// Where the bytes served for a chain are kept. The directory is a

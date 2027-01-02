@@ -166,8 +166,15 @@ impl Command<'_> {
                 )));
             }
             None => {
+                let why = match (answer.at, card.lacks_receipt) {
+                    (None, _) => "it is in no block yet",
+                    (_, true) => {
+                        "nobody who was asked keeps its receipt: name an archive node with --rpc"
+                    }
+                    (_, false) => "its receipt does not say",
+                };
                 return Err(QueryError::Usage(format!(
-                    "nobody says that {hash} reverted: it is in no block yet, or its receipt does not say"
+                    "nobody says that {hash} reverted: {why}"
                 )));
             }
         }

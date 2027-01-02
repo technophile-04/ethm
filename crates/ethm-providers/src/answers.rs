@@ -164,6 +164,60 @@ pub struct Transaction {
     /// What it said that it would read.
     #[serde(default)]
     pub access_list: Option<Vec<AccessEntry>>,
+    /// The accounts that take the code of another one with it (EIP-7702).
+    #[serde(default)]
+    pub authorization_list: Option<Vec<Authorization>>,
+    /// The number of its block. None while it is in none.
+    #[serde(default)]
+    pub block_number: Option<U64>,
+    /// The hash of its block.
+    #[serde(default)]
+    pub block_hash: Option<B256>,
+    /// Its place in that block.
+    #[serde(default)]
+    pub transaction_index: Option<U64>,
+}
+
+impl Transaction {
+    /// Whether it names its block by number and hash and its place there, or
+    /// none of them. One that leaves out a part is in no block that anybody
+    /// could look at, and that is not being in none.
+    pub(crate) fn is_placed_or_not(&self) -> bool {
+        let has = [
+            self.block_number.is_some(),
+            self.block_hash.is_some(),
+            self.transaction_index.is_some(),
+        ];
+        has == [has[0]; 3]
+    }
+
+    /// The number and the hash of its block, and its place there. None while it
+    /// is in none.
+    pub(crate) fn place(&self) -> Option<((U64, B256), U64)> {
+        let block = (self.block_number?, self.block_hash?);
+        Some((block, self.transaction_index?))
+    }
+}
+
+/// What an account signed to run the code of another one (EIP-7702). Who
+/// signed is in the signature alone.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Authorization {
+    /// The chain it holds on. Zero is every chain.
+    pub chain_id: U256,
+    /// Whose code to run. The zero address takes it away again.
+    pub address: Address,
+    /// The nonce that the account has to have.
+    #[serde(deserialize_with = "quantity")]
+    pub nonce: u64,
+    /// The parity of the signature. Some nodes call it `v`.
+    #[serde(alias = "v")]
+    pub y_parity: U256,
+    /// The first half of the signature.
+    pub r: U256,
+    /// The second half.
+    pub s: U256,
 }
 
 /// What came of a transaction.
@@ -208,6 +262,16 @@ impl Receipt {
             1 => Some(true),
             _ => None,
         }
+    }
+
+    /// Whether it is that of this transaction: of its hash and its sender, and
+    /// of the very place that it says to be in.
+    pub(crate) fn is_of(&self, sent: &Transaction) -> bool {
+        let place = ((self.block_number, self.block_hash), self.transaction_index);
+        self.transaction_hash == sent.hash
+            && self.from == sent.from
+            && sent.place().is_none_or(|it| it == place)
+            && self.has_its_own_logs()
     }
 
     /// Whether its logs can be its own: each names its transaction and its

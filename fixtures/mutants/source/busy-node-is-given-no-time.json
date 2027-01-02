@@ -1,0 +1,9 @@
+{
+  "about": "A node that was asked too often for logs is asked no more.",
+  "file": "crates/ethm-providers/src/rpc/logs.rs",
+  "find": "let is_the_end = !is_too_often || refusals >= PATIENCE;",
+  "replace": "let is_the_end = true;",
+  "package": "ethm-providers",
+  "test": "archives",
+  "caught_by": "a_node_that_was_asked_too_often_is_given_time"
+}

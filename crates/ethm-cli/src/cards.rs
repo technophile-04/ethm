@@ -263,6 +263,14 @@ pub(crate) fn card(chain: Chain, card: &Card, cap: Option<usize>) -> Vec<Line> {
             None => "source  no verified source for the code it runs".into(),
         });
         page.push(layout(card.layout.as_ref(), card.source.is_some()));
+        match card.has_storage {
+            Some(false) => page.push("storage empty"),
+            // The values in it say so too, where room is short.
+            Some(true) if room == Room::Whole || card.values.is_empty() => {
+                page.push("storage non-empty");
+            }
+            _ => {}
+        }
         if room == Room::Whole {
             page.push(format!("account     {:#x}", card.account));
             for line in ran(chain, &card.identity) {

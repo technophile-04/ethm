@@ -153,15 +153,35 @@ pub(crate) struct Session {
     changed: bool,
 }
 
+/// The longest name of a session, as [`file_of`] writes it. One can be made of a
+/// transaction hash, and a file name has room for 255 bytes: these and what a
+/// file is called while it is written.
+const LONGEST_NAME: usize = 128;
+
+/// The name of a session as the name of its file. Some file systems take `A`
+/// and `a` for one name, so a capital is written as `^a`, which no session name
+/// has.
+pub(crate) fn file_of(name: &str) -> String {
+    let mut file = String::new();
+    for letter in name.chars() {
+        if letter.is_ascii_uppercase() {
+            file.push('^');
+        }
+        file.push(letter.to_ascii_lowercase());
+    }
+    file
+}
+
 /// Whether a name can be a session's. It becomes a file name.
 pub(crate) fn check_name(name: &str) -> Result<(), Failed> {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
-    if (1..=64).contains(&name.len()) && name.bytes().all(plain) && !name.starts_with('.') {
+    let length = file_of(name).len();
+    if (1..=LONGEST_NAME).contains(&length) && name.bytes().all(plain) && !name.starts_with('.') {
         return Ok(());
     }
-    Err(Failed::usage(
-        "a session name is 1 to 64 letters, digits, dots, dashes and underscores, and does not start with a dot",
-    ))
+    Err(Failed::usage(format!(
+        "a session name is 1 to {LONGEST_NAME} letters, digits, dots, dashes and underscores, where a capital counts as two, and does not start with a dot"
+    )))
 }
 
 impl Session {
@@ -521,12 +541,39 @@ mod tests {
 
     #[test]
     fn a_session_name_is_only_ever_a_file_name() {
-        for good in ["default", "a", "agent-1.two_3"] {
+        // One for each transaction, by its whole hash.
+        let of_a_transaction = format!("t0x{}", "a".repeat(64));
+        let longest = "a".repeat(128);
+        for good in ["default", "a", "agent-1.two_3", &of_a_transaction, &longest] {
             assert!(check_name(good).is_ok(), "{good}");
         }
-        for bad in ["", "..", ".hidden", "a/b", "a b", "é", &"a".repeat(65)] {
+        for bad in ["", "..", ".hidden", "a/b", "a b", "é", &"a".repeat(129)] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A capital takes two bytes in the name of the file, and the file has a
+    /// longer name while it is written. Each name that is taken can be kept.
+    #[test]
+    fn the_longest_name_of_a_session_has_a_file() {
+        let dir = scratch("longest");
+        let longest = [
+            "A".repeat(64),
+            "a".repeat(128),
+            format!("{}a", "Aa".repeat(42)),
+        ];
+        for name in longest {
+            check_name(&name).unwrap();
+            let file = dir.join(file_of(&name) + ".json");
+            let mut session = Session::open(&file).unwrap();
+            session.mint(HOODI, vec![account(1)]);
+            session.save(&file).unwrap();
+            assert!(file.exists(), "{name}");
+        }
+        for name in ["A".repeat(65), "A".repeat(128)] {
+            assert!(check_name(&name).is_err(), "{name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

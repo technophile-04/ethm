@@ -1,0 +1,9 @@
+{
+  "about": "What an archive said is kept as if the node of the user had said it.",
+  "file": "crates/ethm-providers/src/rpc.rs",
+  "find": "        let who = self.who(said.by);\n",
+  "replace": "        let who = self.who(match said.by {\n            By::Archive(_) | By::Node => By::Node,\n        });\n",
+  "package": "ethm-providers",
+  "test": "archives",
+  "caught_by": "what_an_archive_said_is_never_kept_as_the_word_of_the_node"
+}

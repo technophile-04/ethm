@@ -5,6 +5,7 @@ use std::{
     error::Error,
     fs,
     io::{self, Read as _},
+    panic::resume_unwind,
     path::{Path, PathBuf, absolute},
     sync::{Arc, mpsc},
     thread,
@@ -23,7 +24,8 @@ use ethm_query::proven::{
 };
 use ethm_query::{
     BlockAt, BlocksAsked, CallText, Calls, Data, DiffAsked, Does, Function, Last, LogsAsked,
-    LogsForm, ResolvedName, SimAsked, SourcePart, SourceWant, TailAsked, TxText, WhyAsked,
+    LogsForm, ResolvedName, SimAsked, SourcePart, SourceWant, TailAsked, TxText, USUAL_HISTORY,
+    WhyAsked,
 };
 use ethm_query::{Failed, FailedKind};
 use ethm_registry::Registry;
@@ -31,7 +33,7 @@ use ethm_state::{Chain, Endpoints};
 use serde_json::{Value, json};
 
 use crate::{
-    args::{self, Globals, Reading},
+    args::{self, Chains, Globals, Reading},
     cards, emit, export,
     failure::{Failure, Reported},
     json,
@@ -52,6 +54,8 @@ const RETRY: Duration = Duration::from_secs(3);
 const RETRIES: u32 = 10;
 /// How long a question to a node may take when nobody says otherwise.
 const TOLD: Duration = Duration::from_secs(10);
+/// The same for more than the usual few transactions of a wallet.
+const HISTORY: Duration = Duration::from_secs(30);
 /// The same for a run on proven state.
 const PROVEN: Duration = Duration::from_secs(60);
 /// How long an answer that is told waits for what was written in its blocks.
@@ -85,6 +89,91 @@ fn saved<'a>(
     Ok(form)
 }
 
+/// `show`, on each of the chains that are named. All of them are asked at the
+/// same time, and printed in the order that they are named in, so that a handle
+/// has the same number each time. One that does not answer takes nothing from
+/// the others.
+pub(crate) fn show(globals: &Globals, reading: Reading) -> Result<(), Reported> {
+    let named = match &globals.chain {
+        Some(named) => Some(named.clone()),
+        None => chains_of_environment()?,
+    };
+    let Some(chains) = named.as_ref().and_then(Chains::several) else {
+        return Ask::new(globals)?.answer(reading);
+    };
+    if globals.rpc.is_some() {
+        return Err(Failure::usage(
+            "a node is on one chain: name one with --chain, or leave out --rpc".into(),
+        )
+        .into());
+    }
+    // What is wrong with the question is so on every chain, and nobody has to be
+    // asked for it.
+    if let Some(showing) = Showing::of(&reading) {
+        showing.checked(globals)?;
+    }
+    let each = chains.iter().map(|chain| Globals {
+        chain: Some((*chain).into()),
+        // An object has all.
+        all: globals.all || globals.json,
+        ..globals.clone()
+    });
+    let each: Vec<Globals> = each.collect();
+    let asked: Vec<_> = thread::scope(|scope| {
+        let one = |globals| {
+            let reading = reading.clone();
+            scope.spawn(move || -> Result<_, Reported> {
+                let mut ask = Ask::new(globals)?;
+                ask.ahead = ask.look_ahead(&reading)?;
+                Ok((ask, reading))
+            })
+        };
+        let all: Vec<_> = each.iter().map(one).collect();
+        all.into_iter().map(|it| it.join()).collect()
+    });
+    let (mut objects, mut failures) = (Vec::new(), Vec::new());
+    for (at, (chain, asked)) in chains.iter().zip(asked).enumerate() {
+        if at > 0 && !globals.json {
+            emit("\n");
+        }
+        let asked = asked.unwrap_or_else(|panic| resume_unwind(panic));
+        let (kept, ended) = match asked {
+            Err(failed) => (None, Err(failed)),
+            Ok((mut ask, reading)) => {
+                ask.kept = globals.json.then(Kept::default);
+                let ended = ask.answer(reading);
+                (ask.kept, ended)
+            }
+        };
+        let failure = ended.err().map(|it| match it {
+            Reported::Before(failure) | Reported::After(failure) => failure,
+        });
+        let object = kept.filter(|it| it.has_answer).map(|it| it.object);
+        let error = || failure.as_ref().map(json::error).unwrap_or_default();
+        let mut object = object.unwrap_or_else(error);
+        // Each one says which it is of, in whatever form its answer is.
+        object["chain"] = told::chain(*chain);
+        objects.push(object);
+        failures.extend(failure.map(|it| it.on(*chain)));
+    }
+    if globals.json {
+        emit(&json::line(&json!({
+            "ok": failures.is_empty(),
+            "ethm": env!("CARGO_PKG_VERSION"),
+            "verb": "show",
+            "chains": objects,
+        })));
+    }
+    // The gravest one says how it ended, whatever order the chains are in. The
+    // others go before it.
+    let gravest = (0..failures.len()).min_by_key(|at| failures[*at].rank());
+    let gravest = gravest.map(|at| failures.remove(at));
+    for failure in failures.iter().filter(|_| !globals.json) {
+        eprintln!("{}", failure.text());
+    }
+    gravest.map_or(Ok(()), |failure| Err(Reported::After(failure)))
+}
+
 /// One session of a daemon, for one command.
 pub(crate) struct Ask<'a> {
     globals: &'a Globals,
@@ -102,6 +191,8 @@ pub(crate) struct Ask<'a> {
     resolved: Vec<ResolvedName>,
     /// The answer in both its forms, when it is kept and not printed.
     kept: Option<Kept>,
+    /// What a node said before it is the turn of this answer to be printed.
+    ahead: Option<Told>,
 }
 
 /// An answer that was not printed: the text a terminal shows, and the object
@@ -119,14 +210,14 @@ fn variable(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// The chain in `ETHM_CHAIN`, or in `ETHM_NETWORK`, its older name.
-fn chain_of_environment() -> Result<Option<ChainId>, Failure> {
+/// The chains in `ETHM_CHAIN`, or in `ETHM_NETWORK`, its older name.
+fn chains_of_environment() -> Result<Option<Chains>, Failure> {
     let named = |name| Some((name, variable(name)?));
     let Some((name, value)) = named("ETHM_CHAIN").or_else(|| named("ETHM_NETWORK")) else {
         return Ok(None);
     };
-    let chain = value.parse();
-    chain
+    let chains = value.parse();
+    chains
         .map(Some)
         .map_err(|error| Failure::usage(format!("{name}: {error}")))
 }
@@ -285,9 +376,9 @@ fn given(files: &[PathBuf]) -> Result<Vec<GivenLayout>, Failure> {
 impl<'a> Ask<'a> {
     pub(crate) fn new(globals: &'a Globals) -> Result<Self, Failure> {
         let started = Instant::now();
-        let named = match globals.chain {
-            Some(chain) => Some(chain),
-            None => chain_of_environment()?,
+        let named = match &globals.chain {
+            Some(chain) => Some(chain.one()?),
+            None => chains_of_environment()?.map(|it| it.one()).transpose()?,
         };
         let idle = match (globals.idle_timeout, variable("ETHM_IDLE_TIMEOUT_MS")) {
             (Some(idle), _) => Some(idle),
@@ -313,6 +404,7 @@ impl<'a> Ask<'a> {
             problem: None,
             resolved: Vec::new(),
             kept: None,
+            ahead: None,
         })
     }
 
@@ -333,20 +425,10 @@ impl<'a> Ask<'a> {
     /// Answers one question.
     pub(crate) fn answer(&mut self, reading: Reading) -> Result<(), Reported> {
         match reading {
-            Reading::Show {
-                target,
-                writes,
-                check_slot,
-                named,
-                given,
-            } => self.show(&Showing {
-                target: &target,
-                writes,
-                check_slots: check_slot,
-                layouts: &given.layout,
-                abis: &named.abi,
-                is_whole: false,
-            }),
+            Reading::Show { .. } => match Showing::of(&reading) {
+                Some(showing) => self.show(&showing),
+                None => Err(unexpected().into()),
+            },
             Reading::Call {
                 target,
                 function,
@@ -630,6 +712,10 @@ impl<'a> Ask<'a> {
             | Question::Simulation {
                 proofs: Some(_), ..
             } => PROVEN,
+            Question::Show {
+                history: Some(history),
+                ..
+            } if *history > USUAL_HISTORY => HISTORY,
             _ => TOLD,
         };
         // Nothing else asks about a simulation by its handle.
@@ -832,10 +918,7 @@ impl<'a> Ask<'a> {
 
     /// How far a question that a node can answer has to be proven.
     fn if_asked(&self) -> Proof {
-        match self.wants_proof() {
-            true => Proof::First,
-            false => Proof::None,
-        }
+        if_asked(self.globals)
     }
 
     /// How far `inspect` proves what a handle names. Who does not insist hears
@@ -938,43 +1021,49 @@ impl<'a> Ask<'a> {
     }
 
     fn show(&mut self, showing: &Showing<'_>) -> Result<(), Reported> {
-        let (target, block) = args::target(showing.target)?;
-        if let (Some(_), Some(_)) = (block, self.globals.block) {
-            return Err(twice().into());
-        }
-        let is_write = matches!(&target, Target::Handle(handle) if handle.starts_with("@w"));
-        let only_proven = is_write
-            || showing.writes
-            || !showing.check_slots.is_empty()
-            || !showing.layouts.is_empty();
-        let proof = match only_proven {
-            true => Proof::Only,
-            false => self.if_asked(),
-        };
+        let (target, block, proof) = showing.checked(self.globals)?;
         let proven = self.proven_first(proof, showing.abis, |it| {
             it.show_proven(target.clone(), block, showing)
         })?;
-        if self.globals.delta && matches!(proven, Proven::NotAsked) {
-            return Err(Failure::usage(
-                "--delta is for what is proven: `ethm inspect <contract> --delta`, or `ethm show <block> --writes --delta`".into(),
-            )
-            .into());
-        }
         let Some(note) = proven.note() else {
             return Ok(());
         };
-        let question = match target {
-            Target::Block => Question::Block,
-            _ => Question::Show(showing.target.into()),
-        };
-        let at = block.or(self.globals.block).unwrap_or_default();
-        let mut told = self.query(question, at, showing.abis)?;
+        let mut told = self.shown(showing)?;
         told.answer.trust.notes.extend(note);
         self.tell(&told)
     }
 
+    /// What a node says of a target of `show`, before it is printed. None when
+    /// it has to be proven: that is asked and printed in one.
+    fn look_ahead(&mut self, reading: &Reading) -> Result<Option<Told>, Failure> {
+        let Some(showing) = Showing::of(reading) else {
+            return Ok(None);
+        };
+        match showing.checked(self.globals)? {
+            (_, _, Proof::None) => self.shown(&showing).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// What a node says of it.
+    fn shown(&mut self, showing: &Showing<'_>) -> Result<Told, Failure> {
+        if let Some(ahead) = self.ahead.take() {
+            return Ok(ahead);
+        }
+        let (target, block) = args::target(showing.target)?;
+        let question = match target {
+            Target::Block => Question::Block,
+            _ => Question::Show {
+                target: showing.target.into(),
+                history: showing.history,
+            },
+        };
+        let at = block.or(self.globals.block).unwrap_or_default();
+        self.query(question, at, showing.abis)
+    }
+
     fn wants_proof(&self) -> bool {
-        self.globals.verify || self.globals.strict.is_some()
+        self.if_asked() != Proof::None
     }
 
     // --- What is proven ---
@@ -1113,7 +1202,8 @@ impl<'a> Ask<'a> {
 
     /// Prints one answer in the form asked for. A policy turns down an
     /// answer that is whole. So does a check that failed, and a program gets
-    /// only the error then: it may not look at `ok`.
+    /// only the error then: it may not look at `ok`. That is so for one chain
+    /// among several too, and what it does not get has no handle.
     fn finish(
         &mut self,
         lines: impl FnOnce() -> Vec<Line>,
@@ -1131,7 +1221,14 @@ impl<'a> Ask<'a> {
             true => line::in_full(lines()),
             false => lines(),
         };
-        if self.kept.is_some() {
+        let withheld = refusal.as_ref().filter(|it| it.withholds());
+        if let Some(failure) = withheld.filter(|_| self.globals.json) {
+            let object = json::error(failure);
+            match &mut self.kept {
+                None => emit(&json::line(&object)),
+                Some(kept) => kept.object = object,
+            }
+        } else if self.kept.is_some() {
             let lines = with_note(lines(), self.head_note());
             let things = line::things(&lines);
             let handles = self.mint(self.chain.into(), things.clone())?;
@@ -1142,12 +1239,7 @@ impl<'a> Ask<'a> {
                 has_answer: true,
             });
         } else if self.globals.json {
-            match &refusal {
-                Some(failure) if failure.withholds() => {
-                    emit(&json::line(&json::error(failure)));
-                }
-                refusal => self.print_json(answer(refusal.as_ref()), things())?,
-            }
+            self.print_json(answer(refusal.as_ref()), things())?;
         } else {
             let lines = with_note(lines(), self.head_note());
             self.print(&lines)?;
@@ -1163,7 +1255,7 @@ impl<'a> Ask<'a> {
     ) -> Result<(), Reported> {
         let verb = Verb::Show {
             target,
-            check_slots: showing.check_slots.clone(),
+            check_slots: showing.check_slots.to_vec(),
         };
         let Answer::Shown(shown) = self.prove(verb, block, showing.layouts)? else {
             return Err(unexpected().into());
@@ -1299,8 +1391,9 @@ impl<'a> Ask<'a> {
         if is_contract {
             let showing = Showing {
                 target: text,
+                history: None,
                 writes: true,
-                check_slots: Vec::new(),
+                check_slots: &[],
                 layouts: files,
                 abis: &[],
                 is_whole: true,
@@ -1765,12 +1858,81 @@ impl<'a> Ask<'a> {
 /// What `show` was asked for.
 struct Showing<'a> {
     target: &'a str,
+    /// How many of the last transactions of a wallet.
+    history: Option<usize>,
     writes: bool,
-    check_slots: Vec<(U256, String)>,
+    check_slots: &'a [(U256, String)],
     layouts: &'a [PathBuf],
     abis: &'a [PathBuf],
     /// Whether nothing is left out when nobody says how long it may be.
     is_whole: bool,
+}
+
+/// How far a question that a node can answer has to be proven.
+fn if_asked(globals: &Globals) -> Proof {
+    match globals.verify || globals.strict.is_some() {
+        true => Proof::First,
+        false => Proof::None,
+    }
+}
+
+impl<'a> Showing<'a> {
+    fn of(reading: &'a Reading) -> Option<Self> {
+        let Reading::Show {
+            target,
+            history,
+            writes,
+            check_slot,
+            named,
+            given,
+        } = reading
+        else {
+            return None;
+        };
+        Some(Self {
+            target,
+            history: *history,
+            writes: *writes,
+            check_slots: check_slot,
+            layouts: &given.layout,
+            abis: &named.abi,
+            is_whole: false,
+        })
+    }
+
+    /// The target, the block that is named with it and how far it has to be
+    /// proven, when the parts of the question go together. Nobody is asked for
+    /// that, so a question that is wrong costs nothing.
+    fn checked(&self, globals: &Globals) -> Result<(Target, Option<BlockAt>, Proof), Failure> {
+        let (target, block) = args::target(self.target)?;
+        if block.is_some() && globals.block.is_some() {
+            return Err(twice());
+        }
+        let is_no_contract = matches!(&target, Target::Block | Target::Transaction(_));
+        if is_no_contract && !self.check_slots.is_empty() {
+            return Err(Failure::usage(
+                "a slot can only be checked on a contract".into(),
+            ));
+        }
+        let is_write = matches!(&target, Target::Handle(handle) if handle.starts_with("@w"));
+        let only_proven =
+            is_write || self.writes || !self.check_slots.is_empty() || !self.layouts.is_empty();
+        let proof = match only_proven {
+            true => Proof::Only,
+            false => if_asked(globals),
+        };
+        if self.history.is_some() && proof != Proof::None {
+            return Err(Failure::usage(
+                "--history is what a node says, and nothing of it can be proven".into(),
+            ));
+        }
+        if globals.delta && proof == Proof::None {
+            return Err(Failure::usage(
+                "--delta is for what is proven: `ethm inspect <contract> --delta`, or `ethm show <block> --writes --delta`".into(),
+            ));
+        }
+        Ok((target, block, proof))
+    }
 }
 
 /// What `diff` was asked for.

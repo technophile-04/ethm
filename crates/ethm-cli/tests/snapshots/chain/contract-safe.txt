@@ -3,6 +3,7 @@ sepolia 0x341d…6582 @c3 SafeL2 at block 12,444,754 · checked
 code    safe → 0x29fc…c762 @c4  0xb1f9…81ff · proxy SafeProxy 0xd7d4…fb4c
 source  SafeL2 · exact match · 0.7.6+commit.7338295f
 layout  0xe96b…4928 · the compiler's own for this code
+storage non-empty
 account     0x341d185ab88f56e45ad59f0cb4ceeed0f1fb6582
 code        0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c
 runs        0x29fcb43b46531bca003ddc8fcb67ffe91900c762, found by safe

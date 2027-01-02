@@ -18,7 +18,7 @@ use crate::{
     cards::{proof, whole},
     line::{Line, Style},
     text::{self, plural},
-    told::{Extra, money, named, native, party, values},
+    told::{Extra, hex, item, money, named, native, party, values},
     words::{Room, escaped, grades, grouped, label_of_name, path, raw},
 };
 
@@ -382,8 +382,8 @@ impl Card {
                 &it.token,
             ),
             Allowed::Item(id) => {
-                let id = crate::words::number(*id);
-                party(chain, line.text(format!("#{id} of ")), &it.token)
+                let line = line.text("#").then(item(*id)).text(" of ");
+                party(chain, line, &it.token)
             }
             Allowed::EveryItem => party(
                 chain,
@@ -549,7 +549,7 @@ impl Card {
             Ended::Reverted { data, error } => match error {
                 Some(error) => self.error(line, error),
                 None if data.is_empty() => line.text("with no reason"),
-                None => line.text(format!("with {}", raw(data))),
+                None => line.text("with ").then(hex(data)),
             },
             Ended::Halted(rule) if rule.starts_with("OutOfGas") => line.text("out of gas"),
             Ended::Halted(rule) => line.text(format!("because it broke a rule: {}", escaped(rule))),

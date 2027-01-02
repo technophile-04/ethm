@@ -27,6 +27,10 @@ pub struct ChainProfile {
     pub name: Cow<'static, str>,
     /// A node that anyone may ask. None when nobody is known.
     pub rpc_url: Option<&'static str>,
+    /// Nodes that keep all state and that anyone may ask, the first one first.
+    /// They are for what the node above does not have any more, and nobody asks
+    /// them when a node was named (ADR 0020).
+    pub archive_rpc_urls: &'static [&'static str],
     /// A beacon node, on chains that have a beacon chain.
     pub beacon_url: Option<&'static str>,
     /// The time from which its headers commit to a Change List.
@@ -55,6 +59,12 @@ pub static MAINNET: ChainProfile = ChainProfile {
     chain_id: 1,
     name: Cow::Borrowed("mainnet"),
     rpc_url: Some("https://ethereum-rpc.publicnode.com"),
+    archive_rpc_urls: &[
+        "https://eth.drpc.org",
+        "https://rpc.mevblocker.io",
+        // It counts what a call costs, and refuses most of them.
+        "https://eth-mainnet.public.blastapi.io",
+    ],
     beacon_url: Some("https://ethereum-beacon-api.publicnode.com"),
     // Gloas at epoch 505,600: 26 January 2027, 14:40:23 UTC.
     fork_time: Some(1_800_974_423),
@@ -67,6 +77,7 @@ pub static SEPOLIA: ChainProfile = ChainProfile {
     chain_id: 11_155_111,
     name: Cow::Borrowed("sepolia"),
     rpc_url: Some("https://ethereum-sepolia-rpc.publicnode.com"),
+    archive_rpc_urls: &[],
     beacon_url: Some("https://ethereum-sepolia-beacon-api.publicnode.com"),
     // The first header with a commitment is block 11,856,337.
     fork_time: Some(1_791_294_816),
@@ -79,6 +90,7 @@ pub static HOODI: ChainProfile = ChainProfile {
     chain_id: 560_048,
     name: Cow::Borrowed("hoodi"),
     rpc_url: Some("https://ethereum-hoodi-rpc.publicnode.com"),
+    archive_rpc_urls: &[],
     beacon_url: Some("https://ethereum-hoodi-beacon-api.publicnode.com"),
     // The first header with a commitment is block 4,219,717.
     fork_time: Some(1_797_361_944),
@@ -91,12 +103,14 @@ const fn settled(
     chain_id: u64,
     name: &'static str,
     rpc_url: &'static str,
+    archive_rpc_urls: &'static [&'static str],
     rules: EvmRules,
 ) -> ChainProfile {
     ChainProfile {
         chain_id,
         name: Cow::Borrowed(name),
         rpc_url: Some(rpc_url),
+        archive_rpc_urls,
         beacon_url: None,
         fork_time: None,
         rules,
@@ -108,18 +122,25 @@ static BASE: ChainProfile = settled(
     8453,
     "base",
     "https://base-rpc.publicnode.com",
+    &[
+        "https://mainnet.base.org",
+        "https://base.drpc.org",
+        "https://base-mainnet.public.blastapi.io",
+    ],
     EvmRules::OpStack,
 );
 static ARBITRUM: ChainProfile = settled(
     42161,
     "arbitrum",
     "https://arbitrum-one-rpc.publicnode.com",
+    &[],
     EvmRules::Arbitrum,
 );
 static OPTIMISM: ChainProfile = settled(
     10,
     "optimism",
     "https://optimism-rpc.publicnode.com",
+    &["https://optimism.drpc.org", "https://mainnet.optimism.io"],
     EvmRules::OpStack,
 );
 /// Anvil and Hardhat, with the id both have when they fork nothing.
@@ -127,6 +148,7 @@ static LOCAL: ChainProfile = ChainProfile {
     chain_id: 31337,
     name: Cow::Borrowed("local"),
     rpc_url: Some("http://127.0.0.1:8545"),
+    archive_rpc_urls: &[],
     beacon_url: None,
     fork_time: None,
     rules: EvmRules::Ethereum,
@@ -150,6 +172,7 @@ impl ChainProfile {
             chain_id,
             name: Cow::Owned(format!("chain-{chain_id}")),
             rpc_url: None,
+            archive_rpc_urls: &[],
             beacon_url: None,
             fork_time: None,
             rules: EvmRules::Unknown,
@@ -330,10 +353,30 @@ impl NodeChoice {
     }
 
     /// Opens the node, and asks it for its chain when nothing else says.
+    ///
+    /// The archives of the chain stand behind its own node, and behind no other:
+    /// who named a node said who may learn of the question.
     pub fn open(&self, cache: Option<ToldCache>) -> Result<(ChainProfile, Rpc), ChainError> {
-        match self.recording()? {
-            Some(recording) => self.open_over(recording, None),
-            None => self.open_over(Arc::new(LiveRpc::new(&self.url)), cache),
+        if let Some(recording) = self.recording()? {
+            return self.open_over(recording, None);
+        }
+        let (profile, rpc) = self.open_over(Arc::new(LiveRpc::new(&self.url)), cache)?;
+        let archives = self.archives().iter();
+        let archives = archives.map(|url| Arc::new(LiveRpc::archive(url)) as Arc<dyn ChainRpc>);
+        let rpc = rpc.with_archives(archives.collect());
+        Ok((profile, rpc))
+    }
+
+    /// The nodes that may be asked for what this one does not have any more.
+    /// There are none for a node that somebody named.
+    pub fn archives(&self) -> &'static [&'static str] {
+        match self.chain {
+            Expected::Known(chain) => {
+                let mut known = ChainProfile::built_in().into_iter();
+                let profile = known.find(|it| it.chain_id == chain.0);
+                profile.map_or(&[], |it| it.archive_rpc_urls)
+            }
+            Expected::Named(_) | Expected::Any => &[],
         }
     }
 
@@ -369,6 +412,6 @@ impl NodeChoice {
                 expected
             }
         };
-        Ok((chain.profile(), rpc))
+        Ok((chain.profile(), rpc.on_chain(chain.0)))
     }
 }

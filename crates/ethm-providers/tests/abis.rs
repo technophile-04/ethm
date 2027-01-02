@@ -345,8 +345,12 @@ fn a_silent_repository_is_named_and_skipped() {
     let other = Code::new(Bytes::from_static(b"\x00"));
     let looked = lookup.contract(1, Address::ZERO, &other, &any);
     assert_eq!((looked.found, looked.silent.len()), (None, 1));
-    let looked = lookup.signatures(&[Selector::Function(hex!("34fcd5be").into())]);
-    assert_eq!((looked.found.len(), looked.silent.len()), (0, 1));
+    // Those that are seen most need nobody.
+    let usual = Selector::Function(hex!("34fcd5be").into());
+    let other = Selector::Function(hex!("70480275").into());
+    let looked = lookup.signatures(&[usual, other]);
+    assert_eq!((looked.found.len(), looked.silent.len()), (1, 1));
+    assert!(looked.found.contains_key(&usual));
 }
 
 #[test]

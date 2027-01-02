@@ -14,8 +14,8 @@ use ethm_query::{
     CodeCard, Compared, ContractCard, Data, DecodedError, DecodedEvent, DiffCard, Difference,
     Ended, Ending, EnsCard, Flow, Found, FrameCard, Group, GroupKey, Kind, LogsCard, Money, Moved,
     Named, NamedView, NetLine, Older, Party, Primary, ProxyCard, Reading, Returned, Shown,
-    SimulationCard, SourceCard, SourceFound, Stopped, Subject, TailBlock, TailCard, Tailed, Token,
-    TransactionCard, WalletCard, WhyCard,
+    SimulationCard, SourceCard, SourceFound, Stopped, StorageRoot, Subject, TailBlock, TailCard,
+    Tailed, Token, TransactionCard, WalletCard, WhyCard,
 };
 use ethm_views::Value as Said;
 use serde_json::{Value, json};
@@ -68,7 +68,7 @@ pub(crate) fn answer(
         "ok": refusal.is_none(),
         "ethm": env!("CARGO_PKG_VERSION"),
         "verb": verb,
-        "chain": { "id": chain_id(chain.0), "name": chain.to_string() },
+        "chain": self::chain(chain),
         "at": answer.at.map(|at| json!({
             "block": at.number.to_string(),
             "hash": at.hash,
@@ -80,6 +80,10 @@ pub(crate) fn answer(
             "basis": answer.trust.basis,
             "names": answer.trust.names,
             "node": answer.trust.node,
+            "archives": answer.trust.archives.iter().map(|it| json!({
+                "node": it.node,
+                "answered": it.answered,
+            })).collect::<Vec<_>>(),
             "notes": answer.trust.notes.iter().map(|it| untrusted_up_to(MESSAGE, it)).collect::<Vec<_>>(),
         },
         "data": data,
@@ -94,6 +98,11 @@ pub(crate) fn answer(
         whole["error"] = object::error(refusal)["error"].clone();
     }
     object::with_refs(chain, whole, things, handles)
+}
+
+/// A chain, by its id and its name.
+pub(crate) fn chain(chain: ChainId) -> Value {
+    json!({ "id": chain_id(chain.0), "name": chain.to_string() })
 }
 
 /// A chain id: a number, or its digits where a parser could round it.
@@ -262,6 +271,7 @@ fn contract(chain: ChainId, it: &ContractCard) -> Value {
         "proxy": it.proxy.as_ref().map(proxy),
         "source": it.source.as_ref().map(source_card),
         "balance": coin(chain, it.balance),
+        "storage": it.storage.map(storage),
         "reads": it.reads.iter().map(|read| json!({
             "function": untrusted(&read.function),
             "outputs": all(&read.outputs),
@@ -273,6 +283,10 @@ fn contract(chain: ChainId, it: &ContractCard) -> Value {
             "kinds": kinds(&it.kinds),
         })),
     })
+}
+
+fn storage(it: StorageRoot) -> Value {
+    json!({ "root": it.0, "is_empty": it.is_empty() })
 }
 
 fn ens(it: &EnsCard) -> Value {
@@ -298,6 +312,7 @@ fn wallet(chain: ChainId, it: &WalletCard) -> Value {
         "ens": it.ens.as_ref().map(ens),
         "nonce": it.nonce.to_string(),
         "delegate": it.delegate.as_ref().map(party),
+        "storage": it.storage.map(storage),
         "balance": coin(chain, it.balance),
         "tokens": it.tokens.iter().map(money).collect::<Vec<_>>(),
         "tokens_checked": it.checked,
@@ -476,6 +491,7 @@ fn logs(it: &LogsCard) -> Value {
         "targets": subjects(&it.targets),
         "event": it.event.as_deref().map(untrusted),
         "blocks": blocks(&it.blocks),
+        "stopped": it.stopped.as_deref().map(|it| untrusted_up_to(MESSAGE, it)),
         "count": it.count,
         "transactions": it.transactions,
         "kinds": kinds(&it.kinds),
@@ -634,9 +650,17 @@ fn transaction(chain: ChainId, it: &TransactionCard) -> Value {
         "kind": "transaction",
         "hash": it.hash,
         "index": it.index,
+        "lacks_receipt": it.lacks_receipt,
         "succeeded": it.succeeded,
         "from": party(&it.from),
         "to": it.to.as_ref().map(party),
+        "delegate": it.delegate.as_ref().map(party),
+        "authorizations": it.authorizations.iter().map(|it| json!({
+            "authority": it.authority.as_ref().map(party),
+            "delegate": it.delegate.as_ref().map(party),
+            "chain": it.chain.map(decimal),
+            "nonce": it.nonce.to_string(),
+        })).collect::<Vec<_>>(),
         "created": it.created.as_ref().map(party),
         "value": coin(chain, it.value),
         "call": it.call.as_ref().map(called),
@@ -875,6 +899,7 @@ mod tests {
                 }),
                 nonce: 1,
                 delegate: None,
+                storage: None,
                 balance: U256::from(1_500_000_000_000_000_000_u64),
                 tokens: Vec::new(),
                 checked: 0,

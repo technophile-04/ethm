@@ -1,0 +1,9 @@
+{
+  "about": "Every storage root says that nothing is there.",
+  "file": "crates/ethm-query/src/answer.rs",
+  "find": "        self.0 == EMPTY_ROOT_HASH\n",
+  "replace": "        !self.0.is_zero() || self.0 == EMPTY_ROOT_HASH\n",
+  "package": "ethm-query",
+  "test": "show",
+  "caught_by": "what_runs_code_says_whether_its_storage_is_empty"
+}

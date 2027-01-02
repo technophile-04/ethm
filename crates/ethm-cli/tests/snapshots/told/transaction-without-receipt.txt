@@ -1,0 +1,8 @@
+$ ethm show 0x48bb7387985739b02109e8604c93d1b8cd0938831588f9e03c29529670bf77fe
+mainnet tx 0x48bb…77fe @tx3 · block 26,714,793 index 185 · its receipt is not on this node · rpc · no abi · final
+from     0xdadb…3711 @c11 → 0xfeee…7ffc @c12 · sends 0.0303708 ETH
+call     0x6b2fbf83 · nobody knows this function
+paid     gas up to 29,022
+note     what its contracts said in that block is missing: https://ethereum-rpc.publicnode.com keeps nothing this old for eth_getCode
+note     its receipt is not on this node any more, so what came of it is not known: name an archive node with --rpc
+next     ethm show @tx3 --writes · ethm inspect @tx3

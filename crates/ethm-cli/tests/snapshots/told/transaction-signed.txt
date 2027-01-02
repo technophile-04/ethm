@@ -1,0 +1,11 @@
+$ ethm show 0xcadf944b44a32b029054202c06e61908943b4d3279909bde0ce2c0e24cc92593
+mainnet tx 0xcadf…2593 @tx2 · block 26,764,906 index 142 · succeeded · rpc · 4byte · not final
+from     0x8888…8888 @c5 → 0x86b9…4ab2 @c6
+signed   0xe5a0…3bfc @c7 → 0x2d4b…1b73 @c8 · chain 1 · nonce 0 (EIP-7702)
+call     "transfer"(0x0, 0)
+paid     0.0000465427 ETH · gas 158,374 of 2,000,000
+events   4 Transfer
+moved    0x86b9…4ab2  -0.000843 "USDC"  -0.0024 "USDT"
+         0x38ef…9de8 @c9  +0.0024 "USDT"
+         0x4902…0560 @c10  +0.000843 "USDC"
+next     ethm show @tx2 --writes · ethm inspect @tx2

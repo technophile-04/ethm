@@ -92,6 +92,13 @@ fn answer(
             // Nothing is there on this chain. Which calls are folded before a
             // command knows it is a race of its threads.
             "eth_call" if call["params"][0]["to"] == json!(MULTICALL3) => Ok(json!("0x")),
+            // The recordings have none, and it is no part of what is tested.
+            "eth_getProof" => Err(RpcError::Refused {
+                code: -32601,
+                message: "method not found".into(),
+                data: None,
+                status: None,
+            }),
             _ => now.send(&[call_of]).remove(0).map(|it| json!(it)),
         };
         let (key, said) = match said {

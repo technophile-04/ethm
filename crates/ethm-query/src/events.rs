@@ -168,10 +168,10 @@ impl Command<'_> {
         Ok(Some(questions))
     }
 
-    /// The event that a log is: by the ABI of its emitter when that is known,
-    /// or else by a standard, or by what the question itself says.
+    /// The event that a log is: by the ABI of the code that its emitter runs
+    /// when that is known, or else by a standard, or by what the question itself says.
     pub(crate) fn event(&self, log: &Log) -> Option<(Event, Option<NameOrigin>)> {
-        let met = self.contract(log.address);
+        let met = self.runs_at(log.address);
         let of_abi = met.as_ref().and_then(|it| {
             let (abi, origin) = it.abi()?;
             Some((decode::event_of(abi, log)?.clone(), Some(origin)))

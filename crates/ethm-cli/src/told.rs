@@ -9,7 +9,7 @@
 mod card;
 mod json;
 
-use alloy_primitives::{Address, U256, U512};
+use alloy_primitives::{Address, U256, U512, hex};
 use ethm_core::{Class, Fact};
 use ethm_eip8317::Root;
 use ethm_providers::{ChainId, NameOrigin};
@@ -31,7 +31,7 @@ use crate::{
 };
 
 pub(crate) use card::{card, next};
-pub(crate) use json::answer as object;
+pub(crate) use json::{answer as object, chain};
 
 /// The most digits after the point of an amount that is one or more, and the
 /// most digits that count of a smaller one.
@@ -303,9 +303,21 @@ fn money(chain: ChainId, line: Line, it: &Money, signs: bool) -> Line {
             id,
             negative,
         } => {
-            let line = line.text(format!("{}#{} of ", sign(*negative), words::number(*id)));
-            party(chain, line, token)
+            let line = line.text(format!("{}#", sign(*negative)));
+            party(chain, line.then(item(*id)).text(" of "), token)
         }
+    }
+}
+
+/// The id of a token that is one of a kind. It is a name and no amount, so it
+/// is never rounded: one that is too long to read has its ends, as a hash.
+fn item(id: U256) -> Line {
+    /// The most digits of one that somebody counted.
+    const COUNTED: usize = 12;
+    let digits = id.to_string();
+    match digits.len() {
+        0..=COUNTED => digits.into(),
+        _ => Line::new().either(words::ends(&format!("{id:x}")), format!("{id:#x}")),
     }
 }
 
@@ -338,31 +350,40 @@ fn address(chain: ChainId, line: Line, account: Address, room: Room) -> Line {
     }
 }
 
+/// Bytes by their ends, and all of them in a card that is printed whole.
+fn hex(bytes: &[u8]) -> Line {
+    Line::new().either(words::raw(bytes), hex::encode_prefixed(bytes))
+}
+
 fn plain(value: &Value, room: Room) -> Line {
     match value {
         Value::Uint(number) if room == Room::Whole => grouped(&number.to_string()).into(),
+        // A long one is rounded where there is no room.
+        Value::Uint(number) if *number != U256::MAX => {
+            Line::new().either(words::number(*number), grouped(&number.to_string()))
+        }
         Value::Address(account) => ends(*account),
-        Value::Bytes(bytes) if bytes.len() > WHOLE_BYTES => {
-            format!("{} ({} bytes)", words::raw(bytes), bytes.len()).into()
-        }
+        Value::Bytes(bytes) if bytes.len() > WHOLE_BYTES => Line::new().either(
+            format!("{} ({} bytes)", words::raw(bytes), bytes.len()),
+            bytes.to_string(),
+        ),
         Value::Bytes(bytes) if room == Room::Whole => bytes.to_string().into(),
-        Value::Bytes(bytes) if !bytes.is_empty() => {
-            Line::new().either(words::raw(bytes), bytes.to_string())
-        }
+        Value::Bytes(bytes) if !bytes.is_empty() => hex(bytes),
         Value::List(all) => {
-            let shown = all.iter().take(why::IN_LINE);
             // How long each of several is would hide what they are.
             let one = |it: &Value| match it {
-                Value::Bytes(bytes) if bytes.len() > WHOLE_BYTES => {
-                    why::value(it, Room::Ends).into()
-                }
+                Value::Bytes(bytes) if bytes.len() > WHOLE_BYTES => hex(bytes),
                 it => plain(it, room),
             };
-            let mut shown: Vec<Line> = shown.map(one).collect();
-            if all.len() > why::IN_LINE {
-                shown.push(format!("… {} in all", all.len()).into());
+            let (first, more) = all.split_at(all.len().min(why::IN_LINE));
+            let line = Line::from("[").then(joined(first.iter().map(one).collect(), ", "));
+            if more.is_empty() {
+                return line.text("]");
             }
-            Line::from("[").then(joined(shown, ", ")).text("]")
+            let more = more.iter().map(|it| Line::from(", ").then(one(it)));
+            more.fold(line, |line, it| line.then(it.only_in_full()))
+                .either(format!(", … {} in all", all.len()), "")
+                .text("]")
         }
         Value::Tuple(fields) => {
             let fields = fields.iter().map(|it| output(it, room)).collect();
@@ -414,6 +435,21 @@ mod tests {
         assert_eq!(of(2_310_550_000, 6), "2,310.55");
         assert_eq!(of(1_000_000_000_000_000_001, 18), "1");
         assert_eq!(of(0, 18), "0");
+    }
+
+    /// The ids of ENS names are hashes. Nobody finds one by its first digits
+    /// and how many there are, and an id is no amount.
+    #[test]
+    fn the_id_of_an_item_is_never_rounded() {
+        let small = item(U256::from(1_433_695));
+        assert_eq!(small.plain(), "1433695");
+        let hash = "0xaf2caa1c2ca1d027f1ac823b529d0a67cd144264b2789fa2ea4d63a67c7103cc";
+        let name = item(hash.parse().unwrap());
+        assert_eq!(name.plain(), "0xaf2c…03cc");
+        for id in [U256::MAX, U256::from(10).pow(U256::from(76))] {
+            let text = item(id).plain();
+            assert!(text.starts_with("0x") && !text.contains('.'), "{text}");
+        }
     }
 
     /// A token can call itself `ETH`, or write a line of its own.

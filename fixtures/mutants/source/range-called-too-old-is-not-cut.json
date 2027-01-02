@@ -1,0 +1,9 @@
+{
+  "about": "A range that a node calls too old is never tried in parts.",
+  "file": "crates/ethm-providers/src/rpc/logs.rs",
+  "find": "                    Failure::TooOld => part.blocks() > NARROW,\n",
+  "replace": "                    Failure::TooOld => false,\n",
+  "package": "ethm-providers",
+  "test": "archives",
+  "caught_by": "a_range_that_is_called_too_old_is_cut_first"
+}

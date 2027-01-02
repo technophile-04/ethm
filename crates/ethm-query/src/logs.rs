@@ -425,7 +425,13 @@ impl Command<'_> {
                 is_same.then_some((picked, logs))
             }
         };
-        if let Some(wallet) = contracts.iter().find(|it| self.wallets.contains_key(*it)) {
+        // A wallet that runs the code of a contract emits what that does.
+        let behind = self.delegates_of(&contracts);
+        if !behind.is_empty() {
+            self.settle(&behind)?;
+        }
+        let mut wallets = contracts.iter();
+        if let Some(wallet) = wallets.find(|it| self.wallets.get(*it) == Some(&None)) {
             return Err(QueryError::Usage(format!(
                 "there is no contract at {wallet}, so it emits nothing: `--involving {wallet}` finds the events that name it"
             )));
@@ -467,6 +473,7 @@ impl Command<'_> {
                 _ => None,
             },
             blocks,
+            stopped: logs.stopped.as_ref().map(ToString::to_string),
             count: heard.len(),
             transactions: transactions.len(),
             kinds: self.kinds(heard.iter()),

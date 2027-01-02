@@ -115,9 +115,9 @@ impl Told {
             ))),
         };
         let answer = match &query.question {
-            Question::Show(target) => {
+            Question::Show { target, history } => {
                 let target = Target::read(target).map_err(Failed::usage)?;
-                engine.show(&target, &asked)
+                engine.show_with(&target, *history, &asked)
             }
             Question::Block => engine.show(&Target::Block(query.at), &asked),
             Question::Call {
@@ -258,12 +258,12 @@ impl Told {
     /// ENS is on mainnet, whatever the question is about.
     fn ens(&self, query: &Query, node: &Node) -> Option<Arc<dyn NameProvider>> {
         let rpc = match node.chain.0 == MAINNET.chain_id {
-            true => node.rpc.clone(),
+            true => &node.rpc,
             // A recording has what was asked of its own node alone.
             false if node.is_recorded => return None,
-            false => self.node(query.ens.as_ref()?).ok()?.rpc.clone(),
+            false => &self.node(query.ens.as_ref()?).ok()?.rpc,
         };
-        Some(Arc::new(EnsUniversal::over(rpc, node.web.clone())))
+        Some(Arc::new(EnsUniversal::over(rpc.clone(), node.web.clone())))
     }
 }
 

@@ -1,0 +1,9 @@
+{
+  "about": "A receipt that the node says is gone is taken from an archive as it is, in whatever block that puts the transaction.",
+  "file": "crates/ethm-providers/src/rpc.rs",
+  "find": "const HELD: [&str; 2] = [\"eth_getLogs\", \"eth_getTransactionReceipt\"];",
+  "replace": "const HELD: [&str; 1] = [\"eth_getLogs\"];",
+  "package": "ethm-providers",
+  "test": "archives",
+  "caught_by": "a_receipt_that_is_gone_is_held_to_its_block_like_one_that_is_missing"
+}

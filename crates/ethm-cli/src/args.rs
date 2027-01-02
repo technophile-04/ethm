@@ -1,13 +1,13 @@
 //! The argument grammar.
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, str::FromStr, time::Duration};
 
 use alloy_primitives::{B256, U256};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use ethm_core::Class;
 use ethm_providers::ChainId;
 use ethm_query::proven::Target;
-use ethm_query::{BlockAt, Last, OutputSelector};
+use ethm_query::{BlockAt, Last, MOST_HISTORY, OutputSelector};
 
 use crate::{Failure, line::Color, scope::Strict, text, words};
 
@@ -24,6 +24,32 @@ pub(crate) struct Cli {
     pub(crate) command: Command,
     #[command(flatten)]
     pub(crate) globals: Globals,
+}
+
+impl Cli {
+    /// What the user wrote. The help of a command has what is its own, and
+    /// says where the rest is: that is the same for all of them.
+    pub(crate) fn of_user() -> Self {
+        let mut grammar = Self::command();
+        let shared: Vec<clap::Arg> = grammar
+            .get_arguments()
+            .filter(|it| it.is_global_set())
+            .map(|it| it.clone().hide(true))
+            .collect();
+        let commands: Vec<String> = grammar
+            .get_subcommands()
+            .map(|it| it.get_name().to_owned())
+            .collect();
+        for command in commands {
+            grammar = grammar.mut_subcommand(command, |it| {
+                it.args(&shared).after_help(
+                    "Global options such as --chain, --block, --json, --all and --rpc are in `ethm --help`.",
+                )
+            });
+        }
+        let matches = grammar.get_matches();
+        Self::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+    }
 }
 
 #[derive(Subcommand)]
@@ -55,17 +81,28 @@ pub(crate) enum Command {
     /// Runs the daemon in this process.
     #[command(name = "_daemon", hide = true)]
     Serve,
+    /// What others call `show` and `sim`. It only says so.
+    #[command(hide = true)]
+    Decode(Elsewhere),
+    /// What others call `show --history`. It only says so.
+    #[command(hide = true)]
+    History(Elsewhere),
 }
 
 /// A question about a chain, answered through the daemon.
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 pub(crate) enum Reading {
     /// What is this? A contract, a wallet, a transaction or a block, by what
     /// a node says of it.
+    #[command(aliases = ["tx", "block", "balance", "wallet"])]
     Show {
         /// An address, a hash, a block number, `latest`, `finalized`, an ENS
         /// name, a label or a handle. `block` is the one in `--block`.
         target: String,
+        /// How many of the last transactions of a wallet, up to 50.
+        /// [default: 5]
+        #[arg(long, value_name = "N", value_parser = history)]
+        history: Option<usize>,
         /// The storage writes of a block, a transaction or a contract, each
         /// with its proof.
         #[arg(long)]
@@ -315,6 +352,40 @@ pub(crate) enum Reading {
     },
 }
 
+/// The words after a command that this program has under another name.
+#[derive(clap::Args)]
+pub(crate) struct Elsewhere {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    words: Vec<String>,
+}
+
+impl Elsewhere {
+    /// The first word, or what stands for it.
+    fn first<'a>(&'a self, otherwise: &'a str) -> &'a str {
+        self.words.first().map_or(otherwise, String::as_str)
+    }
+
+    pub(crate) fn of_decode(&self) -> Failure {
+        let is_hash = |it: &&String| it.parse::<B256>().is_ok();
+        Failure::usage(match self.words.iter().find(is_hash) {
+            Some(hash) => format!(
+                "there is no `decode`: `ethm show {hash}` has the call and the events of a transaction with their names"
+            ),
+            None => format!(
+                "there is no `decode`: `ethm sim --to <contract> --data {}` names a call and says what it would do, and `ethm show <transaction>` has one that was sent",
+                self.first("<hex>")
+            ),
+        })
+    }
+
+    pub(crate) fn of_history(&self) -> Failure {
+        let account = self.first("<account>");
+        Failure::usage(format!(
+            "there is no `history`: `ethm show {account} --history 20` has the last transactions of a wallet, and `ethm logs {account}` what a contract emitted"
+        ))
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Skills {
     /// The topics.
@@ -362,7 +433,7 @@ impl From<Only> for Class {
 }
 
 /// Layouts a reader brings to a command that names writes.
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 pub(crate) struct Given {
     /// Add a Layout File (EIP-8317). Evidence is read from
     /// `<name>.envelope.json` beside it. Repeatable.
@@ -371,7 +442,7 @@ pub(crate) struct Given {
 }
 
 /// Names given to a command that shows what a node says.
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 pub(crate) struct Named {
     /// Read the names of functions, events and errors from a JSON ABI or a
     /// build artifact. It is for the contract that is asked about, and for any
@@ -380,14 +451,57 @@ pub(crate) struct Named {
     pub(crate) abi: Vec<PathBuf>,
 }
 
+/// The chains of `--chain`, each once and in their order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Chains(Vec<ChainId>);
+
+impl FromStr for Chains {
+    type Err = <ChainId as FromStr>::Err;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut all = Vec::new();
+        for chain in text.split(',') {
+            let chain = chain.trim().parse()?;
+            if !all.contains(&chain) {
+                all.push(chain);
+            }
+        }
+        Ok(Self(all))
+    }
+}
+
+impl From<ChainId> for Chains {
+    fn from(chain: ChainId) -> Self {
+        Self(vec![chain])
+    }
+}
+
+impl Chains {
+    /// All of them, when there are several.
+    pub(crate) fn several(&self) -> Option<&[ChainId]> {
+        (self.0.len() > 1).then_some(&self.0)
+    }
+
+    /// The one that a command is about.
+    pub(crate) fn one(&self) -> Result<ChainId, Failure> {
+        match self.0[..] {
+            [one] => Ok(one),
+            _ => Err(Failure::usage(
+                "only `ethm show` takes several chains at once: name one with --chain".into(),
+            )),
+        }
+    }
+}
+
 /// What every command takes.
 #[derive(Clone, clap::Args)]
 #[command(next_help_heading = "Global options")]
 pub(crate) struct Globals {
     /// mainnet, base, arbitrum, optimism, sepolia, hoodi, local or a chain id.
+    /// `show` takes several, such as `mainnet,base`.
     /// [env: ETHM_CHAIN, or ETHM_NETWORK] [default: that of --rpc, or mainnet]
     #[arg(long, visible_alias = "network", global = true, value_name = "NAME")]
-    pub(crate) chain: Option<ChainId>,
+    pub(crate) chain: Option<Chains>,
     /// The session that keeps handles and places. [env: ETHM_SESSION]
     /// [default: default]
     #[arg(long, global = true, value_name = "NAME")]
@@ -501,16 +615,25 @@ impl Globals {
             ));
         }
         Ok(Self {
-            chain: call.chain.or(self.chain),
+            chain: call.chain.or_else(|| self.chain.clone()),
             session: call.session.or_else(|| self.session.clone()),
             block: call.block.or(self.block),
             strict: self.strict.or(call.strict),
             verify: self.verify || call.verify,
+            // A tool gives both forms of an answer.
+            json: false,
             delta: call.delta || self.delta,
             all: self.all || (call.all && self.max_chars.is_none()),
             ..self.clone()
         })
     }
+}
+
+fn history(text: &str) -> Result<usize, String> {
+    let count = text.parse().ok();
+    count
+        .filter(|it| (1..=MOST_HISTORY).contains(it))
+        .ok_or_else(|| format!("give a number from 1 to {MOST_HISTORY}"))
 }
 
 fn slot_check(text: &str) -> Result<(U256, String), String> {

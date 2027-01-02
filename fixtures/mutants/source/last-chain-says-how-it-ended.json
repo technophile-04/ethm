@@ -1,0 +1,9 @@
+{
+  "about": "How the last chain failed is the exit code for several.",
+  "file": "crates/ethm-cli/src/ask.rs",
+  "find": "(0..failures.len()).min_by_key(|at| failures[*at].rank())",
+  "replace": "(0..failures.len()).min_by_key(|at| usize::MAX - at)",
+  "package": "ethm-cli",
+  "test": "told",
+  "caught_by": "a_failed_check_is_withheld_on_each_of_several_chains"
+}

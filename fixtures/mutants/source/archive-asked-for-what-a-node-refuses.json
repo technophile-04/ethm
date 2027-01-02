@@ -1,0 +1,9 @@
+{
+  "about": "An archive is asked whenever the node gives no answer, for whatever reason.",
+  "file": "crates/ethm-providers/src/rpc.rs",
+  "find": "failure == Some(Failure::TooOld) && !HELD.contains(&call.method)",
+  "replace": "failure.is_some() && !HELD.contains(&call.method)",
+  "package": "ethm-providers",
+  "test": "archives",
+  "caught_by": "an_archive_is_asked_only_for_what_is_gone"
+}

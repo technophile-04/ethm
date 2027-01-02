@@ -67,12 +67,12 @@ mod writes;
 
 pub use amount::{Amount, Price, Token};
 pub use answer::{
-    ActivityCard, ActivityLine, Answer, At, BlockCard, BlockLine, BlockOutcome, Blocks, CallCard,
-    Called, CalledFunction, CodeCard, ContractCard, Data, DecodedError, DecodedEvent, DiffCard,
-    EnsCard, Flow, Followed, Found, Further, Group, GroupKey, Kind, LogsCard, Money, Moved, Named,
-    NamedView, NetLine, Older, Party, Primary, ProxyCard, Read, ReadChange, Reading, Recent,
-    ResolvedName, Returned, RunChange, Sent, Shown, SourceCard, Subject, TailBlock, TailCard,
-    TailTransaction, Tailed, TransactionCard, ViewMove, WalletCard, Wrong,
+    ActivityCard, ActivityLine, Answer, At, Authorized, BlockCard, BlockLine, BlockOutcome, Blocks,
+    CallCard, Called, CalledFunction, CodeCard, ContractCard, Data, DecodedError, DecodedEvent,
+    DiffCard, EnsCard, Flow, Followed, Found, Further, Group, GroupKey, Kind, LogsCard, Money,
+    Moved, Named, NamedView, NetLine, Older, Party, Primary, ProxyCard, Read, ReadChange, Reading,
+    Recent, ResolvedName, Returned, RunChange, Sent, Shown, SourceCard, StorageRoot, Subject,
+    TailBlock, TailCard, TailTransaction, Tailed, TransactionCard, ViewMove, WalletCard, Wrong,
 };
 pub use badge::{NameWord, Trust, ValueWord};
 pub use call::{CallText, Calls, Function, MOST_CALLS, OutputSelector};
@@ -84,6 +84,7 @@ pub use engine::{
 pub use failed::{Failed, FailedKind};
 pub use logs::{BlocksAsked, Last, LogsAsked, LogsForm, MOST_EVENTS, MOST_WHOLE, USUAL_BLOCKS};
 pub use replay::ReplayCard;
+pub use show::{MOST_HISTORY, USUAL_HISTORY};
 pub use sim::{
     Allowed, Approval, Compared, Difference, Differs, Does, Ended, FrameCard, MOST_TRIED, SimAsked,
     SimSpec, SimulationCard, Stopped, TriedCard, TxText, Way, hex,

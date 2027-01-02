@@ -1,0 +1,9 @@
+{
+  "about": "What a search for older transactions found is kept by nobody.",
+  "file": "crates/ethm-providers/src/history.rs",
+  "find": "        if !self.rpc.keeps() || !self.is_sound() {\n            return false;\n",
+  "replace": "        if self.rpc.keeps() || !self.is_sound() {\n            return self.rpc.keeps();\n",
+  "package": "ethm-providers",
+  "test": "archives",
+  "caught_by": "a_search_goes_on_where_the_last_one_ended"
+}

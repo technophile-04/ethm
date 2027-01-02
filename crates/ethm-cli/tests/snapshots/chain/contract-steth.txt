@@ -3,6 +3,7 @@ mainnet 0xae7a…fe84 @c3 at block 26,748,013 · state checked, writes UNVERIFIE
 code    0xb9c1…36bf
 source  AppProxyUpgradeable · partial match, so its names may be another version's · 0.4.24+commit.e67f0147
 layout  0xf807…0699 · from public getters, so it has their slots alone
+storage non-empty
 account     0xae7ab96520de3a18e5e111b5eaab095312d7fe84
 code        0xb9c1c929064cd21734c102a698e68bf617feefcfa5a9f62407c45401546736bf
 layout      0xf8076ec6a28346ebc0c912fdf0061592a8cbe638265edc6508ed82114f2a0699

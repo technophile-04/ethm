@@ -21,14 +21,17 @@ use crate::{
     events::{Ledger, Thing},
     known::Questions,
     logs::USUAL_BLOCKS,
+    show::USUAL_HISTORY,
 };
 
-/// The longest that is looked for what an account did lately.
+/// The longest that is looked for what an account did lately: at a node, where
+/// archives are asked too, and for more than is usual. An archive that anybody
+/// may ask takes a few questions in a second.
 const ACTIVITY_WITHIN: Duration = Duration::from_secs(3);
+const ACTIVITY_WITHIN_ARCHIVES: Duration = Duration::from_secs(6);
+const HISTORY_WITHIN: Duration = Duration::from_secs(24);
 /// How much longer the card waits for what was asked by then.
 const LAST_ANSWER: Duration = Duration::from_secs(1);
-/// The most transactions of its own, and the most of others.
-const MOST_ACTIVITY: usize = 5;
 /// The most tokens without a Label that are looked at.
 const MOST_RECENT: usize = 40;
 
@@ -41,11 +44,15 @@ impl Command<'_> {
     /// The tokens with a Label are looked at, and those that moved to the
     /// account or from it lately: a node cannot say which others it holds.
     ///
+    /// `history` is how many transactions of its own are looked for at most, and
+    /// how many of others.
+    ///
     /// What is at the address need not be known before. None is for one that
     /// turns out to be a contract.
     pub(super) fn wallet_card(
         &mut self,
         resolved: &Resolved,
+        history: usize,
     ) -> Result<Option<WalletCard>, QueryError> {
         let address = resolved.address;
         let labels = &self.engine.labels;
@@ -74,17 +81,22 @@ impl Command<'_> {
             from: (head.number + 1).saturating_sub(USUAL_BLOCKS),
             to: head.number,
         };
-        let soon = Instant::now() + ACTIVITY_WITHIN;
+        let within = match self.rpc.has_archives() {
+            _ if history > USUAL_HISTORY => HISTORY_WITHIN,
+            true => ACTIVITY_WITHIN_ARCHIVES,
+            false => ACTIVITY_WITHIN,
+        };
+        let soon = Instant::now() + within;
         let until = self.until.map_or(soon, |until| until.min(soon));
         let (send, activity) = mpsc::channel();
-        let (rpc, chain_id) = (self.rpc.for_command(), self.engine.chain.chain_id);
+        let (rpc, chain_id) = (self.rpc.aside(), self.engine.chain.chain_id);
         // Nobody waits for it when its node takes too long.
         thread::spawn(move || {
-            let history = RecentLogs::over(&rpc, Some(until));
-            let did = history.activity(chain_id, address, range, MOST_ACTIVITY);
+            let lately = RecentLogs::over(&rpc, Some(until));
+            let did = lately.activity(chain_id, address, range, history);
             // An index knows of more tokens than those that moved lately.
             let did = did.and_then(|mut did| {
-                let mut held = history.holdings(chain_id, address)?;
+                let mut held = lately.holdings(chain_id, address)?;
                 held.retain(|it| !did.tokens.contains(it));
                 did.tokens.extend(held);
                 Ok(did)
@@ -148,6 +160,7 @@ impl Command<'_> {
             ens,
             nonce: state.nonce,
             delegate: None,
+            storage: None,
             balance: state.balance,
             tokens: Vec::new(),
             checked: tokens.len(),
@@ -155,6 +168,13 @@ impl Command<'_> {
             silent: 0,
             activity: None,
         };
+        let mut root = None;
+        if let Some(delegate) = delegate {
+            root = Some(self.ask_root(address)?);
+            // The code it runs is a contract like any other.
+            self.settle(&[delegate])?;
+            card.delegate = Some(self.party(delegate));
+        }
         let left = (until + LAST_ANSWER).saturating_duration_since(Instant::now());
         let activity = match activity.recv_timeout(left) {
             Ok(Ok(activity)) if is_of(&activity, head) => Some(activity),
@@ -168,7 +188,7 @@ impl Command<'_> {
                 None
             }
             Err(_) => {
-                self.note("what it did lately was not found in time: ask again, or name another node with --rpc");
+                self.note("what it did lately was not found in time: another node can be named with --rpc");
                 None
             }
         };
@@ -201,11 +221,7 @@ impl Command<'_> {
                 card.tokens.push(Money::new(of, U512::from(raw), false));
             }
         }
-        if let Some(delegate) = delegate {
-            // The code it runs is a contract like any other.
-            self.settle(&[delegate])?;
-            card.delegate = Some(self.party(delegate));
-        }
+        card.storage = root.and_then(|it| it.get());
         Ok(Some(card))
     }
 
@@ -255,6 +271,7 @@ impl Command<'_> {
         let calls = all.iter().filter(|it| it.transaction.to.is_some());
         let selectors = calls.filter_map(|it| decode::selector(&it.transaction.input));
         let selectors: BTreeSet<Selector> = selectors.map(Selector::Function).collect();
+        self.wait_for_signatures();
         let signatures = self.signatures(selectors.into_iter().collect());
         let lines = all.iter().zip(&lefts).map(|(it, left)| ActivityLine {
             hash: it.transaction.hash,

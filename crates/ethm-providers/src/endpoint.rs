@@ -226,6 +226,15 @@ impl Endpoint {
         self
     }
 
+    /// The same endpoint, asked once. For one that another can stand in for.
+    #[must_use]
+    pub(crate) fn once(self) -> Self {
+        Self {
+            asks_again: false,
+            ..self
+        }
+    }
+
     /// Whether nobody between here and the server can read or change what is
     /// said: it is reached over TLS, or it is on this machine.
     pub fn is_private(&self) -> bool {

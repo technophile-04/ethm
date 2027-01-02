@@ -1,6 +1,7 @@
 //! What code is called inside: the seam to ABIs and signatures, and the order
 //! in which they are looked for.
 
+mod common;
 mod given;
 mod local;
 mod sourcify;
@@ -366,21 +367,42 @@ impl AbiLookup {
         }
     }
 
-    /// The signatures that selectors may be of.
+    /// The signatures that selectors may be of: the most usual ones without
+    /// asking anybody, and what a database said before of the others.
     pub fn signatures(&self, selectors: &[Selector]) -> Looked<BTreeMap<Selector, Vec<String>>> {
         let mut looked = Looked {
             found: BTreeMap::new(),
             silent: Vec::new(),
         };
+        let mut open = Vec::new();
+        for selector in selectors {
+            let usual = common::signature(*selector).map(|it| vec![it.to_owned()]);
+            let kept = || self.cache.as_ref()?.of_selector(*selector);
+            match usual.or_else(kept) {
+                Some(known) if known.is_empty() => {}
+                Some(known) => drop(looked.found.insert(*selector, known)),
+                None => open.push(*selector),
+            }
+        }
+        let asked = open.clone();
         for repository in &self.repositories {
             let has = |it: &&Selector| !looked.found.contains_key(*it);
-            let open: Vec<Selector> = selectors.iter().filter(has).copied().collect();
+            open.retain(|it| has(&it));
             if open.is_empty() {
                 break;
             }
             match repository.signatures(&open) {
                 Ok(found) => looked.found.extend(found),
                 Err(error) => looked.silent.push(error),
+            }
+        }
+        // Nobody having one is worth keeping only when all of them said so.
+        for selector in asked {
+            let found = looked.found.get(&selector);
+            if let Some(cache) = &self.cache
+                && (found.is_some() || (looked.silent.is_empty() && !self.repositories.is_empty()))
+            {
+                cache.keep_of_selector(selector, found.map_or(&[], Vec::as_slice));
             }
         }
         looked

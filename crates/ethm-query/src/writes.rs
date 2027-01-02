@@ -177,8 +177,7 @@ impl Command<'_> {
             layout: it.layout,
             envelopes: vec![it.envelope],
         });
-        // A chain on somebody's own machine can start again.
-        if self.rpc.is_public() {
+        if self.keeps_what_was_said() {
             self.engine.probed.keep(tried, described.clone());
         }
         described

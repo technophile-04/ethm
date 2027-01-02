@@ -1082,6 +1082,22 @@ fn an_argument_is_never_more_than_a_value() {
     assert_eq!(client.end(), 0);
 }
 
+/// A tool is about one chain, and the command it stands for can be about more.
+/// Who takes that from the command is told what to do instead.
+#[test]
+fn several_chains_are_several_calls() {
+    let user = User::on(HOODI);
+    let mut client = user.mcp(&["--tools", "all"]);
+    for tool in ["ethm_show", "ethm_inspect"] {
+        let result = client.call(tool, &json!({ "target": PROXY, "network": "hoodi,base" }));
+        assert_eq!(result["isError"], true, "{result}");
+        let text = said(&result);
+        assert!(text.contains("call the tool once for each"), "{text}");
+        assert!(text.contains("\nexit: 2 usage\n"), "{text}");
+    }
+    assert_eq!(client.end(), 0);
+}
+
 /// What a reader has once it decoded an answer: every string and every name.
 fn decoded(value: &Value, into: &mut String) {
     match value {

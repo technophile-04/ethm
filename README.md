@@ -342,6 +342,7 @@ hoodi 0xd5cb…fe1d @c1 EtnaSignalService at block 4,317,230 · checked · not f
 code    erc1967 → 0x33be…ac66  0x4931…15bb · proxy ERC1967Proxy 0x6932…dab2
 source  EtnaSignalService · exact match · 0.8.30+commit.73712a01
 layout  0x5d56…d843 · the compiler's own for this code
+storage non-empty
 account     0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d
 code        0x69323f372883332e7c3b736f2ec1969dfc19e449cabd1edb5d95cb7fe6b9dab2
 runs        0x33bea512f3cecd1327fbfdc95e1b96449cbaac66, found by erc1967
@@ -460,8 +461,8 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 
 | Setting | Effect |
 | --- | --- |
-| `--chain`, `ETHM_CHAIN` | `mainnet`, `base`, `arbitrum`, `optimism`, `sepolia`, `hoodi`, `local`, or a chain id with `--rpc`. `--network` and `ETHM_NETWORK` are older names for the same, and keep working |
-| `--rpc`, `ETHM_RPC_<NETWORK>`, `ETH_RPC_URL` | Your own node, or `fixture:<path>` for a recording. `--rpc-url` is the same, and `ETH_RPC_URL` is used when nothing else names a node |
+| `--chain`, `ETHM_CHAIN` | `mainnet`, `base`, `arbitrum`, `optimism`, `sepolia`, `hoodi`, `local`, or a chain id with `--rpc`. `show` takes several, as `--chain mainnet,base`, and asks them at the same time. `--network` and `ETHM_NETWORK` are older names for the same, and keep working |
+| `--rpc`, `ETHM_RPC_<NETWORK>`, `ETH_RPC_URL` | Your own node, or `fixture:<path>` for a recording. `--rpc-url` is the same, and `ETH_RPC_URL` is used when nothing else names a node. Nobody else is asked about the chain then, see [Who is asked](#who-is-asked) |
 | `--timeout` | How long the whole command may take, with reading `--batch` and starting the background process. Without it a node has 10 seconds for what it is asked to say. The exit code is 5 when it was not enough |
 | `--abi <file>` | An ABI for a contract that nobody has verified, for what a node says. Repeatable. Each file is for the contract that was asked for, or for one that runs the code in it. In a `--batch` it names only what nobody else describes |
 | `--block finalized` | Read a block that cannot be undone. On mainnet that is 64 blocks or more behind the head, and public nodes take up to half a minute for one proof of state that old, or refuse it. For state more than 40 blocks behind the head, `ethm` gives the default node 0.8 seconds for a request, and one you name 10, and then exits 5: `--rpc` names a node that keeps all state. Newer state, such as for a `tail`, is waited for |
@@ -472,6 +473,14 @@ hint: the contract runs another layout than the one you read; `ethm source <cont
 | `--checkpoint` | The beacon block root to start the light client from, in place of a checkpoint service |
 | `--idle-timeout`, `ETHM_IDLE_TIMEOUT_MS` | How long the background process stays with nothing to do. 0 is for ever |
 | `ETHM_HOME` | One directory for the socket, the cache and the sessions, in place of the XDG ones |
+
+### Who is asked
+
+With no node named, `ethm` asks the public node in the profile of the chain. Such a node drops old state, and receipts after some days. For mainnet, Base and Optimism the profile also has nodes that keep all of it, and they are asked for what is gone and for nothing else. The answer names each of them in a note, and `--json` in `trust.archives`.
+
+A node that you name, by `--rpc` or in the environment, has nobody behind it. What it does not keep is missing from the answer, which says so. Names of functions still come from Sourcify and its signature database, and ENS names from a node of mainnet.
+
+`show <wallet> --history 30` has the last 30 transactions of a wallet, up to 50. What a search found is kept once it is final, so one that ran out of time goes on where it ended.
 
 ENS names are resolved by the node, and the answer says so: that is the one thing here nobody checks. So `--strict` exits 3 for a name, in every command, and for the handle that came from one. Give the address to have an answer with nothing unchecked in it.
 

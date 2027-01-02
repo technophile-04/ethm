@@ -431,7 +431,7 @@ impl Command<'_> {
 
     /// The function that a transaction calls, by the ABI of what it calls.
     fn function(&self, it: &Transaction) -> Option<Kind> {
-        let contract = self.contract(it.to?)?;
+        let contract = self.runs_at(it.to?)?;
         let (abi, origin) = contract.abi()?;
         let selector = decode::selector(&it.input)?;
         let function = abi.functions().find(|it| it.selector() == selector)?;

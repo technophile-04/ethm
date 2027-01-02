@@ -4,6 +4,7 @@ hoodi 0xd5cb…fe1d @c1 EtnaSignalService at block 4,317,230 · checked · not f
 code    erc1967 → 0x33be…ac66  0x4931…15bb · proxy ERC1967Proxy 0x6932…dab2
 source  EtnaSignalService · exact match · 0.8.30+commit.73712a01
 layout  0x5d56…d843 · the compiler's own for this code
+storage non-empty
 account     0xd5cb9e7e2ddf90c8ff2cff47bbd5cca9a4ddfe1d
 code        0x69323f372883332e7c3b736f2ec1969dfc19e449cabd1edb5d95cb7fe6b9dab2
 runs        0x33bea512f3cecd1327fbfdc95e1b96449cbaac66, found by erc1967

@@ -419,6 +419,9 @@ pub struct Card {
     pub balance: U256,
     /// What it runs.
     pub identity: CodeIdentity,
+    /// Whether it holds anything in its own storage. `None` when it runs no
+    /// code, and when the node has no proof of it.
+    pub has_storage: Option<bool>,
     /// The source of what it runs.
     pub source: Option<SourceLine>,
     /// The source of the proxy itself.

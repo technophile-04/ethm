@@ -153,15 +153,20 @@ pub(crate) struct Session {
     changed: bool,
 }
 
+/// The longest name of a session. One can be made of a transaction hash, and a
+/// file name has room for 255 bytes.
+const LONGEST_NAME: usize = 128;
+
 /// Whether a name can be a session's. It becomes a file name.
 pub(crate) fn check_name(name: &str) -> Result<(), Failed> {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
-    if (1..=64).contains(&name.len()) && name.bytes().all(plain) && !name.starts_with('.') {
+    if (1..=LONGEST_NAME).contains(&name.len()) && name.bytes().all(plain) && !name.starts_with('.')
+    {
         return Ok(());
     }
-    Err(Failed::usage(
-        "a session name is 1 to 64 letters, digits, dots, dashes and underscores, and does not start with a dot",
-    ))
+    Err(Failed::usage(format!(
+        "a session name is 1 to {LONGEST_NAME} letters, digits, dots, dashes and underscores, and does not start with a dot"
+    )))
 }
 
 impl Session {
@@ -521,10 +526,13 @@ mod tests {
 
     #[test]
     fn a_session_name_is_only_ever_a_file_name() {
-        for good in ["default", "a", "agent-1.two_3"] {
+        // One for each transaction, by its whole hash.
+        let of_a_transaction = format!("t0x{}", "a".repeat(64));
+        let longest = "a".repeat(128);
+        for good in ["default", "a", "agent-1.two_3", &of_a_transaction, &longest] {
             assert!(check_name(good).is_ok(), "{good}");
         }
-        for bad in ["", "..", ".hidden", "a/b", "a b", "é", &"a".repeat(65)] {
+        for bad in ["", "..", ".hidden", "a/b", "a b", "é", &"a".repeat(129)] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
     }

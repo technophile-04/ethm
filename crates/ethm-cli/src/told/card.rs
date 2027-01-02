@@ -8,20 +8,20 @@ use std::collections::BTreeMap;
 use ethm_providers::{ChainId, NameOrigin};
 use ethm_query::proven::Thing;
 use ethm_query::{
-    ActivityCard, Answer, At, BlockCard, Called, CodeCard, ContractCard, Data, DecodedError,
-    DecodedEvent, EnsCard, Followed, Found, Further, GroupKey, NamedView, Older, Primary,
-    ProxyCard, Recent, Returned, Shown, SourceCard, SourceFound, SourcePart, Tailed,
-    TransactionCard, USUAL_BLOCKS, WalletCard, panic_words,
+    ActivityCard, Answer, At, Authorized, BlockCard, Called, CodeCard, ContractCard, Data,
+    DecodedError, DecodedEvent, EnsCard, Followed, Found, Further, GroupKey, NamedView, Older,
+    Primary, ProxyCard, Recent, Returned, Shown, SourceCard, SourceFound, SourcePart, StorageRoot,
+    Tailed, TransactionCard, USUAL_BLOCKS, WalletCard, panic_words,
 };
 use ethm_state::Chain;
 use ethm_views::{Output, Value, ViewCall};
 
-use super::{Extra, amount, joined, money, named, native, output, party, value, values};
+use super::{Extra, amount, hex, joined, money, named, native, output, party, value, values};
 use crate::{
     line::{self, Line, Page, Style},
     source::{self as of_source, Form, Rows},
     text::{RERUN, plural},
-    words::{Room, escaped, grouped, label, label_of_name, quoted, raw},
+    words::{Room, escaped, grouped, label, label_of_name, quoted},
 };
 
 /// The most characters of one note.
@@ -30,6 +30,8 @@ const NOTE: usize = 160;
 const ARGUMENTS: usize = 60;
 /// The widest name of an output that the others are lined up with.
 const NAMES: usize = 28;
+/// The most wallets that a transaction gives code to, one on a line.
+const SIGNED: usize = 4;
 /// The most kinds of events that are counted by name.
 const KINDS: usize = 6;
 /// The least that is left free for the line that says what was left out: what
@@ -377,6 +379,15 @@ fn size(bytes: usize) -> String {
     format!("{kilobytes:.1} KB")
 }
 
+/// Whether an account keeps something of its own. Code that it runs and that
+/// finds nothing there has no owner, no key and no setting to go by.
+fn storage(it: StorageRoot) -> Line {
+    title("storage").text(match it.is_empty() {
+        true => "empty",
+        false => "non-empty",
+    })
+}
+
 fn code(it: &CodeCard) -> Line {
     Line::new()
         .hash(it.hash)
@@ -677,6 +688,7 @@ impl Card {
         });
         self.page
             .push(title("holds").text(native(chain, it.balance)));
+        self.page.lines.extend(it.storage.map(storage));
         if let Some(recent) = &it.recent {
             self.page.push(self.recent(recent));
         }
@@ -742,6 +754,7 @@ impl Card {
             }
             None => line.text(" · no code"),
         });
+        self.page.lines.extend(it.storage.map(storage));
         let mut holds = title("holds").text(native(chain, it.balance));
         let mut left_out = 0;
         for token in &it.tokens {
@@ -805,7 +818,7 @@ impl Card {
                 line.text(" · older ones need an archive node: give one with --rpc")
             }
             Some(Older::Failed(problem)) => {
-                let problem: String = escaped(problem).chars().take(80).collect();
+                let problem: String = escaped(problem).chars().take(NOTE).collect();
                 line.text(format!(" · older ones are not known: {problem}"))
             }
         });
@@ -913,10 +926,24 @@ impl Card {
             (None, Some(made)) => party(chain, from.text("new contract "), made),
             (None, None) => from.text("a new contract"),
         };
+        if let Some(runs) = &it.delegate {
+            from = party(chain, from.text(" · runs "), runs).text(" (EIP-7702)");
+        }
         if !it.value.is_zero() {
             from = from.text(format!(" · sends {}", native(chain, it.value)));
         }
         self.page.push(from);
+        let signed = match self.cap {
+            Some(_) => it.authorizations.len().min(SIGNED),
+            None => it.authorizations.len(),
+        };
+        if signed < it.authorizations.len() {
+            self.not_shown(it.authorizations.len() - signed, "authorization");
+        }
+        for (at, one) in it.authorizations[..signed].iter().enumerate() {
+            let line = title(if at == 0 { "signed" } else { "" });
+            self.page.push(authorized(chain, line, one));
+        }
         if let Some(call) = &it.call {
             self.page.push(self.function(title("call"), call, 300));
         }
@@ -963,11 +990,13 @@ impl Card {
                 " · block {} index {index}",
                 grouped(&at.number.to_string())
             )),
+            // The transaction itself says so, and no receipt that is missing.
             _ => header.text(" · in no block yet"),
         };
         header = match it.succeeded {
             Some(true) => header.text(" · succeeded"),
             Some(false) => header.styled(Style::Bad, " · reverted"),
+            None if it.lacks_receipt => header.text(" · its receipt is not on this node"),
             None if answer.at.is_some() => header.text(" · nobody says whether it succeeded"),
             None => header,
         };
@@ -1072,9 +1101,8 @@ impl Card {
         match returned {
             Returned::Values(all) => values(self.chain, line, all, " · "),
             Returned::Bytes(bytes) if bytes.is_empty() => line.text("returned nothing"),
-            Returned::Bytes(bytes) => line.text(format!(
-                "returned {} ({}), and no types say what that is",
-                raw(bytes),
+            Returned::Bytes(bytes) => line.text("returned ").then(hex(bytes)).text(format!(
+                " ({}), and no types say what that is",
                 plural(bytes.len() as u64, "byte")
             )),
             Returned::Reverted { data, error } => {
@@ -1082,7 +1110,7 @@ impl Card {
                 match error {
                     Some(error) => self.error(line, error),
                     None if data.is_empty() => line.text("with no reason"),
-                    None => line.text(format!("with {}", raw(data))),
+                    None => line.text("with ").then(hex(data)),
                 }
             }
             Returned::Failed(wrong) => {
@@ -1111,6 +1139,25 @@ impl Card {
             }
         }
     }
+}
+
+/// A wallet that a transaction gives the code of a contract, by what the wallet
+/// signed.
+fn authorized(chain: ChainId, line: Line, it: &Authorized) -> Line {
+    let line = match &it.authority {
+        Some(wallet) => party(chain, line, wallet),
+        None => line.styled(Style::Warn, "nobody: the signature is of no key"),
+    };
+    let line = match &it.delegate {
+        Some(code) => party(chain, line.text(" → "), code),
+        None => line.text(" → no code"),
+    };
+    let on = match it.chain {
+        None => "every chain".into(),
+        Some(on) => format!("chain {on}"),
+    };
+    let nonce = grouped(&it.nonce.to_string());
+    line.text(format!(" · {on} · nonce {nonce} (EIP-7702)"))
 }
 
 /// Whose code a contract runs in place of its own.

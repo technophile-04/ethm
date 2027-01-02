@@ -2,17 +2,21 @@
 
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
 use alloy_primitives::{Address, B256, U64};
 use serde_json::{Value, json};
 
-use super::{Answer, Rpc, held, state::block_head};
+use super::{Answer, Rpc, Said, held, state::block_head};
 use crate::{
     answers::{BlockRange, BlockRef, Log, Receipt},
-    chain_rpc::RpcCall,
+    chain_rpc::{RpcCall, RpcError},
     endpoint::is_over_in,
     failure::{Failure, RpcFailure, most_blocks, wants_a_contract},
     ordered::OrderedLogs,
@@ -22,6 +26,17 @@ const METHOD: &str = "eth_getLogs";
 
 /// The most parts to ask for in one round trip.
 const TOGETHER: usize = 96;
+/// The same for a node that was asked too often, or that takes one block at a
+/// time. It fits in one request. `publicnode` takes two of those in a second for
+/// as long as anybody asks, and soon none when four go out together.
+const AT_ONCE: usize = 24;
+/// How often the same parts are asked for again when a node was asked too often,
+/// and how much longer to wait each time.
+const PATIENCE: u32 = 3;
+const PAUSE: Duration = Duration::from_millis(500);
+/// A range of so many blocks is not refused for its width. Some nodes say that
+/// one is too old when it is only too wide, and take a narrow one.
+const NARROW: u64 = 5_000;
 /// The most parts of one question. A range that needs more is refused.
 const PARTS: u64 = 2_000;
 /// The most blocks to take whole when a node gives no logs without the name of
@@ -58,6 +73,9 @@ pub struct NewestLogs {
     /// The first block that they are all of. It is a later one than the first
     /// of the range when the older ones were left out.
     pub from: u64,
+    /// Why the older ones were left out, when the node did not give them. None
+    /// when these were enough, or all.
+    pub stopped: Option<RpcFailure>,
 }
 
 /// How many blocks the last question took at once: one number for questions
@@ -67,7 +85,13 @@ pub struct NewestLogs {
 /// It is where to start and no more. A node also counts the logs it finds, and
 /// another contract can have fewer.
 #[derive(Default)]
-pub(super) struct Widths([AtomicU64; 2]);
+pub(super) struct Widths {
+    each: [AtomicU64; 2],
+    /// Whether the node has to be asked one request at a time.
+    is_slow: AtomicBool,
+    /// Whose turn it is then. Two filters are asked for at once.
+    turn: Mutex<()>,
+}
 
 impl Rpc {
     /// The logs of a range of blocks, in order. A range that the node refuses
@@ -101,6 +125,7 @@ impl Rpc {
                     .map(|logs| NewestLogs {
                         logs,
                         from: range.from,
+                        stopped: None,
                     })
             }
             answer => answer,
@@ -114,22 +139,27 @@ impl Rpc {
         range: BlockRange,
         enough: Enough,
     ) -> Answer<NewestLogs> {
-        let known = &self.widths.0[usize::from(filter.addresses.is_empty())];
+        let known = &self.widths.each[usize::from(filter.addresses.is_empty())];
         let mut width = match known.load(Ordering::Relaxed) {
             0 => u64::MAX,
-            width if range.parts_of(width) > PARTS => u64::MAX,
+            width if range.parts_of(width) > PARTS && !enough.takes_less() => u64::MAX,
             width => width,
         };
         let mut found: BTreeMap<u64, Vec<Log>> = BTreeMap::new();
         // What is still to ask, the oldest first and none next to another. The
         // last one is asked first, so all above it is there.
         let mut open = vec![range];
+        let mut refusals = 0;
+        // Why no more is asked for, when that is not for its being enough.
+        let mut stopped: Option<RpcFailure> = None;
         while let Some(newest_open) = open.last().map(|it| it.to) {
             // What is above the newest part that is open is there to the end.
             let after = found.range(newest_open.saturating_add(1)..);
             let has = after.clone().map(|(_, logs)| logs.len()).sum::<usize>();
-            if after.clone().next().is_some()
-                && (enough.is_late()
+            let has_some = after.clone().next().is_some();
+            if has_some
+                && (stopped.is_some()
+                    || enough.is_late()
                     || enough.logs.is_some_and(|most| has > most)
                     || enough.parts.is_some_and(|most| found.len() >= most))
             {
@@ -139,37 +169,49 @@ impl Rpc {
                 }
                 let from = newest_open + 1;
                 let logs = found.split_off(&from).into_values().flatten().collect();
-                return Ok(NewestLogs { logs, from });
+                return Ok(NewestLogs {
+                    logs,
+                    from,
+                    stopped,
+                });
+            }
+            if let Some(stopped) = stopped {
+                return Err(stopped);
             }
             let parts = open
                 .iter()
                 .fold(0_u64, |parts, it| parts.saturating_add(it.parts_of(width)));
-            if parts > PARTS {
+            if parts > PARTS && !enough.takes_less() {
                 return Err(self.too_wide());
             }
-            open = open.iter().flat_map(|it| it.parts(width)).collect();
+            // A node that was asked too often, or that takes a block at a time,
+            // is sent one request at a time from here on, whoever asks.
+            let is_slow = self.widths.is_slow.load(Ordering::Relaxed);
             let left = enough.parts.map(|most| most.saturating_sub(found.len()));
-            let together = left.map_or(TOGETHER, |left| left.clamp(1, TOGETHER));
-            let asked = open.split_off(open.len().saturating_sub(together));
+            let most = if is_slow { AT_ONCE } else { TOGETHER };
+            let together = left.map_or(most, |left| left.clamp(1, most));
+            let asked = newest_parts(&mut open, width, together);
             // The newest part goes first, and beside it the head of its last
             // block where that is the newest one: a node that does not have it
             // yet gives the logs of those before it, and says nothing.
-            let head = asked.last().and_then(|part| self.head_of(part.to));
-            let calls = asked.iter().rev().map(|part| RpcCall {
+            let head = asked.first().and_then(|part| self.head_of(part.to));
+            let calls = asked.iter().map(|part| RpcCall {
                 method: METHOD,
                 params: json!([filter.request(*part)]),
             });
             let has_head = head.is_some();
-            let mut said = self
-                .send(head.into_iter().chain(calls).collect())
-                .into_iter();
+            let turn = is_slow.then(|| held(&self.widths.turn));
+            let said = self.send(head.into_iter().chain(calls).collect());
+            drop(turn);
+            let mut said = said.into_iter();
             if has_head {
                 let head = said.next().expect("each call has an answer");
                 let head = head.map_err(|error| self.failed(METHOD, &error))?;
                 self.heard_head("eth_getBlockByNumber", BlockRef::Latest, &head)?;
             }
             let mut refused = Vec::new();
-            for (part, said) in asked.into_iter().rev().zip(said) {
+            let mut is_too_often = false;
+            for (part, said) in asked.iter().copied().zip(self.or_old(filter, &asked, said)) {
                 let error = match said {
                     Ok(said) => {
                         let logs = self.read_as(METHOD, &said, "those logs")?;
@@ -178,9 +220,26 @@ impl Rpc {
                     }
                     Err(error) => error,
                 };
+                refused.push(part);
                 let failed = self.failed(METHOD, &error);
-                if failed.failure != Failure::RangeTooWide || part.blocks() < 2 {
-                    return Err(failed);
+                let is_too_wide = match failed.failure {
+                    Failure::RangeTooWide => part.blocks() > 1,
+                    // Some say that of a range that is only too wide.
+                    Failure::TooOld => part.blocks() > NARROW,
+                    _ => false,
+                };
+                if !is_too_wide {
+                    is_too_often |= failed.failure == Failure::RateLimited;
+                    // Nothing that was had is lost for what the node keeps no
+                    // more, or does not say now.
+                    let is_the_end = !is_too_often || refusals >= PATIENCE;
+                    if is_the_end && !(enough.takes_less() && is_for_now(&failed)) {
+                        return Err(failed);
+                    }
+                    if is_the_end {
+                        stopped = Some(failed);
+                    }
+                    continue;
                 }
                 // A node that wants the name of a contract takes one block at
                 // most, so there is nothing to try in between.
@@ -188,14 +247,26 @@ impl Rpc {
                 // stall over a range that is only a little too wide.
                 let said = most_blocks(&error).filter(|it| (1..part.blocks()).contains(it));
                 let fewer = match wants_a_contract(&error) {
-                    true => 1,
+                    true => {
+                        self.widths.is_slow.store(true, Ordering::Relaxed);
+                        1
+                    }
                     false => said.unwrap_or(part.blocks().div_ceil(2)),
                 };
                 width = width.min(fewer);
-                refused.push(part);
             }
             // They were asked for from the newest down.
             open.extend(refused.into_iter().rev());
+            if !is_too_often {
+                refusals = 0;
+            } else if stopped.is_none() {
+                refusals += 1;
+                self.widths.is_slow.store(true, Ordering::Relaxed);
+                let pause = PAUSE * refusals;
+                if !is_over_in(pause, self.last_start) {
+                    thread::sleep(pause);
+                }
+            }
         }
         // No limit was seen when the whole range was taken at once.
         let took = if width == u64::MAX { 0 } else { width };
@@ -203,7 +274,43 @@ impl Rpc {
         Ok(NewestLogs {
             logs: found.into_values().flatten().collect(),
             from: range.from,
+            stopped: None,
         })
+    }
+
+    /// The same answers, with those of an archive for a part that is too old for
+    /// the node. One that is only too wide is for the node to answer in parts.
+    fn or_old(
+        &self,
+        filter: &LogFilter,
+        asked: &[BlockRange],
+        said: impl Iterator<Item = Said>,
+    ) -> Vec<Said> {
+        let mut said: Vec<Said> = said.collect();
+        if !self.has_archives() {
+            return said;
+        }
+        let is_gone = |(part, said): (&BlockRange, &Said)| {
+            let error = said.as_ref().err();
+            let failure = error.map(|it| Failure::of(METHOD, it));
+            failure == Some(Failure::TooOld) && part.blocks() <= NARROW
+        };
+        let gone = asked.iter().zip(&said).enumerate();
+        let gone: Vec<usize> = gone
+            .filter_map(|(at, it)| is_gone(it).then_some(at))
+            .collect();
+        let calls = gone.iter().map(|at| RpcCall {
+            method: METHOD,
+            params: json!([filter.request(asked[*at])]),
+        });
+        let calls: Vec<RpcCall> = calls.collect();
+        for (at, (came, by)) in gone.into_iter().zip(self.ask_archives(&calls, |_, _| true)) {
+            let is_too_wide = |it: &RpcError| Failure::of(METHOD, it) == Failure::RangeTooWide;
+            if by.is_some() || came.as_ref().err().is_some_and(is_too_wide) {
+                said[at] = came;
+            }
+        }
+        said
     }
 
     /// The logs of a part in their order, each once.
@@ -273,7 +380,41 @@ impl Rpc {
     }
 }
 
+/// Takes the newest `most` parts of at most `width` blocks out of ranges that are
+/// in order, the newest first. Each range is cut from its start, so the parts are
+/// the same whether all of it is asked for at once or not.
+fn newest_parts(open: &mut Vec<BlockRange>, width: u64, most: usize) -> Vec<BlockRange> {
+    let mut parts = Vec::new();
+    while parts.len() < most
+        && let Some(range) = open.pop()
+    {
+        let last = range.parts_of(width).saturating_sub(1);
+        let from = range.from + last * width.max(1);
+        parts.push(BlockRange { from, ..range });
+        if from > range.from {
+            open.push(BlockRange {
+                to: from - 1,
+                ..range
+            });
+        }
+    }
+    parts
+}
+
+/// Whether a part is missing and nothing is wrong with the others.
+fn is_for_now(failed: &RpcFailure) -> bool {
+    matches!(
+        failed.failure,
+        Failure::TooOld | Failure::RateLimited | Failure::Unreachable(_)
+    )
+}
+
 impl Enough {
+    /// Whether a part of the range is an answer too.
+    fn takes_less(&self) -> bool {
+        self.logs.is_some() || self.until.is_some() || self.parts.is_some()
+    }
+
     fn is_late(&self) -> bool {
         is_over_in(Duration::ZERO, self.until)
     }

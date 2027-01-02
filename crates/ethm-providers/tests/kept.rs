@@ -3,12 +3,19 @@
 mod common;
 mod questions;
 
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
+use alloy_primitives::{Address, fixed_bytes};
 use common::{Scratch, replay};
 use ethm_providers::{
-    AbiLookup, BlockRef, Code, NameOrigin, ReplayRpc, Rpc, Sourcify, ToldCache, UNIVERSAL_RESOLVER,
-    Wanted,
+    AbiLookup, AbiProvider, BlockRef, Code, Described, NameOrigin, ProviderError, ReplayRpc, Rpc,
+    Selector, Sourcify, ToldCache, UNIVERSAL_RESOLVER, Wanted,
 };
 
 /// Asks for a block and its receipts as two commands do, and gives how often
@@ -152,4 +159,52 @@ fn a_partial_match_that_was_kept_gives_way_to_an_exact_one() {
     assert_eq!(lookup(down.clone()), (NameOrigin::PartialAbi, 1));
     assert_eq!(lookup(exact), (NameOrigin::Exact, 0));
     assert_eq!(lookup(down), (NameOrigin::Exact, 0));
+}
+
+/// A database that has one signature and counts how often it is asked.
+struct Database(Arc<AtomicUsize>);
+
+const KNOWN: Selector = Selector::Function(fixed_bytes!("70480275"));
+const UNKNOWN: Selector = Selector::Function(fixed_bytes!("00c0ffee"));
+
+impl AbiProvider for Database {
+    fn name(&self) -> &str {
+        "a database"
+    }
+
+    fn contract(&self, _: u64, _: Address, _: &Code) -> Result<Option<Described>, ProviderError> {
+        Ok(None)
+    }
+
+    fn signatures(
+        &self,
+        selectors: &[Selector],
+    ) -> Result<BTreeMap<Selector, Vec<String>>, ProviderError> {
+        self.0.fetch_add(selectors.len(), Ordering::Relaxed);
+        let known = selectors.iter().filter(|it| **it == KNOWN);
+        Ok(known
+            .map(|it| (*it, vec!["addAdmin(address)".into()]))
+            .collect())
+    }
+}
+
+/// A signature is asked for once, and so is one that the database does not
+/// have. The most usual ones are asked for never.
+#[test]
+fn signatures_are_kept_by_their_selector() {
+    let home = Scratch::new("signatures");
+    let usual = Selector::Function(fixed_bytes!("a9059cbb"));
+    for asked in [2, 0] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let database = Box::new(Database(count.clone()));
+        let cache = Some(ToldCache::new(&home.0));
+        let lookup = AbiLookup::new(Vec::new(), None, vec![database], cache);
+        let looked = lookup.signatures(&[usual, KNOWN, UNKNOWN]);
+        let expected = [
+            (usual, vec!["transfer(address,uint256)".to_owned()]),
+            (KNOWN, vec!["addAdmin(address)".to_owned()]),
+        ];
+        assert_eq!(looked.found, expected.into());
+        assert_eq!(count.load(Ordering::Relaxed), asked);
+    }
 }

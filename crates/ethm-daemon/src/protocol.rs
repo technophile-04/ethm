@@ -91,8 +91,14 @@ pub struct GivenFile {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Question {
-    /// What is this? The target is as the user wrote it.
-    Show(String),
+    /// What is this?
+    Show {
+        /// It as the user wrote it.
+        target: String,
+        /// How many of the last transactions of a wallet. None is the usual
+        /// few.
+        history: Option<usize>,
+    },
     /// What is in the block of [`Query::at`]?
     Block,
     /// What do these functions return?

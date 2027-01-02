@@ -1,0 +1,9 @@
+{
+  "about": "What a wallet is called with is read by the code at its own address alone.",
+  "file": "crates/ethm-query/src/engine.rs",
+  "find": "        self.contract(delegate.unwrap_or(address))\n",
+  "replace": "        self.contract(delegate.map_or(address, |_| address))\n",
+  "package": "ethm-query",
+  "test": "show",
+  "caught_by": "a_call_of_a_wallet_is_read_by_the_code_it_runs"
+}

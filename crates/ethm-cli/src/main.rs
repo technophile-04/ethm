@@ -32,7 +32,6 @@ use std::{
 };
 
 use alloy_primitives::B256;
-use clap::Parser;
 use ethm_core::{HintSet, Prestate, prepare};
 use ethm_daemon::{Build, Home};
 
@@ -136,7 +135,10 @@ fn run(command: Command, globals: &Globals) -> Result<(), Reported> {
             }
             recorded(Path::new(&target), tx.as_deref(), &given, globals)
         }
+        Command::Read(reading @ Reading::Show { .. }) => ask::show(globals, reading),
         Command::Read(reading) => Ask::new(globals)?.answer(reading),
+        Command::Decode(it) => Err(it.of_decode().into()),
+        Command::History(it) => Err(it.of_history().into()),
         Command::Skills { command } => {
             let text = match command {
                 None | Some(Skills::List) => skills::list(),
@@ -188,7 +190,7 @@ fn emit(text: &str) {
 }
 
 fn main() -> ExitCode {
-    let Cli { command, globals } = Cli::parse();
+    let Cli { command, globals } = Cli::of_user();
     let (failure, written) = match run(command, &globals) {
         Ok(()) => return ExitCode::SUCCESS,
         Err(Reported::Before(failure)) => (failure, false),

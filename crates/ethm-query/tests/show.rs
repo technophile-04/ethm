@@ -56,13 +56,13 @@ fn a_contract_is_named_by_the_best_source_there_is() {
     let ask = || questions::show(&engine, questions::POOL_MANAGER).unwrap();
     let (cold, trips) = round_trips(&replay, ask);
     assert_eq!(
-        trips, 3,
-        "what is there, what it says, and beside that what it emitted"
+        trips, 4,
+        "what is there, what it says, and beside that what it emitted and its storage root"
     );
     let (warm, trips) = round_trips(&replay, ask);
     assert_eq!(
-        trips, 3,
-        "the head, and all at once when the first is known"
+        trips, 4,
+        "the head, all at once when the first is known, and the same two beside that"
     );
     assert_eq!(warm, cold);
 
@@ -85,8 +85,8 @@ fn a_proxy_is_shown_with_the_code_it_runs() {
     // One more for the code behind it.
     let ask = || questions::show(&engine, "USDC").unwrap();
     let (answer, trips) = round_trips(&replay, ask);
-    assert_eq!(trips, 4);
-    assert_eq!(round_trips(&replay, ask).1, 3);
+    assert_eq!(trips, 5);
+    assert_eq!(round_trips(&replay, ask).1, 4);
     // Its Label does not hide how well the source of its functions fits.
     assert_eq!(answer.trust.names, Some(NameWord::PartialAbi));
     let card = contract(answer);
@@ -118,9 +118,9 @@ fn a_wallet_is_found_by_its_name() {
     let ask = || questions::show(&engine, "vitalik.eth").unwrap();
     let (answer, trips) = round_trips(&replay, ask);
     // Eight to find its older transactions and read them. The others are the
-    // block, the name, whose name it is, all it holds, the code that it runs
-    // and how what it did is called.
-    assert_eq!(trips, 15);
+    // block, the name, whose name it is, all it holds, the code that it runs,
+    // its storage root and how what it did is called.
+    assert_eq!(trips, 16);
     assert_eq!(answer.trust.values, ValueWord::Rpc);
     // Its handle keeps this.
     let [resolved] = &answer.resolved[..] else {
@@ -362,6 +362,110 @@ fn a_transaction_that_reverted_moved_nothing() {
         "receiveMessage(bytes,bytes)"
     );
     assert_ne!(card.gas_used, Some(U256::ZERO));
+}
+
+/// The function is one of the code that the wallet runs, and the wallet has no
+/// ABI of its own.
+#[test]
+fn a_call_of_a_wallet_is_read_by_the_code_it_runs() {
+    let (engine, _) = engine("mainnet-delegated");
+    let card = transaction(questions::show(&engine, questions::CALLS_ITSELF).unwrap());
+    let to = card.to.unwrap();
+    assert_eq!((&card.from, to.name.as_ref()), (&to, None));
+    let delegate = card.delegate.unwrap();
+    assert_eq!(
+        delegate.address,
+        address!("5A7FC11397E9a8AD41BF10bf13F22B0a63f96f6d")
+    );
+    assert_eq!(delegate.name.unwrap().text, "AmbireAccount7702");
+    let call = card.call.unwrap();
+    assert_eq!(call.data[..4], [0xab, 0xc5, 0x34, 0x5e]);
+    let function = call.function.unwrap();
+    // The ABI says so, for it has the name of the argument too.
+    assert_eq!(
+        function.signature,
+        "executeBySender((address,uint256,bytes)[])"
+    );
+    assert_eq!(function.arguments.unwrap()[0].name, "calls");
+}
+
+/// The node names no signer. That wallet ran the code of the delegate after
+/// this transaction, as `cast code` says.
+#[test]
+fn a_transaction_says_who_signed_to_run_which_code() {
+    let (engine, _) = engine("mainnet-delegated");
+    let card = transaction(questions::show(&engine, questions::SIGNED).unwrap());
+    let [signed] = &card.authorizations[..] else {
+        panic!("{:?}", card.authorizations);
+    };
+    let authority = signed.authority.as_ref().unwrap().address;
+    assert_eq!(
+        authority,
+        address!("e5a0c57f6b48ad9f7f1e87bf0be99e8eb49d3bfc")
+    );
+    let delegate = signed.delegate.as_ref().unwrap().address;
+    assert_eq!(
+        delegate,
+        address!("2d4b708594e4a349adc9e5591640646118421b73")
+    );
+    assert_eq!((signed.chain, signed.nonce), (Some(U256::ONE), 0));
+
+    // Each part of it is signed for.
+    let (engine, _) = changed("mainnet-delegated", |text| {
+        let other = "0x2d4b708594e4a349adc9e5591640646118421b74";
+        text.replace("0x2d4b708594e4a349adc9e5591640646118421b73", other)
+    });
+    let card = transaction(questions::show(&engine, questions::SIGNED).unwrap());
+    let other = card.authorizations[0].authority.as_ref();
+    assert_ne!(other.map(|it| it.address), Some(authority));
+}
+
+/// The node dropped the receipt and kept the transaction, which says where it
+/// is. What came of it is the one thing that is not known.
+#[test]
+fn a_transaction_without_a_receipt_is_in_its_block() {
+    let (engine, replay) = engine("mainnet-delegated");
+    let answer = questions::show(&engine, questions::WITHOUT_RECEIPT).unwrap();
+    let at = answer.at.unwrap();
+    assert_eq!((at.number, at.is_final), (26_714_793, Some(true)));
+    let notes = &answer.trust.notes;
+    assert!(
+        notes.iter().any(|it| it.contains("not on this node")),
+        "{notes:?}"
+    );
+    assert!(answer.trust.archives.is_empty());
+    let card = transaction(answer);
+    assert_eq!((card.index, card.succeeded), (Some(185), None));
+    assert!(card.lacks_receipt);
+    assert_eq!(
+        (card.gas_used, card.paid, card.moved.len()),
+        (None, None, 0)
+    );
+    let receipts = replay.asked().concat();
+    assert!(
+        receipts
+            .iter()
+            .any(|it| it.method == "eth_getTransactionReceipt")
+    );
+}
+
+/// The root of its storage answers whether a wallet keeps anything beside the
+/// code it runs.
+#[test]
+fn what_runs_code_says_whether_its_storage_is_empty() {
+    let (engine, _) = engine("mainnet-delegated");
+    let card = wallet(questions::show(&engine, questions::VITALIK).unwrap());
+    assert!(card.delegate.is_some());
+    assert!(card.storage.unwrap().is_empty());
+    let card = contract(questions::show(&engine, questions::WETH).unwrap());
+    assert!(!card.storage.unwrap().is_empty());
+    // A node that gives no proofs is no reason to say less of anything else.
+    let (engine, _) = changed("mainnet-delegated", |text| {
+        text.replace("eth_getProof", "eth_noProof")
+    });
+    let card = contract(questions::show(&engine, questions::WETH).unwrap());
+    assert_eq!(card.storage, None);
+    assert_eq!(card.account.name.unwrap().text, "WETH");
 }
 
 /// `USDC` is a Label. What a token calls itself is only text.

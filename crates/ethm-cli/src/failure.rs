@@ -36,6 +36,12 @@ impl Failure {
         format!("error: {}\nhint: {}", self.message, self.hint)
     }
 
+    /// The same of one chain among several.
+    pub(crate) fn on(self, chain: ethm_providers::ChainId) -> Self {
+        let message = format!("{chain}: {}", self.message);
+        Self { message, ..self }
+    }
+
     pub(crate) fn usage(message: String) -> Self {
         Self::new(2, "usage", &message, "ethm <command> --help")
     }

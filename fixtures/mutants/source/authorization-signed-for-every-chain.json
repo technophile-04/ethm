@@ -1,0 +1,9 @@
+{
+  "about": "Who signed an authorization is recovered as if it was for every chain.",
+  "file": "crates/ethm-query/src/show/transaction.rs",
+  "find": "        chain_id: it.chain_id,\n        address: it.address,\n",
+  "replace": "        chain_id: it.chain_id ^ it.chain_id,\n        address: it.address,\n",
+  "package": "ethm-query",
+  "test": "show",
+  "caught_by": "a_transaction_says_who_signed_to_run_which_code"
+}

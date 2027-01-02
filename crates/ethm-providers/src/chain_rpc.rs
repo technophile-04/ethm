@@ -15,6 +15,9 @@ use crate::{
 
 /// How long a node may take. Somebody waits for the answer.
 const ANSWER: Duration = Duration::from_secs(10);
+/// How long an archive may take. Another one can be asked in its place, and one
+/// of them stalls now and then for as long as somebody waits.
+const ARCHIVE_ANSWER: Duration = Duration::from_secs(4);
 
 /// One JSON-RPC call.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +90,12 @@ impl LiveRpc {
     /// The node at `url`, on whatever chain it is. Nothing is sent yet.
     pub fn new(url: &str) -> Self {
         Self(Node::on_any_chain(Endpoint::new(url).within(ANSWER)))
+    }
+
+    /// The same for one of the archives of a chain.
+    pub(crate) fn archive(url: &str) -> Self {
+        let endpoint = Endpoint::new(url).within(ARCHIVE_ANSWER).once();
+        Self(Node::on_any_chain(endpoint))
     }
 }
 

@@ -9,28 +9,57 @@
 //! ```text
 //! blocks/<node>/<block hash>-<part>.json   what that node said of the block
 //! code/<code hash>.json                    what a repository said of the code
+//! transactions/<node>/<hash>-<part>.json   what that node said of one in a final block
+//! accounts/<node>/<chain>-<account>.json   where that node has the account's own ones
+//! signatures/<selector>.json               what a database said of the selector
 //! ```
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
-    abi::Described,
+    abi::{Described, Selector},
     private::{is_own_dir, write_private},
 };
 
 /// The most to keep: some hundred full blocks of mainnet.
 const LIMIT: u64 = 256 << 20;
+
+/// How long it is believed that a database has no signature for a selector.
+/// Somebody can add one.
+const NOBODY_KNOWS: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What one node said of an account's own transactions, all of it of blocks
+/// that are final.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Past {
+    /// How many it had sent by the end of a block.
+    #[serde(default)]
+    pub(crate) nonces: BTreeMap<u64, u64>,
+    /// Those that were found, by their nonce.
+    #[serde(default)]
+    pub(crate) sent: BTreeMap<u64, FoundAt>,
+}
+
+/// Where a transaction is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FoundAt {
+    pub(crate) hash: B256,
+    pub(crate) block: u64,
+    pub(crate) block_hash: B256,
+}
 
 /// A directory of told data.
 #[derive(Clone, Debug)]
@@ -67,6 +96,47 @@ impl ToldCache {
     pub(crate) fn keep_of_code(&self, code_hash: B256, described: &Described) {
         if let Ok(file) = serde_json::to_vec(described) {
             self.write(&code_file(code_hash), &file);
+        }
+    }
+
+    pub(crate) fn of_transaction(
+        &self,
+        node: &str,
+        hash: B256,
+        part: &str,
+    ) -> Option<Box<RawValue>> {
+        self.read(&transaction_file(node, hash, part))
+    }
+
+    pub(crate) fn keep_of_transaction(&self, node: &str, hash: B256, part: &str, said: &RawValue) {
+        self.write(&transaction_file(node, hash, part), said.get().as_bytes());
+    }
+
+    pub(crate) fn of_account(&self, node: &str, chain_id: u64, account: Address) -> Option<Past> {
+        self.read(&account_file(node, chain_id, account))
+    }
+
+    pub(crate) fn keep_of_account(&self, node: &str, chain_id: u64, account: Address, past: &Past) {
+        if let Ok(file) = serde_json::to_vec(past) {
+            self.write(&account_file(node, chain_id, account), &file);
+        }
+    }
+
+    /// The signatures that a database had for a selector. There is an empty list
+    /// for one that it had none for lately.
+    pub(crate) fn of_selector(&self, selector: Selector) -> Option<Vec<String>> {
+        let file = signature_file(selector);
+        let signatures: Vec<String> = self.read(&file)?;
+        if signatures.is_empty() {
+            let written = fs::metadata(self.dir.join(&file)).ok()?.modified().ok()?;
+            written.elapsed().ok().filter(|it| *it < NOBODY_KNOWS)?;
+        }
+        Some(signatures)
+    }
+
+    pub(crate) fn keep_of_selector(&self, selector: Selector, signatures: &[String]) {
+        if let Ok(file) = serde_json::to_vec(signatures) {
+            self.write(&signature_file(selector), &file);
         }
     }
 
@@ -124,17 +194,33 @@ fn files_in(dir: &Path, files: &mut Vec<(SystemTime, u64, PathBuf)>) {
     }
 }
 
+/// The name of a node as the name of a directory. A host can have a port, and
+/// an address of IPv6 has more colons.
+fn dir_of(node: &str) -> String {
+    let one = |it| match it {
+        'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '.' => it,
+        _ => '_',
+    };
+    node.chars().map(one).collect()
+}
+
 fn block_file(node: &str, hash: B256, part: &str) -> String {
-    // A host can have a port, and an address of IPv6 has more colons.
-    let node: String = node
-        .chars()
-        .map(|it| match it {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' => it,
-            '.' => '.',
-            _ => '_',
-        })
-        .collect();
-    format!("blocks/{node}/{hash}-{part}.json")
+    format!("blocks/{}/{hash}-{part}.json", dir_of(node))
+}
+
+fn transaction_file(node: &str, hash: B256, part: &str) -> String {
+    format!("transactions/{}/{hash}-{part}.json", dir_of(node))
+}
+
+fn account_file(node: &str, chain_id: u64, account: Address) -> String {
+    format!("accounts/{}/{chain_id}-{account:#x}.json", dir_of(node))
+}
+
+fn signature_file(selector: Selector) -> String {
+    match selector {
+        Selector::Function(it) => format!("signatures/{it}.json"),
+        Selector::Event(it) => format!("signatures/{it}.json"),
+    }
 }
 
 fn code_file(code_hash: B256) -> String {

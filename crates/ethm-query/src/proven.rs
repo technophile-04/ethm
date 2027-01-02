@@ -644,11 +644,15 @@ impl<'a> Proving<'a> {
         let block = self.line(&header)?;
         // None of these needs another. What they found is put together
         // below, always in the same order.
-        let (named, recent, token) = thread::scope(|scope| {
+        let (named, recent, token, has_storage) = thread::scope(|scope| {
             let recent = scope.spawn(|| self.recent(account, &header, &identity));
             let token = scope.spawn(|| self.token(&identity, at));
+            let storage = scope.spawn(|| match identity.has_code() {
+                true => self.state.has_storage(account, at.block),
+                false => Ok(None),
+            });
             let named = self.sources(account, &identity, at);
-            (named, joined(recent), joined(token))
+            (named, joined(recent), joined(token), joined(storage))
         });
         let Sources {
             source,
@@ -701,6 +705,7 @@ impl<'a> Proving<'a> {
             name,
             balance: self.state.balance(account, at)?,
             identity,
+            has_storage: has_storage?,
             source: source.as_deref().map(source_line),
             proxy_source: proxy_source.as_deref().map(source_line),
             source_problem: self.problem(),

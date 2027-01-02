@@ -2,12 +2,15 @@
 
 use std::{panic::resume_unwind, thread};
 
-use alloy_primitives::{Address, B256};
-use ethm_providers::{BlockRef, FunctionName, Log, Pinned, Receipt, Selector};
+use alloy_eips::eip7702::{self, SignedAuthorization};
+use alloy_primitives::{Address, B256, FixedBytes};
+use ethm_providers::{
+    Authorization, BlockRef, Failure, FunctionName, Log, Pinned, Receipt, RpcFailure, Selector,
+};
 use ethm_state::{State, StateError};
 
 use crate::{
-    answer::{Answer, At, CallCard, Data, DecodedEvent, TransactionCard},
+    answer::{Answer, At, Authorized, CallCard, Data, DecodedEvent, TransactionCard},
     badge::ValueWord,
     decode,
     engine::{Command, HandleError, Meant, QueryError},
@@ -85,6 +88,14 @@ impl Command<'_> {
         index: u64,
     ) -> Result<Option<(Log, bool)>, QueryError> {
         let sent = self.rpc.transaction(transaction)?;
+        let is_there = sent.block().is_some_and(|(at, _)| at.hash == block);
+        if is_there && sent.receipt.is_none() {
+            return Err(QueryError::Node(RpcFailure {
+                node: self.rpc.node(),
+                method: "eth_getTransactionReceipt",
+                failure: Failure::TooOld,
+            }));
+        }
         let receipt = sent.receipt.filter(|it| it.block_hash == block);
         let Some(receipt) = receipt else {
             return Ok(None);
@@ -143,11 +154,13 @@ impl Command<'_> {
     /// called and what its tokens are, both in its own block.
     pub(crate) fn transaction(mut self, hash: B256) -> Result<Answer, QueryError> {
         let sent = self.rpc.transaction(hash)?;
+        // A node keeps in which block it is for longer than its receipt.
+        let place = sent.block();
         let (transaction, receipt) = (sent.transaction, sent.receipt);
         let logs: Vec<Log> = receipt.iter().flat_map(|it| it.logs.clone()).collect();
-        self.about = Some(receipt.as_ref().map(|it| At {
-            number: it.block_number.to(),
-            hash: it.block_hash,
+        self.about = Some(place.map(|(block, _)| At {
+            number: block.number,
+            hash: block.hash,
             time: None,
             is_final: sent.is_final,
         }));
@@ -155,16 +168,16 @@ impl Command<'_> {
         // All that is asked from here on is what something is called, and that
         // is a matter of the block: a token or a proxy can be another one
         // since.
-        if let Some(receipt) = &receipt {
-            self.at = BlockRef::At(Pinned {
-                number: receipt.block_number.to(),
-                hash: receipt.block_hash,
-            });
+        if let Some((block, _)) = place {
+            self.at = BlockRef::At(block);
         }
         let selector = decode::selector(&transaction.input).filter(|_| transaction.to.is_some());
         if let Some(to) = transaction.to {
             self.wants(to, selector.map(FunctionName::Selector));
         }
+        let signed = transaction.authorization_list.iter().flatten();
+        let signed: Vec<(&Authorization, Option<Address>)> =
+            signed.map(|it| (it, signer_of(it))).collect();
         // Why it reverted takes a run of its own, beside the names.
         let reverted = receipt.as_ref().filter(|it| it.succeeded() == Some(false));
         let block = reverted.map(|it| Pinned {
@@ -179,6 +192,10 @@ impl Command<'_> {
             });
             let to = transaction.to.as_slice();
             let named = self.settled(|command| command.names_around(to, logs.iter()));
+            let named = named.and_then(|named| {
+                self.settle_delegate(transaction.to, selector)?;
+                Ok(named)
+            });
             (again.map(|it| it.join()), named)
         });
         let again = again.map(|it| it.unwrap_or_else(|panic| resume_unwind(panic)));
@@ -196,7 +213,7 @@ impl Command<'_> {
             Err(error) => return Err(error),
         };
 
-        let called = transaction.to.and_then(|to| self.contract(to));
+        let called = transaction.to.and_then(|to| self.runs_at(to));
         let abi = called.as_ref().and_then(|it| it.abi());
         let knows = |selector| {
             abi.is_some_and(|(abi, _)| abi.functions().any(|it| it.selector() == selector))
@@ -243,6 +260,10 @@ impl Command<'_> {
                 self.engine.chain.coin.unwrap_or("the chain's own coin")
             ));
         }
+        let lacks_receipt = place.is_some() && receipt.is_none();
+        if lacks_receipt {
+            self.note("its receipt is not on this node any more, so what came of it is not known: name an archive node with --rpc");
+        }
         if receipt.is_some() && succeeded.is_none() {
             self.note("its receipt does not say whether it succeeded, so what moved is not known");
         }
@@ -258,12 +279,22 @@ impl Command<'_> {
         };
         let gas_used = receipt.as_ref().map(|it| it.gas_used);
         let price = receipt.as_ref().and_then(|it| it.effective_gas_price);
+        let delegate = transaction.to.and_then(|to| self.wallets.get(&to).copied());
+        let authorizations = signed.iter().map(|(it, signer)| Authorized {
+            authority: signer.map(|it| self.party(it)),
+            delegate: (!it.address.is_zero()).then(|| self.party(it.address)),
+            chain: (!it.chain_id.is_zero()).then_some(it.chain_id),
+            nonce: it.nonce,
+        });
         let card = TransactionCard {
             hash,
-            index: receipt.as_ref().map(|it| it.transaction_index.to()),
+            index: place.map(|(_, index)| index),
+            lacks_receipt,
             succeeded,
             from: self.party(transaction.from),
             to: transaction.to.map(|it| self.party(it)),
+            delegate: delegate.flatten().map(|it| self.party(it)),
+            authorizations: authorizations.collect(),
             created: created.map(|it| self.party(it)),
             value: transaction.value,
             call,
@@ -280,4 +311,32 @@ impl Command<'_> {
         let names = card.names();
         Ok(self.finish(Data::Transaction(Box::new(card)), names))
     }
+
+    /// Learns the contract whose code a wallet runs, so that the function of it
+    /// has its name.
+    fn settle_delegate(
+        &mut self,
+        to: Option<Address>,
+        selector: Option<FixedBytes<4>>,
+    ) -> Result<(), QueryError> {
+        let delegate = to.and_then(|to| self.wallets.get(&to).copied().flatten());
+        if let (Some(delegate), Some(selector)) = (delegate, selector) {
+            self.wants(delegate, Some(FunctionName::Selector(selector)));
+            self.settle(&[delegate])?;
+        }
+        Ok(())
+    }
+}
+
+/// The wallet that signed for running the code of a contract. None when the
+/// signature is of no key, and the chain skips it then.
+fn signer_of(it: &Authorization) -> Option<Address> {
+    let parity = u8::try_from(it.y_parity).ok()?;
+    let signed = eip7702::Authorization {
+        chain_id: it.chain_id,
+        address: it.address,
+        nonce: it.nonce,
+    };
+    let signed = SignedAuthorization::new_unchecked(signed, parity, it.r, it.s);
+    signed.recover_authority().ok()
 }

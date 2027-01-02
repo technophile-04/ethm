@@ -60,6 +60,10 @@ _Avoid_: Archive node, history
 Something outside this machine that can be asked: a node, an ABI repository, a name resolver or a history index. Nothing it says is trusted, and only a node is required.
 _Avoid_: API, indexer, service
 
+**Archive Node**:
+A node that keeps all state and every receipt. The ones in a **Chain**'s profile are asked for what its built-in node has no more, and an answer names them. None stands behind a node that somebody named.
+_Avoid_: Archive (alone, in text), fallback, backup node
+
 **Fold**:
 Many calls of contracts sent as one call of `Multicall3`, so that they see one state and take one round trip. A call that says who calls is never in one.
 _Avoid_: Multicall, batch (for a fold)

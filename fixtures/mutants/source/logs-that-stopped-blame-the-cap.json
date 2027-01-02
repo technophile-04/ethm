@@ -1,0 +1,9 @@
+{
+  "about": "Blocks that the node did not answer for are said to be cut by the cap.",
+  "file": "crates/ethm-query/src/logs.rs",
+  "find": "            stopped: logs.stopped.as_ref().map(ToString::to_string),\n",
+  "replace": "            stopped: None,\n",
+  "package": "ethm-cli",
+  "test": "told",
+  "caught_by": "logs_of_some_of_the_blocks_say_which_are_missing"
+}

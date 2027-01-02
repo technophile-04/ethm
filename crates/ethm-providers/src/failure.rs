@@ -81,7 +81,9 @@ impl Failure {
     /// it is in the words, and each client has its own.
     pub(crate) fn of(method: &str, error: &RpcError) -> Self {
         let (code, said, status) = match error {
-            RpcError::Status(429) => return Self::RateLimited,
+            RpcError::Status(429) | RpcError::Refused { code: 429, .. } => {
+                return Self::RateLimited;
+            }
             RpcError::Status(_) | RpcError::Silent(_) => {
                 return Self::Unreachable(shown(&error.to_string()));
             }
@@ -200,11 +202,17 @@ const UNSUPPORTED: [&str; 4] = [
     "unsupported method",
 ];
 
-const TOO_OFTEN: [&str; 4] = [
+/// Some count calls and some what a call costs them, in units of their own.
+const TOO_OFTEN: [&str; 9] = [
     "rate limit",
-    "too many requests",
+    "too many request",
     "request count exceeded",
     "over capacity",
+    "compute units",
+    "throughput",
+    "per second",
+    "/second",
+    "usage limit",
 ];
 
 /// Of logs alone.
@@ -249,7 +257,7 @@ mod tests {
         )
     }
 
-    /// The words of public nodes on 31 December 2026, and of clients in their
+    /// The words of public nodes on 2 January 2027, and of clients in their
     /// sources.
     #[test]
     fn each_refusal_is_told_from_the_others() {
@@ -310,6 +318,30 @@ mod tests {
                 RateLimited,
             ),
             ("eth_getLogs", -32000, "Too Many Requests", RateLimited),
+            (
+                "eth_getTransactionCount",
+                429,
+                "Your app has exceeded its compute units per second capacity. If you have retries enabled, you can safely ignore this message.",
+                RateLimited,
+            ),
+            (
+                "eth_getLogs",
+                15,
+                "You reached Public endpoint rate limit, please upgrade to paid plan",
+                RateLimited,
+            ),
+            (
+                "eth_getLogs",
+                -32005,
+                "Rate limit exceeded. To obtain higher limits, please request a personal token or a dedicated node: https://crypto.allnodes.com/publicnode",
+                RateLimited,
+            ),
+            (
+                "eth_getBalance",
+                -32016,
+                "request limit reached: 25/second",
+                RateLimited,
+            ),
         ] {
             assert_eq!(of(method, code, message), expected, "{message}");
         }

@@ -78,12 +78,12 @@ const fn option(name: &'static str, kind: Kind, about: &'static str) -> Arg {
 
 const NETWORK: Arg = option("network", Kind::OneOf(&["mainnet", "sepolia", "hoodi"]), "");
 /// For what a node tells of any chain.
-const CHAIN: Arg = option("network", Kind::Text, "mainnet, base or a chain id");
+const CHAIN: Arg = option("network", Kind::Text, "base or chain id");
 const SESSION: Arg = option("session", Kind::Text, "");
 const BLOCK: Arg = option("block", Kind::Text, "number, hash or latest-10");
 const LAST: Arg = option("last", Kind::Text, "blocks or 10m");
 const ALL: Arg = option("all", Kind::Switch, "");
-const WRITES: Arg = option("writes", Kind::Switch, "proven storage writes");
+const WRITES: Arg = option("writes", Kind::Switch, "proven writes");
 const DELTA: Arg = option("delta", Kind::Switch, "only what is new");
 const STRICT: Arg = option(
     "strict",
@@ -111,7 +111,8 @@ const CORE: [Tool; 9] = [
                 "address, ENS name, label, tx, block or @handle",
             ),
             WRITES,
-            option("check_slot", Kind::Texts, "SLOT=NAME to compare"),
+            option("check_slot", Kind::Texts, "SLOT=NAME"),
+            option("history", Kind::Count, "wallet txs"),
             CHAIN,
             SESSION,
             BLOCK,
@@ -125,7 +126,7 @@ const CORE: [Tool; 9] = [
         about: "Decoded outputs, or why it reverted.",
         args: &[
             placed("target", Kind::Text, "contract, label or @v1"),
-            placed("function", Kind::Text, "name, or name(types)(returns)"),
+            placed("function", Kind::Text, "name or name(types)(returns)"),
             placed("args", Kind::Texts, "10ether, [1,2], USDC"),
             option("calls", Kind::Texts, "or one batch: \"USDC decimals\""),
             option("from", Kind::Text, ""),
@@ -168,7 +169,7 @@ const CORE: [Tool; 9] = [
         command: "logs",
         about: "What did contracts emit?",
         args: &[
-            placed("what", Kind::Texts, "contracts, then an event"),
+            placed("what", Kind::Texts, "contracts, then event"),
             LAST,
             option("from", Kind::Text, "block or -50"),
             option("to", Kind::Text, ""),
@@ -208,7 +209,7 @@ const CORE: [Tool; 9] = [
         about: "What moved a view, why a tx reverted, or who made a write.",
         args: &[
             placed("target", Kind::Text, "contract, tx, @v1 or @w1"),
-            placed("function", Kind::Text, "name, or name(types)(returns)"),
+            placed("function", Kind::Text, "name or name(types)(returns)"),
             placed("args", Kind::Texts, ""),
             LAST,
             CHAIN,

@@ -16,7 +16,7 @@ Versions 2026-07-28 (each request stands alone), 2025-11-25, 2025-06-18 and 2024
 
 | Tool | Command | Arguments beside `network`, `session`, `strict` and `all` |
 | --- | --- | --- |
-| `ethm_show` | `show` | `target`, `writes`, `check_slot`, `block` |
+| `ethm_show` | `show` | `target`, `history`, `writes`, `check_slot`, `block` |
 | `ethm_call` | `call` | `target`, `function`, `args`, or `calls` with one in each string; `from`, `unit`, `block` |
 | `ethm_sim` | `sim` | `target`, `function`, `args`, or `to` with `data`, or `tx`; no `bundle`; `from`, `value`, `override`, `writes`, `block` |
 | `ethm_logs` | `logs` | `what`, `from`, `to`, `last` or `block`, `where`, `involving`, `net`, `group` or `tx`, `top`, `by` |
@@ -28,7 +28,7 @@ Versions 2026-07-28 (each request stands alone), 2025-11-25, 2025-06-18 and 2024
 
 They say what a node says, on any chain. `ethm_inspect`, `writes` and `check_slot` prove it, on mainnet, Sepolia and Hoodi, and so does `ethm_why` where a chain has Change Lists.
 
-`--tools all` adds `ethm_batch`, `ethm_status` (the daemon) and `ethm_skill` (these pages). The pages are resources too, as `ethm://skills/core`. Large numbers are strings: `"args": ["1000000000000000000000"]`.
+`--tools all` adds `ethm_batch`, `ethm_status` (the daemon) and `ethm_skill` (these pages). The pages are resources too: `ethm://skills/core`. Large numbers are strings: `"args": ["1000000000000000000000"]`.
 
 Several calls at one block, on `ETHM_RPC_MAINNET=fixture:fixtures/rpc/mainnet-commands.json.gz`:
 
@@ -50,7 +50,7 @@ block 4,317,229 · 1 write · named 0 (0%) located 1 (100%) dark 0 (0%)
   @w1  tx 41  erc1967.implementation  0x98cb…1437 → 0x33be…ac66  chain hash
 ```
 
-`ethm_tail` looks once. Give each agent its own `session`. `"session": "new"` makes one that nobody has used, on each call again. Its name comes after the answer: pass it to go on.
+`ethm_tail` looks once. Give each agent its own `session`. `"session": "new"` makes one that nobody has used, on each call. Its name comes after the answer: pass it to go on.
 
 ## What comes back
 

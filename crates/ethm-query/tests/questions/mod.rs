@@ -139,6 +139,33 @@ pub(crate) fn by_somebody() -> Calls {
     }
 }
 
+/// A wallet that runs the code of an account contract calls itself, by a
+/// function that only that code has.
+pub(crate) const CALLS_ITSELF: &str =
+    "0x7c9dd3eef249d1142521fae79ee5775b385567627f4607d790b7ec7e4ece6ee7";
+/// A transaction that carries signed authorizations (type 4).
+pub(crate) const SIGNED: &str =
+    "0xcadf944b44a32b029054202c06e61908943b4d3279909bde0ce2c0e24cc92593";
+/// So old that the node has the transaction and no receipt of it.
+pub(crate) const WITHOUT_RECEIPT: &str =
+    "0x48bb7387985739b02109e8604c93d1b8cd0938831588f9e03c29529670bf77fe";
+
+pub(crate) const WETH: &str = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
+
+/// What is shown of wallets that run the code of a contract, and of a
+/// transaction whose receipt the node dropped.
+pub(crate) const SHOWN_OF_WALLETS: [&str; 5] =
+    [CALLS_ITSELF, SIGNED, WITHOUT_RECEIPT, VITALIK, WETH];
+
+/// The record of an ENS name that has more bytes than a word.
+pub(crate) fn contenthash() -> Calls {
+    call(
+        "0x231b0Ee14048e9dCcD1d247744d114a4EB5E8E63",
+        "contenthash(bytes32)(bytes)",
+        &["0xee6c4522aab0003e8d14cd40a6af439055fd2577951148c14b6cea9a53475835"],
+    )
+}
+
 /// The calls of the tests.
 pub(crate) fn calls() -> Vec<Calls> {
     vec![

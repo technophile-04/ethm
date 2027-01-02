@@ -1,0 +1,9 @@
+{
+  "about": "A long token id is shown by its first digits and how many there are.",
+  "file": "crates/ethm-cli/src/told.rs",
+  "find": "        _ => Line::new().either(words::ends(&format!(\"{id:x}\")), format!(\"{id:#x}\")),\n",
+  "replace": "        count => format!(\"{}.{}e{}\", &digits[..1], &digits[1..4], count - 1).into(),\n",
+  "package": "ethm-cli",
+  "test": "told",
+  "caught_by": "the_id_of_an_item_is_no_amount"
+}

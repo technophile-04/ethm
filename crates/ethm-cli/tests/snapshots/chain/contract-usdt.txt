@@ -3,6 +3,7 @@ mainnet 0xdac1…1ec7 @c1 at block 26,748,013 · state checked, writes UNVERIFIE
 code    0xb44f…ea55
 source  TetherToken · partial match, so its names may be another version's · 0.4.18+commit.9cf6e910
 layout  0x7027…6c4f · from public getters, so it has their slots alone
+storage non-empty
 account     0xdac17f958d2ee523a2206206994597c13d831ec7
 code        0xb44fb4e949d0f78f87f79ee46428f23a2a5713ce6fc6e0beb3dda78c2ac1ea55
 layout      0x7027209c5c2bfd7d2db9d46cdfe8b7262a15336a21c053d3c8ea875cd4b66c4f

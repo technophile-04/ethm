@@ -1,0 +1,10 @@
+$ ethm show 0x7c9dd3eef249d1142521fae79ee5775b385567627f4607d790b7ec7e4ece6ee7
+mainnet tx 0x7c9d…6ee7 @tx1 · block 26,764,656 index 376 · succeeded · rpc · 4byte · final
+from     0x6999…313d @c3 → 0x6999…313d · runs AmbireAccount7702 0x5a7f…6f6d @c2 (EIP-7702)
+call     executeBySender(calls [(to 0xbd21…ee9e, value 0, data 0xdd46…0001 (676 bytes)), (to 0xdac1…1ec7, value 0, data 0x095e…fee9 (68 bytes)), (to 0x68b3…fc45, value 0, data 0x5ae4…0000 (580 bytes)), … 10 in all])
+paid     0.000252908 ETH · gas 1,158,315 of 1,502,601
+events   12 Transfer · 5 Approval · 2 "IncreaseLiquidity" · 2 "Mint" · 2 Swap · 1 "ModifyLiquidity" · 2 of other kinds
+moved    0x6999…313d  +23.976701 "USDC"  +0.00153022 "WETH"  -29.31004 "USDT"  +#1433695 of 0xc364…fe88 @c4  +#1433696 of 0xc364…fe88
+note     what contracts did with ETH is in no receipt, so it is not in what moved
+next     ethm show @tx1 --writes · ethm inspect @tx1
+… not shown: 4 accounts · add --all to list them

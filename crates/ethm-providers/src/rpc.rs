@@ -25,16 +25,20 @@ pub use state::{AccountState, Head, Hints, SentTransaction, StateAnswer, StateQu
 
 use crate::{
     answers::{Block, BlockRef, Pinned, Receipt},
+    archive::{Archives, AskedArchive},
     cache::ToldCache,
     chain_rpc::{ChainRpc, RpcCall, RpcError},
     endpoint::{OUT_OF_TIME, is_over_in},
-    failure::{Failure, RpcFailure, unreadable},
+    failure::{Failure, RpcFailure, reverted, unreadable},
 };
 
 type Answer<T> = Result<T, RpcFailure>;
 
 /// The result of a call as it was served.
 type Said = Result<Box<RawValue>, RpcError>;
+
+/// Who said something: the archive at this place, or the node itself.
+type By = Option<usize>;
 
 /// A call of a contract that changes nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,7 +199,8 @@ pub struct AccessList {
 /// This is the one owner of how a node is asked: that every question about
 /// state names one block by its hash, that calls are folded into one, that a
 /// range of logs is split when a node refuses it, what a node was seen not to
-/// do, what its errors mean, and what is kept of its answers.
+/// do, what its errors mean, who is asked for what it does not have any more,
+/// and what is kept of its answers.
 ///
 /// All of it is told. See ADR 0014.
 pub struct Rpc {
@@ -211,6 +216,10 @@ pub struct Rpc {
     /// The newest block that it told of in this command.
     head: Arc<Mutex<Option<Pinned>>>,
     round_trips: Arc<AtomicUsize>,
+    /// Who is asked for what the node does not have any more.
+    archives: Archives,
+    /// The newest block that it said is final. It stays so.
+    last_final: Arc<Mutex<Option<u64>>>,
     /// Nothing is sent after this.
     last_start: Option<Instant>,
 }
@@ -221,7 +230,7 @@ pub struct Rpc {
 const BEHIND: u32 = 4;
 const A_MOMENT: Duration = Duration::from_millis(250);
 
-fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -239,19 +248,60 @@ impl Rpc {
             takes_no_hash: Arc::default(),
             head: Arc::default(),
             round_trips: Arc::default(),
+            archives: Archives::default(),
+            last_final: Arc::default(),
             last_start: None,
         }
     }
 
+    /// The same node with archives behind it. What the node does not have any
+    /// more is asked of them in this order, and of nobody else: neither is a
+    /// question that it answers, nor one that it refuses for another reason.
+    #[must_use]
+    pub fn with_archives(self, archives: Vec<Arc<dyn ChainRpc>>) -> Self {
+        let open = |node| Self::new(node, self.kept.clone());
+        let archives = Archives::new(archives, open);
+        Self { archives, ..self }
+    }
+
+    /// The same node with nobody behind it, for what does not say who was asked.
+    #[must_use]
+    pub fn alone(&self) -> Self {
+        Self {
+            archives: Archives::default(),
+            ..self.until(None)
+        }
+    }
+
     /// The same node with what is known of it, for one command. Only the count
-    /// of round trips starts again.
+    /// of round trips starts again, and who was asked.
     pub fn for_command(&self) -> Self {
+        Self {
+            archives: self.archives.for_command(),
+            ..self.aside()
+        }
+    }
+
+    /// The same node for something that is asked beside the command, which
+    /// nobody has to wait for. Whoever is asked there is asked by the command.
+    #[must_use]
+    pub fn aside(&self) -> Self {
         Self {
             head: Arc::default(),
             round_trips: Arc::default(),
             last_start: None,
             ..self.until(None)
         }
+    }
+
+    /// The archives that this command asked.
+    pub fn asked_archives(&self) -> Vec<AskedArchive> {
+        self.archives.asked()
+    }
+
+    /// Whether somebody can be asked for what the node does not have any more.
+    pub fn has_archives(&self) -> bool {
+        !self.archives.is_empty()
     }
 
     /// The same node in the same command, for questions that nobody wants an
@@ -271,6 +321,8 @@ impl Rpc {
             takes_no_hash: self.takes_no_hash.clone(),
             head: self.head.clone(),
             round_trips: self.round_trips.clone(),
+            archives: self.archives.clone(),
+            last_final: self.last_final.clone(),
             last_start: both.min(),
         }
     }
@@ -505,7 +557,99 @@ impl Rpc {
         calls: Vec<RpcCall>,
         behind: impl Fn(&RpcCall, &Said) -> bool,
     ) -> Vec<Said> {
-        let mut said = self.send_once(&calls);
+        let said = self.send_by(&calls, behind).into_iter();
+        said.map(|(said, _)| said).collect()
+    }
+
+    /// The same with who said it. What the node does not have any more is asked
+    /// of its archives, and when none of them has it the node's own word
+    /// stands.
+    fn send_by(
+        &self,
+        calls: &[RpcCall],
+        behind: impl Fn(&RpcCall, &Said) -> bool,
+    ) -> Vec<(Said, By)> {
+        let own = self.send_own(calls, behind);
+        let mut all: Vec<(Said, By)> = own.into_iter().map(|said| (said, None)).collect();
+        if !self.has_archives() {
+            return all;
+        }
+        // For logs it can be that the range is too wide, and who cuts it sees
+        // to that.
+        let is_gone = |(call, (said, _)): &(&RpcCall, &(Said, By))| {
+            let error = said.as_ref().err();
+            let failure = error.map(|it| Failure::of(call.method, it));
+            failure == Some(Failure::TooOld) && call.method != "eth_getLogs"
+        };
+        let gone = calls.iter().zip(&all).enumerate();
+        let gone: Vec<usize> = gone
+            .filter_map(|(at, it)| is_gone(&it).then_some(at))
+            .collect();
+        let again: Vec<RpcCall> = gone.iter().map(|at| calls[*at].clone()).collect();
+        for (at, came) in gone.into_iter().zip(self.ask_archives(&again, |_, _| true)) {
+            if came.1.is_some() {
+                all[at] = came;
+            }
+        }
+        all
+    }
+
+    /// Asks the archives, one after another until each call has a result that
+    /// `is_it`. What none of them has is `None` for who said it, with what the
+    /// last one said. A range of logs that is too wide for one goes before that:
+    /// there is something to do about it.
+    fn ask_archives(
+        &self,
+        calls: &[RpcCall],
+        is_it: impl Fn(&RpcCall, &RawValue) -> bool,
+    ) -> Vec<(Said, By)> {
+        let nobody = || (Err(RpcError::Silent(OUT_OF_TIME.into())), None);
+        let mut all: Vec<(Said, By)> = calls.iter().map(|_| nobody()).collect();
+        for at in self.archives.order() {
+            let open = all.iter().enumerate();
+            let open: Vec<usize> = open
+                .filter_map(|(at, it)| it.1.is_none().then_some(at))
+                .collect();
+            if open.is_empty() || is_over_in(Duration::ZERO, self.last_start) {
+                break;
+            }
+            let archive = self.archives.nodes()[at].until(self.last_start);
+            self.archives.note(archive.node(), false);
+            self.round_trips.fetch_add(1, Ordering::Relaxed);
+            let asked: Vec<RpcCall> = open.iter().map(|it| calls[*it].clone()).collect();
+            let mut missing = open.len();
+            for (place, said) in open.into_iter().zip(archive.send(asked)) {
+                let call = &calls[place];
+                let has_it = match &said {
+                    Ok(said) => said.get() != "null" && is_it(call, said),
+                    Err(error) => reverted(call.method, error).is_some(),
+                };
+                let too_wide = |said: &Said| {
+                    let error = said.as_ref().err();
+                    error.is_some_and(|it| Failure::of(call.method, it) == Failure::RangeTooWide)
+                };
+                if has_it {
+                    missing -= 1;
+                    self.archives.note(archive.node(), true);
+                    all[place] = (said, Some(at));
+                } else if !too_wide(&all[place].0) {
+                    all[place] = (said, None);
+                }
+            }
+            if missing == 0 {
+                self.archives.had_all(at);
+            }
+        }
+        all
+    }
+
+    /// The one that said something, to keep what it said under its name.
+    fn who(&self, by: By) -> &Self {
+        by.map_or(self, |at| &self.archives.nodes()[at])
+    }
+
+    fn send_own(&self, calls: &[RpcCall], behind: impl Fn(&RpcCall, &Said) -> bool) -> Vec<Said> {
+        let mut said = self.send_once(calls);
         for _ in 0..BEHIND {
             let mut answers = calls.iter().zip(&said);
             if !answers.any(|(call, said)| behind(call, said))
@@ -514,7 +658,7 @@ impl Rpc {
                 break;
             }
             thread::sleep(A_MOMENT);
-            said = self.send_once(&calls);
+            said = self.send_once(calls);
         }
         said
     }

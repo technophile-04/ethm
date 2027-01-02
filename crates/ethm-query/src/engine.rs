@@ -28,6 +28,7 @@ use crate::{
     diff::DiffAsked,
     known::{Contract, Memory, Names, Questions, Running},
     logs::{self, LogsAsked},
+    show::{MOST_HISTORY, USUAL_HISTORY},
     sim::{SimAsked, SimSpec},
     source::SourceWant,
     spans::{Moment, Needed, Said, Spans},
@@ -345,12 +346,34 @@ impl Engine {
 
     /// What is this?
     pub fn show(&self, target: &Target, asked: &Asked<'_>) -> Result<Answer, QueryError> {
+        self.show_with(target, None, asked)
+    }
+
+    /// The same with so many of the last transactions of a wallet, where others
+    /// have the usual few.
+    pub fn show_with(
+        &self,
+        target: &Target,
+        history: Option<usize>,
+        asked: &Asked<'_>,
+    ) -> Result<Answer, QueryError> {
+        if history.is_some_and(|it| !(1..=MOST_HISTORY).contains(&it)) {
+            return Err(QueryError::Usage(format!(
+                "a history has 1 to {MOST_HISTORY} transactions"
+            )));
+        }
         // A block that is named is the block to answer at.
         let at = match target {
             Target::Block(at) => *at,
             _ => asked.at,
         };
-        self.command(&Asked { at, ..*asked })?.show(target)
+        let command = self.command(&Asked { at, ..*asked })?;
+        let mut answer = command.show(target, history.unwrap_or(USUAL_HISTORY))?;
+        if history.is_some() && !matches!(answer.data, Data::Wallet(_)) {
+            let note = "a history is of a wallet, and this is none";
+            answer.trust.notes.push(note.into());
+        }
+        Ok(answer)
     }
 
     /// What do these functions return? All of them at one block. A call that
@@ -830,6 +853,13 @@ impl Command<'_> {
         self.wanted.entry(address).or_default().is_target = true;
     }
 
+    /// The contract whose code runs when an address is called: the one there,
+    /// or the one that a wallet delegates to.
+    pub(crate) fn runs_at(&self, address: Address) -> Option<Arc<Contract>> {
+        let delegate = self.wallets.get(&address).copied().flatten();
+        self.contract(delegate.unwrap_or(address))
+    }
+
     /// What is known of a contract, unless it runs code that the question
     /// takes to be another.
     pub(crate) fn contract(&self, address: Address) -> Option<Arc<Contract>> {
@@ -1260,6 +1290,14 @@ impl Command<'_> {
         }
     }
 
+    /// Gives the names of an answer that took long the time that those of every
+    /// other have, as far as somebody waits for it.
+    pub(crate) fn wait_for_signatures(&mut self) {
+        let soon = Instant::now() + SIGNATURES_WITHIN;
+        let soon = self.until.map_or(soon, |until| until.min(soon));
+        self.names_until = self.names_until.max(soon);
+    }
+
     /// Says once what the answer goes without.
     pub(crate) fn note(&mut self, text: &str) {
         if !self.notes.iter().any(|it| it == text) {
@@ -1501,6 +1539,7 @@ impl Command<'_> {
         // Nothing here was checked, whoever said it.
         let mut trust = Trust::of(self.rpc.node(), [ValueWord::Rpc], names);
         trust.notes = self.notes;
+        trust.asked_too(self.rpc.asked_archives());
         Answer {
             chain: ChainId(self.engine.chain.chain_id),
             at,

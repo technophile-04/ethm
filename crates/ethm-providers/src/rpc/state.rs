@@ -10,7 +10,7 @@ use alloy_primitives::{Address, B256, Bytes, U64, U256};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
-use super::{Answer, Called, ContractCall, Rpc, RpcCall, RpcError, block_id, by_hash};
+use super::{Answer, Called, ContractCall, Rpc, RpcCall, RpcError, block_id, by_hash, held};
 use crate::answers::{Block, BlockRef, Pinned, Receipt, Transaction};
 
 /// The head of a block: which one it is, and what a run in it or after it can
@@ -121,10 +121,26 @@ pub struct WholeBlock {
 pub struct SentTransaction {
     /// The transaction.
     pub transaction: Transaction,
-    /// What came of it. None while it is in no block.
+    /// What came of it. None while it is in no block, and when nobody who was
+    /// asked keeps the receipt any more: see [`SentTransaction::block`].
     pub receipt: Option<Receipt>,
     /// Whether its block is final. None when the node does not say.
     pub is_final: Option<bool>,
+}
+
+impl SentTransaction {
+    /// The block that it is in and its place there. A node keeps that with the
+    /// transaction for longer than the receipt, so only without it is a
+    /// transaction in no block.
+    pub fn block(&self) -> Option<(Pinned, u64)> {
+        let of_receipt = self.receipt.as_ref().map(|it| {
+            let place = (it.block_number, it.block_hash);
+            (place, it.transaction_index)
+        });
+        let ((number, hash), index) = of_receipt.or_else(|| self.transaction.place())?;
+        let number = number.to();
+        Some((Pinned { number, hash }, index.to()))
+    }
 }
 
 impl Rpc {
@@ -223,7 +239,9 @@ impl Rpc {
         })
     }
 
-    /// A transaction with its receipt, in one round trip.
+    /// A transaction with its receipt, in one round trip. A node can have the
+    /// one without the other, for it drops old receipts first. Then the
+    /// archives are asked.
     pub fn transaction(&self, hash: B256) -> Answer<SentTransaction> {
         const BY_HASH: &str = "eth_getTransactionByHash";
         const RECEIPT: &str = "eth_getTransactionReceipt";
@@ -259,15 +277,39 @@ impl Rpc {
         if receipt.as_ref().is_some_and(|it| !it.has_its_own_logs()) {
             return Err(self.odd(RECEIPT, "its logs are not those of that transaction"));
         }
+        let receipt = receipt.or_else(|| self.old_receipts(&[&transaction]).pop()?);
         let last_final = last_final
             .ok()
             .and_then(|said| self.heard_head(BY_HASH, BlockRef::Finalized, &said).ok());
-        let is_final = |last: Head| Some(receipt.as_ref()?.block_number.to::<u64>() <= last.number);
-        Ok(SentTransaction {
-            is_final: last_final.and_then(is_final),
+        let mut sent = SentTransaction {
+            is_final: None,
             transaction,
             receipt,
-        })
+        };
+        let block = sent.block().map(|(block, _)| block.number);
+        sent.is_final = last_final
+            .zip(block)
+            .map(|(last, block)| block <= last.number);
+        Ok(sent)
+    }
+
+    /// The root of an account's storage, by what the node says with a proof of
+    /// it. Nothing holds the proof against a header here, so it is told like
+    /// the rest. Many nodes have it for the last blocks alone.
+    pub fn storage_root(&self, account: Address, at: Pinned) -> Answer<B256> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Said {
+            address: Address,
+            storage_hash: B256,
+        }
+        const METHOD: &str = "eth_getProof";
+        let none: [B256; 0] = [];
+        let said: Said = self.ask(METHOD, json!([account, none, by_hash(at)]))?;
+        if said.address != account {
+            return Err(self.odd(METHOD, "it is of another account"));
+        }
+        Ok(said.storage_hash)
     }
 
     /// Asks everything in one round trip, with the state at `tag`. A head that
@@ -338,6 +380,10 @@ impl Rpc {
             number: said.number.to(),
             hash,
         });
+        if at == BlockRef::Finalized {
+            let mut last = held(&self.last_final);
+            *last = (*last).max(Some(said.number.to()));
+        }
         Ok(Head {
             number: said.number.to(),
             hash,

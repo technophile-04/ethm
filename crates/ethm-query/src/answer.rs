@@ -1,5 +1,6 @@
 //! What a question is answered with, as types.
 
+use alloy_consensus::constants::EMPTY_ROOT_HASH;
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256, U512};
 use ethm_providers::{ChainId, NameOrigin, Pinned, ResolvedBy};
 use ethm_state::ProxyPattern;
@@ -208,12 +209,27 @@ pub struct ContractCard {
     pub source: Option<SourceCard>,
     /// What it holds of the chain's own coin, in wei.
     pub balance: U256,
+    /// The root of its storage. None when the node does not say.
+    pub storage: Option<StorageRoot>,
     /// What its functions without arguments return, the telling ones first.
     pub reads: Vec<Read>,
     /// How many of those functions it has.
     pub readable: usize,
     /// What it emitted lately. None when nobody said in time.
     pub recent: Option<Recent>,
+}
+
+/// What the storage of an account comes to. One that runs code and has nothing
+/// there keeps no key, no owner and no setting of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StorageRoot(pub B256);
+
+impl StorageRoot {
+    /// Whether no slot has a value.
+    pub fn is_empty(self) -> bool {
+        self.0 == EMPTY_ROOT_HASH
+    }
 }
 
 /// What a contract emitted lately.
@@ -278,6 +294,9 @@ pub struct WalletCard {
     pub nonce: u64,
     /// Whose code it runs, by EIP-7702.
     pub delegate: Option<Party>,
+    /// The root of its storage, when it runs code. None when the node does not
+    /// say.
+    pub storage: Option<StorageRoot>,
     /// What it holds of the chain's own coin, in wei.
     pub balance: U256,
     /// What it holds of the tokens that were checked.
@@ -444,13 +463,21 @@ pub struct TransactionCard {
     pub hash: B256,
     /// Its place in the block.
     pub index: Option<u64>,
-    /// Whether it succeeded. None while it is in no block, and for one from
-    /// before receipts said.
+    /// Whether it is in a block whose receipts nobody who was asked keeps any
+    /// more. What it emitted, what it paid and whether it succeeded is not
+    /// known then.
+    pub lacks_receipt: bool,
+    /// Whether it succeeded. None while it is in no block, without a receipt,
+    /// and for one from before receipts said.
     pub succeeded: Option<bool>,
     /// Who sent it.
     pub from: Party,
     /// Whom it calls. None when it makes a contract.
     pub to: Option<Party>,
+    /// Whose code that runs by EIP-7702, when it is a wallet.
+    pub delegate: Option<Party>,
+    /// The wallets that it gives code to, or takes code from, by EIP-7702.
+    pub authorizations: Vec<Authorized>,
     /// The contract it made.
     pub created: Option<Party>,
     /// What it sends, in wei.
@@ -471,6 +498,21 @@ pub struct TransactionCard {
     pub events: Vec<DecodedEvent>,
     /// What it did when it was run again. None for one that did not revert.
     pub replay: Option<ReplayCard>,
+}
+
+/// A wallet that a transaction gives the code of a contract. The chain skips
+/// one that does not hold, such as one with another nonce, and a receipt does
+/// not say which.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Authorized {
+    /// Who signed it. None when the signature is of no key.
+    pub authority: Option<Party>,
+    /// Whose code it runs from then on. None takes the code away.
+    pub delegate: Option<Party>,
+    /// The chain it holds on. None is every chain.
+    pub chain: Option<U256>,
+    /// The nonce of the wallet that it holds for.
+    pub nonce: u64,
 }
 
 /// Blocks from one to another, both included.
@@ -520,6 +562,9 @@ pub struct LogsCard {
     pub event: Option<String>,
     /// The blocks that were read.
     pub blocks: Blocks,
+    /// Why those before them were not, when the node did not give them. None
+    /// when there were enough events without.
+    pub stopped: Option<String>,
     /// How many events there are.
     pub count: usize,
     /// How many transactions made them.

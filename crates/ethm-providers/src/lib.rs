@@ -28,6 +28,7 @@
 
 mod abi;
 mod answers;
+mod archive;
 mod cache;
 mod chain_rpc;
 mod endpoint;
@@ -50,7 +51,10 @@ pub use abi::{
     AbiLookup, AbiProvider, Code, Described, FunctionName, GivenAbi, GivenAbiError, LocalArtifacts,
     Looked, NameOrigin, Selector, Sourcify, Wanted,
 };
-pub use answers::{Block, BlockRange, BlockRef, Log, Mined, Pinned, Receipt, Transaction};
+pub use answers::{
+    Authorization, Block, BlockRange, BlockRef, Log, Mined, Pinned, Receipt, Transaction,
+};
+pub use archive::AskedArchive;
 pub use cache::ToldCache;
 pub use chain_rpc::{ChainRpc, LiveRpc, RpcCall, RpcError};
 pub use endpoint::{Endpoint, EndpointError};

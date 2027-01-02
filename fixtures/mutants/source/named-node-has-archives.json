@@ -1,0 +1,9 @@
+{
+  "about": "The archives of a chain stand behind a node that somebody named, too.",
+  "file": "crates/ethm-providers/src/profile.rs",
+  "find": "            Expected::Named(_) | Expected::Any => &[],\n        }\n    }\n\n    /// The recording",
+  "replace": "            Expected::Named(chain) => {\n                let known = ChainProfile::built_in().into_iter();\n                let mut known = known.filter(|it| it.chain_id == chain.0);\n                known.next().map_or(&[], |it| it.archive_rpc_urls)\n            }\n            Expected::Any => &[],\n        }\n    }\n\n    /// The recording",
+  "package": "ethm-providers",
+  "test": "archives",
+  "caught_by": "a_node_that_somebody_named_has_no_archives"
+}

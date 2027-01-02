@@ -15,7 +15,7 @@ use crate::{
         Writes, Written, amount, count, money, named, native, of_token, pair, party, plain, price,
         rate, symbol, value, values,
     },
-    words::{Room, grouped, label, label_of_name},
+    words::{Room, escaped, grouped, label, label_of_name},
 };
 use ethm_query::proven::Thing;
 
@@ -378,15 +378,26 @@ impl Card {
             }
         }
         if let Some(asked) = it.blocks.asked {
-            self.left_out.push(Line::new().styled(
+            let blocks = format!("{}..{}", number(asked), number(it.blocks.from - 1));
+            let most = grouped(&MOST_EVENTS.to_string());
+            let line = Line::new().styled(
                 Style::Warn,
-                format!(
-                    "!! cut at {} events: blocks {}..{} were not read",
-                    grouped(&MOST_EVENTS.to_string()),
-                    number(asked),
-                    number(it.blocks.from - 1)
-                ),
-            ));
+                match &it.stopped {
+                    None => format!("!! cut at {most} events: blocks {blocks} were not read"),
+                    Some(why) => format!("!! blocks {blocks} were not read: {}", escaped(why)),
+                },
+            );
+            self.left_out.push(line);
+            if it.stopped.is_some() {
+                let wider = match it.targets.is_empty() {
+                    true => {
+                        "a contract before the event lets a node read far more blocks, and --timeout gives it longer"
+                    }
+                    false => "--timeout gives the node longer, and --rpc names another",
+                };
+                self.left_out
+                    .push(title("hint").styled(Style::Faint, wider));
+            }
         }
     }
 

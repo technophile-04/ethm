@@ -1,7 +1,7 @@
 //! The Trust Badge: where the values and the names of an answer came from.
 //! These are two claims and are never added up, see ADR 0015.
 
-use ethm_providers::NameOrigin;
+use ethm_providers::{AskedArchive, NameOrigin};
 use serde::{Deserialize, Serialize};
 
 use crate::answer::{
@@ -150,8 +150,13 @@ impl TransactionCard {
             .events
             .iter()
             .map(|it| it.origin.and_then(NameWord::of));
-        let parties = [Some(&self.from), self.to.as_ref(), self.created.as_ref()];
-        let parties = parties.into_iter().flatten();
+        let parties = [&self.to, &self.delegate, &self.created];
+        let parties = parties.into_iter().flatten().chain([&self.from]);
+        let authorized = self.authorizations.iter();
+        let parties = parties.chain(authorized.flat_map(|it| {
+            let both = [&it.authority, &it.delegate];
+            both.into_iter().flatten()
+        }));
         let parties = parties
             .chain(self.moved.iter().map(|it| &it.account))
             .chain(self.events.iter().map(|it| &it.emitter));
@@ -269,6 +274,10 @@ pub struct Trust {
     pub names: Option<NameWord>,
     /// The node that was asked, by its scheme and host.
     pub node: String,
+    /// The archives that were asked for what that node does not keep any more.
+    /// There is none for a node that the user named, see ADR 0020.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archives: Vec<AskedArchive>,
     /// What the answer goes without, and why.
     pub notes: Vec<String>,
 }
@@ -286,8 +295,33 @@ impl Trust {
             basis: None,
             names: names.into_iter().flatten().max(),
             node,
+            archives: Vec::new(),
             notes: Vec::new(),
         }
+    }
+
+    /// Takes in who was asked beside the node, and says it.
+    pub(crate) fn asked_too(&mut self, archives: Vec<AskedArchive>) {
+        let of = |answered: bool| {
+            let those = archives.iter().filter(|it| it.answered == answered);
+            let hosts: Vec<&str> = those.map(|it| it.node.as_str()).collect();
+            let (last, others) = hosts.split_last()?;
+            Some(match others {
+                [] => (*last).to_owned(),
+                _ => format!("{} and {last}", others.join(", ")),
+            })
+        };
+        self.notes.push(match (of(true), of(false)) {
+            (None, None) => return,
+            (Some(said), None) => format!("{said} answered for what the node does not keep"),
+            (Some(said), Some(silent)) => {
+                format!("{said} answered for what the node does not keep; asked too: {silent}")
+            }
+            (None, Some(silent)) => {
+                format!("asked for what the node does not keep, with no answer: {silent}")
+            }
+        });
+        self.archives = archives;
     }
 
     /// Whether the answer passes `--strict`. Every policy asks for proof, so

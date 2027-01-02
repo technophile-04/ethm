@@ -169,6 +169,7 @@ impl Command<'_> {
             proxy,
             source: contract.names.as_ref().map(|it| it.card.clone()),
             balance,
+            storage: None,
             reads: said,
             readable: readable.len(),
             recent: None,
@@ -209,7 +210,7 @@ impl Command<'_> {
             ..Enough::default()
         };
         let (send, heard) = mpsc::channel();
-        let rpc = self.rpc.for_command();
+        let rpc = self.rpc.aside();
         thread::spawn(move || send.send(rpc.newest_logs(&filter, range, enough)));
         Ok(Asking {
             range,

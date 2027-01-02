@@ -27,6 +27,8 @@ const TOPIC: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-topic.json.gz");
 /// With the proofs of what was asked, and trusted because we chose it.
 const PROOFS: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-verify.json.gz");
 const PRUNED: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-pruned.json.gz");
+/// Wallets that run the code of a contract, and a receipt that is gone.
+const WALLETS: (&str, &str) = ("mainnet", "fixtures/rpc/mainnet-delegated.json.gz");
 const ON_BASE: (&str, &str) = ("base", "fixtures/rpc/base-changes.json.gz");
 const ON_HOODI: (&str, &str) = ("hoodi", "fixtures/rpc/hoodi-changes.json.gz");
 
@@ -38,6 +40,15 @@ const V2_PAIR: &str = "0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc";
 const V4_POOL: &str = "0x21c67e77068de97969ba93d4aab21826d33ca12bb9f565d8496e8fda8a82ca27";
 const SWAP: &str = "0xbc92464e9ee7bbbb60a60f02212681e045810eeb7f3b88397d082379bca2838f";
 const FAILED: &str = "0x0462b41819be42c0e865882fde4839ce27b682f7787aba673cf55af4f1dbff26";
+const CALLS_ITSELF: &str = "0x7c9dd3eef249d1142521fae79ee5775b385567627f4607d790b7ec7e4ece6ee7";
+const SIGNED: &str = "0xcadf944b44a32b029054202c06e61908943b4d3279909bde0ce2c0e24cc92593";
+const WITHOUT_RECEIPT: &str = "0x48bb7387985739b02109e8604c93d1b8cd0938831588f9e03c29529670bf77fe";
+const CONTENTHASH: [&str; 4] = [
+    "call",
+    "0x231b0Ee14048e9dCcD1d247744d114a4EB5E8E63",
+    "contenthash(bytes32)(bytes)",
+    "0xee6c4522aab0003e8d14cd40a6af439055fd2577951148c14b6cea9a53475835",
+];
 const ROUTER: &str = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45";
 const EXACT_INPUT: &str =
     "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))";
@@ -405,6 +416,15 @@ const SNAPSHOTS: &[Asked] = &[
         "tail-with-writes",
         ON_HOODI,
         &["tail", "BeaconDeposit", "--last", "5"],
+        0,
+    ),
+    ("wallet-delegated", WALLETS, &["show", DELEGATED], 0),
+    ("wallet-calls-itself", WALLETS, &["show", CALLS_ITSELF], 0),
+    ("transaction-signed", WALLETS, &["show", SIGNED], 0),
+    (
+        "transaction-without-receipt",
+        WALLETS,
+        &["show", WITHOUT_RECEIPT],
         0,
     ),
 ];
@@ -919,6 +939,250 @@ fn a_simulation_can_be_looked_at_again() {
     assert_eq!(user.text(&["inspect", "@s1"]), whole);
     let other = user.run(&["inspect", "@s1", "--session", "two"]);
     assert_eq!(other.code, 2, "{}", other.shown());
+}
+
+/// Where a transaction is stands in the transaction. Only one that is in no
+/// block is said to be in none.
+#[test]
+fn a_transaction_is_in_no_block_only_when_it_says_so() {
+    let card = User::on(WALLETS).text(&["show", WITHOUT_RECEIPT]);
+    for part in [
+        " · block 26,714,793 index 185 · its receipt is not on this node",
+        "--rpc",
+    ] {
+        assert!(card.contains(part), "{card}");
+    }
+    assert!(!card.contains("in no block yet"), "{card}");
+    let pending = on_a_node_that_answers(WALLETS, |it| {
+        if it["method"] == "eth_getTransactionByHash" && it["params"][0] == WITHOUT_RECEIPT {
+            for place in ["blockNumber", "blockHash", "transactionIndex"] {
+                it["result"][place] = Value::Null;
+            }
+        }
+    });
+    let card = pending.text(&["show", WITHOUT_RECEIPT]);
+    assert!(card.contains(" · in no block yet"), "{card}");
+    assert!(!card.contains("receipt"), "{card}");
+}
+
+/// The recorded node, when it gives the logs of one block at a time and has no
+/// time after eighteen of them, as `publicnode` does. What it gives is what was
+/// recorded.
+fn on_a_node_that_is_soon_busy() -> User {
+    let mut user = User::on(TOPIC);
+    let kept = Recording::open(&root().join(TOPIC.1)).unwrap();
+    let mut all = serde_json::to_value(kept).unwrap();
+    let refused = |code: i64, message: &str| json!({ "refused": { "code": code, "message": message, "data": null, "status": null } });
+    let mut parts = Vec::new();
+    for it in all["exchanges"].as_array_mut().unwrap() {
+        if it["method"] != "eth_getLogs" {
+            continue;
+        }
+        let logs = it["result"].take();
+        it["error"] = refused(-32701, "Please specify an address in your request");
+        let end = |name: &str| {
+            let number = it["params"][0][name].as_str().unwrap();
+            u64::from_str_radix(&number[2..], 16).unwrap()
+        };
+        let (from, to) = (end("fromBlock"), end("toBlock"));
+        assert_eq!(to - from, 19);
+        for block in from..=to {
+            let number = json!(format!("{block:#x}"));
+            let mut part = it.clone();
+            part["params"][0]["fromBlock"] = number.clone();
+            part["params"][0]["toBlock"] = number.clone();
+            if block < from + 2 {
+                part["error"] = refused(-32005, "Rate limit exceeded.");
+            } else {
+                let its = logs.as_array().unwrap().iter();
+                let its = its.filter(|it| it["blockNumber"] == number);
+                part["result"] = its.cloned().collect();
+                part["error"] = Value::Null;
+            }
+            parts.push(part);
+        }
+    }
+    assert_eq!(parts.len(), 40);
+    all["exchanges"].as_array_mut().unwrap().extend(parts);
+    let changed = user.home.join("busy.json");
+    fs::write(&changed, all.to_string()).unwrap();
+    user.rpc = format!("fixture:{}", changed.display());
+    user
+}
+
+/// The id of an ENS name is a hash of 77 digits. It is no amount, so nothing of
+/// it is rounded, and all of it is there for who asks.
+#[test]
+fn the_id_of_an_item_is_no_amount() {
+    const ID: &str = "0x000000000000000000000000000000000000000000000000000000000015e05f";
+    const OF_A_NAME: &str = "0xaf2caa1c2ca1d027f1ac823b529d0a67cd144264b2789fa2ea4d63a67c7103cc";
+    let user = on_a_node_that_answers(WALLETS, |it| {
+        if it["method"] == "eth_getTransactionReceipt" {
+            let changed = it["result"].to_string().replace(ID, OF_A_NAME);
+            it["result"] = serde_json::from_str(&changed).unwrap();
+        }
+    });
+    let card = user.text(&["show", CALLS_ITSELF]);
+    assert!(card.contains("+#0xaf2c…03cc of 0xc364…fe88"), "{card}");
+    assert!(card.contains("+#1433696 of 0xc364…fe88"), "{card}");
+    let all = user.text(&["show", CALLS_ITSELF, "--all"]);
+    assert!(all.contains(&format!("+#{OF_A_NAME} of ")), "{all}");
+}
+
+/// An answer about some of the blocks says which ones it is not about, and why.
+#[test]
+fn logs_of_some_of_the_blocks_say_which_are_missing() {
+    let user = on_a_node_that_is_soon_busy();
+    let line = ["logs", "Transfer", "--involving", V2_PAIR, "--last", "20"];
+    let text = user.text(&line);
+    let missing = text.lines().find(|it| it.starts_with("!!")).unwrap();
+    assert!(
+        missing.contains("26,752,628..26,752,629 were not read"),
+        "{text}"
+    );
+    assert!(missing.contains("too often"), "{text}");
+    assert!(text.contains("blocks 26,752,630..26,752,647"), "{text}");
+    let answer = user.run(&[&line[..], &["--json"]].concat()).json();
+    let stopped = answer["data"]["stopped"]["text"].as_str();
+    assert_eq!(answer["data"]["count"], 1, "{answer}");
+    assert!(
+        stopped.is_some_and(|it| it.contains("too often")),
+        "{answer}"
+    );
+}
+
+/// Somebody who asks for all of it copies the value.
+#[test]
+fn all_of_the_bytes_are_there_when_all_is_asked_for() {
+    let user = User::on(WALLETS);
+    let whole = "0xe3010170122";
+    let short = user.text(&CONTENTHASH);
+    assert!(short.contains("0xe301…ba53 (38 bytes)"), "{short}");
+    let all = user.text(&[&CONTENTHASH[..], &["--all"]].concat());
+    let value = all.split_whitespace().find(|it| it.starts_with(whole));
+    let value = value.unwrap_or_else(|| panic!("{all}"));
+    assert_eq!(value.len(), 2 + 2 * 38, "{all}");
+    let object = user.run(&[&CONTENTHASH[..], &["--json"]].concat()).json();
+    assert!(object.to_string().contains(value), "{object}");
+}
+
+/// A hash names a session, as `t0x…`, and so does any file name up to 128
+/// characters.
+#[test]
+fn a_session_can_have_the_name_of_a_transaction() {
+    let user = User::on(WALLETS);
+    let name = format!("t{SIGNED}");
+    let card = user.text(&["show", SIGNED, "--session", &name]);
+    assert!(card.contains("@tx1"), "{card}");
+    for (length, code) in [(128, 0), (129, 2)] {
+        let ran = user.run(&["show", SIGNED, "--session", &"a".repeat(length)]);
+        assert_eq!(ran.code, code, "{}", ran.shown());
+    }
+}
+
+/// The words that other tools have for it, and where what has no command is.
+#[test]
+fn a_command_by_another_name_is_found() {
+    // Each is new, for a wallet is recorded with the question of somebody who
+    // knew no token yet.
+    let of = |command: &str, target: &str| User::on(WALLETS).text(&[command, target]);
+    let card = of("show", SIGNED);
+    assert_eq!(of("tx", SIGNED), card);
+    let card = of("show", DELEGATED);
+    for other in ["wallet", "balance"] {
+        assert_eq!(of(other, DELEGATED), card);
+    }
+    let base = User::on(BASE);
+    let card = base.text(&["show", "latest"]);
+    assert_eq!(base.text(&["block", "latest"]), card);
+    let user = User::on(WALLETS);
+    for (line, instead) in [
+        (&["decode", "0xabc5345e"][..], "ethm "),
+        (&["history", DELEGATED], "ethm show"),
+        (&["history"], "ethm show"),
+    ] {
+        let ran = user.run(line);
+        assert_eq!((ran.code, ran.stdout.as_str()), (2, ""), "{}", ran.shown());
+        assert!(ran.stderr.contains(instead), "{}", ran.shown());
+        assert!(ran.stderr.lines().count() <= 2, "{}", ran.shown());
+    }
+}
+
+/// What holds for every command stands in one place, and each page says where.
+#[test]
+fn the_help_of_a_command_is_about_that_command() {
+    let user = User::on(WALLETS);
+    let all = user.text(&["--help"]);
+    for command in ["show", "logs", "call", "sim"] {
+        let one = user.text(&[command, "--help"]);
+        assert!(one.contains("ethm --help"), "{one}");
+        for global in ["--max-chars <", "--session <", "--rpc <"] {
+            assert!(all.contains(global), "{global}: {all}");
+            assert!(!one.contains(global), "{command} {global}: {one}");
+        }
+    }
+    assert!(user.text(&["show", "--help"]).contains("--history"));
+}
+
+/// A node for each of two chains, each with its own recording.
+#[test]
+fn one_question_goes_to_several_chains() {
+    let user = User::on(BASE);
+    let ask = |line: &[&str]| {
+        let mut command = user.command(line);
+        command.env("ETHM_RPC_HOODI", format!("fixture:{}", HOODI_BLOCK.1));
+        let output = command.output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.code().unwrap(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+    let alone = |chain| ask(&["show", "latest", "--chain", chain]).1;
+    let (hoodi, base) = (alone("hoodi"), alone("base"));
+    // In the order that they were named in.
+    for (chains, both) in [
+        ("hoodi,base", [&hoodi, &base]),
+        ("base,hoodi", [&base, &hoodi]),
+    ] {
+        let (code, text, errors) = ask(&["show", "latest", "--chain", chains]);
+        assert_eq!(code, 0, "{text}{errors}");
+        let starts = both.map(|it| it.lines().next().unwrap());
+        let found = starts.map(|it| text.find(it).unwrap_or_else(|| panic!("{it}: {text}")));
+        assert!(found[0] < found[1], "{text}");
+    }
+    let (code, text, _) = ask(&["show", "latest", "--chain", "hoodi,base", "--json"]);
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((code, &answer["ok"]), (0, &json!(true)));
+    let chains = answer["chains"].as_array().unwrap().iter();
+    let names: Vec<_> = chains.map(|it| it["chain"]["name"].as_str()).collect();
+    assert_eq!(names, [Some("hoodi"), Some("base")]);
+
+    // One node is of one chain, and the other commands are about one.
+    let rpc = format!("fixture:{}", BASE.1);
+    for line in [
+        &["show", "latest", "--chain", "hoodi,base", "--rpc", &rpc][..],
+        &["tail", "USDC", "--chain", "hoodi,base"],
+        &["show", "latest", "--chain", "hoodi,nowhere"],
+    ] {
+        let (code, text, errors) = ask(line);
+        assert_eq!((code, text.as_str()), (2, ""), "{errors}");
+    }
+}
+
+/// A chain that fails takes nothing from the one that answers.
+#[test]
+fn a_chain_that_fails_does_not_hide_the_other() {
+    let user = User::on(BASE);
+    let mut command = user.command(&["show", "latest", "--chain", "hoodi,base"]);
+    command.env("ETHM_RPC_HOODI", "fixture:no/such/file.json.gz");
+    let output = command.output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("base block"), "{text}");
+    assert_ne!(output.status.code(), Some(0));
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(errors.contains("hoodi"), "{errors}");
 }
 
 /// Two sessions share what is known of a contract, and no handle.

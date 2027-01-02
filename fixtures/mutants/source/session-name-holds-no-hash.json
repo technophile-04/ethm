@@ -1,0 +1,9 @@
+{
+  "about": "A session name has 64 characters at most.",
+  "file": "crates/ethm-daemon/src/session.rs",
+  "find": "const LONGEST_NAME: usize = 128;",
+  "replace": "const LONGEST_NAME: usize = 64;",
+  "package": "ethm-cli",
+  "test": "told",
+  "caught_by": "a_session_can_have_the_name_of_a_transaction"
+}

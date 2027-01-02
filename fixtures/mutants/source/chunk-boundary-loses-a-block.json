@@ -1,8 +1,8 @@
 {
   "about": "A range of logs that is asked in parts goes without the last block of each part.",
-  "file": "crates/ethm-providers/src/answers.rs",
-  "find": "let to = from.saturating_add(width - 1).min(self.to);",
-  "replace": "let to = from.saturating_add(width.saturating_sub(2)).min(self.to);",
+  "file": "crates/ethm-providers/src/rpc/logs.rs",
+  "find": "                to: from - 1,\n",
+  "replace": "                to: from.saturating_sub(2).max(range.from),\n",
   "package": "ethm-providers",
   "test": "history",
   "caught_by": "logs_in_parts_have_every_block_once"

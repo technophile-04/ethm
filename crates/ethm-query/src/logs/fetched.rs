@@ -9,7 +9,7 @@ use std::{
 
 use alloy_primitives::{Bloom, BloomInput, U64};
 use ethm_providers::{
-    BlockRange, BlockRef, Enough, Head, Log, LogFilter, OrderedLogs, Rpc, in_parallel,
+    BlockRange, BlockRef, Enough, Head, Log, LogFilter, OrderedLogs, Rpc, RpcFailure, in_parallel,
 };
 use ethm_state::{Emitted, Header, State, StateError};
 
@@ -26,6 +26,9 @@ pub(super) struct Fetched {
     pub(super) from: u64,
     /// How many of that block are left out, when it alone has too many.
     pub(super) left_out: usize,
+    /// What the node said when it was asked for the blocks before that one.
+    /// None when nobody asked for them.
+    pub(super) stopped: Option<RpcFailure>,
     /// How long the range is.
     pub(super) seconds: Option<u64>,
     /// Whether trusted headers vouch for all of them, and for there being no
@@ -62,14 +65,18 @@ pub(super) fn told(
     let first = first.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     let first = first.ok();
     let mut from = range.from;
+    let mut stopped = None;
     let mut all = OrderedLogs::default();
     for answer in answers {
         let newest = answer?;
-        from = from.max(newest.from);
+        if newest.from > from {
+            (from, stopped) = (newest.from, newest.stopped);
+        }
         // Each filter was asked on its own, and a block can be replaced between.
         let added = all.add(newest.logs);
         added.map_err(|_| QueryError::replaced(rpc))?;
     }
+    let said = from;
     let (logs, from, left_out) = cut(all.into_places(), from, MOST_EVENTS);
     // The logs are asked for by the number of their block, and another
     // block can have that number by now.
@@ -84,6 +91,8 @@ pub(super) fn told(
         from,
         left_out,
         seconds: seconds.filter(|_| from == range.from),
+        // There are more than an answer has, whoever would have said them.
+        stopped: stopped.filter(|_| from == said),
         is_proven: false,
     })
 }
@@ -120,6 +129,7 @@ pub(super) fn proven(
         logs,
         from,
         left_out,
+        stopped: None,
         seconds: seconds.filter(|_| from == first),
         is_proven,
     })

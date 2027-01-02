@@ -164,6 +164,48 @@ pub struct Transaction {
     /// What it said that it would read.
     #[serde(default)]
     pub access_list: Option<Vec<AccessEntry>>,
+    /// The accounts that take the code of another one with it (EIP-7702).
+    #[serde(default)]
+    pub authorization_list: Option<Vec<Authorization>>,
+    /// The number of its block. None while it is in none.
+    #[serde(default)]
+    pub block_number: Option<U64>,
+    /// The hash of its block.
+    #[serde(default)]
+    pub block_hash: Option<B256>,
+    /// Its place in that block.
+    #[serde(default)]
+    pub transaction_index: Option<U64>,
+}
+
+impl Transaction {
+    /// The number and the hash of its block, and its place there. None while it
+    /// is in none.
+    pub(crate) fn place(&self) -> Option<((U64, B256), U64)> {
+        let block = (self.block_number?, self.block_hash?);
+        Some((block, self.transaction_index?))
+    }
+}
+
+/// What an account signed to run the code of another one (EIP-7702). Who
+/// signed is in the signature alone.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Authorization {
+    /// The chain it holds on. Zero is every chain.
+    pub chain_id: U256,
+    /// Whose code to run. The zero address takes it away again.
+    pub address: Address,
+    /// The nonce that the account has to have.
+    #[serde(deserialize_with = "quantity")]
+    pub nonce: u64,
+    /// The parity of the signature. Some nodes call it `v`.
+    #[serde(alias = "v")]
+    pub y_parity: U256,
+    /// The first half of the signature.
+    pub r: U256,
+    /// The second half.
+    pub s: U256,
 }
 
 /// What came of a transaction.

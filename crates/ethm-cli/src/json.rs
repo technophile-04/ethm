@@ -309,6 +309,7 @@ pub(crate) fn card(chain: Chain, card: &Card, refusal: Option<&Failure>) -> Valu
         "ens": card.name.as_deref().map(unchecked_name),
         "balance": decimal(card.balance),
         "code": identity(&card.identity),
+        "storage": card.has_storage.map(|it| json!({ "is_empty": !it })),
         "source": card.source.as_ref().map(source_line),
         "proxy_source": card.proxy_source.as_ref().map(source_line),
         "source_problem": card.source_problem.as_deref().map(untrusted),

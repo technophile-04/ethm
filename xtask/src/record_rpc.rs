@@ -56,7 +56,7 @@ pub(crate) struct Args {
 type Questions = fn(&Asked) -> Result;
 
 /// Each recording: its name, its chain and its questions.
-const RECORDINGS: [(&str, &str, Questions); 21] = [
+const RECORDINGS: [(&str, &str, Questions); 22] = [
     ("mainnet-calls", "mainnet", calls),
     ("mainnet-state", "mainnet", state),
     ("mainnet-names", "mainnet", names),
@@ -68,6 +68,7 @@ const RECORDINGS: [(&str, &str, Questions); 21] = [
     ("hoodi-show", "hoodi", newest_block),
     ("base-show", "base", newest_block),
     ("mainnet-pruned", "mainnet", busy_wallet),
+    ("mainnet-delegated", "mainnet", delegated),
     ("mainnet-logs", "mainnet", |it| {
         happened(it, &commands::logs_on_mainnet())
     }),
@@ -489,6 +490,42 @@ fn busy_wallet(asked: &Asked) -> Result {
         true => Ok(()),
         false => Err("ask a node that keeps the state of the last blocks only".into()),
     }
+}
+
+/// Wallets that run the code of a contract, and a transaction whose receipt the
+/// node dropped.
+fn delegated(asked: &Asked) -> Result {
+    let engine = asked.engine(1);
+    for target in commands::SHOWN_OF_WALLETS {
+        for (time, engine) in [("cold", &asked.engine(1)), ("after all", &engine)] {
+            let answer = asked.timed(&format!("show {target}, {time}"), || {
+                // Its note of what is missing stays, however often it is asked.
+                match target {
+                    commands::WITHOUT_RECEIPT => commands::show(engine, target),
+                    _ => patiently(|| commands::show(engine, target)),
+                }
+            })?;
+            let is_it = match (target, &answer.data) {
+                (commands::WITHOUT_RECEIPT, ethm_query::Data::Transaction(it)) => it.lacks_receipt,
+                (commands::SIGNED, ethm_query::Data::Transaction(it)) => {
+                    it.succeeded.is_some() && !it.authorizations.is_empty()
+                }
+                (_, ethm_query::Data::Transaction(it)) => {
+                    it.succeeded.is_some() && it.delegate.is_some()
+                }
+                (_, ethm_query::Data::Wallet(it)) => it.storage.is_some_and(|it| it.is_empty()),
+                (_, ethm_query::Data::Contract(it)) => it.storage.is_some_and(|it| !it.is_empty()),
+                _ => false,
+            };
+            if !is_it {
+                return Err(format!("{target} is not what it is asked for").into());
+            }
+        }
+    }
+    asked.timed("a record of more than a word", || {
+        commands::ask(&engine, &commands::contenthash())
+    })?;
+    Ok(())
 }
 
 /// What happened in the last blocks, asked twice as the other commands are.

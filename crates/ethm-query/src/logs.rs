@@ -467,6 +467,7 @@ impl Command<'_> {
                 _ => None,
             },
             blocks,
+            stopped: logs.stopped.as_ref().map(ToString::to_string),
             count: heard.len(),
             transactions: transactions.len(),
             kinds: self.kinds(heard.iter()),

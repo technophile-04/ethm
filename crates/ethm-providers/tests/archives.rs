@@ -532,8 +532,8 @@ fn what_is_kept_is_dropped_when_what_is_said_now_contradicts_it() {
 
 /// That a nonce was used up by others follows from a block and from the nonces
 /// around it, and is by the word of everybody who gave a part. Here an archive
-/// is wrong about the nonces and the block is the node's own. So the node alone
-/// finds its transaction all the same.
+/// is wrong about the nonces and the block is the node's own. So it is kept as
+/// the word of neither, and the node alone finds its transaction all the same.
 #[test]
 fn a_nonce_that_others_used_up_is_by_the_word_of_who_gave_the_nonces() {
     let chain = Chain::of(&[OLD]);
@@ -546,13 +546,7 @@ fn a_nonce_that_others_used_up_is_by_the_word_of_who_gave_the_nonces() {
     let rpc = over(&own, &[&archive], Some(&home));
     let found = RecentLogs::over(&rpc, None).activity(1, ACCOUNT, window(), 1);
     assert!(found.unwrap().sent.is_empty());
-    let used = |node: &str| {
-        let file = format!("accounts/https___{node}.example/1-{ACCOUNT:#x}.json");
-        let past = std::fs::read(home.0.join(file)).unwrap();
-        serde_json::from_slice::<Value>(&past).unwrap()["used"].clone()
-    };
-    let none = |it: Value| it.as_object().is_none_or(|it| it.is_empty());
-    assert!(none(used("own")) && !none(used("archive")));
+    assert_eq!(who_keeps_used(&home), [] as [&str; 0]);
 
     // By now it has the old state again.
     let rpc = over(&Node::of(OWN, chain), &[], Some(&home));
@@ -560,6 +554,86 @@ fn a_nonce_that_others_used_up_is_by_the_word_of_who_gave_the_nonces() {
     let found = found.unwrap();
     assert_eq!((places(&found.sent), found.older), (vec![OLD], None));
     assert_eq!(rpc.asked_archives(), []);
+}
+
+/// Those in whose name a nonce is kept that others used up.
+fn who_keeps_used(home: &Scratch) -> Vec<&'static str> {
+    let has_some = |node: &&str| {
+        let node = node.replace([':', '/'], "_");
+        let file = format!("accounts/{node}/1-{ACCOUNT:#x}.json");
+        let Ok(past) = std::fs::read(home.0.join(file)) else {
+            return false;
+        };
+        let past: Value = serde_json::from_slice(&past).unwrap();
+        past["used"].as_object().is_some_and(|it| !it.is_empty())
+    };
+    [OWN, BUSY, ARCHIVE].into_iter().filter(has_some).collect()
+}
+
+/// The same with two archives: one has the nonces, and another one says that the
+/// block has no transaction of the account. Without that one the transaction is
+/// found. What one archive said alone is kept under its name.
+#[test]
+fn a_nonce_that_others_used_up_is_kept_only_as_the_word_of_one() {
+    let without_old_blocks = |name, mut chain: Chain, keeps_from| {
+        chain.keeps_from = keeps_from;
+        Node::odd(name, chain, |call| {
+            let at = call.params[0].as_str().unwrap_or_default();
+            let at = u64::from_str_radix(at.trim_start_matches("0x"), 16);
+            (call.method == "eth_getBlockByNumber" && at.is_ok_and(|it| it < HEAD - 127))
+                .then(|| refused(-32000, "missing trie node 0xab (path )"))
+        })
+    };
+    let chain = Chain::of(&[OLD]);
+    chain.is_final_from(0);
+    let own = without_old_blocks(OWN, chain.clone(), HEAD - 127);
+    let has_nonces = without_old_blocks(ARCHIVE, chain.clone(), 0);
+    let has_block = Node::of(BUSY, Chain::of(&[OLD + 2]));
+    let home = Scratch::new("used-by-two");
+    let search = |archives: &[&Arc<Node>], home| {
+        let rpc = over(&own, archives, Some(home));
+        let found = RecentLogs::over(&rpc, None).activity(1, ACCOUNT, window(), 1);
+        places(&found.unwrap().sent)
+    };
+    assert_eq!(search(&[&has_nonces, &has_block], &home), [] as [u64; 0]);
+    assert_eq!(who_keeps_used(&home), [] as [&str; 0]);
+    assert_eq!(search(&[&Node::of(ARCHIVE, chain)], &home), [OLD]);
+
+    let mut chain = Chain::of(&[]);
+    chain.used = vec![OLD];
+    let archive = Node::of(ARCHIVE, chain.clone());
+    let own = without_old_blocks(OWN, chain, HEAD - 127);
+    own.chain.is_final_from(0);
+    let home = Scratch::new("used-by-one");
+    for _ in 0..2 {
+        let rpc = over(&own, &[&archive], Some(&home));
+        let found = RecentLogs::over(&rpc, None).activity(1, ACCOUNT, window(), 1);
+        assert!(found.unwrap().sent.is_empty());
+        assert_eq!(who_keeps_used(&home), [ARCHIVE]);
+        assert_eq!(archive.count("eth_getBlockByNumber"), 1);
+    }
+}
+
+/// What is kept of older transactions is no answer when the search stopped
+/// before them. So it says that it did, as it does with nothing kept.
+#[test]
+fn older_transactions_that_are_kept_and_not_given_are_still_said_to_be_missing() {
+    let home = Scratch::new("kept-before-used");
+    let search = |used: Vec<u64>, to: u64| {
+        let mut chain = Chain::of(&[1_000, 9_000]);
+        chain.used = used;
+        let rpc = over(&Node::of(OWN, chain), &[], Some(&home));
+        let range = BlockRange { from: to - 49, to };
+        let found = RecentLogs::over(&rpc, None).activity(1, ACCOUNT, range, 2);
+        let found = found.unwrap();
+        (places(&found.sent), found.older.map(|it| it.to_string()))
+    };
+    let used = |count: u64| (0..count).map(|it| 20_000 + 400_000 * it).collect();
+    assert_eq!(search(used(66), 15_000), (vec![9_000, 1_000], None));
+    let (sent, older) = search(used(66), HEAD);
+    assert_eq!(sent, [] as [u64; 0]);
+    let why = older.unwrap();
+    assert!(why.contains("66 of its last nonces were used up"), "{why}");
 }
 
 /// A nonce goes up in the block that used it up. With one that is higher before

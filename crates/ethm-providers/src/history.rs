@@ -415,7 +415,7 @@ impl RecentLogs {
         let located: Vec<_> = located.take(most).collect();
         // More nonces were looked at than were asked for, so what ended that
         // matters only when something is missing.
-        if notes.has_last(most, now) {
+        if notes.has_last(most, now, &nonces) {
             problem = None;
         }
         if located.is_empty() {
@@ -507,7 +507,8 @@ impl RecentLogs {
                 // signed for one is sent by others. Its nonce goes up with no
                 // transaction of its own then.
                 None => {
-                    let by = notes.who_led_to(*number).unwrap_or_else(|| by.clone());
+                    let is_by_one = notes.is_around_by(*number, by);
+                    let by = is_by_one.then(|| by.clone());
                     notes.used.insert(*nonce, (*number, by));
                 }
             }
@@ -583,8 +584,9 @@ struct Notes<'a> {
     /// Those that were found, by their nonce, each with who has the block.
     sent: BTreeMap<u64, (FoundAt, String)>,
     /// The nonces that went by with no transaction of its own, each with the
-    /// block and whose word that is: see [`Notes::who_led_to`].
-    used: BTreeMap<u64, (u64, String)>,
+    /// block and whose word that is. None when it took the word of two: see
+    /// [`Notes::is_around_by`].
+    used: BTreeMap<u64, (u64, Option<String>)>,
     /// Whether two said something else of the same block or the same nonce.
     is_odd: bool,
     /// What was kept before, by who said it.
@@ -622,7 +624,7 @@ impl<'a> Notes<'a> {
             }
             for (nonce, block) in past.used.iter().filter(|(_, block)| **block <= to) {
                 let known = notes.used.entry(*nonce);
-                let (known, _) = known.or_insert_with(|| (*block, node.clone()));
+                let (known, _) = known.or_insert_with(|| (*block, Some(node.clone())));
                 notes.is_odd |= known != block;
             }
             notes.kept.insert(node, past);
@@ -655,7 +657,7 @@ impl<'a> Notes<'a> {
     /// Names each archive that something in here is by the word of.
     fn name_who_said_it(&self) {
         let of_sent = self.sent.values().map(|(_, by)| by);
-        let of_used = self.used.values().map(|(_, by)| by);
+        let of_used = self.used.values().filter_map(|(_, by)| by.as_ref());
         let all: BTreeSet<&String> = self.by.values().chain(of_sent).chain(of_used).collect();
         all.into_iter().for_each(|node| self.rpc.is_by(node));
     }
@@ -663,7 +665,7 @@ impl<'a> Notes<'a> {
     /// Whether no part of it contradicts another.
     fn is_sound(&self) -> bool {
         // The nonce went up past it in that block: not before, and not later.
-        let fits = |(nonce, (block, _)): (&u64, &(u64, String))| {
+        let fits = |(nonce, (block, _)): (&u64, &(u64, Option<String>))| {
             let before = self.known.range(..block).next_back();
             let after = self.known.range(block..).next();
             before.is_none_or(|(_, it)| it <= nonce) && after.is_none_or(|(_, it)| it > nonce)
@@ -671,13 +673,14 @@ impl<'a> Notes<'a> {
         !self.is_odd && self.known.values().is_sorted() && self.used.iter().all(fits)
     }
 
-    /// The archive that said what the nonce was before this block or in it. That
-    /// the block has no transaction of the account means something only with
-    /// both, so it is not the word of the node then, whoever gave the block.
-    fn who_led_to(&self, block: u64) -> Option<String> {
+    /// Whether the one who gave this block also said what the nonce was before
+    /// it and in it. That it has no transaction of the account means something
+    /// only with both. So with the word of two it is kept as that of neither:
+    /// one of them can be gone the next time.
+    fn is_around_by(&self, block: u64, node: &str) -> bool {
         let around = [Some(block), block.checked_sub(1)];
-        let mut by = around.iter().flatten().filter_map(|it| self.by.get(it));
-        by.find(|it| **it != self.rpc.node()).cloned()
+        let mut by = around.iter().flatten().map(|it| self.by.get(it));
+        by.all(|it| it.is_some_and(|it| it == node))
     }
 
     /// Whether an earlier search had the state of the oldest blocks.
@@ -690,21 +693,22 @@ impl<'a> Notes<'a> {
         self.sent.contains_key(&nonce) || self.used.contains_key(&nonce)
     }
 
-    /// Whether the last transactions before the nonce `now` are here, so many or
-    /// all that there are, with none missing between them.
-    fn has_last(&self, most: usize, now: u64) -> bool {
+    /// Whether the last transactions before the nonce `now` are among those that
+    /// were `looked` at, which go down from there: so many or all that there
+    /// are, with none missing between them.
+    fn has_last(&self, most: usize, now: u64, looked: &[u64]) -> bool {
         let mut left = most;
-        for nonce in (0..now).rev() {
+        for nonce in looked {
             if left == 0 {
                 break;
             }
-            match self.sent.contains_key(&nonce) {
+            match self.sent.contains_key(nonce) {
                 true => left -= 1,
-                false if self.used.contains_key(&nonce) => {}
+                false if self.used.contains_key(nonce) => {}
                 false => return false,
             }
         }
-        true
+        left == 0 || looked.len() as u64 == now
     }
 
     /// Notes what somebody said. It stays the word of who said it first.
@@ -747,7 +751,9 @@ impl<'a> Notes<'a> {
             }
         }
         for (nonce, (block, by)) in &self.used {
-            if self.rpc.is_known_final(*block) {
+            if let Some(by) = by
+                && self.rpc.is_known_final(*block)
+            {
                 let past = kept.entry(by.clone()).or_default();
                 past.used.insert(*nonce, *block);
             }

@@ -175,9 +175,20 @@ impl Rpc {
     /// Transactions that are in a block, each with what came of it, in one
     /// round trip. What is final is kept, so it is asked for once.
     pub fn mined(&self, hashes: &[B256]) -> Vec<Answer<Mined>> {
+        self.mined_where(hashes, |_| true)
+    }
+
+    /// The same for one who knows something of them already. What was kept and
+    /// does not fit that is asked for again, and what is said now is kept in
+    /// its place.
+    pub(crate) fn mined_where(
+        &self,
+        hashes: &[B256],
+        fits: impl Fn(&Mined) -> bool,
+    ) -> Vec<Answer<Mined>> {
         let mut all: BTreeMap<B256, Answer<Mined>> = BTreeMap::new();
         for hash in hashes {
-            if let Some(mined) = self.kept_mined(*hash) {
+            if let Some(mined) = self.kept_mined(*hash, &fits) {
                 all.insert(*hash, Ok(mined));
             }
         }
@@ -288,22 +299,15 @@ impl Rpc {
 
     /// What the archives have of transactions whose receipt the node does not
     /// have any more. Only one that is in a block has a receipt, and only the
-    /// receipt of that very block is of it. This is the one way in for a receipt
-    /// of an archive.
+    /// receipt of that very block is of it. The node was asked before: this and
+    /// [`Rpc::kept_receipt`] are the only ways in for a receipt of an archive.
     pub(super) fn old_receipts(&self, of: &[&Transaction]) -> Vec<Option<Receipt>> {
-        let is_its =
-            |sent: &Transaction, receipt: &Receipt| sent.place().is_some() && receipt.is_of(sent);
-        let mut found: BTreeMap<B256, Receipt> = BTreeMap::new();
-        for sent in of {
-            for archive in self.archives.nodes() {
-                let kept: Option<Receipt> = archive.own_of(sent.hash, "receipt");
-                if let Some(receipt) = kept.filter(|it| is_its(sent, it)) {
-                    self.archives.note(archive.node(), true);
-                    found.insert(sent.hash, receipt);
-                    break;
-                }
-            }
-        }
+        let kept = of.iter().filter_map(|it| {
+            let (receipt, node) = self.kept_receipt(it)?;
+            self.is_by(&node);
+            Some(receipt)
+        });
+        let mut found: BTreeMap<B256, Receipt> = kept.map(|it| (it.transaction_hash, it)).collect();
         let is_open = |it: &&&Transaction| it.place().is_some() && !found.contains_key(&it.hash);
         let open: Vec<&Transaction> = of.iter().filter(is_open).copied().collect();
         if !open.is_empty() && self.has_archives() {
@@ -316,7 +320,7 @@ impl Rpc {
                 let receipt = serde_json::from_str::<Receipt>(said.get());
                 let sent = open.iter().find(|it| call.params[0] == json!(it.hash));
                 let both = receipt.ok().zip(sent);
-                both.is_some_and(|(receipt, sent)| is_its(sent, &receipt))
+                both.is_some_and(|(receipt, sent)| receipt.is_of(sent))
             };
             let said = self.ask_archives(&calls, is_it);
             for (sent, said) in open.iter().zip(said) {
@@ -355,14 +359,30 @@ impl Rpc {
         held(&self.last_final).is_some_and(|last| block <= last)
     }
 
-    fn kept_mined(&self, hash: B256) -> Option<Mined> {
-        let transaction: Transaction = self.kept_by(|it| it.own_of(hash, "transaction"))?;
-        let own: Option<Receipt> = self.own_of(hash, "receipt");
-        let own = own.filter(|it| it.is_of(&transaction));
-        let receipt = own.or_else(|| self.old_receipts(&[&transaction]).pop()?)?;
-        Some(Mined {
+    /// A transaction with its receipt, when both are kept and fit. It asks
+    /// nobody: with one of them missing the node is asked first, as for any
+    /// other.
+    fn kept_mined(&self, hash: B256, fits: impl Fn(&Mined) -> bool) -> Option<Mined> {
+        let (transaction, said_it) = self.kept_with_who(|it| it.own_of(hash, "transaction"))?;
+        let (receipt, said_receipt) = self.kept_receipt(&transaction)?;
+        let mined = Mined {
             transaction,
             receipt,
+        };
+        if !fits(&mined) {
+            return None;
+        }
+        [said_it, said_receipt].iter().for_each(|it| self.is_by(it));
+        Some(mined)
+    }
+
+    /// The receipt that is kept of a transaction in a block, by the word of the
+    /// node or of an archive, and whose word it is.
+    fn kept_receipt(&self, of: &Transaction) -> Option<(Receipt, String)> {
+        of.place()?;
+        self.kept_with_who(|it| {
+            let receipt: Option<Receipt> = it.own_of(of.hash, "receipt");
+            receipt.filter(|it| it.is_of(of))
         })
     }
 

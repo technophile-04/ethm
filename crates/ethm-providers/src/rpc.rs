@@ -679,12 +679,15 @@ impl Rpc {
     /// What is kept of somebody's word, the node's own before that of an
     /// archive. One that it is found with is named in the answer.
     fn kept_by<T>(&self, find: impl Fn(&Self) -> Option<T>) -> Option<T> {
-        find(self).or_else(|| {
-            let found = |it: &Self| Some((find(it)?, it.node()));
-            let (found, node) = self.archives.nodes().iter().find_map(found)?;
-            self.archives.note(node, true);
-            Some(found)
-        })
+        let (found, node) = self.kept_with_who(find)?;
+        self.is_by(&node);
+        Some(found)
+    }
+
+    /// The same with the name of whose word it is, for one who may not use it.
+    fn kept_with_who<T>(&self, find: impl Fn(&Self) -> Option<T>) -> Option<(T, String)> {
+        let mut all = std::iter::once(self).chain(self.archives.nodes());
+        all.find_map(|it| Some((find(it)?, it.node())))
     }
 
     fn send_own(&self, calls: &[RpcCall], behind: impl Fn(&RpcCall, &Said) -> bool) -> Vec<Said> {

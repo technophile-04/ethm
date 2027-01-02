@@ -365,22 +365,25 @@ fn nothing_is_asked_once_the_time_is_over() {
 /// before that, and when the search ends first it says so.
 #[test]
 fn nonces_that_others_used_up_are_looked_past() {
-    let of_others = |count: u64| {
-        let mut chain = Chain::of(&[1_000, 9_000]);
+    let after = |sent: &[u64], count: u64| {
+        let mut chain = Chain::of(sent);
         chain.used = (0..count).map(|it| 20_000 + 400_000 * it).collect();
         let (rpc, _) = serve(chain);
         let history = RecentLogs::over(&rpc, None);
         history.activity(1, ACCOUNT, window(), 2).unwrap()
     };
     for count in [1, 2, 5, 40] {
-        let found = of_others(count);
+        let found = after(&[1_000, 9_000], count);
         assert_eq!(places(&found.sent), [9_000, 1_000], "{count}");
         assert_eq!((found.more, found.older), (false, None), "{count}");
     }
-    let found = of_others(66);
+    let found = after(&[1_000, 9_000], 66);
     assert!(found.sent.is_empty());
     let why = found.older.unwrap().to_string();
     assert!(why.contains("66 of its last nonces were used up"), "{why}");
+    // With none before those, nothing was left out.
+    let found = after(&[], 66);
+    assert_eq!((found.sent, found.older), (Vec::new(), None));
 }
 
 #[test]

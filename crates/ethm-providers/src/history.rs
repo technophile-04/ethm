@@ -413,6 +413,11 @@ impl RecentLogs {
             })
         });
         let located: Vec<_> = located.take(most).collect();
+        // More nonces were looked at than were asked for, so what ended that
+        // matters only when something is missing.
+        if notes.has_last(most, now) {
+            problem = None;
+        }
         if located.is_empty() {
             return Ok((Vec::new(), problem));
         }
@@ -502,7 +507,8 @@ impl RecentLogs {
                 // signed for one is sent by others. Its nonce goes up with no
                 // transaction of its own then.
                 None => {
-                    notes.used.insert(*nonce, (*number, by.clone()));
+                    let by = notes.who_led_to(*number).unwrap_or_else(|| by.clone());
+                    notes.used.insert(*nonce, (*number, by));
                 }
             }
         }
@@ -511,24 +517,22 @@ impl RecentLogs {
 
     /// Transactions with what came of them, each held to what is known of it
     /// from where it was found. One that is in another block by now is of a
-    /// chain that was replaced.
+    /// chain that was replaced. What was kept of it can be of that one too, so
+    /// then it is asked for again.
     fn mined_at(&self, located: &[Located]) -> Vec<Result<Mined, NotFound>> {
         let hashes: Vec<B256> = located.iter().map(|it| it.hash).collect();
-        let mined = self.rpc.mined(&hashes).into_iter().zip(located);
+        let fits = |mined: &Mined| {
+            let mut all = located.iter();
+            let its = all.find(|it| it.hash == mined.transaction.hash);
+            its.is_some_and(|it| it.against(mined).is_none())
+        };
+        let mined = self.rpc.mined_where(&hashes, fits).into_iter().zip(located);
         let one = |(mined, located): (Result<Mined, RpcFailure>, &Located)| {
             let mined = mined?;
-            let (transaction, receipt) = (&mined.transaction, &mined.receipt);
-            let block = (receipt.block_number.to::<u64>(), receipt.block_hash);
-            if block != (located.block, located.block_hash) {
-                let why = "it is not of the block that the transaction was in";
-                return Err(NotFound::Contradicts(self.rpc.odd(RECEIPT, why)));
+            match located.against(&mined) {
+                Some((method, why)) => Err(NotFound::Contradicts(self.rpc.odd(method, why))),
+                None => Ok(mined),
             }
-            let sent = (transaction.from, transaction.nonce);
-            if located.sent.is_some_and(|expected| expected != sent) {
-                let why = "it has another sender or nonce than in its block";
-                return Err(NotFound::Contradicts(self.rpc.odd(BY_HASH, why)));
-            }
-            Ok(mined)
         };
         mined.map(one).collect()
     }
@@ -579,7 +583,7 @@ struct Notes<'a> {
     /// Those that were found, by their nonce, each with who has the block.
     sent: BTreeMap<u64, (FoundAt, String)>,
     /// The nonces that went by with no transaction of its own, each with the
-    /// block and who has it.
+    /// block and whose word that is: see [`Notes::who_led_to`].
     used: BTreeMap<u64, (u64, String)>,
     /// Whether two said something else of the same block or the same nonce.
     is_odd: bool,
@@ -658,7 +662,22 @@ impl<'a> Notes<'a> {
 
     /// Whether no part of it contradicts another.
     fn is_sound(&self) -> bool {
-        !self.is_odd && self.known.values().is_sorted()
+        // The nonce went up past it in that block: not before, and not later.
+        let fits = |(nonce, (block, _)): (&u64, &(u64, String))| {
+            let before = self.known.range(..block).next_back();
+            let after = self.known.range(block..).next();
+            before.is_none_or(|(_, it)| it <= nonce) && after.is_none_or(|(_, it)| it > nonce)
+        };
+        !self.is_odd && self.known.values().is_sorted() && self.used.iter().all(fits)
+    }
+
+    /// The archive that said what the nonce was before this block or in it. That
+    /// the block has no transaction of the account means something only with
+    /// both, so it is not the word of the node then, whoever gave the block.
+    fn who_led_to(&self, block: u64) -> Option<String> {
+        let around = [Some(block), block.checked_sub(1)];
+        let mut by = around.iter().flatten().filter_map(|it| self.by.get(it));
+        by.find(|it| **it != self.rpc.node()).cloned()
     }
 
     /// Whether an earlier search had the state of the oldest blocks.
@@ -669,6 +688,23 @@ impl<'a> Notes<'a> {
     /// Whether it is known what a nonce was for.
     fn is_settled(&self, nonce: u64) -> bool {
         self.sent.contains_key(&nonce) || self.used.contains_key(&nonce)
+    }
+
+    /// Whether the last transactions before the nonce `now` are here, so many or
+    /// all that there are, with none missing between them.
+    fn has_last(&self, most: usize, now: u64) -> bool {
+        let mut left = most;
+        for nonce in (0..now).rev() {
+            if left == 0 {
+                break;
+            }
+            match self.sent.contains_key(&nonce) {
+                true => left -= 1,
+                false if self.used.contains_key(&nonce) => {}
+                false => return false,
+            }
+        }
+        true
     }
 
     /// Notes what somebody said. It stays the word of who said it first.
@@ -743,6 +779,24 @@ struct Located {
     block_hash: B256,
     /// Its sender and its nonce. None when only a log led to it.
     sent: Option<(Address, u64)>,
+}
+
+impl Located {
+    /// What is said of it that does not fit where it was found: the question
+    /// and the reason.
+    fn against(&self, mined: &Mined) -> Option<(&'static str, &'static str)> {
+        let (transaction, receipt) = (&mined.transaction, &mined.receipt);
+        let block = (receipt.block_number.to::<u64>(), receipt.block_hash);
+        if block != (self.block, self.block_hash) {
+            return Some((
+                RECEIPT,
+                "it is not of the block that the transaction was in",
+            ));
+        }
+        let sent = (transaction.from, transaction.nonce);
+        let is_another = self.sent.is_some_and(|expected| expected != sent);
+        is_another.then_some((BY_HASH, "it has another sender or nonce than in its block"))
+    }
 }
 
 impl HistoryProvider for RecentLogs {

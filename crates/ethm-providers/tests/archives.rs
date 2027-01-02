@@ -530,6 +530,180 @@ fn what_is_kept_is_dropped_when_what_is_said_now_contradicts_it() {
     }
 }
 
+/// That a nonce was used up by others follows from a block and from the nonces
+/// around it, and is by the word of everybody who gave a part. Here an archive
+/// is wrong about the nonces and the block is the node's own. So the node alone
+/// finds its transaction all the same.
+#[test]
+fn a_nonce_that_others_used_up_is_by_the_word_of_who_gave_the_nonces() {
+    let chain = Chain::of(&[OLD]);
+    chain.is_final_from(0);
+    let (own, archive) = (
+        pruned(chain.clone()),
+        Node::of(ARCHIVE, Chain::of(&[OLD + 2])),
+    );
+    let home = Scratch::new("used-by");
+    let rpc = over(&own, &[&archive], Some(&home));
+    let found = RecentLogs::over(&rpc, None).activity(1, ACCOUNT, window(), 1);
+    assert!(found.unwrap().sent.is_empty());
+    let used = |node: &str| {
+        let file = format!("accounts/https___{node}.example/1-{ACCOUNT:#x}.json");
+        let past = std::fs::read(home.0.join(file)).unwrap();
+        serde_json::from_slice::<Value>(&past).unwrap()["used"].clone()
+    };
+    let none = |it: Value| it.as_object().is_none_or(|it| it.is_empty());
+    assert!(none(used("own")) && !none(used("archive")));
+
+    // By now it has the old state again.
+    let rpc = over(&Node::of(OWN, chain), &[], Some(&home));
+    let found = RecentLogs::over(&rpc, None).activity(1, ACCOUNT, window(), 1);
+    let found = found.unwrap();
+    assert_eq!((places(&found.sent), found.older), (vec![OLD], None));
+    assert_eq!(rpc.asked_archives(), []);
+}
+
+/// A nonce goes up in the block that used it up. With one that is higher before
+/// that block, or is no higher in it, the block was another one.
+#[test]
+fn a_nonce_that_others_used_up_is_held_to_the_nonces_that_are_said_now() {
+    for (sent, used) in [(HEAD - 60, HEAD - 40), (HEAD - 10, HEAD - 55)] {
+        let chain = Chain::of(&[sent]);
+        chain.is_final_from(0);
+        let home = Scratch::new("used-now");
+        let file = format!("accounts/https___own.example/1-{ACCOUNT:#x}.json");
+        let file = home.0.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let past = json!({ "nonces": { "0": 0 }, "used": { "0": used } });
+        std::fs::write(&file, past.to_string()).unwrap();
+        let rpc = over(&Node::of(OWN, chain), &[], Some(&home));
+        let found = RecentLogs::over(&rpc, None).activity(1, ACCOUNT, window(), 1);
+        assert_eq!(places(&found.unwrap().sent), [sent]);
+    }
+}
+
+/// When a transaction was kept and its receipt was not, the node is asked for
+/// the receipt before anybody else, for it can have it by now.
+#[test]
+fn a_receipt_that_was_not_kept_is_asked_of_the_node_first() {
+    const RECEIPT: &str = "eth_getTransactionReceipt";
+    let hash = Chain::sent(OLD, ACCOUNT, 0);
+    let chain = Chain::of(&[OLD]);
+    for has_it in [true, false] {
+        let home = Scratch::new("receipt-first");
+        let rpc = over(&pruned(chain.clone()), &[], Some(&home));
+        rpc.head(BlockRef::Finalized).unwrap();
+        rpc.mined(&[hash]).remove(0).unwrap_err();
+        let kept = [format!(
+            "transactions/https___own.example/1-{hash}-transaction.json"
+        )];
+        assert_eq!(home.files(), kept);
+
+        let own = match has_it {
+            true => Node::of(OWN, chain.clone()),
+            false => pruned(chain.clone()),
+        };
+        let archive = Node::of(ARCHIVE, chain.clone());
+        let rpc = over(&own, &[&archive], Some(&home));
+        let mined = rpc.mined(&[hash]).remove(0).unwrap();
+        assert_eq!(mined.receipt.block_hash, Chain::hash(OLD));
+        let of_archive = usize::from(!has_it);
+        assert_eq!((own.count(RECEIPT), archive.all()), (1, of_archive));
+        assert_eq!(rpc.asked_archives().len(), of_archive);
+    }
+}
+
+/// What is kept of an archive and goes into no answer does not get it named.
+#[test]
+fn an_archive_whose_transaction_was_kept_alone_is_not_named() {
+    let hash = Chain::sent(OLD, ACCOUNT, 0);
+    let chain = Chain::of(&[OLD]);
+    let own = Node::odd(OWN, chain.clone(), |call| {
+        (call.params[0] != "finalized").then(|| refused(-32000, "missing trie node 0xab (path )"))
+    });
+    let mut without = chain.clone();
+    without.receipts_from = HEAD;
+    let home = Scratch::new("kept-alone");
+    let rpc = over(&own, &[&Node::of(ARCHIVE, without)], Some(&home));
+    rpc.head(BlockRef::Finalized).unwrap();
+    rpc.mined(&[hash]).remove(0).unwrap_err();
+    let kept = [format!(
+        "transactions/https___archive.example/1-{hash}-transaction.json"
+    )];
+    assert_eq!(home.files(), kept);
+
+    let archive = Node::of(ARCHIVE, chain.clone());
+    let rpc = over(&Node::of(OWN, chain), &[&archive], Some(&home));
+    rpc.mined(&[hash]).remove(0).unwrap();
+    assert_eq!((rpc.asked_archives(), archive.all()), (vec![], 0));
+}
+
+/// A node that was wrong about a block is right by now. What was kept of the
+/// transaction does not fit where it is found, so it is asked for again, and
+/// the right one is kept.
+#[test]
+fn what_is_kept_of_a_transaction_is_held_to_where_it_is_found() {
+    const BY_HASH: &str = "eth_getTransactionByHash";
+    let (wrong, right) = (HEAD - 40, HEAD - 80);
+    let range = BlockRange {
+        from: HEAD - 59,
+        to: HEAD,
+    };
+    // With what was kept of the account too, and with the transaction alone.
+    for has_notes in [true, false] {
+        let home = Scratch::new("found-again");
+        let search = |at: u64| {
+            let chain = Chain::of(&[at]);
+            chain.is_final_from(0);
+            let own = Node::of(OWN, chain);
+            let rpc = over(&own, &[], Some(&home));
+            let found = RecentLogs::over(&rpc, None).activity(1, ACCOUNT, range, 1);
+            (places(&found.unwrap().sent), own.count(BY_HASH))
+        };
+        assert_eq!(search(wrong), (vec![wrong], 1));
+        if !has_notes {
+            std::fs::remove_dir_all(home.0.join("accounts")).unwrap();
+        }
+        assert_eq!(search(right), (vec![right], 1), "{has_notes}");
+        assert_eq!(search(right), (vec![right], 0), "{has_notes}");
+    }
+}
+
+/// To look past nonces that others used up, more of them are looked at than
+/// were asked for. That nobody has the state of those is no reason when there
+/// are as many transactions as were asked for, and it is one when a newer
+/// transaction was not found.
+#[test]
+fn older_state_that_is_gone_matters_only_when_something_is_missing() {
+    let search = |own: Arc<Node>| {
+        let rpc = over(&own, &[], None);
+        let range = BlockRange {
+            from: HEAD - 119,
+            to: HEAD,
+        };
+        let found = RecentLogs::over(&rpc, None).activity(1, ACCOUNT, range, 2);
+        let found = found.unwrap();
+        (places(&found.sent), found.older)
+    };
+    let mut chain = Chain::of(&[1_000, HEAD - 100, HEAD - 90]);
+    chain.used = vec![HEAD - 80];
+    let found = search(pruned(chain));
+    assert_eq!(found, (vec![HEAD - 90, HEAD - 100], None));
+
+    let mut chain = Chain::of(&[HEAD - 110, HEAD - 60, HEAD - 5]);
+    chain.used = vec![HEAD - 3];
+    chain.keeps_from = HEAD - 127;
+    let own = Node::odd(OWN, chain, |call| {
+        let at = call.params[1].as_str().unwrap_or_default();
+        let at = u64::from_str_radix(at.trim_start_matches("0x"), 16).unwrap_or_default();
+        (HEAD - 80..HEAD - 40)
+            .contains(&at)
+            .then(|| refused(-32000, "missing trie node 0xab (path )"))
+    });
+    let (found, older) = search(own);
+    assert_eq!(found, [HEAD - 5, HEAD - 110]);
+    assert!(matches!(older, Some(ProviderError::Node(it)) if it.failure == Failure::TooOld));
+}
+
 /// An archive is named when something in the answer is by its word. That there
 /// is a file of it is not enough.
 #[test]

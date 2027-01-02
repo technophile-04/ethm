@@ -179,6 +179,18 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// Whether it names its block by number and hash and its place there, or
+    /// none of them. One that leaves out a part is in no block that anybody
+    /// could look at, and that is not being in none.
+    pub(crate) fn is_placed_or_not(&self) -> bool {
+        let has = [
+            self.block_number.is_some(),
+            self.block_hash.is_some(),
+            self.transaction_index.is_some(),
+        ];
+        has == [has[0]; 3]
+    }
+
     /// The number and the hash of its block, and its place there. None while it
     /// is in none.
     pub(crate) fn place(&self) -> Option<((U64, B256), U64)> {
@@ -250,6 +262,16 @@ impl Receipt {
             1 => Some(true),
             _ => None,
         }
+    }
+
+    /// Whether it is that of this transaction: of its hash and its sender, and
+    /// of the very place that it says to be in.
+    pub(crate) fn is_of(&self, sent: &Transaction) -> bool {
+        let place = ((self.block_number, self.block_hash), self.transaction_index);
+        self.transaction_hash == sent.hash
+            && self.from == sent.from
+            && sent.place().is_none_or(|it| it == place)
+            && self.has_its_own_logs()
     }
 
     /// Whether its logs can be its own: each names its transaction and its

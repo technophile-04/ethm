@@ -18,7 +18,7 @@ use crate::{
     cards::{proof, whole},
     line::{Line, Style},
     text::{self, plural},
-    told::{Extra, hex, money, named, native, party, values},
+    told::{Extra, hex, item, money, named, native, party, values},
     words::{Room, escaped, grades, grouped, label_of_name, path, raw},
 };
 
@@ -382,8 +382,8 @@ impl Card {
                 &it.token,
             ),
             Allowed::Item(id) => {
-                let id = crate::words::number(*id);
-                party(chain, line.text(format!("#{id} of ")), &it.token)
+                let line = line.text("#").then(item(*id)).text(" of ");
+                party(chain, line, &it.token)
             }
             Allowed::EveryItem => party(
                 chain,

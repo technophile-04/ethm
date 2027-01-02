@@ -1,0 +1,9 @@
+{
+  "about": "Data that failed a check is withheld from the JSON of one chain, and not from that of several.",
+  "file": "crates/ethm-cli/src/ask.rs",
+  "find": "withheld.filter(|_| self.globals.json)",
+  "replace": "withheld.filter(|_| self.globals.json && self.kept.is_none())",
+  "package": "ethm-cli",
+  "test": "told",
+  "caught_by": "a_failed_check_is_withheld_on_each_of_several_chains"
+}

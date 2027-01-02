@@ -943,6 +943,9 @@ fn a_simulation_can_be_looked_at_again() {
 
 /// Where a transaction is stands in the transaction. Only one that is in no
 /// block is said to be in none.
+///
+/// Adversarial: the second part changes the recording, so that a transaction of
+/// a block waits for one. No node said so.
 #[test]
 fn a_transaction_is_in_no_block_only_when_it_says_so() {
     let card = User::on(WALLETS).text(&["show", WITHOUT_RECEIPT]);
@@ -965,57 +968,32 @@ fn a_transaction_is_in_no_block_only_when_it_says_so() {
     assert!(!card.contains("receipt"), "{card}");
 }
 
-/// The recorded node, when it gives the logs of one block at a time and has no
-/// time after eighteen of them, as `publicnode` does. What it gives is what was
-/// recorded.
-fn on_a_node_that_is_soon_busy() -> User {
-    let mut user = User::on(TOPIC);
-    let kept = Recording::open(&root().join(TOPIC.1)).unwrap();
-    let mut all = serde_json::to_value(kept).unwrap();
-    let refused = |code: i64, message: &str| json!({ "refused": { "code": code, "message": message, "data": null, "status": null } });
-    let mut parts = Vec::new();
-    for it in all["exchanges"].as_array_mut().unwrap() {
-        if it["method"] != "eth_getLogs" {
-            continue;
-        }
-        let logs = it["result"].take();
-        it["error"] = refused(-32701, "Please specify an address in your request");
-        let end = |name: &str| {
-            let number = it["params"][0][name].as_str().unwrap();
-            u64::from_str_radix(&number[2..], 16).unwrap()
-        };
-        let (from, to) = (end("fromBlock"), end("toBlock"));
-        assert_eq!(to - from, 19);
-        for block in from..=to {
-            let number = json!(format!("{block:#x}"));
-            let mut part = it.clone();
-            part["params"][0]["fromBlock"] = number.clone();
-            part["params"][0]["toBlock"] = number.clone();
-            if block < from + 2 {
-                part["error"] = refused(-32005, "Rate limit exceeded.");
-            } else {
-                let its = logs.as_array().unwrap().iter();
-                let its = its.filter(|it| it["blockNumber"] == number);
-                part["result"] = its.cloned().collect();
-                part["error"] = Value::Null;
-            }
-            parts.push(part);
-        }
-    }
-    assert_eq!(parts.len(), 40);
-    all["exchanges"].as_array_mut().unwrap().extend(parts);
-    let changed = user.home.join("busy.json");
-    fs::write(&changed, all.to_string()).unwrap();
-    user.rpc = format!("fixture:{}", changed.display());
-    user
-}
-
 /// The id of an ENS name is a hash of 77 digits. It is no amount, so nothing of
 /// it is rounded, and all of it is there for who asks.
+///
+/// Adversarial: both recordings are changed to have such an id. No node said so.
 #[test]
 fn the_id_of_an_item_is_no_amount() {
     const ID: &str = "0x000000000000000000000000000000000000000000000000000000000015e05f";
     const OF_A_NAME: &str = "0xaf2caa1c2ca1d027f1ac823b529d0a67cd144264b2789fa2ea4d63a67c7103cc";
+    // The approval of an amount is made one of an item.
+    let approves = on_a_node_that_says(SIM_ON_BASE, |it| {
+        for log in it["logs"].as_array_mut().unwrap() {
+            log["topics"].as_array_mut().unwrap().push(OF_A_NAME.into());
+            log["data"] = "0x".into();
+        }
+    });
+    let line = [
+        "sim", "USDC", "approve", "Permit2", "100e6", "--from", DELEGATED,
+    ];
+    let card = approves.text(&line);
+    assert!(card.contains("may take #0xaf2c…03cc of USDC"), "{card}");
+    let all = approves.text(&[&line[..], &["--all"]].concat());
+    assert!(
+        all.contains(&format!("may take #{OF_A_NAME} of USDC")),
+        "{all}"
+    );
+
     let user = on_a_node_that_answers(WALLETS, |it| {
         if it["method"] == "eth_getTransactionReceipt" {
             let changed = it["result"].to_string().replace(ID, OF_A_NAME);
@@ -1029,26 +1007,19 @@ fn the_id_of_an_item_is_no_amount() {
     assert!(all.contains(&format!("+#{OF_A_NAME} of ")), "{all}");
 }
 
-/// An answer about some of the blocks says which ones it is not about, and why.
+/// A wallet that runs code makes ten calls in one. A card has room for some of
+/// them, and who asks for all of it has each one.
 #[test]
-fn logs_of_some_of_the_blocks_say_which_are_missing() {
-    let user = on_a_node_that_is_soon_busy();
-    let line = ["logs", "Transfer", "--involving", V2_PAIR, "--last", "20"];
-    let text = user.text(&line);
-    let missing = text.lines().find(|it| it.starts_with("!!")).unwrap();
-    assert!(
-        missing.contains("26,752,628..26,752,629 were not read"),
-        "{text}"
-    );
-    assert!(missing.contains("too often"), "{text}");
-    assert!(text.contains("blocks 26,752,630..26,752,647"), "{text}");
-    let answer = user.run(&[&line[..], &["--json"]].concat()).json();
-    let stopped = answer["data"]["stopped"]["text"].as_str();
-    assert_eq!(answer["data"]["count"], 1, "{answer}");
-    assert!(
-        stopped.is_some_and(|it| it.contains("too often")),
-        "{answer}"
-    );
+fn all_of_a_list_is_there_when_all_is_asked_for() {
+    let user = User::on(WALLETS);
+    let calls = |more: &[&str]| {
+        let card = user.text(&[&["show", CALLS_ITSELF], more].concat());
+        let line = card.lines().find(|it| it.starts_with("call ")).unwrap();
+        (line.matches("(to ").count(), line.contains('…'))
+    };
+    let (some, is_cut) = calls(&[]);
+    assert!(some < 10 && is_cut, "{some}");
+    assert_eq!(calls(&["--all"]), (10, false));
 }
 
 /// Somebody who asks for all of it copies the value.
@@ -1169,6 +1140,99 @@ fn one_question_goes_to_several_chains() {
         let (code, text, errors) = ask(line);
         assert_eq!((code, text.as_str()), (2, ""), "{errors}");
     }
+}
+
+/// What is said of a proxy on two chains, one of them a recorded chain that has
+/// it, with the exit code.
+fn on_two_chains(user: &User, chains: &str, base: &str, line: &[&str]) -> (i32, Value) {
+    let mut command = user.command(&[line, &["--chain", chains, "--json"]].concat());
+    command.env("ETHM_RPC_HOODI", format!("fixture:{}", HOODI.1));
+    command.env("ETHM_RPC_BASE", format!("fixture:{base}"));
+    let output = command.output().unwrap();
+    let answer = serde_json::from_slice(&output.stdout).unwrap();
+    (output.status.code().unwrap(), answer)
+}
+
+/// The object of one of the chains.
+fn of_chain<'a>(answer: &'a Value, chain: &str) -> &'a Value {
+    let mut chains = answer["chains"].as_array().unwrap().iter();
+    chains.find(|it| it["chain"]["name"] == chain).unwrap()
+}
+
+/// Data that failed a check is withheld from a program for each chain as it is
+/// for one. The gravest failure says how it ended: a check that failed, then a
+/// policy, then a node. In which order the chains are named is no part of it.
+#[test]
+fn a_failed_check_is_withheld_on_each_of_several_chains() {
+    const MISSING: &str = "no/such/file.json.gz";
+    let check = ["show", PROXY, "--check-slot", "0=_owner"];
+    for chains in ["hoodi,base", "base,hoodi"] {
+        for base in [BASE.1, MISSING] {
+            let user = User::on(BASE);
+            let (code, answer) = on_two_chains(&user, chains, base, &check);
+            assert_eq!((code, &answer["ok"]), (4, &json!(false)), "{answer}");
+            let failed = of_chain(&answer, "hoodi");
+            assert_eq!(failed["error"]["code"], "slot_mismatch", "{failed}");
+            for of_answer in ["data", "refs", "trust"] {
+                assert_eq!(failed.get(of_answer), None, "{failed}");
+            }
+            // It gave no handle either, so none leads to what was withheld.
+            let rpc = format!("fixture:{}", HOODI.1);
+            let after = user.run(&["show", "@c1", "--chain", "hoodi", "--rpc", &rpc]);
+            assert_eq!(after.code, 2, "{}", after.shown());
+        }
+        // A policy turns down an answer that is whole, and is graver than a
+        // node that gives none.
+        let user = User::on(BASE);
+        let strict = ["show", "latest", "--strict=unnamed"];
+        let (code, answer) = on_two_chains(&user, chains, MISSING, &strict);
+        assert_eq!(code, 3, "{answer}");
+        let refused = of_chain(&answer, "hoodi");
+        assert!(refused["data"].is_object(), "{refused}");
+    }
+}
+
+/// What is wrong with a question is wrong on every chain, so no node is asked.
+/// Here none could be.
+#[test]
+fn a_question_that_is_wrong_is_sent_to_no_chain() {
+    let user = User::on(("mainnet", "no/such/file.json.gz"));
+    let rpc = "fixture:no/such/file.json.gz";
+    for line in [
+        &["show", "latest", "--block", "latest"][..],
+        &["show", "latest", "--check-slot", "0=_owner"],
+    ] {
+        let mut command = user.command(&[line, &["--chain", "mainnet,base"]].concat());
+        let output = command.env("ETHM_RPC_BASE", rpc).output().unwrap();
+        let errors = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{line:?}: {errors}");
+        assert_eq!(errors.matches("error:").count(), 1, "{line:?}: {errors}");
+        assert!(!errors.contains("no/such"), "{line:?}: {errors}");
+    }
+}
+
+/// `ETHM_CHAIN` names what `--chain` can name.
+#[test]
+fn the_environment_names_several_chains_too() {
+    let user = User::on(BASE);
+    let ask = |line: &[&str], of_environment: Option<&str>| {
+        let mut command = user.command(line);
+        command.env("ETHM_RPC_HOODI", format!("fixture:{}", HOODI_BLOCK.1));
+        command.envs(of_environment.map(|it| ("ETHM_CHAIN", it)));
+        let output = command.output().unwrap();
+        (output.status.code().unwrap(), output.stdout)
+    };
+    let flag = ask(&["show", "latest", "--chain", "hoodi,base"], None);
+    assert_eq!(flag.0, 0);
+    assert_eq!(ask(&["show", "latest"], Some("hoodi,base")), flag);
+    // A flag goes before it.
+    let one = ask(&["show", "latest", "--chain", "base"], None);
+    let named = ["show", "latest", "--chain", "base"];
+    assert_eq!(ask(&named, Some("hoodi,base")), one);
+    for (line, chains) in [("latest", "hoodi,nowhere"), ("latest", ",")] {
+        assert_eq!(ask(&["show", line], Some(chains)).0, 2, "{chains}");
+    }
+    assert_eq!(ask(&["tail", "USDC"], Some("hoodi,base")).0, 2);
 }
 
 /// A chain that fails takes nothing from the one that answers.

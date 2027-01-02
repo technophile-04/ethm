@@ -110,6 +110,15 @@ impl Failure {
         Self::new(5, "not_available", &message, "check the path")
     }
 
+    /// How grave it is among those of several chains, the gravest first: a check
+    /// that failed, then a policy, then what could not be answered. What a node
+    /// does not have comes last.
+    pub(crate) fn rank(&self) -> usize {
+        const GRAVEST: [u8; 6] = [4, 3, 1, 2, 6, 5];
+        let at = GRAVEST.iter().position(|exit| *exit == self.exit);
+        at.unwrap_or(GRAVEST.len())
+    }
+
     /// Whether a JSON answer holds the error alone. Data that failed a check
     /// is not handed to a program that may not read `ok`.
     pub(crate) fn withholds(&self) -> bool {

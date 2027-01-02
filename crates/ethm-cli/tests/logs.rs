@@ -5,7 +5,12 @@ mod common;
 #[path = "../../ethm-providers/src/served.rs"]
 mod served;
 
-use std::{fs, thread, time::Duration};
+use std::{
+    fs,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::Duration,
+};
 
 use common::{Ran, User, root};
 use serde_json::{Value, json};
@@ -284,6 +289,102 @@ fn first_transfer(block: &mut Value) -> &mut Value {
         .flat_map(|it| it["logs"].as_array_mut().unwrap());
     logs.find(|it| it["address"] == USDC && it["topics"][0] == TRANSFER)
         .unwrap()
+}
+
+const ALICE: &str = "0x0000000000000000000000000000000000000a11";
+/// The newest block of the made-up chain.
+const NEWEST: u64 = 100;
+
+/// A made-up node, and no recording: a chain where each block moves one token
+/// to Alice. Like some public nodes it gives the logs of one block at a time
+/// when no contract is named. After so many blocks it has no time for anybody.
+fn soon_busy(gives: usize) -> Served {
+    let hash = |of: u64| format!("0x{of:064x}");
+    let gave = AtomicUsize::new(0);
+    Served::by(move |_, body| {
+        let asked: Value = serde_json::from_slice(body).unwrap();
+        let number = |it: &Value| match it.as_str().unwrap() {
+            "latest" => NEWEST,
+            "finalized" => NEWEST - 64,
+            it => u64::from_str_radix(&it[2..], 16).unwrap(),
+        };
+        let word = |of: &str| format!("0x{:0>64}", &of[2..]);
+        let transfer = |at: u64| {
+            json!({ "address": USDC, "topics": [TRANSFER, word(USDC), word(ALICE)],
+                "data": hash(1_000_000), "blockNumber": format!("{at:#x}"),
+                "blockHash": hash(at), "transactionHash": hash(at), "transactionIndex": "0x0",
+                "logIndex": "0x0", "removed": false })
+        };
+        let one = |call: &Value| {
+            let refused = |code: i64, message: &str| {
+                json!({ "jsonrpc": "2.0", "id": call["id"],
+                    "error": { "code": code, "message": message } })
+            };
+            let params = &call["params"];
+            let result = match call["method"].as_str().unwrap() {
+                "eth_chainId" => json!("0x1"),
+                "eth_getBlockByNumber" | "eth_getBlockByHash" => {
+                    let at = number(&params[0]);
+                    json!({ "number": format!("{at:#x}"), "hash": hash(at),
+                        "parentHash": hash(at - 1), "timestamp": format!("{:#x}", at * 12),
+                        "gasUsed": "0x0", "gasLimit": "0x1", "miner": ALICE, "transactions": [] })
+                }
+                "eth_getLogs" => {
+                    let filter = &params[0];
+                    let (from, to) = (number(&filter["fromBlock"]), number(&filter["toBlock"]));
+                    if from != to {
+                        return refused(-32701, "Please specify an address in your request");
+                    }
+                    // Alice only ever gets some.
+                    match filter["topics"][1].is_null() {
+                        false => json!([]),
+                        true if gave.fetch_add(1, Ordering::Relaxed) < gives => {
+                            json!([transfer(to)])
+                        }
+                        true => return refused(-32005, "Rate limit exceeded."),
+                    }
+                }
+                "eth_getCode" => json!("0x60"),
+                "eth_getStorageAt" => json!(hash(0)),
+                "eth_getBalance" | "eth_getTransactionCount" => json!("0x0"),
+                _ => return refused(3, "execution reverted"),
+            };
+            json!({ "jsonrpc": "2.0", "id": call["id"], "result": result })
+        };
+        let said = match asked.as_array() {
+            Some(all) => all.iter().map(one).collect(),
+            None => one(&asked),
+        };
+        (200, said.to_string())
+    })
+}
+
+/// An answer about some of the blocks says which ones it is not about, and why.
+/// That the list has as many as it holds is another reason, and not this one.
+#[test]
+fn logs_of_some_of_the_blocks_say_which_are_missing() {
+    let node = soon_busy(18);
+    let mut user = User::on(("mainnet", ""));
+    user.rpc = node.url.clone();
+    let line = ["logs", "Transfer", "--involving", ALICE, "--last", "20"];
+    let ran = user.run(&[&line[..], &["--json"]].concat());
+    assert_eq!(ran.code, 0, "{}", ran.shown());
+    let data = &ran.json()["data"];
+    // The newest eighteen of the twenty.
+    assert_eq!(
+        (&data["count"], &data["blocks"]["from"]),
+        (&json!(18), &json!("83"))
+    );
+    let stopped = data["stopped"]["text"].as_str().unwrap_or_default();
+    assert!(stopped.contains("too often"), "{data}");
+
+    let node = soon_busy(18);
+    user.rpc = node.url.clone();
+    let text = user.text(&[&line[..], &["--session", "two"]].concat());
+    let missing = text.lines().find(|it| it.starts_with("!!")).unwrap();
+    assert!(missing.contains("blocks 81..82 were not read"), "{text}");
+    assert!(missing.contains("too often"), "{text}");
+    assert!(!missing.contains("cut at"), "{text}");
 }
 
 #[test]

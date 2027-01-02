@@ -193,7 +193,10 @@ impl Command<'_> {
             let to = transaction.to.as_slice();
             let named = self.settled(|command| command.names_around(to, logs.iter()));
             let named = named.and_then(|named| {
-                self.settle_delegate(transaction.to, selector)?;
+                let emits = logs.iter().any(|it| Some(it.address) == transaction.to);
+                if selector.is_some() || emits {
+                    self.settle_delegate(transaction.to, selector)?;
+                }
                 Ok(named)
             });
             (again.map(|it| it.join()), named)
@@ -313,18 +316,20 @@ impl Command<'_> {
     }
 
     /// Learns the contract whose code a wallet runs, so that the function of it
-    /// has its name.
+    /// has its name, and so have its events.
     fn settle_delegate(
         &mut self,
         to: Option<Address>,
         selector: Option<FixedBytes<4>>,
     ) -> Result<(), QueryError> {
-        let delegate = to.and_then(|to| self.wallets.get(&to).copied().flatten());
-        if let (Some(delegate), Some(selector)) = (delegate, selector) {
-            self.wants(delegate, Some(FunctionName::Selector(selector)));
-            self.settle(&[delegate])?;
+        let behind = self.delegates_of(to.as_slice());
+        for delegate in &behind {
+            self.wants(*delegate, selector.map(FunctionName::Selector));
         }
-        Ok(())
+        match behind.is_empty() {
+            true => Ok(()),
+            false => self.settle(&behind),
+        }
     }
 }
 

@@ -854,10 +854,21 @@ impl Command<'_> {
     }
 
     /// The contract whose code runs when an address is called: the one there,
-    /// or the one that a wallet delegates to.
+    /// or the one that a wallet delegates to. None when the question gives the
+    /// account other code, for that runs then and not what it delegates to.
     pub(crate) fn runs_at(&self, address: Address) -> Option<Arc<Contract>> {
+        if self.has_other_code(address) {
+            return None;
+        }
         let delegate = self.wallets.get(&address).copied().flatten();
         self.contract(delegate.unwrap_or(address))
+    }
+
+    /// The contracts whose code these run as wallets, of those that were looked
+    /// at.
+    pub(crate) fn delegates_of(&self, accounts: &[Address]) -> Vec<Address> {
+        let behind = accounts.iter().filter_map(|it| *self.wallets.get(it)?);
+        behind.collect()
     }
 
     /// What is known of a contract, unless it runs code that the question

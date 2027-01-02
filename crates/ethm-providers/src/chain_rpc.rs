@@ -361,9 +361,11 @@ mod tests {
     /// does.
     #[test]
     fn an_error_with_a_status_of_the_server_is_about_the_moment() {
-        let down = Failure::Unreachable("Service unavailable".into());
+        let down = |said: &str| Failure::Unreachable(said.into());
+        const LATER: &str = "Archive temporarily unavailable, try again later";
         for (code, message, expected) in [
-            (-32603, "Service unavailable", down),
+            (-32603, "Service unavailable", down("Service unavailable")),
+            (-32000, LATER, down(LATER)),
             (-32601, "method not found", Failure::Unsupported),
             (-32000, "missing trie node 0xab", Failure::TooOld),
         ] {

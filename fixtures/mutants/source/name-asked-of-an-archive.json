@@ -1,0 +1,9 @@
+{
+  "about": "Who looks up a name asks the archives behind the node too.",
+  "file": "crates/ethm-providers/src/names/ens.rs",
+  "find": "        let rpc = Arc::new(rpc.alone());\n",
+  "replace": "",
+  "package": "ethm-providers",
+  "test": "archives",
+  "caught_by": "a_name_is_asked_of_no_archive"
+}

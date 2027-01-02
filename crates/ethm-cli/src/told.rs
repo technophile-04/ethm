@@ -358,6 +358,10 @@ fn hex(bytes: &[u8]) -> Line {
 fn plain(value: &Value, room: Room) -> Line {
     match value {
         Value::Uint(number) if room == Room::Whole => grouped(&number.to_string()).into(),
+        // A long one is rounded where there is no room.
+        Value::Uint(number) if *number != U256::MAX => {
+            Line::new().either(words::number(*number), grouped(&number.to_string()))
+        }
         Value::Address(account) => ends(*account),
         Value::Bytes(bytes) if bytes.len() > WHOLE_BYTES => Line::new().either(
             format!("{} ({} bytes)", words::raw(bytes), bytes.len()),
@@ -366,17 +370,20 @@ fn plain(value: &Value, room: Room) -> Line {
         Value::Bytes(bytes) if room == Room::Whole => bytes.to_string().into(),
         Value::Bytes(bytes) if !bytes.is_empty() => hex(bytes),
         Value::List(all) => {
-            let shown = all.iter().take(why::IN_LINE);
             // How long each of several is would hide what they are.
             let one = |it: &Value| match it {
                 Value::Bytes(bytes) if bytes.len() > WHOLE_BYTES => hex(bytes),
                 it => plain(it, room),
             };
-            let mut shown: Vec<Line> = shown.map(one).collect();
-            if all.len() > why::IN_LINE {
-                shown.push(format!("… {} in all", all.len()).into());
+            let (first, more) = all.split_at(all.len().min(why::IN_LINE));
+            let line = Line::from("[").then(joined(first.iter().map(one).collect(), ", "));
+            if more.is_empty() {
+                return line.text("]");
             }
-            Line::from("[").then(joined(shown, ", ")).text("]")
+            let more = more.iter().map(|it| Line::from(", ").then(one(it)));
+            more.fold(line, |line, it| line.then(it.only_in_full()))
+                .either(format!(", … {} in all", all.len()), "")
+                .text("]")
         }
         Value::Tuple(fields) => {
             let fields = fields.iter().map(|it| output(it, room)).collect();

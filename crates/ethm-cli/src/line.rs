@@ -141,6 +141,18 @@ impl Line {
         self.either(text::short(hash), hash.to_string())
     }
 
+    /// What is in a card that is printed whole, and left out of every other.
+    /// It has no handle, for one that nobody sees is not given.
+    pub(crate) fn only_in_full(mut self) -> Self {
+        for span in &mut self.0 {
+            if let Span::Text { text, whole, .. } = span {
+                let text = std::mem::take(text);
+                whole.get_or_insert(text);
+            }
+        }
+        self
+    }
+
     /// The same line with nothing cut to its ends.
     fn in_full(mut self) -> Self {
         for span in &mut self.0 {

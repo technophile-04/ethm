@@ -557,7 +557,8 @@ pub(crate) fn says_later(status: u16, code: &Value, message: &str) -> bool {
 }
 
 /// Whether an error says that the node does not keep state from so long ago.
-/// No standard gives this a code, and each client has its own words for it.
+/// No standard gives this a code, and each client has its own words for it. One
+/// that says to try again is not about what is kept, whatever it names.
 pub(crate) fn says_too_old(code: &Value, message: &str) -> bool {
     const WORDS: [&str; 6] = [
         // Reth, and the public nodes that run it.
@@ -571,8 +572,10 @@ pub(crate) fn says_too_old(code: &Value, message: &str) -> bool {
         "pruned",
         "state is not available",
     ];
+    const PASSING: [&str; 2] = ["temporarily", "try again"];
     let message = message.to_ascii_lowercase();
-    code.as_i64() == Some(4444) || WORDS.iter().any(|word| message.contains(word))
+    let has = |words: &[&str]| words.iter().any(|word| message.contains(word));
+    code.as_i64() == Some(4444) || (has(&WORDS) && !has(&PASSING))
 }
 
 /// Whether an error is about how much was asked for in one request.
@@ -835,6 +838,7 @@ mod tests {
             (-32000, "header not found"),
             (-32601, "the method eth_getBlockAccessList does not exist"),
             (-32005, "daily request count exceeded"),
+            (-32000, "Archive temporarily unavailable, try again later"),
         ] {
             assert!(!says_too_old(&json!(code), message), "{message}");
         }

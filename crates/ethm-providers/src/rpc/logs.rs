@@ -17,7 +17,7 @@ use super::{Answer, Rpc, Said, held, state::block_head};
 use crate::{
     answers::{BlockRange, BlockRef, Log, Receipt},
     chain_rpc::{RpcCall, RpcError},
-    endpoint::is_over_in,
+    endpoint::{OUT_OF_TIME, is_over_in},
     failure::{Failure, RpcFailure, most_blocks, wants_a_contract},
     ordered::OrderedLogs,
 };
@@ -73,8 +73,8 @@ pub struct NewestLogs {
     /// The first block that they are all of. It is a later one than the first
     /// of the range when the older ones were left out.
     pub from: u64,
-    /// Why the older ones were left out, when the node did not give them. None
-    /// when these were enough, or all.
+    /// Why the older ones were left out, when the node did not give them or
+    /// there was no time for them. None when these were enough, or all.
     pub stopped: Option<RpcFailure>,
 }
 
@@ -157,12 +157,13 @@ impl Rpc {
             let after = found.range(newest_open.saturating_add(1)..);
             let has = after.clone().map(|(_, logs)| logs.len()).sum::<usize>();
             let has_some = after.clone().next().is_some();
-            if has_some
-                && (stopped.is_some()
-                    || enough.is_late()
-                    || enough.logs.is_some_and(|most| has > most)
-                    || enough.parts.is_some_and(|most| found.len() >= most))
-            {
+            let has_enough = enough.logs.is_some_and(|most| has > most)
+                || enough.parts.is_some_and(|most| found.len() >= most);
+            if stopped.is_none() && !has_enough && enough.is_late() {
+                let late = RpcError::Silent(OUT_OF_TIME.into());
+                stopped = Some(self.failed(METHOD, &late));
+            }
+            if has_some && (stopped.is_some() || has_enough) {
                 // That it takes more at once was not seen.
                 if width != u64::MAX {
                     known.store(width, Ordering::Relaxed);
@@ -201,7 +202,8 @@ impl Rpc {
             });
             let has_head = head.is_some();
             let turn = is_slow.then(|| held(&self.widths.turn));
-            let said = self.send(head.into_iter().chain(calls).collect());
+            let calls: Vec<RpcCall> = head.into_iter().chain(calls).collect();
+            let said = self.send(&calls);
             drop(turn);
             let mut said = said.into_iter();
             if has_head {
@@ -304,10 +306,9 @@ impl Rpc {
             params: json!([filter.request(asked[*at])]),
         });
         let calls: Vec<RpcCall> = calls.collect();
-        for (at, (came, by)) in gone.into_iter().zip(self.ask_archives(&calls, |_, _| true)) {
-            let is_too_wide = |it: &RpcError| Failure::of(METHOD, it) == Failure::RangeTooWide;
-            if by.is_some() || came.as_ref().err().is_some_and(is_too_wide) {
-                said[at] = came;
+        for (at, came) in gone.into_iter().zip(self.ask_archives(&calls, |_, _| true)) {
+            if let Some(came) = came {
+                said[at] = came.map(|it| it.json);
             }
         }
         said
@@ -350,7 +351,8 @@ impl Rpc {
             params: json!([U64::from(number)]),
         });
         let mut found: Vec<Vec<Log>> = Vec::new();
-        for (number, said) in (range.from..).zip(self.send(calls.collect())) {
+        let calls: Vec<RpcCall> = calls.collect();
+        for (number, said) in (range.from..).zip(self.send(&calls)) {
             let said = said.map_err(|error| self.failed(RECEIPTS, &error))?;
             let receipts: Vec<Receipt> = self.read_as(RECEIPTS, &said, "that block's receipts")?;
             let is_its = |it: &Receipt| {
@@ -436,6 +438,9 @@ impl NewestLogs {
         let out = self.logs.iter().take_while(|it| is_out(it)).count();
         if let Some(log) = out.checked_sub(1).and_then(|at| self.logs.get(at)) {
             self.from = log.block_number.to::<u64>() + 1;
+            // These were given. That there are enough is why they are left out,
+            // whatever became of those before them.
+            self.stopped = None;
         }
         self.logs.drain(..out);
         self

@@ -368,6 +368,13 @@ impl Chain {
                     }
                 }
             }
+            // Each is run on its own, and none emits.
+            "eth_simulateV1" => {
+                let calls = params[0]["blockStateCalls"][0]["calls"].as_array();
+                let one = |_: &Value| json!({ "returnData": "0x", "gasUsed": "0x5208", "status": "0x1", "logs": [] });
+                let calls: Vec<Value> = calls.unwrap().iter().map(one).collect();
+                json!([{ "calls": calls }])
+            }
             // What it says only spares round trips.
             "eth_createAccessList" => {
                 return Err(RpcError::Refused {

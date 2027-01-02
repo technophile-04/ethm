@@ -1,20 +1,20 @@
 //! Transactions that are looked for by their sender or their hash.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use alloy_primitives::{Address, B256, U64};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{json, value::RawValue};
 
-use super::{Answer, Head, Rpc, RpcCall, Said, held, is_behind};
+use super::{Answer, By, Head, Rpc, RpcCall, RpcError, Said, Served, held};
 use crate::{
     answers::{Block, BlockRange, BlockRef, Mined, Receipt, Transaction},
     cache::Past,
     failure::{Failure, RpcFailure},
 };
 
-const BY_HASH: &str = "eth_getTransactionByHash";
-const RECEIPT: &str = "eth_getTransactionReceipt";
+pub(super) const BY_HASH: &str = "eth_getTransactionByHash";
+pub(super) const RECEIPT: &str = "eth_getTransactionReceipt";
 
 /// How many blocks back one is that no node lags behind.
 const RECENT: u64 = 64;
@@ -34,27 +34,31 @@ impl Rpc {
             method: METHOD,
             params: json!([account, U64::from(*number)]),
         };
-        // The node was seen to have no state from so long ago, so it would only
-        // say that again.
+        // In this command the node said that it has no state from so long ago,
+        // so it would only say that again.
         let (old, new): (Vec<u64>, Vec<u64>) =
             blocks.iter().partition(|it| self.archives.has_gone(**it));
-        let head = *held(&self.head);
-        let behind =
-            |call: &RpcCall, said: &Said| head.is_some_and(|head| is_behind(call, said, head));
-        let mut said = self.ask_archives(&old.iter().map(call).collect::<Vec<_>>(), |_, _| true);
-        said.extend(match new.is_empty() {
+        let of_old = self.ask_archives(&old.iter().map(call).collect::<Vec<_>>(), |_, _| true);
+        let of_new = match new.is_empty() {
             true => Vec::new(),
-            false => self.send_by(&new.iter().map(call).collect::<Vec<_>>(), behind),
-        });
+            false => self.serve(&new.iter().map(call).collect::<Vec<_>>()),
+        };
         let mut all = BTreeMap::new();
-        for (at, (number, (said, by))) in old.iter().chain(&new).zip(said).enumerate() {
-            if by.is_some() {
+        let said = of_old.into_iter().chain(of_new.into_iter().map(Some));
+        for (number, said) in old.iter().chain(&new).zip(said) {
+            let by = match &said {
+                Some(Ok(served)) => served.by,
+                _ => By::Node,
+            };
+            if by != By::Node {
                 self.archives.is_gone(*number);
             }
-            // None of the archives had it, and the node does not either.
-            let said = match at < old.len() && by.is_none() {
-                true => Err(self.too_old(METHOD)),
-                false => self.heard::<U64>(METHOD, said).map(|nonce| nonce.to()),
+            let said = match said {
+                // None of the archives had it, and the node does not either.
+                None => Err(self.too_old(METHOD)),
+                Some(said) => self
+                    .heard::<U64>(METHOD, said.map(|it| it.json))
+                    .map(|nonce| nonce.to()),
             };
             all.insert(*number, (said, self.who(by).node()));
         }
@@ -64,13 +68,24 @@ impl Rpc {
 
     /// Blocks with their transactions, in one round trip.
     pub fn blocks(&self, numbers: &[u64]) -> Vec<Answer<Block>> {
+        let blocks = self.blocks_by(numbers).into_iter();
+        blocks.map(|it| it.map(|(block, _)| block)).collect()
+    }
+
+    /// The same, each with the name of who said it.
+    pub(crate) fn blocks_by(&self, numbers: &[u64]) -> Vec<Answer<(Block, String)>> {
         const METHOD: &str = "eth_getBlockByNumber";
         let calls = numbers.iter().map(|number| RpcCall {
             method: METHOD,
             params: json!([U64::from(*number), true]),
         });
-        let said = self.send(calls.collect()).into_iter();
-        said.map(|said| self.heard(METHOD, said)).collect()
+        let said = self.serve(&calls.collect::<Vec<_>>()).into_iter();
+        let one = |said: Result<Served, RpcError>| {
+            let said = said.map_err(|error| self.failed(METHOD, &error))?;
+            let block = self.read_as(METHOD, &said.json, "it")?;
+            Ok((block, self.who(said.by).node()))
+        };
+        said.map(one).collect()
     }
 
     /// The first block that is no older than `time`, up to `head`. Each round
@@ -125,14 +140,14 @@ impl Rpc {
             method: METHOD,
             params: json!([U64::from(*number), false]),
         });
-        let said = self.send(calls.collect()).into_iter();
+        let said = self.send(&calls.collect::<Vec<_>>()).into_iter();
         said.map(|said| self.heard::<Said>(METHOD, said).map(|it| it.timestamp.to()))
             .collect()
     }
 
     /// What came of transactions that are in one of the last blocks, in one
     /// round trip. Who answers may not have that block yet. Some say then that
-    /// it is too old, for they know of no newer one.
+    /// it is too old, for they know of no newer one. So no archive is asked.
     pub fn receipts(&self, hashes: &[B256]) -> Vec<Answer<Receipt>> {
         const METHOD: &str = "eth_getTransactionReceipt";
         if hashes.is_empty() {
@@ -146,7 +161,7 @@ impl Rpc {
             Ok(said) => said.get() == "null",
             Err(error) => Failure::of(METHOD, error) == Failure::TooOld,
         };
-        let said = self.send_while(calls.collect(), behind).into_iter();
+        let said = self.send_own(&calls.collect::<Vec<_>>(), behind);
         let one = |(hash, said): (&B256, _)| {
             let receipt: Receipt = self.heard(METHOD, said)?;
             match receipt.transaction_hash == *hash && receipt.has_its_own_logs() {
@@ -182,40 +197,37 @@ impl Rpc {
                 params: json!([hash]),
             })
         };
-        let mut said = self.send(hashes.iter().flat_map(of).collect()).into_iter();
+        let calls: Vec<RpcCall> = hashes.iter().flat_map(of).collect();
+        let mut said = self.serve(&calls).into_iter();
         let mut next = || said.next().expect("each call has an answer");
-        let one = |hash: &B256| -> Answer<(Transaction, Option<Receipt>)> {
+        let one = |hash: &B256| {
             let (transaction, receipt) = (next(), next());
             let sent = self.heard_sent(*hash, transaction, receipt)?;
-            if let (sent, None) = &sent
-                && let Some(((block, _), _)) = sent.0.place()
+            // Nothing can change what is final.
+            let of_receipt = sent.receipt.as_ref().map(|(it, _)| it.block_number);
+            let of_sent = sent.transaction.0.place().map(|((block, _), _)| block);
+            if let Some(block) = of_receipt.or(of_sent)
                 && self.is_known_final(block.to())
             {
-                self.keep_of(*hash, "transaction", &sent.1);
-            }
-            if let (sent, Some((receipt, said))) = &sent {
-                let is_its = receipt.transaction_hash == *hash
-                    && receipt.from == sent.0.from
-                    && receipt.has_its_own_logs();
-                if !is_its {
-                    return Err(self.odd(RECEIPT, "it is not of that transaction"));
+                self.keep_of(*hash, "transaction", &sent.transaction.1);
+                if let Some((_, said)) = &sent.receipt {
+                    self.keep_of(*hash, "receipt", said);
                 }
-                self.keep_final(receipt.block_number.to(), *hash, &sent.1, said);
             }
-            let ((transaction, _), receipt) = sent;
-            Ok((transaction, receipt.map(|it| it.0)))
+            Ok(sent)
         };
-        let sent: Vec<Answer<(Transaction, Option<Receipt>)>> = hashes.iter().map(one).collect();
+        let sent: Vec<Answer<HeardSent>> = hashes.iter().map(one).collect();
         let without = sent.iter().filter_map(|it| match it {
-            Ok((transaction, None)) => Some(transaction),
+            Ok(it) if it.receipt.is_none() => Some(&it.transaction.0),
             _ => None,
         });
         let without: Vec<&Transaction> = without.collect();
         let mut old: BTreeMap<B256, Receipt> = BTreeMap::new();
         let found = self.old_receipts(&without).into_iter().flatten();
         old.extend(found.map(|it| (it.transaction_hash, it)));
-        let whole = |it: Answer<(Transaction, Option<Receipt>)>| {
-            let (transaction, receipt) = it?;
+        let whole = |it: Answer<HeardSent>| {
+            let it = it?;
+            let (transaction, receipt) = (it.transaction.0, it.receipt.map(|it| it.0));
             let receipt = receipt.or_else(|| old.remove(&transaction.hash));
             match receipt {
                 Some(receipt) => Ok(Mined {
@@ -223,52 +235,68 @@ impl Rpc {
                     receipt,
                 }),
                 // It is in an old block, and what came of it is there no more.
-                None if self.is_old(&transaction) => Err(self.too_old(RECEIPT)),
+                None if it.is_gone || self.is_old(&transaction) => Err(self.too_old(RECEIPT)),
                 None => Err(self.odd(RECEIPT, "it does not have it")),
             }
         };
         sent.into_iter().map(whole).collect()
     }
 
-    /// A transaction and its receipt as they were served, and read. There is no
-    /// receipt where the node has none.
-    fn heard_sent(
+    /// Reads what was said of a transaction and of its receipt, each held to the
+    /// other. That the receipt is gone is no more and no less than that there
+    /// is none: the transaction stays where the node said that it is.
+    pub(super) fn heard_sent(
         &self,
         hash: B256,
-        transaction: Said,
-        receipt: Said,
-    ) -> Answer<(As<Transaction>, Option<As<Receipt>>)> {
+        transaction: Result<Served, RpcError>,
+        receipt: Result<Served, RpcError>,
+    ) -> Answer<HeardSent> {
+        let of_another =
+            |other: B256| format!("asked of transaction {hash}, it answered of {other}");
         let said = transaction.map_err(|error| self.failed(BY_HASH, &error))?;
-        let transaction: Transaction = self.read_as(BY_HASH, &said, "it")?;
+        let transaction: Transaction = self.read_as(BY_HASH, &said.json, "that transaction")?;
         if transaction.hash != hash {
-            return Err(self.odd(RECEIPT, "it is not of that transaction"));
+            return Err(self.odd(BY_HASH, &of_another(transaction.hash)));
         }
-        let of_receipt = receipt.map_err(|error| self.failed(RECEIPT, &error))?;
-        let receipt = match of_receipt.get() {
-            "null" => None,
-            _ => Some((self.read_as(RECEIPT, &of_receipt, "it")?, of_receipt)),
+        if !transaction.is_placed_or_not() {
+            return Err(self.odd(BY_HASH, "it says a part of where that transaction is"));
+        }
+        let transaction = (transaction, said);
+        let none = |is_gone| HeardSent {
+            transaction: transaction.clone(),
+            receipt: None,
+            is_gone,
         };
-        Ok(((transaction, said), receipt))
+        let said = match receipt.map_err(|error| self.failed(RECEIPT, &error)) {
+            Err(failed) if failed.failure == Failure::TooOld => return Ok(none(true)),
+            Ok(said) if said.json.get() == "null" => return Ok(none(false)),
+            said => said?,
+        };
+        let receipt: Receipt = self.read_as(RECEIPT, &said.json, "that receipt")?;
+        if receipt.transaction_hash != hash {
+            return Err(self.odd(RECEIPT, &of_another(receipt.transaction_hash)));
+        }
+        if !receipt.is_of(&transaction.0) {
+            return Err(self.odd(RECEIPT, "it is not of the block and the sender that it has"));
+        }
+        Ok(HeardSent {
+            transaction,
+            receipt: Some((receipt, said)),
+            is_gone: false,
+        })
     }
 
     /// What the archives have of transactions whose receipt the node does not
     /// have any more. Only one that is in a block has a receipt, and only the
-    /// receipt of that very block is of it.
+    /// receipt of that very block is of it. This is the one way in for a receipt
+    /// of an archive.
     pub(super) fn old_receipts(&self, of: &[&Transaction]) -> Vec<Option<Receipt>> {
-        let is_its = |sent: &Transaction, receipt: &Receipt| {
-            let place = (
-                (receipt.block_number, receipt.block_hash),
-                receipt.transaction_index,
-            );
-            receipt.transaction_hash == sent.hash
-                && receipt.from == sent.from
-                && sent.place() == Some(place)
-                && receipt.has_its_own_logs()
-        };
+        let is_its =
+            |sent: &Transaction, receipt: &Receipt| sent.place().is_some() && receipt.is_of(sent);
         let mut found: BTreeMap<B256, Receipt> = BTreeMap::new();
         for sent in of {
             for archive in self.archives.nodes() {
-                let kept: Option<Receipt> = archive.kept_of(sent.hash, "receipt");
+                let kept: Option<Receipt> = archive.own_of(sent.hash, "receipt");
                 if let Some(receipt) = kept.filter(|it| is_its(sent, it)) {
                     self.archives.note(archive.node(), true);
                     found.insert(sent.hash, receipt);
@@ -291,15 +319,15 @@ impl Rpc {
                 both.is_some_and(|(receipt, sent)| is_its(sent, &receipt))
             };
             let said = self.ask_archives(&calls, is_it);
-            for (sent, (said, by)) in open.iter().zip(said) {
-                let (Some(_), Ok(said)) = (by, said) else {
+            for (sent, said) in open.iter().zip(said) {
+                let Some(Ok(said)) = said else {
                     continue;
                 };
-                let Ok(receipt) = serde_json::from_str::<Receipt>(said.get()) else {
+                let Ok(receipt) = serde_json::from_str::<Receipt>(said.json.get()) else {
                     continue;
                 };
                 if self.is_known_final(receipt.block_number.to()) {
-                    self.who(by).keep_of(sent.hash, "receipt", &said);
+                    self.keep_of(sent.hash, "receipt", &said);
                 }
                 found.insert(sent.hash, receipt);
             }
@@ -307,10 +335,15 @@ impl Rpc {
         of.iter().map(|it| found.remove(&it.hash)).collect()
     }
 
-    /// The newest block that the node says is final. It is asked once.
+    /// The newest block that the node says is final. It is asked once in a
+    /// command, for a daemon that lives for hours would keep nothing newer. What
+    /// it said before stands when it does not say: that stays final.
     pub(crate) fn finalized(&self) -> Option<u64> {
-        let known = *held(&self.last_final);
-        known.or_else(|| Some(self.head(BlockRef::Finalized).ok()?.number))
+        if !self.asked_final.swap(true, Ordering::Relaxed) {
+            // It is remembered with the head.
+            let _ = self.head(BlockRef::Finalized);
+        }
+        *held(&self.last_final)
     }
 
     /// Whether what is said of a block is kept from one command to the next.
@@ -322,17 +355,10 @@ impl Rpc {
         held(&self.last_final).is_some_and(|last| block <= last)
     }
 
-    /// Keeps a transaction and its receipt when nothing can change them.
-    fn keep_final(&self, block: u64, hash: B256, transaction: &RawValue, receipt: &RawValue) {
-        if self.is_known_final(block) {
-            self.keep_of(hash, "transaction", transaction);
-            self.keep_of(hash, "receipt", receipt);
-        }
-    }
-
     fn kept_mined(&self, hash: B256) -> Option<Mined> {
-        let transaction: Transaction = self.kept_of(hash, "transaction")?;
-        let own: Option<Receipt> = self.kept_of(hash, "receipt");
+        let transaction: Transaction = self.kept_by(|it| it.own_of(hash, "transaction"))?;
+        let own: Option<Receipt> = self.own_of(hash, "receipt");
+        let own = own.filter(|it| it.is_of(&transaction));
         let receipt = own.or_else(|| self.old_receipts(&[&transaction]).pop()?)?;
         Some(Mined {
             transaction,
@@ -340,16 +366,19 @@ impl Rpc {
         })
     }
 
-    fn kept_of<T: DeserializeOwned>(&self, transaction: B256, part: &str) -> Option<T> {
+    /// What is kept of a transaction by the word of this node, and of nobody
+    /// behind it.
+    fn own_of<T: DeserializeOwned>(&self, transaction: B256, part: &str) -> Option<T> {
         let said = self
             .cache()?
-            .of_transaction(&self.node(), transaction, part)?;
+            .of_transaction(&self.node(), self.chain?, transaction, part)?;
         serde_json::from_str(said.get()).ok()
     }
 
-    fn keep_of(&self, transaction: B256, part: &str, said: &RawValue) {
-        if let Some(cache) = self.cache() {
-            cache.keep_of_transaction(&self.node(), transaction, part, said);
+    fn keep_of(&self, transaction: B256, part: &str, said: &Served) {
+        let who = self.who(said.by);
+        if let (Some(cache), Some(chain)) = (who.cache(), who.chain) {
+            cache.keep_of_transaction(&who.node(), chain, transaction, part, &said.json);
         }
     }
 
@@ -382,11 +411,17 @@ impl Rpc {
         kept.collect()
     }
 
-    /// Keeps what one of them said, which is all of a block that is final.
-    pub(crate) fn keep_past(&self, node: &str, chain_id: u64, account: Address, past: &Past) {
-        if let Some(cache) = self.cache() {
-            cache.keep_of_account(node, chain_id, account, past);
-        }
+    /// Keeps what one of them said, which is all of a block that is final. It
+    /// says whether that is there for the next one who asks.
+    pub(crate) fn keep_past(
+        &self,
+        node: &str,
+        chain_id: u64,
+        account: Address,
+        past: &Past,
+    ) -> bool {
+        self.cache()
+            .is_some_and(|it| it.keep_of_account(node, chain_id, account, past))
     }
 
     /// Notes that something in the answer is by the word of one of the archives.
@@ -398,4 +433,13 @@ impl Rpc {
 }
 
 /// Something with how it was served.
-type As<T> = (T, Box<RawValue>);
+type As<T> = (T, Served);
+
+/// A transaction and its receipt, which is of it.
+pub(super) struct HeardSent {
+    pub(super) transaction: As<Transaction>,
+    /// None where the node has none.
+    pub(super) receipt: Option<As<Receipt>>,
+    /// Whether the node says that the receipt is gone.
+    is_gone: bool,
+}

@@ -412,6 +412,6 @@ impl NodeChoice {
                 expected
             }
         };
-        Ok((chain.profile(), rpc))
+        Ok((chain.profile(), rpc.on_chain(chain.0)))
     }
 }

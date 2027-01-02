@@ -4,6 +4,6 @@
   "find": "            stopped: logs.stopped.as_ref().map(ToString::to_string),\n",
   "replace": "            stopped: None,\n",
   "package": "ethm-cli",
-  "test": "told",
+  "test": "logs",
   "caught_by": "logs_of_some_of_the_blocks_say_which_are_missing"
 }

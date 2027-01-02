@@ -45,14 +45,20 @@ struct Paced {
 }
 
 impl Paced {
-    /// When the next request may start. It is counted from here on.
-    fn turn(&self) -> Instant {
+    /// How long to wait until the next request may start. None when that is
+    /// after `last_start`: then it does not start, and is not counted either.
+    /// Who asks next would wait for nothing.
+    fn turn(&self, last_start: Option<Instant>) -> Option<Duration> {
         let now = Instant::now();
         let mut paid = held(&self.paid);
         let from = paid.map_or(now, |paid| paid.max(now));
+        let start = from.checked_sub(EACH * (BURST - 1));
+        let wait = start.map_or(Duration::ZERO, |it| it.saturating_duration_since(now));
+        if is_over_in(wait, last_start) {
+            return None;
+        }
         *paid = Some(from + EACH);
-        from.checked_sub(EACH * (BURST - 1))
-            .map_or(now, |start| start.max(now))
+        Some(wait)
     }
 }
 
@@ -78,14 +84,18 @@ impl ChainRpc for Paced {
         let some: Vec<&[RpcCall]> = calls.chunks(BATCH).collect();
         let ask = |calls: &&[RpcCall]| {
             let none = |error: RpcError| vec![Err(error); calls.len()];
-            if is_over.load(Ordering::Relaxed) {
+            let too_much = || is_over.load(Ordering::Relaxed);
+            if too_much() {
                 return none(RpcError::Status(429));
             }
-            let wait = self.turn().saturating_duration_since(Instant::now());
-            if is_over_in(wait, last_start) {
+            let Some(wait) = self.turn(last_start) else {
                 return none(RpcError::Silent(OUT_OF_TIME.into()));
-            }
+            };
             thread::sleep(wait);
+            // One that went before can have been too much by now.
+            if too_much() {
+                return none(RpcError::Status(429));
+            }
             let said = self.node.send_until(calls, last_start);
             let too_often = |it: &Result<_, RpcError>| {
                 let error = it.as_ref().err();
@@ -107,8 +117,8 @@ pub(crate) struct Archives {
     nodes: Arc<Vec<Rpc>>,
     /// The one that had everything the last time.
     first: Arc<AtomicUsize>,
-    /// The newest block whose state the node was seen not to have. It is one
-    /// more than its number, and zero when none was seen.
+    /// The newest block whose state the node said in this command not to have.
+    /// It is one more than its number, and zero when there is none.
     gone: Arc<AtomicU64>,
     asked: Arc<Mutex<BTreeMap<String, bool>>>,
 }
@@ -144,6 +154,9 @@ impl Archives {
     pub(crate) fn for_command(&self) -> Self {
         Self {
             asked: Arc::default(),
+            // The node is asked first, each time. It can have more by now, and
+            // behind its name there can be another one.
+            gone: Arc::default(),
             ..self.clone()
         }
     }
@@ -171,7 +184,8 @@ impl Archives {
         *held(&self.asked).entry(node).or_default() |= answered;
     }
 
-    /// Whether the node was seen to have no state of a block so old.
+    /// Whether the node said in this command that it has no state from so long
+    /// ago.
     pub(crate) fn has_gone(&self, block: u64) -> bool {
         block < self.gone.load(Ordering::Relaxed)
     }
@@ -189,5 +203,53 @@ impl Archives {
 
     pub(crate) fn had_all(&self, at: usize) {
         self.first.store(at, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Takes a moment to say that it was asked too often.
+    #[derive(Default)]
+    struct TooOften(AtomicUsize);
+
+    impl ChainRpc for TooOften {
+        fn name(&self) -> String {
+            "https://archive.example".into()
+        }
+
+        fn is_public(&self) -> bool {
+            true
+        }
+
+        fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(20));
+            vec![Err(RpcError::Status(429)); calls.len()]
+        }
+    }
+
+    /// Requests that wait for their turn do not go out once one that went
+    /// before them was too much.
+    #[test]
+    fn what_waits_for_its_turn_is_not_sent_after_a_limit() {
+        let node = Arc::new(TooOften::default());
+        let paced = Paced {
+            node: node.clone(),
+            paid: Mutex::default(),
+        };
+        let call = RpcCall {
+            method: "eth_getLogs",
+            params: json!([]),
+        };
+        let said = paced.send(&vec![call; AT_ONCE + 2 * BATCH]);
+        assert_eq!(said.len(), AT_ONCE + 2 * BATCH);
+        let is_limit = |it: &Result<_, RpcError>| matches!(it, Err(RpcError::Status(429)));
+        assert!(said.iter().all(is_limit));
+        let sent = node.0.load(Ordering::Relaxed);
+        assert!(sent <= BURST as usize, "{sent}");
     }
 }

@@ -620,6 +620,8 @@ impl Globals {
             block: call.block.or(self.block),
             strict: self.strict.or(call.strict),
             verify: self.verify || call.verify,
+            // A tool gives both forms of an answer.
+            json: false,
             delta: call.delta || self.delta,
             all: self.all || (call.all && self.max_chars.is_none()),
             ..self.clone()

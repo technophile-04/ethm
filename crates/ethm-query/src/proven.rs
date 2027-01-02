@@ -654,6 +654,9 @@ impl<'a> Proving<'a> {
             let named = self.sources(account, &identity, at);
             (named, joined(recent), joined(token), joined(storage))
         });
+        // A proof that does not pass is no proof that is missing. So it goes
+        // before what the node does not have, for which its word would do.
+        let has_storage = has_storage?;
         let Sources {
             source,
             proxy_source,
@@ -705,7 +708,7 @@ impl<'a> Proving<'a> {
             name,
             balance: self.state.balance(account, at)?,
             identity,
-            has_storage: has_storage?,
+            has_storage,
             source: source.as_deref().map(source_line),
             proxy_source: proxy_source.as_deref().map(source_line),
             source_problem: self.problem(),

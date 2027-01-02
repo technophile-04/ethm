@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use alloy_primitives::{Address, B256, U256, U512, address, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, U512, address, keccak256};
 use common::{
     engine,
     node::{Chain, Contract, Sources as Names, transfer},
@@ -23,7 +23,7 @@ use ethm_providers::{
 use ethm_query::{
     Answer, BlockAt, BlocksAsked, Data, DecodedEvent, Engine, Flow, Found, Group, GroupKey,
     HandleError, Handles, Last, LogsAsked, LogsCard, LogsForm, MOST_EVENTS, Meant, Money,
-    NamedView, NoHandles, QueryError, Reading, Shown, Sources, TailAsked, Target,
+    NamedView, NoHandles, QueryError, Reading, Shown, Sources, TailAsked, Target, TriedCard,
 };
 use ethm_views::Value;
 use questions::{About, FEW, by, logs, newest};
@@ -345,8 +345,13 @@ fn chain(blocks: usize) -> (Arc<Chain>, Engine) {
 }
 
 fn engine_over(rpc: Arc<dyn ChainRpc>) -> Engine {
+    engine_of(ChainId(1), rpc)
+}
+
+fn engine_of(id: ChainId, rpc: Arc<dyn ChainRpc>) -> Engine {
     const TOKEN: &str = "event Transfer(address indexed from, address indexed to, uint256 value)";
-    const OTHER: &str = "event Noted(uint256 indexed which, string note, address who); \
+    const OTHER: &str = "function poke(uint256 times); \
+        event Noted(uint256 indexed which, string note, address who); \
         event Named(string indexed name)";
     let names = Names(vec![
         (b"one"[..].into(), "One", TOKEN, NameOrigin::Exact),
@@ -354,7 +359,7 @@ fn engine_over(rpc: Arc<dyn ChainRpc>) -> Engine {
         (b"thing"[..].into(), "Thing", OTHER, NameOrigin::Exact),
     ]);
     Engine::new(Sources {
-        chain: ChainId(1).profile(),
+        chain: id.profile(),
         rpc: Arc::new(Rpc::new(rpc, None)),
         abis: Arc::new(AbiLookup::new(
             Vec::new(),
@@ -362,7 +367,7 @@ fn engine_over(rpc: Arc<dyn ChainRpc>) -> Engine {
             vec![Box::new(names)],
             None,
         )),
-        labels: Labels::open(1, None, None).unwrap(),
+        labels: Labels::open(id.0, None, None).unwrap(),
         ens: None,
         web: None,
     })
@@ -1159,8 +1164,9 @@ fn an_event_is_looked_at_by_its_handle() {
     }
 
     // The transaction is in another block since, and its event is another one.
-    chain.change(hash, |_, receipt| {
+    chain.change(hash, |transaction, receipt| {
         let other = json!(B256::repeat_byte(9));
+        transaction["blockHash"] = other.clone();
         for log in receipt["logs"].as_array_mut().unwrap() {
             log["blockHash"] = other.clone();
         }
@@ -1171,6 +1177,143 @@ fn an_event_is_looked_at_by_its_handle() {
         matches!(gone, QueryError::Handle(HandleError::Gone(_))),
         "{gone}"
     );
+}
+
+/// A small chain on which Alice is a wallet that runs the code of a contract.
+fn with_a_delegate(chain: &Chain) {
+    let code = [&[0xef, 0x01, 0x00][..], THING.as_slice()].concat();
+    chain.next([(ALICE, Contract::new(&code))]);
+}
+
+/// The code that a wallet runs emits by the address of the wallet. So the event
+/// has the name that the code gives it, in a list and in its transaction.
+#[test]
+fn an_event_of_a_wallet_is_read_by_the_code_it_runs() {
+    let (chain, engine) = chain(1);
+    with_a_delegate(&chain);
+    let (_, topics, data) = noted(7, "hello", BOB);
+    let hash = chain.emit(1, BOB, ALICE, &[(ALICE, topics, data)]);
+    let asked = with(&[&ALICE.to_string(), "Noted"], &[("which", "7")]);
+    let listed = events(ask(&engine, &asked)).remove(0);
+    let Data::Transaction(card) = questions::show(&engine, &hash.to_string()).unwrap().data else {
+        panic!()
+    };
+    for event in [&listed, &card.events[0]] {
+        assert_eq!(event.name.as_deref(), Some("Noted"), "{event:?}");
+        assert_eq!(event.fields.as_ref().unwrap().len(), 3, "{event:?}");
+    }
+
+    // A wallet that runs nothing emits nothing.
+    let refused = wrong(&engine, &with(&[&BOB.to_string(), "Noted"], &[]));
+    assert!(refused.contains("there is no contract at"), "{refused}");
+}
+
+/// A question can give a wallet other code than it has. Then that is what runs,
+/// and the contract it delegates to has no word in what is called.
+#[test]
+fn a_wallet_with_other_code_is_not_read_by_its_delegate() {
+    let (chain, _) = chain(1);
+    with_a_delegate(&chain);
+    // A chain whose rules only its own node has, so that it alone runs this.
+    let engine = engine_of(ChainId(8453), chain);
+    let poke = [&keccak256("poke(uint256)")[..4], &[0; 32]].concat();
+    let poke = Bytes::from(poke);
+    // The first one is why the contract is known at all.
+    let lines = format!("--to {THING} --data {poke}\n--to {ALICE} --data {poke}");
+    let named = |overrides: &[&str]| {
+        let asked = questions::sim(&lines, &BOB.to_string(), overrides);
+        let answer = engine.sim(&asked, None, &newest(&NoHandles)).unwrap();
+        let Data::Simulation(card) = answer.data else {
+            panic!()
+        };
+        let [of_contract, of_wallet] = &card.transactions[..] else {
+            panic!()
+        };
+        let name = |it: &TriedCard| {
+            let function = it.call.as_ref().unwrap().function.as_ref();
+            function.map(|it| it.name.clone())
+        };
+        (name(of_contract), name(of_wallet))
+    };
+    let poke = || Some("poke".to_owned());
+    assert_eq!(named(&[]), (poke(), poke()));
+    let other = format!("code:{ALICE}=0x00");
+    assert_eq!(named(&[&other]), (poke(), None));
+}
+
+/// A made-up node that takes one block at a time. Of the logs that name an
+/// account in one place it gives those of the newest blocks, and then it is
+/// asked too often.
+struct SoonBusy {
+    chain: Arc<Chain>,
+    /// In which topic.
+    place: usize,
+    /// The first block that it gives them of.
+    from: u64,
+}
+
+impl ChainRpc for SoonBusy {
+    fn name(&self) -> String {
+        self.chain.name()
+    }
+
+    fn is_public(&self) -> bool {
+        true
+    }
+
+    fn send(&self, calls: &[RpcCall]) -> Vec<Result<Box<RawValue>, RpcError>> {
+        let refused = |code, message: &str| {
+            Err(RpcError::Refused {
+                code,
+                message: message.into(),
+                data: None,
+                status: None,
+            })
+        };
+        let number =
+            |it: &serde_json::Value| u64::from_str_radix(&it.as_str().unwrap()[2..], 16).unwrap();
+        let said = self.chain.send(calls).into_iter().zip(calls);
+        let one = |(said, call): (Result<Box<RawValue>, RpcError>, &RpcCall)| {
+            if call.method != "eth_getLogs" {
+                return said;
+            }
+            let filter = &call.params[0];
+            let (from, to) = (number(&filter["fromBlock"]), number(&filter["toBlock"]));
+            let names_it = !filter["topics"][self.place].is_null();
+            match (from == to, names_it && from < self.from) {
+                (false, _) => refused(-32701, "Please specify an address in your request"),
+                (true, true) => refused(-32005, "Rate limit exceeded."),
+                (true, false) => said,
+            }
+        };
+        said.map(one).collect()
+    }
+}
+
+/// Two filters got as far as one another: the node was asked too often for one,
+/// and the other had as many as an answer holds. What stopped the first is
+/// said, whichever of them was asked first.
+#[test]
+fn what_stopped_one_filter_is_not_lost_to_the_other() {
+    for (place, from, to) in [(1, BOB, ALICE), (2, ALICE, BOB)] {
+        let (chain, _) = chain(4);
+        // All of them are of the filter that is never refused.
+        emit(&chain, 2, &vec![transfer(ONE, from, to, 1); MOST_EVENTS]);
+        emit(&chain, 3, &[transfer(ONE, from, to, 1)]);
+        let engine = engine_over(Arc::new(SoonBusy {
+            chain,
+            place,
+            from: 3,
+        }));
+        let asked = LogsAsked {
+            involving: Some(ALICE.to_string()),
+            ..logs(&["Transfer"], 4, LogsForm::Net, 5)
+        };
+        let card = ask(&engine, &asked);
+        assert_eq!((card.blocks.from, card.count), (3, 1), "{place}");
+        let stopped = card.stopped.unwrap_or_default();
+        assert!(stopped.contains("too often"), "{place}: {stopped}");
+    }
 }
 
 /// What is known of a contract need not have every event that it emits. So who

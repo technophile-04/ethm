@@ -3,6 +3,11 @@
 
 #![allow(dead_code, reason = "each test file uses a part of it")]
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
+
 use alloy_primitives::{Address, B256, U256, address, keccak256};
 use ethm_providers::{BlockRange, Mined};
 use serde_json::{Value, json};
@@ -17,13 +22,20 @@ pub(crate) const HEAD: u64 = 26_750_000;
 pub(crate) struct Chain {
     /// Block, sender, nonce, and whether it moves a token to the account.
     pub(crate) transactions: Vec<(u64, Address, u64, bool)>,
+    /// Blocks where the nonce of the account went up with no transaction of its
+    /// own, for another one sent what it signed (EIP-7702).
+    pub(crate) used: Vec<u64>,
     /// The first block that the node has the state of.
     pub(crate) keeps_from: u64,
     /// The most blocks it gives logs of when no contract is named.
     pub(crate) logs_of: u64,
     pub(crate) has_receipts: bool,
+    /// How many blocks before the newest one is the last that is final.
+    pub(crate) final_from: Arc<AtomicU64>,
     /// The first block that it has the receipts of.
     pub(crate) receipts_from: u64,
+    /// What it does not say of a transaction.
+    pub(crate) left_out: Vec<&'static str>,
 }
 
 impl Chain {
@@ -33,11 +45,19 @@ impl Chain {
             transactions: sent
                 .map(|(nonce, at)| (*at, ACCOUNT, nonce, false))
                 .collect(),
+            used: Vec::new(),
             keeps_from: 0,
             logs_of: 1,
             has_receipts: true,
+            final_from: Arc::new(AtomicU64::new(64)),
             receipts_from: 0,
+            left_out: Vec::new(),
         }
+    }
+
+    /// Time goes by: the last final block is so many before the newest one.
+    pub(crate) fn is_final_from(&self, back: u64) {
+        self.final_from.store(back, Relaxed);
     }
 
     pub(crate) fn hash(number: u64) -> B256 {
@@ -105,7 +125,14 @@ impl Chain {
 
     pub(crate) fn answer(&self, call: &Value) -> Result<Value, (i64, &'static str)> {
         let params = &call["params"];
-        let number = |it: &Value| u64::from_str_radix(&it.as_str().unwrap()[2..], 16).unwrap();
+        let number = |it: &Value| {
+            let of = |it: &&(u64, Address, u64, bool)| json!(Self::hash(it.0)) == params[0];
+            // Some of the questions name the block by its hash.
+            match self.transactions.iter().find(of) {
+                Some(it) => it.0,
+                None => u64::from_str_radix(&it.as_str().unwrap()[2..], 16).unwrap(),
+            }
+        };
         let by_hash = |hash: &Value| {
             let is_it =
                 |it: &&(u64, Address, u64, bool)| json!(Self::sent(it.0, it.1, it.2)) == *hash;
@@ -121,11 +148,20 @@ impl Chain {
                     .transactions
                     .iter()
                     .filter(|it| it.1 == ACCOUNT && it.0 <= at);
-                json!(format!("{:#x}", its.count()))
+                let used = self.used.iter().filter(|it| **it <= at);
+                json!(format!("{:#x}", its.count() + used.count()))
             }
-            "eth_getBlockByNumber" if params[0] == "finalized" => self.block(HEAD - 64),
-            "eth_getBlockByNumber" => self.block(number(&params[0])),
-            "eth_getTransactionByHash" => self.transaction(&by_hash(&params[0])),
+            "eth_getBlockByNumber" if params[0] == "finalized" => {
+                self.block(HEAD - self.final_from.load(Relaxed))
+            }
+            "eth_getBlockByNumber" | "eth_getBlockByHash" => self.block(number(&params[0])),
+            "eth_getTransactionByHash" => {
+                let mut transaction = self.transaction(&by_hash(&params[0]));
+                for part in &self.left_out {
+                    transaction[*part] = Value::Null;
+                }
+                transaction
+            }
             "eth_getTransactionReceipt" => match by_hash(&params[0]) {
                 it if it.0 < self.receipts_from => Value::Null,
                 it => self.receipt(&it),

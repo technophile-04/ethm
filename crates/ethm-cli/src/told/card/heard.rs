@@ -12,8 +12,8 @@ use crate::{
     line::{Line, Style},
     text::{self, plural},
     told::{
-        Writes, Written, amount, count, money, named, native, of_token, pair, party, plain, price,
-        rate, symbol, value, values,
+        Writes, Written, amount, count, item, money, named, native, of_token, pair, party, plain,
+        price, rate, symbol, value, values,
     },
     words::{Room, escaped, grouped, label, label_of_name},
 };
@@ -249,19 +249,19 @@ fn handle_of(it: &DecodedEvent) -> Thing {
 }
 
 /// The amount without what it is of, for a card that says that once.
-fn bare(it: &Money) -> String {
+fn bare(it: &Money) -> Line {
     match it {
         Money::Amount(it) => {
             let sign = if it.negative { "-" } else { "+" };
-            format!("{sign}{}", amount(it.raw, it.token.decimals))
+            format!("{sign}{}", amount(it.raw, it.token.decimals)).into()
         }
         Money::Raw { raw, negative, .. } => {
             let sign = if *negative { "-" } else { "+" };
-            format!("{sign}{}", grouped(&raw.to_string()))
+            format!("{sign}{}", grouped(&raw.to_string())).into()
         }
         Money::Item { id, negative, .. } => {
             let sign = if *negative { "-" } else { "+" };
-            format!("{sign}#{}", crate::words::number(*id))
+            Line::from(format!("{sign}#")).then(item(*id))
         }
     }
 }
@@ -462,11 +462,11 @@ impl Card {
             ))
         };
         let line = |it: &NetLine| {
-            let line = Line::from(format!("  {}  ", bare(&it.net)));
+            let line = Line::from("  ").then(bare(&it.net)).text("  ");
             let line = party(self.chain, line, &it.account);
             let line = match it.net == it.largest {
                 true => line.text(" · in"),
-                false => line.text(format!(" · largest {}", bare(&it.largest))),
+                false => line.text(" · largest ").then(bare(&it.largest)),
             };
             line.either("", format!(" · {}", it.by))
                 .handle_again(Thing::Transaction(it.by))

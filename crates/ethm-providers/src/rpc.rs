@@ -37,8 +37,20 @@ type Answer<T> = Result<T, RpcFailure>;
 /// The result of a call as it was served.
 type Said = Result<Box<RawValue>, RpcError>;
 
-/// Who said something: the archive at this place, or the node itself.
-type By = Option<usize>;
+/// Who said something: the node itself, or the archive at this place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    Node,
+    Archive(usize),
+}
+
+/// The result of a call with who gave it. What is kept is kept from this, so
+/// that nothing of an archive is ever under the name of the node.
+#[derive(Clone, Debug)]
+struct Served {
+    json: Box<RawValue>,
+    by: By,
+}
 
 /// A call of a contract that changes nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,6 +232,11 @@ pub struct Rpc {
     archives: Archives,
     /// The newest block that it said is final. It stays so.
     last_final: Arc<Mutex<Option<u64>>>,
+    /// Whether it was asked for that in this command.
+    asked_final: Arc<AtomicBool>,
+    /// The chain it is on, when that is known. Two chains can have the same
+    /// transaction, so nothing of one is kept without it.
+    chain: Option<u64>,
     /// Nothing is sent after this.
     last_start: Option<Instant>,
 }
@@ -250,7 +267,18 @@ impl Rpc {
             round_trips: Arc::default(),
             archives: Archives::default(),
             last_final: Arc::default(),
+            asked_final: Arc::default(),
+            chain: None,
             last_start: None,
+        }
+    }
+
+    /// The same node, which is known to be on this chain.
+    #[must_use]
+    pub fn on_chain(self, id: u64) -> Self {
+        Self {
+            chain: Some(id),
+            ..self
         }
     }
 
@@ -259,7 +287,10 @@ impl Rpc {
     /// question that it answers, nor one that it refuses for another reason.
     #[must_use]
     pub fn with_archives(self, archives: Vec<Arc<dyn ChainRpc>>) -> Self {
-        let open = |node| Self::new(node, self.kept.clone());
+        let open = |node| Self {
+            chain: self.chain,
+            ..Self::new(node, self.kept.clone())
+        };
         let archives = Archives::new(archives, open);
         Self { archives, ..self }
     }
@@ -274,10 +305,11 @@ impl Rpc {
     }
 
     /// The same node with what is known of it, for one command. Only the count
-    /// of round trips starts again, and who was asked.
+    /// of round trips starts again, and who was asked for what.
     pub fn for_command(&self) -> Self {
         Self {
             archives: self.archives.for_command(),
+            asked_final: Arc::default(),
             ..self.aside()
         }
     }
@@ -323,6 +355,8 @@ impl Rpc {
             round_trips: self.round_trips.clone(),
             archives: self.archives.clone(),
             last_final: self.last_final.clone(),
+            asked_final: self.asked_final.clone(),
+            chain: self.chain,
             last_start: both.min(),
         }
     }
@@ -366,7 +400,7 @@ impl Rpc {
         }
         let (method, id) = block_id(at);
         let said = self.one(method, json!([id, true]))?;
-        let block: Block = self.read_as(method, &said, "that block")?;
+        let block: Block = self.read_as(method, &said.json, "that block")?;
         self.same(method, at, block.hash)?;
         self.keep(block.hash, PART, &said);
         Ok(block)
@@ -380,7 +414,7 @@ impl Rpc {
             return Ok(receipts);
         }
         let said = self.one(METHOD, json!([at.hash]))?;
-        let receipts: Vec<Receipt> = self.read_as(METHOD, &said, "that block's receipts")?;
+        let receipts: Vec<Receipt> = self.read_as(METHOD, &said.json, "that block's receipts")?;
         for receipt in &receipts {
             self.same(METHOD, BlockRef::At(at), receipt.block_hash)?;
         }
@@ -487,7 +521,7 @@ impl Rpc {
                 gas_used: listed.gas_used.to(),
             })
         };
-        let said = self.send(runs.iter().map(call).collect());
+        let said = self.send(&runs.iter().map(call).collect::<Vec<_>>());
         said.into_iter().map(read).collect()
     }
 
@@ -524,11 +558,11 @@ impl Rpc {
         params: Value,
         what: &str,
     ) -> Answer<T> {
-        self.read_as(method, &self.one(method, params)?, what)
+        self.read_as(method, &self.one(method, params)?.json, what)
     }
 
-    fn one(&self, method: &'static str, params: Value) -> Answer<Box<RawValue>> {
-        let mut answers = self.send(vec![RpcCall { method, params }]);
+    fn one(&self, method: &'static str, params: Value) -> Answer<Served> {
+        let mut answers = self.serve(&[RpcCall { method, params }]);
         let answer = answers.pop().expect("each call has an answer");
         answer.map_err(|error| self.failed(method, &error))
     }
@@ -541,45 +575,35 @@ impl Rpc {
         }
     }
 
+    /// Sends calls for answers that are not kept: see [`Rpc::serve`].
+    fn send(&self, calls: &[RpcCall]) -> Vec<Said> {
+        let served = self.serve(calls).into_iter();
+        served.map(|it| it.map(|it| it.json)).collect()
+    }
+
     /// Sends calls in one round trip, and again for as long as whoever answers
-    /// does not have the newest block yet and there is time.
-    fn send(&self, calls: Vec<RpcCall>) -> Vec<Said> {
+    /// does not have the newest block yet and there is time. What the node does
+    /// not have any more is asked of its archives, and when none of them has it
+    /// the node's own word stands.
+    fn serve(&self, calls: &[RpcCall]) -> Vec<Result<Served, RpcError>> {
+        /// Somebody else sees to these. A range of logs can be too wide and not
+        /// too old, and a receipt is only one in the block that the node said:
+        /// see [`Rpc::old_receipts`].
+        const HELD: [&str; 2] = ["eth_getLogs", "eth_getTransactionReceipt"];
         let head = *held(&self.head);
-        self.send_while(calls, |call, said| {
+        let own = self.send_own(calls, |call, said| {
             head.is_some_and(|head| is_behind(call, said, head))
-        })
-    }
-
-    /// Sends calls in one round trip, and again a moment later while one of
-    /// the answers is of a node that is `behind`.
-    fn send_while(
-        &self,
-        calls: Vec<RpcCall>,
-        behind: impl Fn(&RpcCall, &Said) -> bool,
-    ) -> Vec<Said> {
-        let said = self.send_by(&calls, behind).into_iter();
-        said.map(|(said, _)| said).collect()
-    }
-
-    /// The same with who said it. What the node does not have any more is asked
-    /// of its archives, and when none of them has it the node's own word
-    /// stands.
-    fn send_by(
-        &self,
-        calls: &[RpcCall],
-        behind: impl Fn(&RpcCall, &Said) -> bool,
-    ) -> Vec<(Said, By)> {
-        let own = self.send_own(calls, behind);
-        let mut all: Vec<(Said, By)> = own.into_iter().map(|said| (said, None)).collect();
+        });
+        let by = By::Node;
+        let own = own.into_iter().map(|it| it.map(|json| Served { json, by }));
+        let mut all: Vec<Result<Served, RpcError>> = own.collect();
         if !self.has_archives() {
             return all;
         }
-        // For logs it can be that the range is too wide, and who cuts it sees
-        // to that.
-        let is_gone = |(call, (said, _)): &(&RpcCall, &(Said, By))| {
+        let is_gone = |(call, said): &(&RpcCall, &Result<Served, RpcError>)| {
             let error = said.as_ref().err();
             let failure = error.map(|it| Failure::of(call.method, it));
-            failure == Some(Failure::TooOld) && call.method != "eth_getLogs"
+            failure == Some(Failure::TooOld) && !HELD.contains(&call.method)
         };
         let gone = calls.iter().zip(&all).enumerate();
         let gone: Vec<usize> = gone
@@ -587,7 +611,7 @@ impl Rpc {
             .collect();
         let again: Vec<RpcCall> = gone.iter().map(|at| calls[*at].clone()).collect();
         for (at, came) in gone.into_iter().zip(self.ask_archives(&again, |_, _| true)) {
-            if came.1.is_some() {
+            if let Some(came) = came {
                 all[at] = came;
             }
         }
@@ -595,21 +619,20 @@ impl Rpc {
     }
 
     /// Asks the archives, one after another until each call has a result that
-    /// `is_it`. What none of them has is `None` for who said it, with what the
-    /// last one said. A range of logs that is too wide for one goes before that:
-    /// there is something to do about it.
+    /// `is_it`. There is none for what nobody has. A range of logs that is too
+    /// wide for one of them, and that no other one takes, has that error: there
+    /// is something to do about it.
     fn ask_archives(
         &self,
         calls: &[RpcCall],
         is_it: impl Fn(&RpcCall, &RawValue) -> bool,
-    ) -> Vec<(Said, By)> {
-        let nobody = || (Err(RpcError::Silent(OUT_OF_TIME.into())), None);
-        let mut all: Vec<(Said, By)> = calls.iter().map(|_| nobody()).collect();
+    ) -> Vec<Option<Result<Served, RpcError>>> {
+        let too_wide = |call: &RpcCall, error: &RpcError| {
+            Failure::of(call.method, error) == Failure::RangeTooWide
+        };
+        let mut all: Vec<Option<Result<Served, RpcError>>> = vec![None; calls.len()];
+        let mut open: Vec<usize> = (0..calls.len()).collect();
         for at in self.archives.order() {
-            let open = all.iter().enumerate();
-            let open: Vec<usize> = open
-                .filter_map(|(at, it)| it.1.is_none().then_some(at))
-                .collect();
             if open.is_empty() || is_over_in(Duration::ZERO, self.last_start) {
                 break;
             }
@@ -617,26 +640,28 @@ impl Rpc {
             self.archives.note(archive.node(), false);
             self.round_trips.fetch_add(1, Ordering::Relaxed);
             let asked: Vec<RpcCall> = open.iter().map(|it| calls[*it].clone()).collect();
-            let mut missing = open.len();
-            for (place, said) in open.into_iter().zip(archive.send(asked)) {
+            let mut missing = Vec::new();
+            for (place, said) in open.into_iter().zip(archive.send(&asked)) {
                 let call = &calls[place];
-                let has_it = match &said {
-                    Ok(said) => said.get() != "null" && is_it(call, said),
-                    Err(error) => reverted(call.method, error).is_some(),
-                };
-                let too_wide = |said: &Said| {
-                    let error = said.as_ref().err();
-                    error.is_some_and(|it| Failure::of(call.method, it) == Failure::RangeTooWide)
+                let (has_it, says_why) = match &said {
+                    Ok(said) => (said.get() != "null" && is_it(call, said), false),
+                    Err(error) => (
+                        reverted(call.method, error).is_some(),
+                        too_wide(call, error),
+                    ),
                 };
                 if has_it {
-                    missing -= 1;
                     self.archives.note(archive.node(), true);
-                    all[place] = (said, Some(at));
-                } else if !too_wide(&all[place].0) {
-                    all[place] = (said, None);
+                } else {
+                    missing.push(place);
+                }
+                if has_it || says_why {
+                    let by = By::Archive(at);
+                    all[place] = Some(said.map(|json| Served { json, by }));
                 }
             }
-            if missing == 0 {
+            open = missing;
+            if open.is_empty() {
                 self.archives.had_all(at);
             }
         }
@@ -645,7 +670,21 @@ impl Rpc {
 
     /// The one that said something, to keep what it said under its name.
     fn who(&self, by: By) -> &Self {
-        by.map_or(self, |at| &self.archives.nodes()[at])
+        match by {
+            By::Node => self,
+            By::Archive(at) => &self.archives.nodes()[at],
+        }
+    }
+
+    /// What is kept of somebody's word, the node's own before that of an
+    /// archive. One that it is found with is named in the answer.
+    fn kept_by<T>(&self, find: impl Fn(&Self) -> Option<T>) -> Option<T> {
+        find(self).or_else(|| {
+            let found = |it: &Self| Some((find(it)?, it.node()));
+            let (found, node) = self.archives.nodes().iter().find_map(found)?;
+            self.archives.note(node, true);
+            Some(found)
+        })
     }
 
     fn send_own(&self, calls: &[RpcCall], behind: impl Fn(&RpcCall, &Said) -> bool) -> Vec<Said> {
@@ -813,13 +852,16 @@ impl Rpc {
     }
 
     fn kept<T: DeserializeOwned>(&self, hash: B256, part: &str) -> Option<T> {
-        let said = self.cache()?.of_block(&self.node.name(), hash, part)?;
-        serde_json::from_str(said.get()).ok()
+        self.kept_by(|it| {
+            let said = it.cache()?.of_block(&it.node(), hash, part)?;
+            serde_json::from_str(said.get()).ok()
+        })
     }
 
-    fn keep(&self, hash: B256, part: &str, said: &RawValue) {
-        if let Some(cache) = self.cache() {
-            cache.keep_of_block(&self.node.name(), hash, part, said);
+    fn keep(&self, hash: B256, part: &str, said: &Served) {
+        let who = self.who(said.by);
+        if let Some(cache) = who.cache() {
+            cache.keep_of_block(&who.node(), hash, part, &said.json);
         }
     }
 }

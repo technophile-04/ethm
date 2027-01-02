@@ -263,10 +263,7 @@ impl Told {
             false if node.is_recorded => return None,
             false => &self.node(query.ens.as_ref()?).ok()?.rpc,
         };
-        // An answer does not say who was asked for a name. So nobody is but
-        // this node, whoever named the one of the question.
-        let rpc = Arc::new(rpc.alone());
-        Some(Arc::new(EnsUniversal::over(rpc, node.web.clone())))
+        Some(Arc::new(EnsUniversal::over(rpc.clone(), node.web.clone())))
     }
 }
 

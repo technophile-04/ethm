@@ -10,7 +10,12 @@ use alloy_primitives::{Address, B256, Bytes, U64, U256};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
-use super::{Answer, Called, ContractCall, Rpc, RpcCall, RpcError, block_id, by_hash, held};
+use std::sync::atomic::Ordering;
+
+use super::{
+    Answer, Called, ContractCall, Rpc, RpcCall, RpcError, Served, block_id, by_hash, held,
+    sent::{BY_HASH, RECEIPT},
+};
 use crate::answers::{Block, BlockRef, Pinned, Receipt, Transaction};
 
 /// The head of a block: which one it is, and what a run in it or after it can
@@ -173,7 +178,7 @@ impl Rpc {
     pub fn head(&self, at: BlockRef) -> Answer<Head> {
         let call = block_head(at);
         let said = self.one(call.method, call.params)?;
-        self.heard_head(call.method, at, &said)
+        self.heard_head(call.method, at, &said.json)
     }
 
     /// A block with its receipts, in one round trip.
@@ -198,16 +203,16 @@ impl Rpc {
                 params: json!([id]),
             });
         }
-        let mut said = self.send(calls).into_iter();
+        let mut said = self.serve(&calls).into_iter();
         let mut next = || said.next().expect("each call has an answer");
         let last_final = next()
             .ok()
-            .and_then(|said| self.heard_head(method, BlockRef::Finalized, &said).ok());
+            .and_then(|it| self.heard_head(method, BlockRef::Finalized, &it.json).ok());
         let (block, receipts) = match kept {
             Some((block, receipts)) => (block, Ok(Some(receipts))),
             None => {
                 let said = next().map_err(|error| self.failed(method, &error))?;
-                let block: Block = self.read_as(method, &said, "that block")?;
+                let block: Block = self.read_as(method, &said.json, "that block")?;
                 self.same(method, at, block.hash)?;
                 self.keep(block.hash, "block", &said);
                 let pinned = Pinned {
@@ -241,46 +246,25 @@ impl Rpc {
 
     /// A transaction with its receipt, in one round trip. A node can have the
     /// one without the other, for it drops old receipts first. Then the
-    /// archives are asked.
+    /// archives are asked for that of the block that the node said, and when
+    /// none of them has it the transaction is an answer without one.
     pub fn transaction(&self, hash: B256) -> Answer<SentTransaction> {
-        const BY_HASH: &str = "eth_getTransactionByHash";
-        const RECEIPT: &str = "eth_getTransactionReceipt";
         let of = |method| RpcCall {
             method,
             params: json!([hash]),
         };
-        let said = self.send(vec![
-            of(BY_HASH),
-            of(RECEIPT),
-            block_head(BlockRef::Finalized),
-        ]);
+        let said = self.serve(&[of(BY_HASH), of(RECEIPT), block_head(BlockRef::Finalized)]);
         let [transaction, receipt, last_final] =
             <[_; 3]>::try_from(said).expect("each call has an answer");
-        let said = transaction.map_err(|error| self.failed(BY_HASH, &error))?;
-        let transaction: Transaction = self.read_as(BY_HASH, &said, "that transaction")?;
-        let said = receipt.map_err(|error| self.failed(RECEIPT, &error))?;
-        let receipt: Option<Receipt> = match said.get() {
-            "null" => None,
-            _ => Some(self.read_as(RECEIPT, &said, "that receipt")?),
-        };
-        let of = receipt.as_ref().map(|it| it.transaction_hash);
-        if let Some(other) = [Some(transaction.hash), of]
-            .into_iter()
-            .flatten()
-            .find(|it| *it != hash)
-        {
-            return Err(self.odd(
-                BY_HASH,
-                &format!("asked of transaction {hash}, it answered of {other}"),
-            ));
-        }
-        if receipt.as_ref().is_some_and(|it| !it.has_its_own_logs()) {
-            return Err(self.odd(RECEIPT, "its logs are not those of that transaction"));
-        }
-        let receipt = receipt.or_else(|| self.old_receipts(&[&transaction]).pop()?);
+        // What is final is known before an archive is asked, for only that is
+        // kept.
         let last_final = last_final
             .ok()
-            .and_then(|said| self.heard_head(BY_HASH, BlockRef::Finalized, &said).ok());
+            .and_then(|it| self.heard_head(BY_HASH, BlockRef::Finalized, &it.json).ok());
+        let heard = self.heard_sent(hash, transaction, receipt)?;
+        let transaction = heard.transaction.0;
+        let receipt = heard.receipt.map(|it| it.0);
+        let receipt = receipt.or_else(|| self.old_receipts(&[&transaction]).pop()?);
         let mut sent = SentTransaction {
             is_final: None,
             transaction,
@@ -327,7 +311,7 @@ impl Rpc {
         calls.extend(asked.iter().map(|call| call.at(tag)));
         let folded = calls.len() - before;
         calls.extend(query.alone.iter().map(|call| call.at(tag)));
-        let mut said = self.send(calls);
+        let mut said = self.send(&calls);
         let mut together = said.split_off(before);
         let alone = together.split_off(folded);
         let head = match head {
@@ -383,6 +367,7 @@ impl Rpc {
         if at == BlockRef::Finalized {
             let mut last = held(&self.last_final);
             *last = (*last).max(Some(said.number.to()));
+            self.asked_final.store(true, Ordering::Relaxed);
         }
         Ok(Head {
             number: said.number.to(),
@@ -400,9 +385,9 @@ impl Rpc {
 
     /// Reads the receipts that were asked for beside their block. None is for
     /// those of another block.
-    fn heard_receipts(&self, said: &RawValue, block: &Block) -> Answer<Option<Vec<Receipt>>> {
+    fn heard_receipts(&self, said: &Served, block: &Block) -> Answer<Option<Vec<Receipt>>> {
         let receipts: Vec<Receipt> =
-            self.read_as("eth_getBlockReceipts", said, "that block's receipts")?;
+            self.read_as("eth_getBlockReceipts", &said.json, "that block's receipts")?;
         if !are_of(&receipts, block) {
             return Ok(None);
         }

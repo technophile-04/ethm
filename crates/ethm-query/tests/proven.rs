@@ -20,9 +20,11 @@ use ethm_providers::{
     RpcError,
 };
 use ethm_query::{
-    Answer, Asked, BlockAt, BlocksAsked, Data, Engine, Found, HandleError, Handles, Last,
-    LogsAsked, LogsCard, LogsForm, Meant, NamedView, NoHandles, QueryError, Sources, ValueWord,
+    Answer, Asked, BlockAt, BlocksAsked, Data, Engine, Failed, FailedKind, Found, HandleError,
+    Handles, Last, LogsAsked, LogsCard, LogsForm, Meant, NamedView, NoHandles, Proofs, QueryError,
+    Sources, ValueWord, proven,
 };
+use ethm_registry::Getters;
 use ethm_state::{
     BackendError, BlockId, Capabilities, Chain, FixtureBackend, Header, RecordedHead, RpcUntrusted,
     ServedBlock, State, StateBackend, StateError, Store, TrustedHead,
@@ -341,11 +343,14 @@ fn a_node_changes_nothing_of_a_checked_block() {
 }
 
 /// The recorded chain, with a header of a block that is not on it and, when it
-/// is told so, with receipts that are not those of their blocks.
+/// is told so, with receipts that are not those of their blocks, a proof of the
+/// proxy alone that is not one, or with the state of its newest block only.
 struct Altered {
     chain: Arc<FixtureBackend>,
     orphan: Bytes,
     has_wrong_receipts: AtomicBool,
+    has_wrong_proof: AtomicBool,
+    has_only_newest: AtomicBool,
 }
 
 impl Altered {
@@ -358,6 +363,8 @@ impl Altered {
             chain,
             orphan: orphan.into(),
             has_wrong_receipts: AtomicBool::new(false),
+            has_wrong_proof: AtomicBool::new(false),
+            has_only_newest: AtomicBool::new(false),
         })
     }
 
@@ -400,7 +407,17 @@ impl StateBackend for Altered {
     }
 
     fn proof(&self, account: Address, slots: &[U256], at: B256) -> Result<Vec<u8>, BackendError> {
-        self.chain.proof(account, slots, at)
+        if self.has_only_newest.load(Ordering::Relaxed) && at != self.chain.head()? {
+            return Err(BackendError::NotFound("missing trie node".into()));
+        }
+        let served = self.chain.proof(account, slots, at)?;
+        let is_alone = account == PROXY && slots.is_empty();
+        if !(is_alone && self.has_wrong_proof.load(Ordering::Relaxed)) {
+            return Ok(served);
+        }
+        let mut served: serde_json::Value = serde_json::from_slice(&served).unwrap();
+        served["accountProof"][1] = json!("0xc0");
+        Ok(served.to_string().into_bytes())
     }
 
     fn code(&self, code_hash: B256, holder: Address, at: B256) -> Result<Bytes, BackendError> {
@@ -545,6 +562,45 @@ fn a_failed_check_is_said_before_what_a_node_does_not_have() {
         matches!(&error, QueryError::Proof(it) if !it.is_missing()),
         "{error}"
     );
+}
+
+/// The card of a contract says what was written in the last blocks, and that it
+/// has storage. A node that has lost the state of those blocks is a reason to
+/// take its word. A proof of the storage that does not pass is none, so it is
+/// what is said.
+#[test]
+fn a_wrong_proof_of_storage_is_said_before_the_state_that_is_missing() {
+    let ask = |has_wrong_proof, has_only_newest| {
+        let chain = Altered::new();
+        chain
+            .has_wrong_proof
+            .store(has_wrong_proof, Ordering::Relaxed);
+        chain
+            .has_only_newest
+            .store(has_only_newest, Ordering::Relaxed);
+        let (state, getters) = (chain.state(), Getters::default());
+        let proofs = Proofs {
+            state: &state,
+            getters: &getters,
+        };
+        let question = proven::Question {
+            chain: Chain::Hoodi,
+            layouts: Vec::new(),
+            block: BlockAt::default(),
+            delta: proven::Baseline::Ignore,
+            verb: proven::Verb::Show {
+                target: proven::Target::Account(PROXY),
+                check_slots: Vec::new(),
+            },
+        };
+        let labels = Labels::open(560_048, None, None).unwrap();
+        let memory = proven::Memory::default();
+        proven::answer(proofs, &NoHandles, &memory, &question, &labels, None, None)
+    };
+    ask(false, false).unwrap();
+    let kind = |said: Result<proven::Answered, Failed>| said.unwrap_err().kind;
+    assert_eq!(kind(ask(false, true)), FailedKind::Missing);
+    assert_eq!(kind(ask(true, true)), FailedKind::Check);
 }
 
 /// A node that is asked for the time or the number of a block could leave out

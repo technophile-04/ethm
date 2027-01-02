@@ -2,6 +2,7 @@
 //! of every block, each held against its header.
 
 use std::{
+    cmp::Ordering,
     collections::BTreeMap,
     thread,
     time::{Duration, Instant},
@@ -69,9 +70,14 @@ pub(super) fn told(
     let mut all = OrderedLogs::default();
     for answer in answers {
         let newest = answer?;
-        if newest.from > from {
-            (from, stopped) = (newest.from, newest.stopped);
-        }
+        // The filter that got the least far says where the answer starts. Of two
+        // that got as far, one that was stopped says why.
+        stopped = match newest.from.cmp(&from) {
+            Ordering::Greater => newest.stopped,
+            Ordering::Equal => stopped.or(newest.stopped),
+            Ordering::Less => stopped,
+        };
+        from = from.max(newest.from);
         // Each filter was asked on its own, and a block can be replaced between.
         let added = all.add(newest.logs);
         added.map_err(|_| QueryError::replaced(rpc))?;

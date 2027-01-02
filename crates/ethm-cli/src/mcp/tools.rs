@@ -433,6 +433,16 @@ impl Tool {
     /// What a call asks, with the options it runs with. Nothing is asked yet.
     fn read(&self, given: &Map<String, Value>, server: &Globals) -> Result<Question, Failure> {
         let cli = self.parse(given)?;
+        if cli
+            .globals
+            .chain
+            .as_ref()
+            .is_some_and(|it| it.several().is_some())
+        {
+            return Err(Failure::usage(
+                "`network` is one chain here: call the tool once for each".into(),
+            ));
+        }
         let globals = server.for_call(cli.globals)?;
         match cli.command {
             // A command reads the file of its user. A call has none.

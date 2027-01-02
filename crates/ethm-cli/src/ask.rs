@@ -94,8 +94,11 @@ fn saved<'a>(
 /// has the same number each time. One that does not answer takes nothing from
 /// the others.
 pub(crate) fn show(globals: &Globals, reading: Reading) -> Result<(), Reported> {
-    let several = globals.chain.as_ref().and_then(Chains::several);
-    let Some(chains) = several else {
+    let named = match &globals.chain {
+        Some(named) => Some(named.clone()),
+        None => chains_of_environment()?,
+    };
+    let Some(chains) = named.as_ref().and_then(Chains::several) else {
         return Ask::new(globals)?.answer(reading);
     };
     if globals.rpc.is_some() {
@@ -103,6 +106,11 @@ pub(crate) fn show(globals: &Globals, reading: Reading) -> Result<(), Reported> 
             "a node is on one chain: name one with --chain, or leave out --rpc".into(),
         )
         .into());
+    }
+    // What is wrong with the question is so on every chain, and nobody has to be
+    // asked for it.
+    if let Some(showing) = Showing::of(&reading) {
+        showing.checked(globals)?;
     }
     let each = chains.iter().map(|chain| Globals {
         chain: Some((*chain).into()),
@@ -141,11 +149,11 @@ pub(crate) fn show(globals: &Globals, reading: Reading) -> Result<(), Reported> 
             Reported::Before(failure) | Reported::After(failure) => failure,
         });
         let object = kept.filter(|it| it.has_answer).map(|it| it.object);
-        objects.push(object.unwrap_or_else(|| {
-            let mut object = failure.as_ref().map(json::error).unwrap_or_default();
-            object["chain"] = told::chain(*chain);
-            object
-        }));
+        let error = || failure.as_ref().map(json::error).unwrap_or_default();
+        let mut object = object.unwrap_or_else(error);
+        // Each one says which it is of, in whatever form its answer is.
+        object["chain"] = told::chain(*chain);
+        objects.push(object);
         failures.extend(failure.map(|it| it.on(*chain)));
     }
     if globals.json {
@@ -156,12 +164,14 @@ pub(crate) fn show(globals: &Globals, reading: Reading) -> Result<(), Reported> 
             "chains": objects,
         })));
     }
-    let mut failures = failures.into_iter();
-    let first = failures.next();
-    for failure in failures.filter(|_| !globals.json) {
+    // The gravest one says how it ended, whatever order the chains are in. The
+    // others go before it.
+    let gravest = (0..failures.len()).min_by_key(|at| failures[*at].rank());
+    let gravest = gravest.map(|at| failures.remove(at));
+    for failure in failures.iter().filter(|_| !globals.json) {
         eprintln!("{}", failure.text());
     }
-    first.map_or(Ok(()), |failure| Err(Reported::After(failure)))
+    gravest.map_or(Ok(()), |failure| Err(Reported::After(failure)))
 }
 
 /// One session of a daemon, for one command.
@@ -200,14 +210,14 @@ fn variable(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// The chain in `ETHM_CHAIN`, or in `ETHM_NETWORK`, its older name.
-fn chain_of_environment() -> Result<Option<ChainId>, Failure> {
+/// The chains in `ETHM_CHAIN`, or in `ETHM_NETWORK`, its older name.
+fn chains_of_environment() -> Result<Option<Chains>, Failure> {
     let named = |name| Some((name, variable(name)?));
     let Some((name, value)) = named("ETHM_CHAIN").or_else(|| named("ETHM_NETWORK")) else {
         return Ok(None);
     };
-    let chain = value.parse();
-    chain
+    let chains = value.parse();
+    chains
         .map(Some)
         .map_err(|error| Failure::usage(format!("{name}: {error}")))
 }
@@ -368,7 +378,7 @@ impl<'a> Ask<'a> {
         let started = Instant::now();
         let named = match &globals.chain {
             Some(chain) => Some(chain.one()?),
-            None => chain_of_environment()?,
+            None => chains_of_environment()?.map(|it| it.one()).transpose()?,
         };
         let idle = match (globals.idle_timeout, variable("ETHM_IDLE_TIMEOUT_MS")) {
             (Some(idle), _) => Some(idle),
@@ -415,22 +425,10 @@ impl<'a> Ask<'a> {
     /// Answers one question.
     pub(crate) fn answer(&mut self, reading: Reading) -> Result<(), Reported> {
         match reading {
-            Reading::Show {
-                target,
-                history,
-                writes,
-                check_slot,
-                named,
-                given,
-            } => self.show(&Showing {
-                target: &target,
-                history,
-                writes,
-                check_slots: &check_slot,
-                layouts: &given.layout,
-                abis: &named.abi,
-                is_whole: false,
-            }),
+            Reading::Show { .. } => match Showing::of(&reading) {
+                Some(showing) => self.show(&showing),
+                None => Err(unexpected().into()),
+            },
             Reading::Call {
                 target,
                 function,
@@ -920,10 +918,7 @@ impl<'a> Ask<'a> {
 
     /// How far a question that a node can answer has to be proven.
     fn if_asked(&self) -> Proof {
-        match self.wants_proof() {
-            true => Proof::First,
-            false => Proof::None,
-        }
+        if_asked(self.globals)
     }
 
     /// How far `inspect` proves what a handle names. Who does not insist hears
@@ -1026,26 +1021,10 @@ impl<'a> Ask<'a> {
     }
 
     fn show(&mut self, showing: &Showing<'_>) -> Result<(), Reported> {
-        let (target, block) = args::target(showing.target)?;
-        if let (Some(_), Some(_)) = (block, self.globals.block) {
-            return Err(twice().into());
-        }
-        let proof = self.proof_of(showing, &target);
-        if showing.history.is_some() && proof != Proof::None {
-            return Err(Failure::usage(
-                "--history is what a node says, and nothing of it can be proven".into(),
-            )
-            .into());
-        }
+        let (target, block, proof) = showing.checked(self.globals)?;
         let proven = self.proven_first(proof, showing.abis, |it| {
             it.show_proven(target.clone(), block, showing)
         })?;
-        if self.globals.delta && matches!(proven, Proven::NotAsked) {
-            return Err(Failure::usage(
-                "--delta is for what is proven: `ethm inspect <contract> --delta`, or `ethm show <block> --writes --delta`".into(),
-            )
-            .into());
-        }
         let Some(note) = proven.note() else {
             return Ok(());
         };
@@ -1054,45 +1033,14 @@ impl<'a> Ask<'a> {
         self.tell(&told)
     }
 
-    /// How far a `show` has to be proven.
-    fn proof_of(&self, showing: &Showing<'_>, target: &Target) -> Proof {
-        let is_write = matches!(target, Target::Handle(handle) if handle.starts_with("@w"));
-        let only_proven = is_write
-            || showing.writes
-            || !showing.check_slots.is_empty()
-            || !showing.layouts.is_empty();
-        match only_proven {
-            true => Proof::Only,
-            false => self.if_asked(),
-        }
-    }
-
     /// What a node says of a target of `show`, before it is printed. None when
     /// it has to be proven: that is asked and printed in one.
     fn look_ahead(&mut self, reading: &Reading) -> Result<Option<Told>, Failure> {
-        let Reading::Show {
-            target,
-            history,
-            writes,
-            check_slot,
-            named,
-            given,
-        } = reading
-        else {
+        let Some(showing) = Showing::of(reading) else {
             return Ok(None);
         };
-        let showing = Showing {
-            target,
-            history: *history,
-            writes: *writes,
-            check_slots: check_slot,
-            layouts: &given.layout,
-            abis: &named.abi,
-            is_whole: false,
-        };
-        let (target, _) = args::target(showing.target)?;
-        match self.proof_of(&showing, &target) {
-            Proof::None if !self.globals.delta => self.shown(&showing).map(Some),
+        match showing.checked(self.globals)? {
+            (_, _, Proof::None) => self.shown(&showing).map(Some),
             _ => Ok(None),
         }
     }
@@ -1115,7 +1063,7 @@ impl<'a> Ask<'a> {
     }
 
     fn wants_proof(&self) -> bool {
-        self.globals.verify || self.globals.strict.is_some()
+        self.if_asked() != Proof::None
     }
 
     // --- What is proven ---
@@ -1254,7 +1202,8 @@ impl<'a> Ask<'a> {
 
     /// Prints one answer in the form asked for. A policy turns down an
     /// answer that is whole. So does a check that failed, and a program gets
-    /// only the error then: it may not look at `ok`.
+    /// only the error then: it may not look at `ok`. That is so for one chain
+    /// among several too, and what it does not get has no handle.
     fn finish(
         &mut self,
         lines: impl FnOnce() -> Vec<Line>,
@@ -1272,7 +1221,14 @@ impl<'a> Ask<'a> {
             true => line::in_full(lines()),
             false => lines(),
         };
-        if self.kept.is_some() {
+        let withheld = refusal.as_ref().filter(|it| it.withholds());
+        if let Some(failure) = withheld.filter(|_| self.globals.json) {
+            let object = json::error(failure);
+            match &mut self.kept {
+                None => emit(&json::line(&object)),
+                Some(kept) => kept.object = object,
+            }
+        } else if self.kept.is_some() {
             let lines = with_note(lines(), self.head_note());
             let things = line::things(&lines);
             let handles = self.mint(self.chain.into(), things.clone())?;
@@ -1283,12 +1239,7 @@ impl<'a> Ask<'a> {
                 has_answer: true,
             });
         } else if self.globals.json {
-            match &refusal {
-                Some(failure) if failure.withholds() => {
-                    emit(&json::line(&json::error(failure)));
-                }
-                refusal => self.print_json(answer(refusal.as_ref()), things())?,
-            }
+            self.print_json(answer(refusal.as_ref()), things())?;
         } else {
             let lines = with_note(lines(), self.head_note());
             self.print(&lines)?;
@@ -1915,6 +1866,73 @@ struct Showing<'a> {
     abis: &'a [PathBuf],
     /// Whether nothing is left out when nobody says how long it may be.
     is_whole: bool,
+}
+
+/// How far a question that a node can answer has to be proven.
+fn if_asked(globals: &Globals) -> Proof {
+    match globals.verify || globals.strict.is_some() {
+        true => Proof::First,
+        false => Proof::None,
+    }
+}
+
+impl<'a> Showing<'a> {
+    fn of(reading: &'a Reading) -> Option<Self> {
+        let Reading::Show {
+            target,
+            history,
+            writes,
+            check_slot,
+            named,
+            given,
+        } = reading
+        else {
+            return None;
+        };
+        Some(Self {
+            target,
+            history: *history,
+            writes: *writes,
+            check_slots: check_slot,
+            layouts: &given.layout,
+            abis: &named.abi,
+            is_whole: false,
+        })
+    }
+
+    /// The target, the block that is named with it and how far it has to be
+    /// proven, when the parts of the question go together. Nobody is asked for
+    /// that, so a question that is wrong costs nothing.
+    fn checked(&self, globals: &Globals) -> Result<(Target, Option<BlockAt>, Proof), Failure> {
+        let (target, block) = args::target(self.target)?;
+        if block.is_some() && globals.block.is_some() {
+            return Err(twice());
+        }
+        let is_no_contract = matches!(&target, Target::Block | Target::Transaction(_));
+        if is_no_contract && !self.check_slots.is_empty() {
+            return Err(Failure::usage(
+                "a slot can only be checked on a contract".into(),
+            ));
+        }
+        let is_write = matches!(&target, Target::Handle(handle) if handle.starts_with("@w"));
+        let only_proven =
+            is_write || self.writes || !self.check_slots.is_empty() || !self.layouts.is_empty();
+        let proof = match only_proven {
+            true => Proof::Only,
+            false => if_asked(globals),
+        };
+        if self.history.is_some() && proof != Proof::None {
+            return Err(Failure::usage(
+                "--history is what a node says, and nothing of it can be proven".into(),
+            ));
+        }
+        if globals.delta && proof == Proof::None {
+            return Err(Failure::usage(
+                "--delta is for what is proven: `ethm inspect <contract> --delta`, or `ethm show <block> --writes --delta`".into(),
+            ));
+        }
+        Ok((target, block, proof))
+    }
 }
 
 /// What `diff` was asked for.

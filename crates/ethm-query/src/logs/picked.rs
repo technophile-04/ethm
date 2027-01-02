@@ -232,7 +232,7 @@ impl Command<'_> {
     ) -> Result<Meant, QueryError> {
         let known: Vec<_> = contracts
             .iter()
-            .filter_map(|it| self.contract(*it))
+            .filter_map(|it| self.runs_at(*it))
             .collect();
         let abis = known.iter().filter_map(|it| it.abi());
         let of_abis: Vec<Event> = abis.flat_map(|(abi, _)| abi.events().cloned()).collect();

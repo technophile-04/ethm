@@ -360,6 +360,29 @@ fn nothing_is_asked_once_the_time_is_over() {
     assert_eq!(asked.load(Ordering::Relaxed), 1);
 }
 
+/// What a wallet signed for its delegate is sent by others, and its nonce goes
+/// up all the same. As many of its own transactions as were asked for are found
+/// before that, and when the search ends first it says so.
+#[test]
+fn nonces_that_others_used_up_are_looked_past() {
+    let of_others = |count: u64| {
+        let mut chain = Chain::of(&[1_000, 9_000]);
+        chain.used = (0..count).map(|it| 20_000 + 400_000 * it).collect();
+        let (rpc, _) = serve(chain);
+        let history = RecentLogs::over(&rpc, None);
+        history.activity(1, ACCOUNT, window(), 2).unwrap()
+    };
+    for count in [1, 2, 5, 40] {
+        let found = of_others(count);
+        assert_eq!(places(&found.sent), [9_000, 1_000], "{count}");
+        assert_eq!((found.more, found.older), (false, None), "{count}");
+    }
+    let found = of_others(66);
+    assert!(found.sent.is_empty());
+    let why = found.older.unwrap().to_string();
+    assert!(why.contains("66 of its last nonces were used up"), "{why}");
+}
+
 #[test]
 fn an_account_that_never_sent_anything_has_no_older_transactions() {
     let mut chain = Chain::of(&[]);

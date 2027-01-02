@@ -6,7 +6,10 @@ mod common;
 mod questions;
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -14,8 +17,9 @@ use alloy_primitives::B256;
 use chain::{ACCOUNT, Chain, HEAD, OTHER, places, window};
 use common::Scratch;
 use ethm_providers::{
-    AskedArchive, BlockRange, ChainId, ChainRpc, Enough, Failure, HistoryProvider, LogFilter,
-    NodeChoice, Pinned, ProviderError, RecentLogs, Rpc, RpcCall, RpcError, ToldCache,
+    AskedArchive, BlockRange, BlockRef, ChainId, ChainRpc, ContractCall, Enough, EnsUniversal,
+    Failure, HistoryProvider, LogFilter, NameProvider, NodeChoice, Pinned, ProviderError,
+    RecentLogs, Rpc, RpcCall, RpcError, ToldCache,
 };
 use serde_json::{Value, json, value::RawValue};
 
@@ -109,7 +113,9 @@ fn pruned(mut chain: Chain) -> Arc<Node> {
 fn over(own: &Arc<Node>, archives: &[&Arc<Node>], cache: Option<&Scratch>) -> Rpc {
     let cache = cache.map(|it| ToldCache::new(&it.0));
     let archives = archives.iter().map(|it| (*it).clone() as Arc<dyn ChainRpc>);
-    Rpc::new(own.clone(), cache).with_archives(archives.collect())
+    Rpc::new(own.clone(), cache)
+        .on_chain(1)
+        .with_archives(archives.collect())
 }
 
 fn asked(node: &str, answered: bool) -> AskedArchive {
@@ -170,6 +176,181 @@ fn a_receipt_of_an_archive_is_held_to_the_block_of_its_transaction() {
     let rpc = over(&own, &[&other], None);
     assert_eq!(rpc.transaction(hash).unwrap().receipt, None);
     assert_eq!(rpc.asked_archives(), [asked(ARCHIVE, false)]);
+}
+
+/// What a node says of a transaction can leave out a part of where it is. That
+/// is no transaction that waits for a block, and nothing else is made of it.
+#[test]
+fn a_part_of_a_place_is_no_place() {
+    let hash = Chain::sent(OLD, ACCOUNT, 0);
+    for left_out in ["blockNumber", "blockHash", "transactionIndex"] {
+        let mut chain = Chain::of(&[OLD]);
+        chain.left_out = vec![left_out];
+        let own = Node::of(OWN, chain);
+        let failed = over(&own, &[], None).transaction(hash).unwrap_err();
+        assert!(failed.to_string().contains("a part of where"), "{failed}");
+    }
+    let mut chain = Chain::of(&[OLD]);
+    chain.left_out = vec!["blockNumber", "blockHash", "transactionIndex"];
+    chain.receipts_from = HEAD;
+    let waiting = over(&Node::of(OWN, chain), &[], None);
+    assert_eq!(waiting.transaction(hash).unwrap().block(), None);
+}
+
+/// The answer to a name has no place to say who gave it. So no archive is asked
+/// for one, whoever makes the lookup, and whatever the node says.
+#[test]
+fn a_name_is_asked_of_no_archive() {
+    let gone = |call: &RpcCall| {
+        (call.method == "eth_call").then(|| refused(-32000, "missing trie node 0xab (path )"))
+    };
+    let chain = Chain::of(&[OLD]);
+    let (own, archive) = (
+        Node::odd(OWN, chain.clone(), gone),
+        Node::odd(ARCHIVE, chain, gone),
+    );
+    let rpc = Arc::new(over(&own, &[&archive], None));
+    let ens = EnsUniversal::new(rpc.clone());
+    let at = BlockRef::Number(OLD);
+    ens.resolve("vitalik.eth", at).unwrap_err();
+    ens.reverse(&[ACCOUNT], at).unwrap_err();
+    assert!(own.count("eth_call") > 0);
+    assert_eq!(archive.all(), 0);
+    // The same question without a name goes there.
+    let at = rpc.pin(at).unwrap();
+    let _ = rpc.call(&ContractCall::new(OTHER, vec![0; 4]), at);
+    assert_eq!(archive.count("eth_call"), 1);
+}
+
+/// A node that says of an old receipt that it is gone, as Geth does, and not
+/// that there is none.
+fn says_gone(chain: Chain) -> Arc<Node> {
+    Node::odd(OWN, chain, |call| {
+        (call.method == "eth_getTransactionReceipt")
+            .then(|| refused(-32000, "missing trie node 0xab (path )"))
+    })
+}
+
+/// A node that says its old receipts are gone told of the transaction all the
+/// same. So its block stays the one that the node said, whoever is asked next.
+#[test]
+fn a_receipt_that_is_gone_is_held_to_its_block_like_one_that_is_missing() {
+    let hash = Chain::sent(OLD, ACCOUNT, 0);
+    let block = Pinned {
+        number: OLD,
+        hash: Chain::hash(OLD),
+    };
+    let chain = Chain::of(&[OLD]);
+    let own = says_gone(chain.clone());
+    // Another block of the same transaction, somebody who has no time, and
+    // nobody at all.
+    let other = Node::of(ARCHIVE, Chain::of(&[OLD + 1]));
+    let busy = Node::odd(BUSY, chain.clone(), busy);
+    for archives in [&[&other, &busy][..], &[]] {
+        let rpc = over(&own, archives, None);
+        let sent = rpc.transaction(hash).unwrap();
+        assert_eq!(
+            (sent.receipt.as_ref(), sent.block(), sent.is_final),
+            (None, Some((block, 0)), Some(true))
+        );
+        assert!(rpc.asked_archives().iter().all(|it| !it.answered));
+        // A search wants the receipt, and says that it is gone.
+        let failed = rpc.mined(&[hash]).pop().unwrap().unwrap_err();
+        assert_eq!(failed.failure, Failure::TooOld);
+    }
+    let archive = Node::of(ARCHIVE, chain);
+    let rpc = over(&own, &[&archive], None);
+    let sent = rpc.transaction(hash).unwrap();
+    assert_eq!(sent.receipt.unwrap().block_hash, block.hash);
+    assert_eq!(rpc.asked_archives(), [asked(ARCHIVE, true)]);
+}
+
+/// What an archive said is kept under its name alone. So the same node with
+/// nobody behind it, which says that it has nothing, has nothing here either.
+#[test]
+fn what_an_archive_said_is_never_kept_as_the_word_of_the_node() {
+    let hash = Chain::sent(OLD, ACCOUNT, 0);
+    let at = Pinned {
+        number: OLD,
+        hash: Chain::hash(OLD),
+    };
+    // Everything of the old block is gone, and each question says so.
+    let own = Node::odd(OWN, Chain::of(&[OLD]), |call| {
+        let is_old = !matches!(call.params[0].as_str(), Some("finalized"));
+        is_old.then(|| refused(-32000, "missing trie node 0xab (path )"))
+    });
+    let archive = Node::of(ARCHIVE, Chain::of(&[OLD]));
+    let ask: [fn(&Rpc, B256, Pinned) -> bool; 5] = [
+        |rpc, hash, _| rpc.transaction(hash).is_ok_and(|it| it.receipt.is_some()),
+        |rpc, hash, _| rpc.mined(&[hash]).remove(0).is_ok(),
+        |rpc, _, at| rpc.block(BlockRef::At(at)).is_ok(),
+        |rpc, _, at| rpc.block_receipts(at).is_ok(),
+        |rpc, _, at| {
+            rpc.whole_block(BlockRef::At(at))
+                .is_ok_and(|it| it.receipts.is_ok())
+        },
+    ];
+    for (place, ask) in ask.into_iter().enumerate() {
+        let home = Scratch::new(&format!("word{place}"));
+        let rpc = over(&own, &[&archive], Some(&home));
+        rpc.head(BlockRef::Finalized).unwrap();
+        assert!(ask(&rpc, hash, at), "{place}");
+        let files = home.files();
+        assert!(!files.is_empty(), "{place}");
+        let is_its = |it: &String| it.contains("/https___archive.example/");
+        assert!(files.iter().all(is_its), "{place}: {files:?}");
+        assert!(!ask(&over(&own, &[], Some(&home)), hash, at), "{place}");
+        // Who has the archive behind it reads what it said, and says whose
+        // word that is.
+        let (again, before) = (over(&own, &[&archive], Some(&home)), archive.all());
+        assert!(ask(&again, hash, at), "{place}");
+        assert_eq!(again.asked_archives(), [asked(ARCHIVE, true)], "{place}");
+        if place > 0 {
+            assert_eq!(archive.all(), before, "{place}");
+        }
+    }
+}
+
+/// What is final is known from the same round trip, so the first look at an old
+/// transaction keeps its receipt already.
+#[test]
+fn the_first_look_at_an_old_transaction_keeps_its_receipt() {
+    let hash = Chain::sent(OLD, ACCOUNT, 0);
+    let chain = Chain::of(&[OLD]);
+    for own in [pruned(chain.clone()), says_gone(chain.clone())] {
+        let archive = Node::of(ARCHIVE, chain.clone());
+        let home = Scratch::new("first-look");
+        let look = || {
+            let rpc = over(&own, &[&archive], Some(&home));
+            let sent = rpc.transaction(hash).unwrap();
+            assert_eq!(rpc.asked_archives(), [asked(ARCHIVE, true)]);
+            sent
+        };
+        let first = look();
+        let files = home.files();
+        let kept = format!("transactions/https___archive.example/1-{hash}-receipt.json");
+        assert_eq!(files, [kept]);
+        assert_eq!((look(), archive.all()), (first, 1));
+    }
+}
+
+/// A node that had no old state for one command is asked first by the next one.
+/// In one command it is not asked again for what is older still.
+#[test]
+fn each_search_asks_the_node_first() {
+    let chain = Chain::of(&[5_000_000, 12_000_000, 26_000_000]);
+    let (own, archive) = (pruned(chain.clone()), Node::of(ARCHIVE, chain));
+    let all = over(&own, &[&archive], None);
+    let search = |rpc: &Rpc| {
+        let before = own.count("eth_getTransactionCount");
+        let history = RecentLogs::over(rpc, None);
+        let found = history.activity(1, ACCOUNT, window(), 3).unwrap();
+        assert_eq!(places(&found.sent), [26_000_000, 12_000_000, 5_000_000]);
+        own.count("eth_getTransactionCount") - before
+    };
+    let first = search(&all.for_command());
+    assert!(first > 2);
+    assert_eq!(search(&all.for_command()), first);
 }
 
 /// Only what the node does not have any more is asked of somebody else. What it
@@ -276,7 +457,10 @@ fn a_search_goes_on_where_the_last_one_ended() {
     let has = |start: &str| files.iter().any(|it| it.starts_with(start));
     assert!(has("accounts/https___archive.example/1-0x"));
     assert!(has("accounts/https___own.example/1-0x"));
-    assert!(has("transactions/https___archive.example/0x"), "{files:?}");
+    assert!(
+        has("transactions/https___archive.example/1-0x"),
+        "{files:?}"
+    );
 }
 
 /// A node that another one contradicts was wrong, or this one was. What was
@@ -301,6 +485,196 @@ fn what_is_kept_of_a_search_is_dropped_when_it_contradicts_itself() {
     past["nonces"]["7000000"] = json!(9);
     std::fs::write(&file, past.to_string()).unwrap();
     assert_eq!(search(), [26_000_000, 5_000_000]);
+}
+
+/// What is kept stays what it was, so when it does not fit what the node says
+/// now it is dropped, and the search has its answer: now and the next time.
+#[test]
+fn what_is_kept_is_dropped_when_what_is_said_now_contradicts_it() {
+    let chain = Chain::of(&[5_000_000, 26_000_000]);
+    let own = Node::of(OWN, chain);
+    let wrong: [fn(&mut Value); 4] = [
+        // A nonce that is higher than the newest one, and one that the node
+        // gives for the same block.
+        |it| it["nonces"]["7000000"] = json!(9),
+        |it| it["nonces"][(HEAD - 64).to_string()] = json!(7),
+        // A block that the transaction is not in, and one of its own that is
+        // said to be of others.
+        |it| it["sent"]["0"]["block_hash"] = json!(B256::ZERO),
+        |it| it["used"]["0"] = json!(5_000_000),
+    ];
+    for (place, wrong) in wrong.into_iter().enumerate() {
+        let home = Scratch::new(&format!("now{place}"));
+        let range = BlockRange {
+            from: HEAD - 63,
+            to: HEAD,
+        };
+        let search = || {
+            let rpc = over(&own, &[], Some(&home));
+            let history = RecentLogs::over(&rpc, None);
+            places(&history.activity(1, ACCOUNT, range, 5).unwrap().sent)
+        };
+        assert_eq!(search(), [26_000_000, 5_000_000]);
+        let file = home
+            .0
+            .join(format!("accounts/https___own.example/1-{ACCOUNT:#x}.json"));
+        let read = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+        let sound = read();
+        let mut past = sound.clone();
+        wrong(&mut past);
+        std::fs::write(&file, past.to_string()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(search(), [26_000_000, 5_000_000], "{place}");
+            assert_eq!(read(), sound, "{place}");
+        }
+    }
+}
+
+/// An archive is named when something in the answer is by its word. That there
+/// is a file of it is not enough.
+#[test]
+fn an_archive_whose_word_was_dropped_is_not_named() {
+    let chain = Chain::of(&[HEAD - 30]);
+    for (past, is_named) in [
+        // Nothing, of a block after the question, and against the node's own.
+        (json!({}), false),
+        (json!({ "nonces": { (HEAD + 9).to_string(): 3 } }), false),
+        (json!({ "nonces": { "0": 0, "9": 7 } }), false),
+        (json!({ "nonces": { "0": 0 } }), true),
+    ] {
+        let home = Scratch::new("not-named");
+        let file = format!("accounts/https___archive.example/1-{ACCOUNT:#x}.json");
+        let file = home.0.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, past.to_string()).unwrap();
+        let (own, archive) = (
+            Node::of(OWN, chain.clone()),
+            Node::of(ARCHIVE, chain.clone()),
+        );
+        let rpc = over(&own, &[&archive], Some(&home));
+        let history = RecentLogs::over(&rpc, None);
+        let found = history.activity(1, ACCOUNT, window(), 1).unwrap();
+        assert_eq!(places(&found.sent), [HEAD - 30]);
+        let named = rpc.asked_archives();
+        assert_eq!(!named.is_empty(), is_named, "{past}: {named:?}");
+        assert_eq!(archive.all(), 0);
+    }
+}
+
+/// When the newest block is answered by an archive too, that is its word and is
+/// kept as such. So is that of each block that it gave.
+#[test]
+fn what_an_archive_said_in_a_search_is_kept_under_its_name() {
+    let chain = Chain::of(&[5_000_000]);
+    let own = Node::odd(OWN, chain.clone(), |call| {
+        let is_final = call.params[0] == "finalized";
+        (!is_final && call.method != "eth_getLogs")
+            .then(|| refused(-32000, "missing trie node 0xab (path )"))
+    });
+    let archive = Node::of(ARCHIVE, chain);
+    let home = Scratch::new("under-its-name");
+    let rpc = over(&own, &[&archive], Some(&home));
+    let to = HEAD - 100;
+    let range = BlockRange { from: to - 49, to };
+    let history = RecentLogs::over(&rpc, None);
+    let found = history.activity(1, ACCOUNT, range, 5).unwrap();
+    assert_eq!(places(&found.sent), [5_000_000]);
+    let files = home.files();
+    assert!(!files.is_empty());
+    let is_its = |it: &String| it.contains("/https___archive.example/");
+    assert!(files.iter().all(is_its), "{files:?}");
+}
+
+/// A search says that the next one goes on from there only when what it found
+/// is there for it.
+#[test]
+fn a_search_that_could_keep_nothing_does_not_say_to_go_on() {
+    let chain = Chain::of(&[5, 46_147, 5_000_000, 12_345_678]);
+    let (own, archive) = (pruned(chain.clone()), Node::of(ARCHIVE, chain));
+    let home = Scratch::new("no-room");
+    // No directory can be made where there is a file.
+    std::fs::create_dir_all(&home.0).unwrap();
+    std::fs::write(home.0.join("accounts"), "").unwrap();
+    let rpc = over(&own, &[&archive], Some(&home));
+    let until = Instant::now() + Duration::from_millis(700);
+    let history = RecentLogs::over(&rpc, Some(until));
+    let found = history.activity(1, ACCOUNT, window(), 4).unwrap();
+    let why = found.older.unwrap().to_string();
+    assert!(why.ends_with("they were not found in time"), "{why}");
+}
+
+/// A daemon lives for hours, and more blocks are final after each of them. A
+/// node that does not say how many for once takes nothing back.
+#[test]
+fn each_command_asks_how_much_is_final() {
+    let hash = Chain::sent(HEAD - 30, ACCOUNT, 0);
+    static IS_BUSY: AtomicBool = AtomicBool::new(false);
+    let own = Node::odd(OWN, Chain::of(&[HEAD - 30]), |call| {
+        let is_busy = call.params[0] == "finalized" && IS_BUSY.load(Relaxed);
+        is_busy.then(|| refused(-32000, "no finalized block"))
+    });
+    let home = Scratch::new("final");
+    let all = over(&own, &[], Some(&home));
+    let search = || {
+        let rpc = all.for_command();
+        let history = RecentLogs::over(&rpc, None);
+        history.activity(1, ACCOUNT, window(), 1).unwrap();
+        let kept = format!("transactions/https___own.example/1-{hash}-receipt.json");
+        home.files().contains(&kept)
+    };
+    assert!(!search());
+    own.chain.is_final_from(0);
+    assert!(search());
+    let before = own.count("eth_getTransactionByHash");
+    IS_BUSY.store(true, Relaxed);
+    assert!(search());
+    assert_eq!(own.count("eth_getTransactionByHash"), before);
+}
+
+/// One host can serve two chains, and a transaction can be on both of them with
+/// one hash. What it did on the one is nothing that it did on the other.
+#[test]
+fn a_transaction_is_kept_for_its_chain() {
+    let hash = Chain::sent(OLD, ACCOUNT, 0);
+    let home = Scratch::new("chains");
+    let on = |chain: Option<u64>, at: u64| {
+        let own = Node::of(OWN, Chain::of(&[at]));
+        let rpc = Rpc::new(own.clone(), Some(ToldCache::new(&home.0)));
+        let rpc = chain.map_or_else(|| rpc.for_command(), |it| rpc.for_command().on_chain(it));
+        rpc.head(BlockRef::Finalized).unwrap();
+        let mined = rpc.mined(&[hash]).remove(0).unwrap();
+        let block: u64 = mined.receipt.block_number.to();
+        (block, own.count("eth_getTransactionByHash"))
+    };
+    assert_eq!((on(Some(1), OLD), on(Some(1), OLD)), ((OLD, 1), (OLD, 0)));
+    assert_eq!(on(Some(10), OLD + 1), (OLD + 1, 1));
+    // Where the chain is not known nothing is read, and nothing is kept.
+    let files = home.files();
+    assert_eq!(on(None, OLD + 2), (OLD + 2, 1));
+    assert_eq!(home.files(), files);
+}
+
+/// A question that there is no time for is not asked, so it takes nobody's turn.
+#[test]
+fn a_question_out_of_time_takes_no_turn_of_an_archive() {
+    let chain = Chain::of(&[OLD]);
+    let (own, archive) = (pruned(chain.clone()), Node::of(ARCHIVE, chain));
+    let rpc = over(&own, &[&archive], None);
+    let hash = Chain::sent(OLD, ACCOUNT, 0);
+    let hashes = vec![hash; 12];
+    // All that goes out at once.
+    rpc.mined(&hashes);
+    let soon = || Some(Instant::now() + Duration::from_millis(20));
+    for _ in 0..40 {
+        rpc.until(soon()).transaction(hash).unwrap();
+    }
+    let start = Instant::now();
+    assert!(rpc.transaction(hash).unwrap().receipt.is_some());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 // --- Logs ---
@@ -494,4 +868,50 @@ fn what_a_node_gave_before_it_took_no_more_is_kept() {
     let rpc = Rpc::new(counting(30, 0), None);
     let failed = rpc.logs(&LogFilter::default(), last(100)).unwrap_err();
     assert_eq!(failed.failure, Failure::RateLimited);
+}
+
+/// A search that is out of time says so, and not that there was enough. When
+/// there is enough, that is why it ends, whatever a node said of older blocks.
+#[test]
+fn why_older_logs_are_left_out_is_what_it_was() {
+    // Ten logs, and nothing of blocks before them.
+    let mut chain = Chain::of(&[]);
+    chain.transactions = (0..10).map(|it| (HEAD - it, OTHER, it, true)).collect();
+    let own = Node::odd(OWN, chain, |call| {
+        let from = call.params[0]["fromBlock"].as_str()?;
+        let from = u64::from_str_radix(&from[2..], 16).unwrap();
+        let is_one = call.params[0]["fromBlock"] == call.params[0]["toBlock"];
+        (is_one && from < HEAD - 12).then(|| refused(-32000, "pruned history unavailable"))
+    });
+    let newest = |logs| {
+        let rpc = Rpc::new(own.clone(), None);
+        let logs = Some(logs);
+        let some = Enough {
+            logs,
+            ..Enough::default()
+        };
+        let filter = LogFilter::default();
+        let newest = rpc.newest_logs(&filter, last(90), some).unwrap();
+        let why = newest.stopped.map(|it| it.failure);
+        (newest.logs.len(), newest.from, why)
+    };
+    assert_eq!(newest(3), (3, HEAD - 2, None));
+    assert_eq!(newest(20), (10, HEAD - 12, Some(Failure::TooOld)));
+
+    let endless = Rpc::new(counting(usize::MAX, 0), None);
+    let newest = endless.newest_logs(
+        &LogFilter::default(),
+        last(1_000_000),
+        Enough {
+            until: Some(Instant::now() + Duration::from_millis(200)),
+            ..Enough::default()
+        },
+    );
+    let newest = newest.unwrap();
+    assert!(newest.from > HEAD - 1_000_000 && newest.logs.is_empty());
+    let stopped = newest.stopped.unwrap();
+    assert!(
+        matches!(stopped.failure, Failure::Unreachable(_)),
+        "{stopped}"
+    );
 }

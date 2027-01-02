@@ -46,13 +46,15 @@ pub struct EnsUniversal {
 
 impl EnsUniversal {
     /// Asks `rpc`, which has to be on mainnet. That is where ENS is, whatever
-    /// chain the question is about.
+    /// chain the question is about. No archive behind it is asked, for the
+    /// answer to a name has no place to say so.
     pub fn new(rpc: Arc<Rpc>) -> Self {
         Self::over(rpc, Arc::new(LiveWeb))
     }
 
     /// The same with its gateways asked over `web`.
     pub fn over(rpc: Arc<Rpc>, web: Arc<dyn Web>) -> Self {
+        let rpc = Arc::new(rpc.alone());
         Self { rpc, web }
     }
 
